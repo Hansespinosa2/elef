@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import {
   frontMatterHasKey,
   buildEditorMap,
+  omitMarkdownComments,
   removeBlock,
   normalizeThemeValue,
   normalizeTypographyValue,
@@ -135,12 +136,24 @@ test("heading replacement rewrites the first level-one heading", () => {
     replaceFirstHeading("---\ntitle: x\n---\n# Old\n", "New"),
     "---\ntitle: x\n---\n# New\n"
   )
+  assert.equal(replaceFirstHeading("# <!-- note -->\n# Public", "New"), "# <!-- note -->\n# New")
 })
 
 test("heading replacement skips fenced code and normalizes the title", () => {
   assert.equal(replaceFirstHeading("```md\n# Fake\n```\n\n# Real\n", "New"), "```md\n# Fake\n```\n\n# New\n")
   assert.equal(replaceFirstHeading("# Old\n", "a\r\nb  c"), "# a b c\n")
   assert.equal(replaceFirstHeading("# Old\r\n\r\nBody\r\n", "New"), "# New\r\n\r\nBody\r\n")
+})
+
+test("block deletion keeps a quote prefix on an unfinished note at a container boundary", () => {
+  const source = "align{right}\n\n> <!-- draft\n\n# Remove\n\n# Keep\n\n<!-- second -->\n\nTail"
+  const slide = buildEditorMap(source).slides[0]
+  const block = slide?.blocks.find(candidate => candidate.markdown === "# Remove")
+  assert.ok(slide && block)
+  const updated = removeBlock(source, slide, block)
+  assert.ok(updated)
+  assert.match(updated, /> <!-- draft/)
+  assert.match(omitMarkdownComments(updated), /# Keep/)
 })
 
 test("heading replacement inserts a heading when none exists", () => {

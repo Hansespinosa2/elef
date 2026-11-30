@@ -69,6 +69,13 @@ test("multiline notes after the closing delimiter keep front matter readable", (
   assert.equal((updated.match(/^---$/gm) ?? []).length, 1)
 })
 
+test("a leading note before the closing delimiter does not count as YAML indentation", () => {
+  const source = "---\ntheme: dark\n<!-- note --> ---\n# Body"
+  assert.ok(initialFrontMatter(source))
+  assert.deepEqual(readStyle(source), { theme: "dark", typography: "book" })
+  assert.equal(initialFrontMatter("---\ntheme: dark\n  ---\n# Body"), null)
+})
+
 test("front matter scanning closes after malformed flow metadata and respects YAML scalars", () => {
   const malformed = "---\ntitle: \"Literal <!-- keep -->\"\nitems: [\ntheme: light <!-- preserve me -->\n---\n# Body"
   assert.ok(initialFrontMatter(malformed))
@@ -81,6 +88,16 @@ test("front matter scanning closes after malformed flow metadata and respects YA
   const scalar = "---\ntheme: dark<!-- literal -->\n---\n# Body"
   assert.equal(omitMarkdownComments(scalar), scalar)
   assert.deepEqual(readStyle(scalar), { theme: "match", typography: "book" })
+})
+
+test("a multiline note does not hide real YAML indentation before a nested field", () => {
+  const source = "---\nmeta:\n  theme: light\n<!-- note\n-->  theme: dark\n---\n# Body"
+  assert.deepEqual(readStyle(source), { theme: "match", typography: "book" })
+  const updated = withAppearanceValue(source, "theme", "dark")
+  assert.match(updated, /^theme: dark$/m)
+  assert.match(updated, /  theme: light/)
+  assert.match(updated, /-->  theme: dark/)
+  assert.deepEqual(readStyle(updated), { theme: "dark", typography: "book" })
 })
 
 test("front matter comment scanning stays offset-safe on large and unmatched notes", () => {

@@ -130,6 +130,13 @@ test("portable metadata skips nested keys and reads root keys after a leading so
   })
 })
 
+test("portable metadata closes after a same-line leading note", () => {
+  const source = `---\nelef_document_key: "portable"\n<!-- close note --> ---\n# Body`
+  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
+  assert.equal(buildDocumentGraph([{ id: "record", title: "Body", source }]).nodes[0]?.documentKey, "portable")
+  assert.equal(parsePortableDocumentLinks("---\ntheme: dark\n  ---\n# Body").documentKey, null)
+})
+
 test("portable metadata updates replace complete values around retained comments", () => {
   const source = `---\nelef_document_key: "portable-key"\nelef_aliases: ["A" <!-- keep -->, "B"]\n---\n# Body`
   const updated = withFrontMatterValue(source, "elef_aliases", '["C"]')

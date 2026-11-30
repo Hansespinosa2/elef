@@ -9,6 +9,7 @@ interface CommentRange {
   start: number
   end: number
   inContainer: boolean
+  preserveStart?: number
   listItemEnd?: number
   listItemHasVisibleContentAfter?: boolean
 }
@@ -94,13 +95,74 @@ function withinMathContainer(source: string, from: number, to: number, quoteDept
   return true
 }
 
+function fencedCodeRanges(source: string): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = []
+  parser.configure([GFM]).parse(source).iterate({
+    enter(node) {
+      if (node.name === "FencedCode") ranges.push({ start: node.from, end: node.to })
+    }
+  })
+  return ranges
+}
+
+function isInsideFencedCode(offset: number, ranges: readonly { start: number; end: number }[]): boolean {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (ranges[middle]!.end <= offset) left = middle + 1
+    else right = middle
+  }
+  const range = ranges[left]
+  return Boolean(range && range.start < offset && offset < range.end)
+}
+
+function commentsInsideExposedFences(source: string, comments: CommentRange[]): CommentRange[] {
+  const possibleFenceSuffix = (comment: CommentRange): boolean => {
+    let cursor = comment.end
+    let spaces = 0
+    while (source[cursor] === " ") {
+      spaces += 1
+      if (spaces > 3) return false
+      cursor += 1
+    }
+    const marker = source[cursor]
+    if (marker !== "`" && marker !== "~") return false
+    let length = 0
+    while (source[cursor + length] === marker) length += 1
+    return length >= 3
+  }
+  if (!comments.some(possibleFenceSuffix)) return comments
+
+  const parts: string[] = []
+  const projectedStarts: number[] = []
+  let cursor = 0
+  let removed = 0
+  for (const [index, comment] of comments.entries()) {
+    projectedStarts[index] = comment.start - removed
+    if (comment.start < cursor) continue
+    parts.push(source.slice(cursor, comment.start))
+    const retainedBreaks = source.slice(comment.start, comment.end).replace(/[^\r\n]/g, "")
+    parts.push(retainedBreaks)
+    removed += comment.end - comment.start - retainedBreaks.length
+    cursor = comment.end
+  }
+  parts.push(source.slice(cursor))
+  const fences = fencedCodeRanges(parts.join(""))
+  if (!fences.length) return comments
+  return comments.filter((_comment, index) => !isInsideFencedCode(projectedStarts[index] ?? -1, fences))
+}
+
 function commentParser(source: string): MarkdownConfig {
   const lastClose = source.lastIndexOf(commentClose)
   const mathClosers = new Map<string, Array<{ start: number; end: number; indent: number }>>()
-  for (const match of source.matchAll(/^((?:[ \t]*>)*)([ \t]*)(\$\$|\\\])[ \t]*\r?$/gm)) {
+  const closerMatches = [...source.matchAll(/^((?:[ \t]*>)*)([ \t]*)(\$\$|\\\])[ \t]*\r?$/gm)]
+  const codeRanges = closerMatches.length && /`{3}|~{3}/.test(source) ? fencedCodeRanges(source) : []
+  for (const match of closerMatches) {
     const depth = match[1]?.match(/>/g)?.length ?? 0
     const key = `${match[3]}:${depth}`
     const start = match.index ?? 0
+    if (isInsideFencedCode(start, codeRanges)) continue
     const end = start + match[0].trimEnd().length
     const entry = { start, end, indent: match[2]?.length ?? 0 }
     const existing = mathClosers.get(key)
@@ -273,11 +335,17 @@ export function markdownCommentRanges(source: string): CommentRange[] {
         scanSource(node.from)
         const commentIsQuoted = blockquoteDepth > 0 || lineInQuote
         const inContainer = commentIsQuoted || listItemDepth > 0
+        const body = source.slice(node.from, node.to)
+        const lineStart = Math.max(source.lastIndexOf("\n", node.from - 1), source.lastIndexOf("\r", node.from - 1)) + 1
+        const containerPrefix = !body.endsWith(commentClose) && inContainer
+          ? leadingContainerPrefixLength(source.slice(lineStart, node.from))
+          : 0
         const listItemEnd = listItemEnds.at(-1)
         comments.push({
           start: node.from,
           end: node.to,
           inContainer,
+          ...(containerPrefix ? { preserveStart: lineStart } : {}),
           ...(listItemEnd !== undefined ? { listItemEnd } : {})
         })
         scanSource(node.to, true, commentIsQuoted)
@@ -293,7 +361,7 @@ export function markdownCommentRanges(source: string): CommentRange[] {
     }
   })
   comments.sort((left, right) => left.start - right.start)
-  return comments
+  return commentsInsideExposedFences(source, comments)
 }
 
 export type SourceOffsetAffinity = "before" | "after" | "start"
@@ -569,8 +637,8 @@ export function omitMarkdownComments(source: string): string {
 // and reject a range that would leave an unmatched delimiter.
 export function replaceSourceKeepingComments(source: string, start: number, end: number, replacement = ""): string {
   const comments = markdownCommentRanges(source).filter(comment => comment.start < end && start < comment.end)
-  if (comments.some(comment => comment.start < start || end < comment.end)) return source
+  if (comments.some(comment => (comment.preserveStart ?? comment.start) < start || end < comment.end)) return source
   const lineEnding = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
-  const retained = comments.map(comment => source.slice(comment.start, comment.end) + lineEnding).join("")
+  const retained = comments.map(comment => source.slice(comment.preserveStart ?? comment.start, comment.end) + lineEnding).join("")
   return source.slice(0, start) + retained + replacement + source.slice(end)
 }

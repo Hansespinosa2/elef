@@ -137,11 +137,34 @@ export function topLevelFrontMatterField(
   const keyInLine = match[0].indexOf(key)
   if (keyInLine < 0) return null
   const keyStart = line.start + keyInLine
-  const precedingComment = comments.find(comment => comment.start < keyStart && comment.end > line.start)
-  const prefix = precedingComment
-    ? precedingComment.start > line.start ? source.slice(line.start, precedingComment.start) : ""
-    : source.slice(line.start, keyStart)
-  if (prefix.length !== 0) return null
+  let left = 0
+  let right = comments.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (comments[middle]!.end <= line.start) left = middle + 1
+    else right = middle
+  }
+  const visiblePrefix: string[] = []
+  let cursor = line.start
+  let firstComment: FrontMatterCommentRange | null = null
+  for (let index = left; index < comments.length; index += 1) {
+    const comment = comments[index]!
+    if (comment.start >= keyStart) break
+    if (comment.end <= line.start) continue
+    firstComment ??= comment
+    const commentStart = Math.max(line.start, comment.start)
+    const commentEnd = Math.min(keyStart, comment.end)
+    if (commentStart > cursor) visiblePrefix.push(source.slice(cursor, commentStart))
+    cursor = Math.max(cursor, commentEnd)
+  }
+  visiblePrefix.push(source.slice(cursor, keyStart))
+  const prefix = visiblePrefix.join("")
+  const commentStartsOnLine = firstComment?.start === line.start
+  const commentContinuesOnLine = firstComment !== null && firstComment.start < line.start
+  const validPrefix = commentStartsOnLine
+    ? /^[ \t]*$/.test(prefix)
+    : commentContinuesOnLine ? prefix === "" || prefix === " " : prefix === ""
+  if (!validPrefix) return null
   return { value: match[1] ?? "" }
 }
 
@@ -161,9 +184,10 @@ export function sourceLines(source: string, start = 0, end = source.length): Sou
 
 export function initialFrontMatter(source: string): FrontMatter | null {
   if (!startsWithFrontMatter(source)) return null
-  const { text } = projectFrontMatterComments(source)
+  const projection = projectFrontMatterComments(source)
+  const { text } = projection
   const lines = sourceLines(text)
-  const closingIndex = lines.findIndex((line, index) => index > 0 && line.text.replace(/[ \t]+$/, "") === "---")
+  const closingIndex = lines.findIndex((line, index) => index > 0 && line.start === projection.closingDelimiterStart)
   if (closingIndex < 0) return null
   const metadataLines = lines.slice(1, closingIndex)
   if (!metadataLines.some(line => /^\s*[A-Za-z_][\w-]*\s*:/.test(line.text))) return null
@@ -272,7 +296,7 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   const ending = (line: SourceLine): string => /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
   const eol = (front?.lines[0] ? ending(front.lines[0]) : "") || (source.includes("\r\n") ? "\r\n" : "\n")
   if (!front) return remove ? source : `---${eol}${key}: ${value}${eol}---${eol}${source}`
-  const comments = projectFrontMatterComments(source).comments
+  const comments = frontMatterComments
   const matching = front.lines.slice(1, front.closingLine)
     .find(line => topLevelFrontMatterField(source, line, key, comments) !== null)
   if (matching) {

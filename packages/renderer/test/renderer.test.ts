@@ -502,6 +502,12 @@ test("direct Art rendering classifies the same comment-free list that it renders
   assert.doesNotMatch(html, /hidden|<!--/)
 })
 
+test("comments exposed inside a projected code fence render as literal code", () => {
+  const html = renderMarkdownBlock("<!-- label --> ```text\n<!-- literal -->\n```\n")
+  assert.match(html, /&lt;!-- literal --&gt;/)
+  assert.doesNotMatch(html, /<!-- literal -->/)
+})
+
 test("comment delimiters remain literal in Markdown code and escaped prose", () => {
   const source = [
     "`<!-- inline -->`",

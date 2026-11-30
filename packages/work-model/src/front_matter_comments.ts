@@ -10,6 +10,7 @@ interface FrontMatterCommentScan {
   comments: FrontMatterCommentRange[]
   protectedOpeners: number[]
   closed: boolean
+  closingDelimiterStart: number | null
 }
 
 export function startsWithFrontMatter(source: string): boolean {
@@ -69,8 +70,20 @@ function maskFrontMatterLine(line: string, ranges: readonly { start: number; end
   return parts.join("")
 }
 
+function removeFrontMatterLineComments(line: string, ranges: readonly { start: number; end: number }[]): string {
+  if (!ranges.length) return line
+  const parts: string[] = []
+  let cursor = 0
+  for (const range of ranges) {
+    parts.push(line.slice(cursor, range.start))
+    cursor = range.end
+  }
+  parts.push(line.slice(cursor))
+  return parts.join("")
+}
+
 function scanFrontMatterComments(source: string): FrontMatterCommentScan {
-  if (!startsWithFrontMatter(source)) return { comments: [], protectedOpeners: [], closed: false }
+  if (!startsWithFrontMatter(source)) return { comments: [], protectedOpeners: [], closed: false, closingDelimiterStart: null }
 
   // Lezer consumes LF line endings. Replacing lone CR with LF preserves all
   // UTF-16 offsets while giving this metadata scan the same line boundaries.
@@ -90,6 +103,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
   let blockScalarContentIndent: number | null = null
   const flowClosers: string[] = []
   let closed = false
+  let closingDelimiterStart: number | null = null
   let start = normalized.indexOf("\n") + 1
 
   while (start > 0 && start < normalized.length) {
@@ -275,25 +289,34 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
     if (closed) break
     const visibleLine = maskFrontMatterLine(line, maskedRanges)
-    if (visibleLine.replace(/[\t\s]+$/, "") === "---") {
+    const commentPrefixedDelimiter = maskedRanges[0]?.start === 0 &&
+      removeFrontMatterLineComments(line, maskedRanges).trim() === "---"
+    if (visibleLine.replace(/[\t\s]+$/, "") === "---" || commentPrefixedDelimiter) {
       if (!insideComment) {
         closed = true
+        closingDelimiterStart = start
         break
       }
-      if (commentStart >= start + 3) closingDelimiterCommentStart = commentStart
+      if (commentStart >= start + 3) {
+        closingDelimiterCommentStart = commentStart
+        closingDelimiterStart = start
+      }
     }
     start = newline + 1
   }
 
-  return { comments, protectedOpeners, closed }
+  return { comments, protectedOpeners, closed, closingDelimiterStart: closed ? closingDelimiterStart : null }
 }
 
 export function projectFrontMatterComments(source: string): {
   text: string
   comments: FrontMatterCommentRange[]
+  closingDelimiterStart: number | null
 } {
   const scan = scanFrontMatterComments(source)
-  if (!scan.closed || scan.comments.length === 0) return { text: source, comments: [] }
+  if (!scan.closed || scan.comments.length === 0) {
+    return { text: source, comments: [], closingDelimiterStart: scan.closingDelimiterStart }
+  }
 
   const parts: string[] = []
   let cursor = 0
@@ -303,7 +326,7 @@ export function projectFrontMatterComments(source: string): {
     cursor = comment.end
   }
   parts.push(source.slice(cursor))
-  return { text: parts.join(""), comments: scan.comments }
+  return { text: parts.join(""), comments: scan.comments, closingDelimiterStart: scan.closingDelimiterStart }
 }
 
 export function protectedFrontMatterCommentOpeners(source: string): number[] {

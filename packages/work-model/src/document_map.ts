@@ -355,6 +355,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   const projection = projectMarkdownComments(source)
   const front = startsWithFrontMatter(source) ? initialFrontMatter(projection.text) : null
   const bodyStart = initialFrontMatter(source)?.bodyStart ?? 0
+  const comments = markdownCommentRanges(source)
   let fence: FenceState | null = null
   for (const line of sourceLines(projection.text, front?.bodyStart ?? 0)) {
     const incoming = fenceMarker(line.text)
@@ -370,12 +371,14 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     if (!heading) continue
     const start = projection.originalOffset(line.start, "start")
     const contentEnd = projection.originalOffset(line.start + line.text.length, "after")
-    const comments = markdownCommentRanges(source)
+    const visibleTitle = line.text.slice(heading[0].length).replace(/[ \t]+#+[ \t]*$/, "").trim()
+    if (!visibleTitle && comments.some(comment => comment.start < contentEnd && start < comment.end)) continue
+    const headingComments = comments
       .filter(comment => comment.start >= start && comment.end <= contentEnd)
       .map(comment => source.slice(comment.start, comment.end))
     const eol = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
-    const preceding = comments.filter(comment => /[\r\n]/.test(comment)).map(comment => comment + eol).join("")
-    const inline = comments.filter(comment => !/[\r\n]/.test(comment))
+    const preceding = headingComments.filter(comment => /[\r\n]/.test(comment)).map(comment => comment + eol).join("")
+    const inline = headingComments.filter(comment => !/[\r\n]/.test(comment))
     const suffix = inline.length ? ` ${inline.join(" ")}` : ""
     return source.slice(0, start) + `${preceding}${heading[1]} ${normalizedTitle}${suffix}` + source.slice(contentEnd)
   }
@@ -415,11 +418,17 @@ function marginSettings(source: string): MarginSettings {
   const settings: MarginSettings = { section: true, subsection: true, footnote: true, slide_count: true }
   const frontMatter = initialFrontMatter(source)
   if (!frontMatter) return settings
+  const comments = projectFrontMatterComments(source).comments
   let inSettings = false
-  for (const line of frontMatter.lines.slice(1, frontMatter.closingLine).map(entry => entry.text)) {
-    if (/^show-in-margin\s*:\s*$/.test(line)) {
-      inSettings = true
-    } else if (inSettings && /^\s+([A-Za-z][\w-]*)\s*:\s*(true|false)\s*$/.test(line)) {
+  for (const entry of frontMatter.lines.slice(1, frontMatter.closingLine)) {
+    const line = entry.text
+    const rootKey = /^\s*([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1]
+    const rootField = rootKey ? topLevelFrontMatterField(source, entry, rootKey, comments) : null
+    if (rootField) {
+      inSettings = rootKey === "show-in-margin" && !rootField.value.trim()
+      continue
+    }
+    if (inSettings && /^\s+([A-Za-z][\w-]*)\s*:\s*(true|false)\s*$/.test(line)) {
       const match = /^\s+([A-Za-z][\w-]*)\s*:\s*(true|false)\s*$/.exec(line)
       const name = match?.[1] ?? ""
       const flag = match?.[2] ?? ""
@@ -506,7 +515,7 @@ function editorBlocks(
     const first = current[0]
     const last = current.at(-1)
     if (!first || !last) return
-    const blockStart = originalOffset(first.start, "start")
+    const blockStart = originalOffset(first.start, "after")
     const blockEnd = originalOffset(last.end, last.end === end && !/[\r\n]/.test(projectedSource[last.end - 1] ?? "") ? "after" : "before")
     const markdown = source.slice(blockStart, blockEnd).replace(/(?:\r\n|\r|\n)$/, "")
     const projectedMarkdown = projectedSource.slice(first.start, last.end).replace(/(?:\r\n|\r|\n)$/, "")
@@ -589,7 +598,7 @@ function editorBlocks(
       flush()
       const text = line.text.trim()
       const artDirective = artDirectivesByLine.get(lineIndex)
-      const directiveLine = { ...line, start: originalOffset(line.start, "start"), end: originalOffset(line.end) }
+      const directiveLine = { ...line, start: originalOffset(line.start, "after"), end: originalOffset(line.end) }
       const directive = editorDirective(directiveLine, text, slideIndex, directives.length, mode)
       if (projectedSource.slice(line.start, line.end) !== source.slice(directiveLine.start, directiveLine.end)) {
         directive.editable = false

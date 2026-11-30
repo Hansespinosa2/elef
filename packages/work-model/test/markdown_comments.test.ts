@@ -12,6 +12,16 @@ test("comments in a block quote end at the quote boundary", () => {
   assert.equal(extractFirstMarkdownHeading(source), "Public")
 })
 
+test("comments inside a fence exposed by comment removal remain literal", () => {
+  const source = "<!-- label --> ```text\n<!-- literal -->\n```\n"
+  assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
+})
+
+test("display math does not use a fenced-code delimiter as its closer", () => {
+  const source = "$$\nx\n```text\n$$\n```\n<!-- draft -->\n```"
+  assert.doesNotMatch(omitMarkdownComments(source), /draft/)
+})
+
 test("a comment-only line with adjacent comments is removed as one unit", () => {
   const source = "  <!-- one --> <!-- two -->\n  # Title"
   assert.equal(omitMarkdownComments(source), "  # Title")

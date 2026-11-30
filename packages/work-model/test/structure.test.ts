@@ -110,6 +110,20 @@ test("margin settings default on and read show-in-margin overrides", () => {
   const toggled = buildEditorStructure("---\nshow-in-margin:\n  slide-count: false\n---\n\n# Hi\n", { mode: "presentation" })
   assert.equal(toggled.marginSettings.slide_count, false)
   assert.equal(toggled.marginSettings.section, true)
+  const noted = buildEditorStructure("---\n<!-- note --> show-in-margin:\n  section: false\n---\n# Hi\n", { mode: "presentation" })
+  assert.equal(noted.marginSettings.section, false)
+})
+
+test("standalone source comments do not make the following block or directive read-only", () => {
+  const document = buildEditorStructure("<!-- draft note -->\n# Title", { mode: "document" })
+  const title = document.editorMap.slides[0]?.blocks.find(block => block.markdown.includes("# Title"))
+  const titleRegion = document.editorMap.editable_regions.find(region => region.id === title?.editable_region_id)
+  assert.ok(title)
+  assert.equal(titleRegion?.editable, true)
+  assert.equal("<!-- draft note -->\n# Title".slice(title.range.start, title.range.end), "# Title")
+
+  const presentation = buildEditorStructure("<!-- draft note -->\n:::align{center}\n\n# Placed", { mode: "presentation" })
+  assert.equal(presentation.editorMap.directives[0]?.editable, true)
 })
 
 test("CRLF sources keep byte-faithful ranges", () => {
