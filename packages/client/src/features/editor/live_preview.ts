@@ -234,22 +234,36 @@ const lineDecoration = (className: string) => Decoration.line({ class: className
 
 type SelectionState = {
   selection: { ranges: readonly { from: number; to: number }[] }
+  sourceSelection?: readonly { from: number; to: number; projectedFrom: number; projectedTo: number }[]
+  originalRanges?: (from: number, to: number) => Array<{ from: number; to: number }>
 }
 
 type ProjectionState = SelectionState & {
   sliceDoc(from: number, to: number): string
   originalRanges(from: number, to: number): Array<{ from: number; to: number }>
   hasOnlyWhitespaceBeforeOnSourceLine(offset: number): boolean
+  hasCommentEndingOnSourceLineBefore(offset: number): boolean
   isRemovedOffset(offset: number): boolean
 }
 
 function activeRange(state: SelectionState, from: number, to: number): boolean {
-  return state.selection.ranges.some((range) => {
+  const projectedSelectionIsActive = state.selection.ranges.some((range) => {
     const cursor = range.from === range.to
       ? range.from >= from && range.from <= to
       : range.from < to && range.to > from
     return cursor
   })
+  if (projectedSelectionIsActive || !state.sourceSelection?.length || !state.originalRanges) return projectedSelectionIsActive
+  const sourceSelectionOverlaps = state.sourceSelection.some(range =>
+    range.projectedFrom <= to && range.projectedTo >= from
+  )
+  if (!sourceSelectionOverlaps) return false
+
+  const originalRanges = state.originalRanges(from, to)
+  const originalStart = originalRanges[0]?.from
+  const originalEnd = originalRanges.at(-1)?.to
+  if (originalStart === undefined || originalEnd === undefined) return false
+  return state.sourceSelection.some((range) => range.from > originalStart && range.from < originalEnd)
 }
 
 function safeUrl(url: string): boolean {
@@ -549,12 +563,16 @@ function addBlockMarkup(decorations: Range<Decoration>[], state: ProjectionState
     if (fenceMatch) {
       if (!fence) {
         const pyInfo = parsePythonFenceInfo(fenceMatch[3] ?? "")
+        const pythonFenceIndent = lineStart + (fenceMatch[1] ?? "").length
         fence = {
           marker: fenceMatch[2]?.[0] ?? "",
           length: (fenceMatch[2] ?? "").length,
           start: lineStart,
           language: fenceLanguage(fenceMatch[3] ?? ""),
-          pythonExecutable: pyInfo.executable && state.hasOnlyWhitespaceBeforeOnSourceLine(lineStart + (fenceMatch[1] ?? "").length),
+          pythonExecutable: pyInfo.executable &&
+            !state.hasCommentEndingOnSourceLineBefore(pythonFenceIndent) &&
+            !state.hasCommentEndingOnSourceLineBefore(lineEnd) &&
+            state.hasOnlyWhitespaceBeforeOnSourceLine(pythonFenceIndent),
           pythonShowCode: pyInfo.showCode
         }
         // A Mermaid or executable Python fence becomes a single block widget once its closing
@@ -731,6 +749,11 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
           return from === to && projection.isRemovedOffset(range.from) ? [] : [{ from, to }]
         })
       },
+      sourceSelection: state.selection.ranges.flatMap(range => {
+        if (range.from !== range.to || !projection.isRemovedOffset(range.from)) return []
+        const offset = projection.projectedOffset(range.from)
+        return [{ from: range.from, to: range.to, projectedFrom: offset, projectedTo: offset }]
+      }),
       sliceDoc(from, to) {
         return state.sliceDoc(
           projection.originalOffset(from, "start"),
@@ -739,6 +762,7 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
       },
       originalRanges: projection.originalRanges,
       hasOnlyWhitespaceBeforeOnSourceLine: projection.hasOnlyWhitespaceBeforeOnSourceLine,
+      hasCommentEndingOnSourceLineBefore: projection.hasCommentEndingOnSourceLineBefore,
       isRemovedOffset: projection.isRemovedOffset
     }
     const decorations: Range<Decoration>[] = []

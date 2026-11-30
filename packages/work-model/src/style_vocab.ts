@@ -1,13 +1,12 @@
-import { projectMarkdownComments, replaceSourceKeepingComments, startsWithFrontMatter } from "./markdown_comments.js"
+import { projectFrontMatterComments, startsWithFrontMatter } from "./front_matter_comments.js"
 
 // Tiny style vocabulary shared without the 179K document map: position
 // words, theme/typography normalization, metadata assist choices, the
 // presentation theme derivation, and pure front-matter read/write (line
-// scan, parse, value update, appearance commit). Pure values and functions
-// only — this module must stay dependency-free so open-path importers
-// (authoring merge, metadata assist, presentation chrome, appearance
-// controller) skip the map parser. Moved here verbatim from document_map;
-// the map re-exports every moved name so both entries keep one surface.
+// scan, parse, value update, appearance commit). Keep this package entry free
+// of third-party parser dependencies so open-path importers (authoring merge,
+// metadata assist, presentation chrome, appearance controller) skip the map
+// parser. The map re-exports these names so both entries keep one public surface.
 
 // Canonical align position vocabulary (F7): the host authoring-registry
 // merge derives its directive grammar from this export instead of
@@ -135,16 +134,12 @@ export function sourceLines(source: string, start = 0, end = source.length): Sou
 
 export function initialFrontMatter(source: string): FrontMatter | null {
   if (!startsWithFrontMatter(source)) return null
-  const { text, originalOffset } = projectMarkdownComments(source)
-  const lines = sourceLines(text).map(line => ({
-    ...line,
-    start: originalOffset(line.start, "start"),
-    end: originalOffset(line.end, line.end === text.length && !/[\r\n]$/.test(text) ? "after" : "before")
-  }))
+  const { text } = projectFrontMatterComments(source)
+  const lines = sourceLines(text)
   const closingIndex = lines.findIndex((line, index) => index > 0 && line.text.replace(/[ \t]+$/, "") === "---")
   if (closingIndex < 0) return null
   const metadataLines = lines.slice(1, closingIndex)
-  if (!metadataLines.some(line => /^[A-Za-z_][\w-]*\s*:/.test(line.text))) return null
+  if (!metadataLines.some(line => /^\s*[A-Za-z_][\w-]*\s*:/.test(line.text))) return null
   const closing = lines[closingIndex]
   if (!closing) return null
   return {
@@ -164,24 +159,73 @@ export function withAppearanceValue(source: unknown, key: string, value: string)
   return withFrontMatterValue(source, key, value === "" ? null : value)
 }
 
+function replaceFrontMatterKeepingComments(source: string, start: number, end: number, replacement = ""): string {
+  const comments = projectFrontMatterComments(source).comments.filter(comment => comment.start < end && start < comment.end)
+  if (comments.some(comment => comment.start < start || end < comment.end)) return source
+  const lineEnding = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
+  const retained = comments.map(comment => source.slice(comment.start, comment.end) + lineEnding).join("")
+  return source.slice(0, start) + retained + replacement + source.slice(end)
+}
+
+function updateFrontMatterLine(
+  source: string,
+  line: SourceLine,
+  key: string,
+  value: string | null | undefined,
+  comments: readonly { start: number; end: number }[]
+): string {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const field = new RegExp(`^\\s*${escapedKey}\\s*:`).exec(line.text)
+  if (!field) return source
+  const keyStartInLine = line.text.indexOf(key, field.index)
+  const keyStart = line.start + Math.max(keyStartInLine, 0)
+  const valuePrefix = new RegExp(`^\\s*${escapedKey}\\s*:\\s*`).exec(line.text)
+  if (!valuePrefix) return source
+  const valueStart = line.start + valuePrefix[0].length
+  const lineComments = comments.filter(comment => comment.start < line.end && line.start < comment.end)
+  if (!lineComments.length) {
+    const ending = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
+    const replacement = value === null || value === undefined ? "" : `${key}: ${value}${ending}`
+    return replaceFrontMatterKeepingComments(source, line.start, line.end, replacement)
+  }
+
+  const remove = value === null || value === undefined
+  if (remove) {
+    const commentAfterKey = lineComments.find(comment => comment.start >= keyStart && comment.start < line.end)
+    const commentBeforeKey = lineComments.some(comment => comment.start < keyStart && comment.end > line.start)
+    const removeStart = commentBeforeKey ? keyStart : line.start
+    const removeEnd = commentAfterKey?.start ?? line.end
+    return source.slice(0, removeStart) + source.slice(removeEnd)
+  }
+
+  const trailingComment = lineComments.find(comment => comment.start >= valueStart && comment.start < line.end)
+  if (trailingComment) {
+    const oldValue = source.slice(valueStart, trailingComment.start)
+    const trailingWhitespace = /[ \t]*$/.exec(oldValue)?.[0] ?? ""
+    return source.slice(0, valueStart) + value + trailingWhitespace + source.slice(trailingComment.start)
+  }
+  const ending = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
+  return source.slice(0, valueStart) + value + ending + source.slice(line.end)
+}
+
 export function withFrontMatterValue(source: unknown, key: string, value: string | null | undefined): string {
   if (typeof source !== "string" || typeof key !== "string" || !key) {
     throw new TypeError("Front matter updates need source text and a key.")
   }
   const remove = value === null || value === undefined
   const front = initialFrontMatter(source)
+  const frontMatterComments = projectFrontMatterComments(source).comments
   const ending = (line: SourceLine): string => /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
   const eol = (front?.lines[0] ? ending(front.lines[0]) : "") || (source.includes("\r\n") ? "\r\n" : "\n")
   if (!front) return remove ? source : `---${eol}${key}: ${value}${eol}---${eol}${source}`
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const matching = front.lines.slice(1, front.closingLine).find(line => new RegExp(`^\\s*${escapedKey}\\s*:`).test(line.text))
   if (matching) {
-    const replacement = remove ? "" : `${key}: ${value}${ending(matching)}`
     if (remove && front.closingLine === 2) {
       const blank = /^\r?\n/.exec(source.slice(front.bodyStart))?.[0].length ?? 0
-      return replaceSourceKeepingComments(source, 0, front.bodyStart + blank)
+      return replaceFrontMatterKeepingComments(source, 0, front.bodyStart + blank)
     }
-    return replaceSourceKeepingComments(source, matching.start, matching.end, replacement)
+    return updateFrontMatterLine(source, matching, key, value, frontMatterComments)
   }
   if (remove) return source
   const closing = front.lines[front.closingLine]

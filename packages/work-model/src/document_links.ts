@@ -134,7 +134,7 @@ export function parsePortableDocumentLinks(source: string = ""): PortableDocumen
   if (!front) return { documentKey: null, aliases: [] }
   const values = new Map<string, string>()
   for (const { text: line } of front.lines.slice(1, front.closingLine)) {
-    const match = line.match(/^(elef_document_key|elef_aliases)\s*:\s*(.*)$/)
+    const match = line.match(/^\s*(elef_document_key|elef_aliases)\s*:\s*(.*)$/)
     const key = match?.[1]
     const raw = match?.[2] ?? ""
     if (key && !values.has(key)) values.set(key, raw.trim())

@@ -402,6 +402,27 @@ test("removing a same-line comment does not activate a Python run fence", () => 
   assert.match(html, /<pre><code class="highlight python">/)
 })
 
+test("full previews keep Python fences static when comments splice their source line", () => {
+  for (const kind of ["document", "presentation"]) {
+    for (const source of [
+      "<!-- draft note -->```python run\nprint(1)\n```",
+      "``<!-- seam -->`python run\nprint(1)\n```",
+      "```python<!-- seam --> run\nprint(1)\n```",
+      "```python run<!-- seam -->\nprint(1)\n```"
+    ]) {
+      const html = renderPreviewCore({ source, kind }).html
+      assert.doesNotMatch(html, /elef-python-block/, `${kind} preview must not activate ${JSON.stringify(source)}`)
+      assert.doesNotMatch(html, /draft note|seam/, `${kind} preview must omit the comment text`)
+    }
+  }
+  for (const kind of ["document", "presentation"]) {
+    for (const source of ["```python run\nprint(1)\n```", "<!-- draft note -->\n```python run\nprint(1)\n```"]) {
+      const html = renderPreviewCore({ source, kind }).html
+      assert.match(html, /elef-python-block/)
+    }
+  }
+})
+
 test("comments cannot splice an executable Python fence opener or info string", () => {
   for (const source of [
     "``<!-- seam -->`python run\nprint(1)\n```",

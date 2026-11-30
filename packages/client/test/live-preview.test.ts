@@ -175,6 +175,13 @@ test("comments cannot splice executable Python fence markers or info", () => {
   }
 });
 
+test("a comment-spliced Python fence stays static when the caret is elsewhere", () => {
+  const doc = "``<!-- seam -->`python run\nprint(1)\n```\n\nAfter";
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(doc.indexOf("After"))));
+  assert.ok(!decorations.some(item => item.spec.startsWith("widget:python:")));
+  assert.equal(findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)")), null);
+});
+
 test("live preview keeps emphasis across a removed comment", () => {
   const doc = "x **left <!-- draft --> right** z";
   const decorations = decorationsOf(previewState(doc));
@@ -209,6 +216,12 @@ test("live preview renders an image whose alt text contains a comment", () => {
   const to = doc.indexOf(")", from) + 1;
   const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
   assert.ok(decorations.some(item => item.from === from && item.to === to && item.spec === "widget:image:"));
+
+  const commentFrom = doc.indexOf("<!--");
+  const commentTo = doc.indexOf("-->") + 3;
+  const active = decorationsOf(previewState(doc, EditorSelection.cursor(commentFrom + 5)));
+  assert.ok(!active.some(item => item.spec === "widget:image:"));
+  assert.ok(active.some(item => item.spec === "mark:cm-live-active-syntax" && item.from <= commentFrom && item.to >= commentTo));
 });
 
 test("live preview collapses multiline comment-only source blocks", () => {

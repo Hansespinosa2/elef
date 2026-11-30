@@ -82,6 +82,7 @@ export interface MarkdownBlockOptions {
   readonly documentNodes?: readonly unknown[]
   readonly resolveDocumentLink?: DocumentLinkResolver
   readonly chrome?: RendererChrome
+  readonly isCommentSplicedPythonFenceLine?: (line: number) => boolean
 }
 
 export interface PreviewStyleOverrides {
@@ -141,6 +142,12 @@ interface RenderEnv {
   resolveDocumentLink: DocumentLinkResolver
   chrome: RendererChrome
   isCommentSplicedPythonFenceLine?: (line: number) => boolean
+}
+
+interface ProjectedSourceContext {
+  projection: ReturnType<typeof projectMarkdownComments>
+  lines: string[]
+  lineStarts: number[]
 }
 
 interface ResolvedAsset {
@@ -412,6 +419,72 @@ function followsCommentOnSourceLine(projection: ReturnType<typeof projectMarkdow
   return projection.hasCommentEndingOnSourceLineBefore(offset)
 }
 
+function projectedSourceContext(projection: ReturnType<typeof projectMarkdownComments>): ProjectedSourceContext {
+  const lines = projection.text.split(/\r\n|\r|\n/)
+  const lineStarts = [0]
+  for (let offset = 0; offset < projection.text.length; offset += 1) {
+    if (projection.text[offset] === "\r" && projection.text[offset + 1] === "\n") {
+      offset += 1
+      lineStarts.push(offset + 1)
+    } else if (projection.text[offset] === "\n" || projection.text[offset] === "\r") {
+      lineStarts.push(offset + 1)
+    }
+  }
+  return { projection, lines, lineStarts }
+}
+
+function sourceLineIndexAtOffset(lineStarts: number[], offset: number): number {
+  let left = 0
+  let right = lineStarts.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (lineStarts[middle]! <= offset) left = middle + 1
+    else right = middle
+  }
+  return Math.max(0, left - 1)
+}
+
+function parsedBlockPythonFenceGuard(
+  sourceContext: ProjectedSourceContext,
+  markdownSource: string,
+  mapped: MapBlock | undefined
+): (line: number) => boolean {
+  if (!mapped) return () => true
+
+  const { projection, lines: sourceLines, lineStarts: sourceLineStarts } = sourceContext
+  const projectedStart = projection.projectedOffset(mapped.range.start)
+  const blockLine = sourceLineIndexAtOffset(sourceLineStarts, projectedStart)
+  const markdownLines = markdownSource.split(/\r\n|\r|\n/)
+
+  return (line) => {
+    const sourceLineIndex = blockLine + line
+    const sourceLine = sourceLines[sourceLineIndex]
+    const sourceLineStart = sourceLineStarts[sourceLineIndex]
+    const markdownLine = markdownLines[line]
+    const fence = markdownLine === undefined ? null : openingFence(markdownLine)
+    // Keep a parsed fence static if its original source context cannot be mapped.
+    if (sourceLine === undefined || sourceLineStart === undefined || !fence) return true
+
+    const fenceOffset = sourceLineStart + fence.indent
+    const lineEnd = sourceLineStart + sourceLine.length
+    return projection.hasCommentEndingOnSourceLineBefore(fenceOffset) ||
+      projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
+      (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(fenceOffset))
+  }
+}
+
+function markdownOptionsForParsedBlock(
+  env: RenderEnv,
+  sourceContext: ProjectedSourceContext,
+  markdownSource: string,
+  mapped: MapBlock | undefined
+): RenderEnv {
+  return {
+    ...env,
+    isCommentSplicedPythonFenceLine: parsedBlockPythonFenceGuard(sourceContext, markdownSource, mapped)
+  }
+}
+
 export function collectMediaReferences(source = ""): string[] {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   const references: string[] = []
@@ -444,7 +517,8 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
     const lineStart = lineOffsets[line] ?? 0
     const offset = lineStart + fence.indent
     const lineEnd = lineStart + (lines[line]?.length ?? 0)
-    return followsCommentOnSourceLine(projection, offset) ||
+    return options.isCommentSplicedPythonFenceLine?.(line) === true ||
+      followsCommentOnSourceLine(projection, offset) ||
       projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
       (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(offset))
   }
@@ -513,6 +587,7 @@ export function renderPreviewCore({
   if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to preview.")
   const mode = kind === "document" ? "document" : "presentation"
   const sourceName = String(title || "Untitled")
+  const sourceContext = projectedSourceContext(projectMarkdownComments(source))
   const structure = buildEditorStructure(source, { sourceName, mode })
   const map = structure.editorMap
   const slides: RenderSlide[] = structure.slides.map(({ map: slideMap, art_diagnostics: structureDiagnostics, ...metadata }) => {
@@ -544,12 +619,19 @@ export function renderPreviewCore({
   }
 
   const html = mode === "document"
-    ? renderDocument(source, slides[0], style, env, chrome)
-    : renderPresentation(source, slides, style, marginSettings, env, chrome)
+    ? renderDocument(source, slides[0], style, env, chrome, sourceContext)
+    : renderPresentation(source, slides, style, marginSettings, env, chrome, sourceContext)
   return { html, warnings, editor_map: map, style }
 }
 
-function renderDocument(source: string, slide: RenderSlide | undefined, style: EditorStyle, env: RenderEnv, chrome: RendererChrome): string {
+function renderDocument(
+  source: string,
+  slide: RenderSlide | undefined,
+  style: EditorStyle,
+  env: RenderEnv,
+  chrome: RendererChrome,
+  sourceContext: ProjectedSourceContext
+): string {
   if (!slide) return ""
   const mappedBlocks = slide.blocks.filter(block => !block.empty_placeholder)
   const emptyBlocks = slide.blocks.filter(block => block.empty_placeholder)
@@ -577,11 +659,12 @@ function renderDocument(source: string, slide: RenderSlide | undefined, style: E
     const structured = mapped !== undefined && valid && !mapped.art && ["list", "quote"].includes(mapped.kind)
       ? editableStructuredSource(block.markdown, mapped.kind)
       : { source: block.markdown, caretToken: null }
+    const blockEnv = markdownOptionsForParsedBlock(env, sourceContext, block.markdown, mapped)
     let rendered = region?.empty_heading
       ? "<h1><br></h1>"
       : mapped?.art
-        ? renderArtBlock(block.markdown, env, "flowing")
-        : renderMarkdownBlock(structured.source, env)
+        ? renderArtBlock(block.markdown, blockEnv, "flowing")
+        : renderMarkdownBlock(structured.source, blockEnv)
     if (mapped !== undefined && valid && structured.caretToken) {
       rendered = emptyStructuredLine(rendered, structured.caretToken, mapped.kind)
     }
@@ -637,7 +720,15 @@ function emptyStructuredLine(rendered: string, caretToken: string, kind: string)
   return `${rendered.slice(0, tagEnd + 1)}<br>${rendered.slice(endTag)}`
 }
 
-function renderPresentation(source: string, slides: RenderSlide[], style: EditorStyle, margin: MarginSettings, env: RenderEnv, chrome: RendererChrome): string {
+function renderPresentation(
+  source: string,
+  slides: RenderSlide[],
+  style: EditorStyle,
+  margin: MarginSettings,
+  env: RenderEnv,
+  chrome: RendererChrome,
+  sourceContext: ProjectedSourceContext
+): string {
   const frames = slides.map((slide, index) => {
     // Positional pairing runs against non-empty blocks only; empty
     // placeholders interleave by source position (mirroring documents)
@@ -673,9 +764,10 @@ function renderPresentation(source: string, slides: RenderSlide[], style: Editor
       const className = [title ? "slide-title" : "", "slide-block", slidePositionClasses(block.position, vertical)].filter(Boolean).join(" ")
       const label = title ? "Editable slide title" : "Editable slide block"
       const attributes = chrome.presentationBlockAttributes({ valid, mapped, region, label })
+      const blockEnv = markdownOptionsForParsedBlock(env, sourceContext, block.markdown, mapped)
       const rendered = mapped?.art
-        ? renderArtBlock(block.markdown, env, "fixed")
-        : renderMarkdownBlock(block.markdown, env)
+        ? renderArtBlock(block.markdown, blockEnv, "fixed")
+        : renderMarkdownBlock(block.markdown, blockEnv)
       const content = valid && mapped !== undefined && mapped.kind === "image"
         ? chrome.mediaFigure({ rendered, alt: /^\s*!\[([^\]]*)\]/.exec(block.markdown)?.[1] || "" })
         : rendered
