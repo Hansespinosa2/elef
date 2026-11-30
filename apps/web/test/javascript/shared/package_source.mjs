@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises"
-import { transformSync } from "esbuild"
+import { build, transformSync } from "esbuild"
+import { fileURLToPath } from "node:url"
 
 const repoRoot = new URL("../../../../../", import.meta.url)
 
@@ -12,4 +13,17 @@ const repoRoot = new URL("../../../../../", import.meta.url)
 export async function loadPackageSource(pathFromRepoRoot) {
   const typescript = await readFile(new URL(pathFromRepoRoot, repoRoot), "utf8")
   return transformSync(typescript, { loader: "ts", format: "esm", target: "es2022" }).code
+}
+
+export async function loadPackageBundle(pathFromRepoRoot) {
+  const entryPoint = fileURLToPath(new URL(pathFromRepoRoot, repoRoot))
+  const { outputFiles } = await build({
+    entryPoints: [entryPoint],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node20",
+    write: false
+  })
+  return outputFiles[0].text
 }

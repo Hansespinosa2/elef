@@ -60,6 +60,28 @@ test("cross-block edits keep comments and replace the selected visible text", ()
   assert.equal(`${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`, "rewritten<!-- draft -->");
 });
 
+test("a zero-width comment opener beside a retained note stays visible and separate", () => {
+  const source = "before<!-- note -->after";
+  const at = source.indexOf("<!--");
+  const edit = preserveProjectionComments(source, { from: at, to: at, insert: "<!--" });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+  assert.equal(result, "before\\<!--<!-- note -->after");
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /note/);
+});
+
+test("typing a comment opener incrementally beside a note keeps it separate", () => {
+  let source = "before<!-- note -->after";
+  for (const character of "<!--") {
+    const at = source.indexOf("<!-- note -->");
+    const edit = preserveProjectionComments(source, { from: at, to: at, insert: character });
+    source = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+  }
+  assert.equal(source, "before\\<!--<!-- note -->after");
+  assert.equal(projectMarkdownComments(source).sourceCommentRanges.length, 1);
+  assert.equal(projectMarkdownComments(source).text, "before\\<!--after");
+});
+
 test("retained comments stay hidden after inserted text ends in a backslash", () => {
   const source = "before <!-- note --> after";
   const edit = preserveProjectionComments(source, { from: 0, to: source.length, insert: "rewritten\\" });
@@ -79,6 +101,63 @@ test("edit endpoints inside a hidden comment expand to its boundaries", () => {
   const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
   assert.equal(result, "left changed<!-- multiline\n note --> right");
   assert.equal((result.match(/<!--/g) ?? []).length, 1);
+});
+
+test("cross-block edits preserve full multiline comment source and repeated notes", () => {
+  const multiline = "> before <!-- note\n> hidden --> after";
+  const multilineEdit = preserveProjectionComments(multiline, { from: 0, to: multiline.length, insert: "rewritten" });
+  const multilineResult = `${multiline.slice(0, multilineEdit.from)}${multilineEdit.insert}${multiline.slice(multilineEdit.to)}`;
+  assert.equal(multilineResult, "rewritten\n> <!-- note\n> hidden -->");
+  assert.equal(projectMarkdownComments(multilineResult).text.trim(), "rewritten");
+
+  const repeated = "a<!-- note -->b<!-- note -->c";
+  const repeatedEdit = preserveProjectionComments(repeated, { from: 0, to: repeated.length, insert: "rewritten" });
+  const repeatedResult = `${repeated.slice(0, repeatedEdit.from)}${repeatedEdit.insert}${repeated.slice(repeatedEdit.to)}`;
+  assert.equal(repeatedResult, "rewritten<!-- note --><!-- note -->");
+  assert.equal((repeatedResult.match(/<!-- note -->/g) ?? []).length, 2);
+});
+
+test("an inserted unclosed comment opener stays visible beside a retained note", () => {
+  const source = "before <!-- note --> after";
+  const inserted = "rewritten <!--";
+  const edit = preserveProjectionComments(source, { from: 0, to: source.length, insert: inserted });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+  assert.equal(result, "rewritten \\<!--<!-- note -->");
+  assert.equal(edit.insertedLength, "rewritten \\<!--".length);
+  assert.equal(projectMarkdownComments(result).text, "rewritten \\<!--");
+});
+
+test("retained notes stay outside newly opened fences while code comments stay literal", () => {
+  const source = "Before\n\n<!-- secret -->\n\nAfter";
+  const edit = preserveProjectionComments(source, { from: 0, to: source.length, insert: "```html\n" });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+  assert.equal(result, "```html\n```\n<!-- secret -->");
+  assert.equal(projectMarkdownComments(result).text, "```html\n```\n");
+
+  const codeInsertion = "```html\n<!-- authored literal";
+  const codeEdit = preserveProjectionComments(source, { from: 0, to: source.length, insert: codeInsertion });
+  const codeResult = `${source.slice(0, codeEdit.from)}${codeEdit.insert}${source.slice(codeEdit.to)}`;
+  assert.equal(codeResult, "```html\n<!-- authored literal\n```\n<!-- secret -->");
+  assert.equal(projectMarkdownComments(codeResult).text, "```html\n<!-- authored literal\n```\n");
+
+  const quoted = preserveProjectionComments(source, { from: 0, to: source.length, insert: "> ```html\n" });
+  const quotedResult = `${source.slice(0, quoted.from)}${quoted.insert}${source.slice(quoted.to)}`;
+  assert.equal(quotedResult, "> ```html\n> ```\n<!-- secret -->");
+  assert.equal(projectMarkdownComments(quotedResult).text, "> ```html\n> ```\n");
+})
+
+test("retained notes stay hidden beside unmatched inline code and indented code edits", () => {
+  const source = "Before\n\n<!-- secret ` note -->\n\nAfter";
+  const inline = preserveProjectionComments(source, { from: 0, to: source.length, insert: "rewritten `" });
+  const inlineResult = `${source.slice(0, inline.from)}${inline.insert}${source.slice(inline.to)}`;
+  assert.equal(projectMarkdownComments(inlineResult).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(inlineResult).text, /secret/);
+
+  const indented = preserveProjectionComments(source, { from: 0, to: source.length, insert: "    <!-- authored literal" });
+  const indentedResult = `${source.slice(0, indented.from)}${indented.insert}${source.slice(indented.to)}`;
+  assert.match(indentedResult, /    <!-- authored literal\n<!-- secret/);
+  assert.equal(projectMarkdownComments(indentedResult).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(indentedResult).text, /secret/);
 });
 
 test("noncancelable compositions and selections outside the projection never commit", () => {

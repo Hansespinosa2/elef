@@ -142,6 +142,8 @@ test("heading replacement rewrites the first level-one heading", () => {
     "---\ntitle: x\n---\n# New\n"
   )
   assert.equal(replaceFirstHeading("# <!-- note -->\n# Public", "New"), "# <!-- note -->\n# New")
+  assert.equal(replaceFirstHeading("# <!-- note --> ###\n# Public", "New"), "# <!-- note --> ###\n# New")
+  assert.equal(replaceFirstHeading("# ###\n# Public", "New"), "# New\n# Public")
 })
 
 test("heading replacement skips fenced code and normalizes the title", () => {
@@ -191,6 +193,7 @@ test("anchor lines number content lines after front matter", () => {
 test("source anchors follow the first visible character after comments", () => {
   assert.deepEqual(sourceAnchorLines("  <!-- draft\n--> # Title"), [2])
   assert.deepEqual(sourceAnchorLines("  <!-- one --> <!-- two -->\n  # Title"), [2])
+  assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing note\ncontinued -->\n:::align{center}\n"), [5])
 })
 
 test("rename, source anchors and block removal preserve source notes", () => {

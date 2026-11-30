@@ -283,7 +283,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       } else if (character === ":" && metadataColonSeparator(
         line,
         index,
-        flowClosers.length > 0 || scalarExpected || metadataBlockMappingKeyBeforeColon(line, index, maskedRanges)
+        flowClosers.length > 0 || scalarExpected ||
+          (/^[\[\]{},:'"]$/.test(line[index + 1] ?? "") && metadataBlockMappingKeyBeforeColon(line, index, maskedRanges))
       )) {
         scalarExpected = true
         blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
@@ -299,8 +300,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
     if (closed) break
     const visibleLine = maskFrontMatterLine(line, maskedRanges)
-    const commentPrefixedDelimiter = maskedRanges[0]?.start === 0 &&
-      removeFrontMatterLineComments(line, maskedRanges).trim() === "---"
+    const commentVisibleLine = removeFrontMatterLineComments(line, maskedRanges)
+    const commentPrefixedDelimiter = maskedRanges[0]?.start === 0 && /^ ?---\s*$/.test(commentVisibleLine)
     if (visibleLine.replace(/[\t\s]+$/, "") === "---" || commentPrefixedDelimiter) {
       if (!insideComment) {
         closed = true

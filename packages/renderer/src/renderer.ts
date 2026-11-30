@@ -534,6 +534,12 @@ function renderAlreadyProjectedMarkdownBlock(source: string, options: MarkdownBl
   return renderProjectedMarkdown(source, options, line => options.isCommentSplicedPythonFenceLine?.(line) ?? true)
 }
 
+export function renderProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
+  if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
+  return renderAlreadyProjectedMarkdownBlock(source, options)
+}
+
 function renderProjectedMarkdown(
   source: string,
   options: MarkdownBlockOptions,

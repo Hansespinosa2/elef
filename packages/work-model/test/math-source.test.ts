@@ -53,6 +53,18 @@ test("escaped HTML comment openers remain literal inside math", () => {
   assert.deepEqual(scanMathSource(source).map(math => math.interior), ["x \\<!-- literal"])
 })
 
+test("math scanning skips complete comments and indexes many later openers once", () => {
+  assert.deepEqual(scanMathSource("<!-- $hidden$ --> $shown$").map(math => math.interior), ["shown"])
+  const formulas = 3_000
+  const source = `${"$x$ ".repeat(formulas)}${"\\<!-- ".repeat(formulas)}`
+  assert.equal(scanMathSource(source).length, formulas)
+})
+
+test("an incomplete comment opener is searched only once while math scans escaped closers", () => {
+  const source = `$x <!-- draft ${"\\$".repeat(5_000)}`
+  assert.equal(mathSourceAt(source), null)
+})
+
 test("escaped closers without comments do not trigger repeated comment scans", () => {
   const source = `$x${"\\$".repeat(10_000)}y$`
   assert.equal(mathSourceAt(source)?.end, source.length)
@@ -69,6 +81,48 @@ test("math scanner excludes code, images and link destinations", () => {
   ].join("\n");
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x", "label", "y"]);
 });
+
+test("comment openers inside Markdown code cannot consume a later source comment", () => {
+  const source = "```markdown\n<!-- literal opener\n```\n$x$\n<!-- real note -->"
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"])
+})
+
+test("comment delimiters inside front matter strings cannot consume body math", () => {
+  const source = "---\ndescription: \"<!-- literal\"\n---\n$x$ <!-- real note -->"
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"])
+})
+
+test("comment delimiters inside inline code cannot consume later math", () => {
+  const source = "`<!-- literal` $shown$ --> $later$"
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown", "later"])
+})
+
+test("an HTML comment block interrupts an unfinished inline code span", () => {
+  const source = "`line\n<!-- $hidden$ -->\n$shown$"
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"])
+})
+
+test("math scanning skips tilde fences inside quotes and lists", () => {
+  const source = [
+    "> ~~~markdown",
+    "> <!-- literal opener",
+    "> $quotedCode$",
+    "> ~~~",
+    "> $quotedMath$",
+    "> <!-- real note -->",
+    "",
+    "- ~~~markdown",
+    "  $listedCode$",
+    "  ~~~",
+    "- $listedMath$",
+  ].join("\n")
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["quotedMath", "listedMath"])
+})
+
+test("lone-CR fenced code keeps literal comment markers from hiding body math", () => {
+  const source = "~~~markdown\r<!-- literal\r$code$\r~~~\r$x$\r<!-- note -->"
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"])
+})
 
 test("unclosed code fences consume the remaining source, unmatched inline backticks do not", () => {
   assert.deepEqual(scanMathSource("```\n$x$"), []);

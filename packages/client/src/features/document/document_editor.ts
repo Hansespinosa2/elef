@@ -481,8 +481,7 @@ export class DocumentEditor {
     if (ranged) {
       event.preventDefault?.()
       const safeEdit = preserveProjectionComments(editor.value, ranged)
-      const retainedEscape = safeEdit.insert.startsWith(ranged.insert) && safeEdit.insert[ranged.insert.length] === "\\" ? 1 : 0
-      this.pendingCaretRestore = { sourceOffset: safeEdit.from + ranged.insert.length + retainedEscape, preferredBlockId: null }
+      this.pendingCaretRestore = { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null }
       editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       ;(document.activeElement as HTMLElement | null)?.blur()
       return

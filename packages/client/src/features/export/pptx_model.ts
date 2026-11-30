@@ -16,7 +16,7 @@ import { buildEditorStructure } from "@elef/work-model/document-map"
 import type { ParsedBlock } from "@elef/work-model/document-map"
 import { collectMediaReferences } from "@elef/renderer"
 import type { MediaMap } from "@elef/renderer"
-import { renderMarkdownBlock } from "@elef/renderer/projection"
+import { renderProjectedMarkdownBlock } from "@elef/renderer/projection"
 import type { PptxModel, PptxRegionBlock } from "./pptx.js"
 
 // Presentation font stacks, ported from Presentations::PptxExport::FONTS.
@@ -64,7 +64,7 @@ export function buildPptxModel(input: PptxModelInput): PptxExportModel {
   const documentNodes = input.documentNodes ?? []
   assertAssetsResolvable(input.source, mediaMap, mediaBaseUrl)
   const render = (markdown: string): string =>
-    renderMarkdownBlock(markdown, { mediaMap, mediaBaseUrl, allowRemoteMedia: true, documentNodes })
+    renderProjectedMarkdownBlock(markdown, { mediaMap, mediaBaseUrl, allowRemoteMedia: true, documentNodes })
   return {
     filename: `${normalizeExportFilename(title)}.pptx`,
     version: input.version ?? "draft",

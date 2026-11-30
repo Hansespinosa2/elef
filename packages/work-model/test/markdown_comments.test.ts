@@ -33,6 +33,20 @@ test("inline comments can close inside a later heading", () => {
   assert.equal(extractFirstMarkdownHeading(source), "Visible")
 })
 
+test("multiline comments that start in headings remain hidden", () => {
+  const source = "# Public <!-- draft\n\ncontinued -->\n\n# Later"
+  const projected = omitMarkdownComments(source)
+  assert.doesNotMatch(projected, /draft|continued/)
+  assert.equal(extractFirstMarkdownHeading(source), "Public")
+})
+
+test("an opening thematic break does not disable multiline comment recovery", () => {
+  const source = "---\n\nbefore <!-- note\n\ncontinued --> after\n\n# Public"
+  const projected = omitMarkdownComments(source)
+  assert.doesNotMatch(projected, /note|continued/)
+  assert.match(projected, /# Public/)
+})
+
 test("paragraph-spanning comments stay within their block quote or list item", () => {
   assert.equal(
     omitMarkdownComments("> before <!-- note\n>\n> continued --> after"),
@@ -49,6 +63,14 @@ test("paragraph-spanning comments stay within their block quote or list item", (
 test("comments inside a fence exposed by comment removal remain literal", () => {
   const source = "<!-- label --> ```text\n<!-- literal -->\n```\n"
   assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
+
+  const tabAfterNote = "<!-- label -->\t```text\n<!-- tab literal -->\n```\n"
+  assert.equal(omitMarkdownComments(tabAfterNote), "```text\n<!-- tab literal -->\n```\n")
+})
+
+test("fence discovery follows the final multiline-comment projection", () => {
+  const source = "Text <!-- note\n--> ```text\n<!-- hidden -->\n```\n"
+  assert.doesNotMatch(omitMarkdownComments(source), /<!-- hidden -->/)
 })
 
 test("comments that expose an indented fence keep its literal comment lines", () => {
@@ -58,6 +80,34 @@ test("comments that expose an indented fence keep its literal comment lines", ()
   ]) {
     assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
   }
+})
+
+test("exposed fence checks preserve blockquote context around comment splices", () => {
+  const outsideQuote = "> <!-- label --> ```text\n<!-- should be hidden -->\n> ```\n"
+  assert.doesNotMatch(omitMarkdownComments(outsideQuote), /<!-- should be hidden -->/)
+
+  const afterQuotedFence = "> <!-- label --> ```text\n> ```\n<!-- hidden note -->\n# Visible\n"
+  const afterQuotedFenceProjection = omitMarkdownComments(afterQuotedFence)
+  assert.doesNotMatch(afterQuotedFenceProjection, /<!-- hidden note -->/)
+  assert.match(afterQuotedFenceProjection, /# Visible/)
+
+  const insideQuote = "> <!-- label --> ```text\n> <!-- literal -->\n> ```\n"
+  assert.match(omitMarkdownComments(insideQuote), /> <!-- literal -->/)
+
+  const indentedListContinuation = "- item\n\n  <!-- label --> ```text\n<!-- should be hidden -->\n  ```\n"
+  assert.doesNotMatch(omitMarkdownComments(indentedListContinuation), /<!-- should be hidden -->/)
+
+  const exposedTopLevelQuote = "<!-- label --> ```text\n> <!-- literal -->\n```\n"
+  assert.match(omitMarkdownComments(exposedTopLevelQuote), /> <!-- literal -->/)
+
+  const exposedTopLevelList = "<!-- label --> ```text\n- <!-- literal -->\n```\n"
+  assert.match(omitMarkdownComments(exposedTopLevelList), /- <!-- literal -->/)
+})
+
+test("comment markers in indented code stay literal while prose comments are omitted", () => {
+  const projected = omitMarkdownComments("    <!-- literal -->\n\n<!-- hidden -->\n")
+  assert.match(projected, /    <!-- literal -->/)
+  assert.doesNotMatch(projected, /<!-- hidden -->/)
 })
 
 test("retained comments cannot expose later lines inside a projected fence", () => {
@@ -308,6 +358,10 @@ test("a comment that reaches a quote boundary leaves the next Markdown line avai
 test("comments after a quote boundary are removed while their visible suffix remains", () => {
   const source = "> <!-- draft\n<!-- visible note --> text"
   assert.equal(omitMarkdownComments(source), "text")
+})
+
+test("a multiline comment keeps the quote marker before a visible closing-line suffix", () => {
+  assert.equal(omitMarkdownComments("> <!--\n> hidden\n> --> visible"), "> visible")
 })
 
 test("comment-only quote lines do not split surrounding quoted paragraphs", () => {

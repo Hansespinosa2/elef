@@ -50,6 +50,34 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal doc.id, results.first[:id]
   end
 
+  test "does not index hidden Markdown comments but still searches code examples" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Draft Notes",
+      source: "# Visible\n\n<!--\n# HiddenHeadingToken\n\nConfidentialBodyToken\n-->\n\n```markdown\n<!-- CodeExampleToken -->\n```"
+    )
+    titled_doc = Document.create!(
+      workspace: @workspace,
+      title: "VisibleTitle <!-- HiddenTitleToken -->",
+      source: "# VisibleTitle <!-- HiddenTitleToken -->"
+    )
+
+    assert_empty WorkSearch.call("HiddenHeadingToken", workspace: @workspace)
+    assert_empty WorkSearch.call("ConfidentialBodyToken", workspace: @workspace)
+    assert_empty WorkSearch.call("HiddenTitleToken", workspace: @workspace)
+    visible_title = WorkSearch.call("VisibleTitle", workspace: @workspace).find { |result| result[:id] == titled_doc.id }
+    assert_equal "VisibleTitle", visible_title[:title]
+    result = WorkSearch.call("CodeExampleToken", workspace: @workspace).sole
+    assert_equal doc.id, result[:id]
+    assert_includes result[:context], "CodeExampleToken"
+  end
+
+  test "an oversized commented source does not abort unrelated search results" do
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    assert_equal ["", "visible"], search.send(:searchable_markdown, ["<!-- #{"x" * 20}", "visible"], max_bytes: 10)
+  end
+
   test "ignores diacritics and case when matching" do
     doc = Document.create!(workspace: @workspace, title: "Café au Lait Report", source: "# Résumé\n\nNotes from Zürich")
 

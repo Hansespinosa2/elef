@@ -220,6 +220,25 @@ test("live preview hides source comments and reveals the active comment for edit
   assert.ok(!decorationsOf(sourceMode).some(item => item.from < to && item.to > from));
 });
 
+test("syntax tree hints use projected offsets after comment removal", () => {
+  const doc = "<!-- note -->\n> Quote\n\nAn ordinary paragraph long enough to contain the mapped offset.";
+  const quoteStart = doc.indexOf("> Quote");
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
+  assert.ok(specsAt(decorations, quoteStart, quoteStart).includes("mark:cm-live-quote"));
+})
+
+test("syntax tree directive activity follows a source selection inside a comment", () => {
+  const doc = "Intro\n\n:::align{<!-- note -->center}\n\nBody\n";
+  const comment = doc.indexOf("note") + 2;
+  const directiveStart = doc.indexOf(":::align");
+  const commentStart = doc.indexOf("<!--");
+  const commentEnd = doc.indexOf("-->") + 3;
+  const directiveEnd = doc.indexOf("\n", directiveStart);
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(comment)));
+  assert.ok(specsAt(decorations, directiveStart, commentStart).includes("mark:cm-live-active-syntax"));
+  assert.ok(specsAt(decorations, commentEnd, directiveEnd).includes("mark:cm-live-active-syntax"));
+})
+
 test("live preview renders an image whose alt text contains a comment", () => {
   const doc = "Before ![alt<!-- note --> text](images/photo.png)\nAfter";
   const from = doc.indexOf("![");

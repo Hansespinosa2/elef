@@ -14,6 +14,21 @@ module Source
       context.call("ElefRenderer.buildDocumentGraph", documents).deep_symbolize_keys
     end
 
+    def omit_markdown_comments_many(sources)
+      markdown_sources = Array(sources).map(&:to_s)
+      indexes = markdown_sources.each_index.select { |index| markdown_sources[index].include?("<!--") }
+      return markdown_sources if indexes.empty?
+
+      comment_sources = indexes.map { |index| markdown_sources[index] }
+      if comment_sources.any? { |source| source.bytesize > MAX_RENDER_BYTES }
+        raise ArgumentError, "Markdown source exceeds the renderer limit"
+      end
+
+      projected = context.call("ElefRenderer.omitMarkdownCommentsMany", comment_sources)
+      indexes.each_with_index { |index, position| markdown_sources[index] = projected[position] }
+      markdown_sources
+    end
+
     def document_link_tokens(source)
       context.call("ElefRenderer.extractDocumentLinkTokens", source.to_s)
         .map(&:deep_symbolize_keys)

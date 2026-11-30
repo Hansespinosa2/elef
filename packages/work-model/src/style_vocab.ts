@@ -147,6 +147,7 @@ export function topLevelFrontMatterField(
   const visiblePrefix: string[] = []
   let cursor = line.start
   let firstComment: FrontMatterCommentRange | null = null
+  let followsComment = false
   for (let index = left; index < comments.length; index += 1) {
     const comment = comments[index]!
     if (comment.start >= keyStart) break
@@ -154,10 +155,13 @@ export function topLevelFrontMatterField(
     firstComment ??= comment
     const commentStart = Math.max(line.start, comment.start)
     const commentEnd = Math.min(keyStart, comment.end)
-    if (commentStart > cursor) visiblePrefix.push(source.slice(cursor, commentStart))
+    const between = source.slice(cursor, commentStart)
+    if (between && !(followsComment && between === " ")) visiblePrefix.push(between)
     cursor = Math.max(cursor, commentEnd)
+    followsComment = true
   }
-  visiblePrefix.push(source.slice(cursor, keyStart))
+  const trailing = source.slice(cursor, keyStart)
+  if (trailing && !(followsComment && trailing === " ")) visiblePrefix.push(trailing)
   const prefix = visiblePrefix.join("")
   const commentStartsOnLine = firstComment?.start === line.start
   const commentContinuesOnLine = firstComment !== null && firstComment.start < line.start
@@ -190,7 +194,11 @@ export function initialFrontMatter(source: string): FrontMatter | null {
   const closingIndex = lines.findIndex((line, index) => index > 0 && line.start === projection.closingDelimiterStart)
   if (closingIndex < 0) return null
   const metadataLines = lines.slice(1, closingIndex)
-  if (!metadataLines.some(line => /^\s*[A-Za-z_][\w-]*\s*:/.test(line.text))) return null
+  const hasRootField = metadataLines.some(line => {
+    const key = /^[ \t]*([A-Za-z_][\w-]*)\s*:/.exec(line.text)?.[1]
+    return Boolean(key && topLevelFrontMatterField(source, line, key, projection.comments))
+  })
+  if (!hasRootField) return null
   const closing = lines[closingIndex]
   if (!closing) return null
   return {

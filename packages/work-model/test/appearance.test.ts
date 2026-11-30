@@ -76,6 +76,12 @@ test("a leading note before the closing delimiter does not count as YAML indenta
   assert.equal(initialFrontMatter("---\ntheme: dark\n  ---\n# Body"), null)
 })
 
+test("nested list fields do not make a malformed front matter block look like root metadata", () => {
+  const source = "---\n- name: A\n theme: dark\n# Public\n---\n# Later"
+  assert.equal(initialFrontMatter(source), null)
+  assert.deepEqual(readStyle(source), { theme: "match", typography: "book" })
+})
+
 test("front matter scanning closes after malformed flow metadata and respects YAML scalars", () => {
   const malformed = "---\ntitle: \"Literal <!-- keep -->\"\nitems: [\ntheme: light <!-- preserve me -->\n---\n# Body"
   assert.ok(initialFrontMatter(malformed))

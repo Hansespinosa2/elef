@@ -18,6 +18,12 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
     end
   end
 
+  test "shared comment projection batches sources and preserves literal code examples" do
+    sources = ["<!-- hidden -->Visible", "```markdown\n<!-- literal -->\n```"]
+
+    assert_equal ["Visible", sources.last], Source::JavascriptRenderer.omit_markdown_comments_many(sources)
+  end
+
   INPUTS = JSON.parse(Rails.root.join("test/javascript/fixtures/renderer-inputs.json").read).freeze
   OUTPUTS = JSON.parse(Rails.root.join("test/javascript/fixtures/renderer-outputs.json").read).freeze
 
@@ -86,7 +92,9 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
 
   test "all renderer entry points bound the source size before evaluating JavaScript" do
     source = "x" * (Source::JavascriptRenderer::MAX_RENDER_BYTES + 1)
+    commented_source = "<!--" + source
     assert_raises(ArgumentError) { Source::JavascriptRenderer.render(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.omit_markdown_comments_many([commented_source]) }
     assert_raises(ArgumentError) { Source::JavascriptRenderer.editor_map(source, source_name: "Large", mode: :document) }
     assert_raises(ArgumentError) { Source::JavascriptRenderer.editor_preview(source, kind: :document, title: "Large") }
   end

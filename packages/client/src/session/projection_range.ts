@@ -2,7 +2,11 @@
 // fragments). Browsers cannot reliably edit that range as one operation.
 // Resolve both endpoints before mutation and commit the same source range
 // the editing engine would replace in source mode.
-import { projectMarkdownComments } from "@elef/work-model/document-map"
+import {
+  prepareMarkdownCommentInsertion,
+  projectMarkdownComments,
+  protectUnclosedMarkdownCommentOpeners
+} from "@elef/work-model/markdown-comments"
 
 export interface ProjectionRangeInput {
   readonly inputType: string
@@ -19,16 +23,17 @@ export interface ProjectionRangeEdit {
   from: number
   to: number
   insert: string
+  insertedLength?: number
 }
 
 export function projectionRangeCrossesHiddenComment(source: string, from: number, to: number): boolean {
   if (from >= to || !source.includes("<!--")) return false
-  return projectMarkdownComments(source).removedRanges.some(range => range.from < to && range.to > from)
+  return projectMarkdownComments(source).sourceCommentRanges.some(range => range.from < to && range.to > from)
 }
 
 export function expandProjectionRangeToComments(source: string, from: number, to: number): { from: number; to: number } {
   if (from >= to || !source.includes("<!--")) return { from, to }
-  const comments = projectMarkdownComments(source).removedRanges
+  const comments = projectMarkdownComments(source).sourceCommentRanges
   return expandRangeToComments(from, to, comments)
 }
 
@@ -43,20 +48,52 @@ function expandRangeToComments(from: number, to: number, comments: readonly { fr
 }
 
 export function preserveProjectionComments(source: string, edit: ProjectionRangeEdit): ProjectionRangeEdit {
-  if (edit.from >= edit.to || !source.includes("<!--")) return edit
-  const comments = projectMarkdownComments(source).removedRanges
+  if (!source.includes("<!--")) return edit
+  const comments = projectMarkdownComments(source).sourceCommentRanges
+  if (edit.from === edit.to) {
+    const adjacent = comments.find(range => range.from === edit.from)
+    if (!adjacent) return edit
+    const prefix = source.slice(0, edit.from) + edit.insert
+    if (prefix.endsWith("<!--")) {
+      const protectedPrefix = protectUnclosedMarkdownCommentOpeners(prefix)
+      const openerStart = prefix.length - "<!--".length
+      if (protectedPrefix.slice(openerStart, openerStart + "\\<!--".length) === "\\<!--") {
+        return {
+          from: openerStart,
+          to: edit.from,
+          insert: `\\${prefix.slice(openerStart)}`,
+          insertedLength: "\\<!--".length
+        }
+      }
+    }
+    if (!edit.insert.includes("<!--")) return edit
+    const insert = prepareMarkdownCommentInsertion(edit.insert, source.slice(adjacent.from, adjacent.to))
+    return { ...edit, insert, insertedLength: insert.length }
+  }
+  if (edit.from > edit.to) return edit
   const expanded = expandRangeToComments(edit.from, edit.to, comments)
   const crossed = comments.filter(range => range.from < expanded.to && range.to > expanded.from)
   if (!crossed.length) return { ...edit, ...expanded }
   let insert = edit.insert
+  let retainedComments = ""
   for (const range of crossed) {
     const preserved = source.slice(range.from, range.to)
-    if (!insert.includes(preserved)) {
-      if (hasOddTrailingBackslashes(source, expanded.from, insert)) insert += "\\"
-      insert += preserved
+    if (range.containerPrefix) {
+      if (!/[\r\n]$/.test(`${insert}${retainedComments}`)) retainedComments += sourceLineEnding(source)
+      retainedComments += range.containerPrefix
+    } else {
+      if (hasOddTrailingBackslashes(source, expanded.from, `${insert}${retainedComments}`)) {
+        insert += "\\"
+      }
     }
+    retainedComments += preserved
   }
-  return { from: expanded.from, to: expanded.to, insert }
+  insert = prepareMarkdownCommentInsertion(insert, retainedComments)
+  return { from: expanded.from, to: expanded.to, insert: `${insert}${retainedComments}`, insertedLength: insert.length }
+}
+
+function sourceLineEnding(source: string): string {
+  return source.includes("\r\n") ? "\r\n" : source.includes("\r") && !source.includes("\n") ? "\r" : "\n"
 }
 
 function hasOddTrailingBackslashes(source: string, sourceOffset: number, insertion: string): boolean {

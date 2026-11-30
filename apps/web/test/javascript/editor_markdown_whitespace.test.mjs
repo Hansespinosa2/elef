@@ -2,11 +2,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
 import { markdownCommentProjectionUrl } from "./shared/markdown_comment_projection.mjs"
-import { loadPackageSource } from "./shared/package_source.mjs"
+import { loadPackageBundle, loadPackageSource } from "./shared/package_source.mjs"
 
-// math_source.ts is import-free, so the suite runs the real module from
-// source through a data: URL instead of resolving the work-model bundle.
-const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/work-model/src/math_source.ts")).toString("base64")}`
+const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageBundle("packages/work-model/src/math_source.ts")).toString("base64")}`
 const originalModuleSource = await loadPackageSource("packages/editor-runtime/src/controllers/editor_markdown.ts")
 const moduleSource = originalModuleSource
   .replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
@@ -94,11 +92,24 @@ test("replacing visible text across a hidden comment preserves the note", () => 
   )
 })
 
+test("hidden comment delimiters cannot close visible emphasis during an edit", () => {
+  const source = "*a<!--*-->b* tail"
+  const changed = editorMarkdown.markdownForVisibleText(source, "ab tailX", "paragraph", null)
+  assert.equal(changed, "*a<!--*-->b* tailX")
+})
+
 test("a retained note remains hidden after replacement text ending in a backslash", () => {
   const source = "before <!-- note --> after"
   const changed = editorMarkdown.markdownForVisibleText(source, "rewritten\\", "paragraph", null)
   assert.match(changed, /rewritten\\\\<!-- note -->/)
   assert.equal(markdownComments.projectMarkdownComments(changed).text, "rewritten\\\\")
+})
+
+test("active display math edits retain hidden comments in their source range", () => {
+  const { document } = parseHTML('<div><span class="editor-math-active editor-live-math-display" data-editor-math-active="true" data-editor-math-open="$$" data-editor-math-close="$$">$$\nx  + z\n$$</span></div>')
+  const source = "$$\nx <!-- draft --> + y\n$$"
+  const changed = editorMarkdown.markdownForVisibleText(source, "", "paragraph", document.querySelector("div"))
+  assert.equal(changed, "$$\nx <!-- draft --> + z\n$$")
 })
 
 test("image caption reconciliation retains comments in alt text", () => {
@@ -117,6 +128,39 @@ test("image caption reconciliation retains comments in alt text", () => {
   const trailingChanged = editorMarkdown.markdownForVisibleText(trailingComment, "abcX", "image", trailingDocument.querySelector("figure"))
   assert.equal((trailingChanged.match(/<!-- note -->/g) ?? []).length, 1)
   assert.equal(markdownComments.projectMarkdownComments(trailingChanged).text, "![abcX](images/photo.png)")
+})
+
+test("image caption edits parse closing brackets inside hidden alt comments", () => {
+  const source = "![alt<!-- note ] --> text](images/photo.png)"
+  const { document } = parseHTML('<figure><figcaption class="editor-media-caption">changed text</figcaption></figure>')
+  const changed = editorMarkdown.markdownForVisibleText(source, "changed text", "image", document.querySelector("figure"))
+  assert.equal((changed.match(/<!-- note \] -->/g) ?? []).length, 1)
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "![changed text](images/photo.png)")
+})
+
+test("visual edits preserve full multiline comments and identical comment occurrences", () => {
+  const multiline = "> before <!-- note\n> hidden --> after"
+  const changedMultiline = editorMarkdown.markdownForVisibleText(multiline, "rewritten", "paragraph", null)
+  assert.equal(changedMultiline, "rewritten\n> <!-- note\n> hidden -->")
+  assert.equal(markdownComments.projectMarkdownComments(changedMultiline).text.trim(), "rewritten")
+
+  const repeated = "a<!-- note -->b<!-- note -->c"
+  const changedRepeated = editorMarkdown.markdownForVisibleText(repeated, "rewritten", "paragraph", null)
+  assert.equal(changedRepeated, "rewritten<!-- note --><!-- note -->")
+})
+
+test("visual edits protect unclosed inserted comment openers from retained closers", () => {
+  const source = "before <!-- note --> after"
+  const changed = editorMarkdown.markdownForVisibleText(source, "rewritten <!--", "paragraph", null)
+  assert.equal(changed, "rewritten \\<!--<!-- note -->")
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "rewritten \\<!--")
+})
+
+test("visual edits close inserted fences before retaining hidden notes", () => {
+  const source = "Before\n\n<!-- secret -->\n\nAfter"
+  const changed = editorMarkdown.markdownForVisibleText(source, "```html", "paragraph", null)
+  assert.equal(changed, "```html\n```\n<!-- secret -->")
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "```html\n```\n")
 })
 
 test("segmented protected-atom edits retain trailing formatting delimiters", () => {

@@ -28,16 +28,21 @@ class WorkSearch
     candidates = Work.where(workspace: @workspace)
     candidates = candidates.where(kind: @work_type) if @work_type
     candidates = candidates.includes(:document_aliases).to_a
+    searchable_titles = searchable_markdown(candidates.map(&:title)).map(&:strip)
+    searchable_aliases = searchable_markdown(candidates.map do |work|
+      work.document? ? work.document_aliases.map(&:alias_name).join(" ") : ""
+    end)
+    searchable_sources = searchable_markdown(candidates.map(&:source))
 
-    candidates.filter_map do |work|
-      score, matched_in, context = score_work(work, clauses)
+    candidates.zip(searchable_titles, searchable_aliases, searchable_sources).filter_map do |work, title, aliases, source|
+      score, matched_in, context = score_work(work, clauses, title, aliases, source)
       next if score.zero?
 
       result = {
         id: work.id,
         type: work.work_type,
         type_label: work.document? ? "Document" : "Presentation",
-        title: work.title,
+        title: title,
         url: work.document? ? Rails.application.routes.url_helpers.document_path(work) : Rails.application.routes.url_helpers.presentation_path(work),
         updated_at: work.updated_at.iso8601,
         score: score,
@@ -57,12 +62,20 @@ class WorkSearch
     end
   end
 
-  def score_work(work, clauses)
+  def searchable_markdown(values, max_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES)
+    markdown_values = Array(values).map(&:to_s)
+    markdown_values.map! do |value|
+      value.include?("<!--") && value.bytesize > max_bytes ? "" : value
+    end
+    Source::JavascriptRenderer.omit_markdown_comments_many(markdown_values)
+  end
+
+  def score_work(work, clauses, title, aliases, source)
     fields = {
-      title: work.title.to_s,
-      aliases: work.document? ? work.document_aliases.map(&:alias_name).join(" ") : "",
-      headings: work.source.to_s.lines.select { |line| line.match?(/\A\s{0,3}\#{1,6}\s+/) }.join,
-      content: work.source.to_s
+      title: title.to_s,
+      aliases: aliases.to_s,
+      headings: source.to_s.lines.select { |line| line.match?(/\A\s{0,3}\#{1,6}\s+/) }.join,
+      content: source.to_s
     }
     normalized_fields = fields.transform_values { |value| normalize(value) }
 

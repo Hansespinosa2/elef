@@ -27,7 +27,8 @@ class DocumentLinksTest < ActiveSupport::TestCase
 
     assert_equal "See [[Ta<!-- draft -->rget]] and [[Renamed]].",
       DocumentLinks::Parser.rewrite(source, "Other", "Renamed")
-    assert_equal source, DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
+    assert_equal "See [[Renamed <!-- draft -->]] and [[Other]].",
+      DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
   end
 
   test "rewrites only exact document titles outside code" do

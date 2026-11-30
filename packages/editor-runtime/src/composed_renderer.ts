@@ -29,6 +29,7 @@ import {
   linkableDocumentTitles,
   normalizeThemeValue,
   normalizeTypographyValue,
+  omitMarkdownComments,
   parsePortableDocumentLinks,
   readStyle,
   readStyleOverrides,
@@ -39,6 +40,8 @@ import {
   withFrontMatterValue
 } from "@elef/work-model"
 import { slidePositionLayout } from "@elef/work-model/slide-position-layout"
+
+const omitMarkdownCommentsMany = (sources: string[]) => sources.map(source => omitMarkdownComments(source))
 
 declare global {
   // Bundle seam for MiniRacer, workers and importmap consumers: untyped by
@@ -54,6 +57,7 @@ globalThis.ElefRenderer = Object.freeze({
   renderMarkdownBlockBare,
   renderPreview,
   renderPreviewCore,
+  omitMarkdownCommentsMany,
   buildEditorMap,
   buildEditorStructure,
   buildDocumentGraph,

@@ -1,3 +1,6 @@
+import { GFM, parser } from "@lezer/markdown"
+import { protectedFrontMatterCommentOpeners } from "./front_matter_comments.js"
+
 // Math delimiter semantics shared by the reader and editor projections.
 // Offsets index UTF-16 source. Markdown context (code, images, escapes) is
 // excluded by scanMathSource; renderer rules call mathSourceAt from their
@@ -17,10 +20,56 @@ export function sourceIsEscaped(source: string, index: number): boolean {
   return slashes % 2 === 1
 }
 
-function nextUnescapedCommentStart(source: string, from: number): number {
+function nextUnescapedCommentStart(source: string, from: number, before = source.length): number {
   let start = source.indexOf("<!--", from)
-  while (start >= 0 && sourceIsEscaped(source, start)) start = source.indexOf("<!--", start + 4)
-  return start
+  while (start >= 0 && start < before && sourceIsEscaped(source, start)) start = source.indexOf("<!--", start + 4)
+  return start >= before ? -1 : start
+}
+
+function markdownCodeRanges(source: string): Array<{ start: number; end: number }> {
+  const codeRanges: Array<{ start: number; end: number }> = []
+  // Lezer consumes LF endings. Replacing lone CR with LF keeps every offset
+  // unchanged while allowing fenced code to close correctly on old Mac files.
+  const normalized = source.replace(/\r(?!\n)/g, "\n")
+  parser.configure([GFM]).parse(normalized).iterate({
+    enter(node) {
+      if (node.name === "InlineCode" || node.name === "FencedCode" || node.name === "CodeBlock") {
+        codeRanges.push({ start: node.from, end: node.to })
+      }
+    }
+  })
+  return codeRanges.sort((left, right) => left.start - right.start)
+}
+
+function completeCommentRanges(
+  source: string,
+  codeRanges: readonly { start: number; end: number }[]
+): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = []
+  if (!source.includes("<!--")) return ranges
+  const protectedOpeners = new Set(protectedFrontMatterCommentOpeners(source))
+  let codeIndex = 0
+  let cursor = 0
+  while (cursor < source.length) {
+    const start = nextUnescapedCommentStart(source, cursor)
+    if (start < 0) break
+    if (protectedOpeners.has(start)) {
+      cursor = start + 4
+      continue
+    }
+    while (codeRanges[codeIndex] && codeRanges[codeIndex]!.end <= start) codeIndex += 1
+    const codeRange = codeRanges[codeIndex]
+    if (codeRange && codeRange.start <= start && start < codeRange.end) {
+      cursor = codeRange.end
+      continue
+    }
+    const close = source.indexOf("-->", start + 4)
+    if (close < 0) break
+    const end = close + 3
+    ranges.push({ start, end })
+    cursor = end
+  }
+  return ranges
 }
 
 // The reader's existing rule: an unescaped matching delimiter closes;
@@ -54,12 +103,13 @@ export function mathSourceAt(
     const containingComment = commentRanges[commentIndex]
     if (containingComment && containingComment.start <= absoluteStart && absoluteStart < containingComment.end) return null
   }
+  let closeStart = source.indexOf(close, end)
   let commentStart = commentRanges
     ? (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset
-    : nextUnescapedCommentStart(source, end)
-  let closeStart = source.indexOf(close, end)
+    : -1
   while (end < source.length) {
     if (closeStart < 0) break
+    if (!commentRanges) commentStart = nextUnescapedCommentStart(source, end, closeStart)
     if (commentStart >= 0 && commentStart < closeStart) {
       if (commentRanges) {
         const comment = commentRanges[commentIndex]
@@ -73,10 +123,12 @@ export function mathSourceAt(
       const commentEnd = source.indexOf("-->", commentStart + 4)
       if (commentEnd >= 0) {
         end = commentEnd + 3
-        commentStart = nextUnescapedCommentStart(source, end)
         closeStart = source.indexOf(close, end)
         continue
       }
+      // An incomplete opener has no closer to search for again. It remains
+      // visible source, so later math delimiters can still close the span.
+      commentStart = -1
     }
     end = closeStart
     if (!sourceIsEscaped(source, end) && (close !== "$" || source[end + 1] !== "$" && source[end - 1] !== "$")) {
@@ -94,8 +146,18 @@ export function mathSourceAt(
 
 export function scanMathSource(source: string): MathSource[] {
   const matches: MathSource[] = []
+  const codeRanges = markdownCodeRanges(source)
+  const commentRanges = completeCommentRanges(source, codeRanges)
+  let codeIndex = 0
+  let commentIndex = 0
   let index = 0
   while (index < source.length) {
+    while (codeRanges[codeIndex] && codeRanges[codeIndex]!.end <= index) codeIndex += 1
+    const codeRange = codeRanges[codeIndex]
+    if (codeRange && codeRange.start <= index && index < codeRange.end) {
+      index = codeRange.end
+      continue
+    }
     if (index === 0 || source[index - 1] === "\n") {
       const lineEnd = source.indexOf("\n", index)
       const line = source.slice(index, lineEnd < 0 ? source.length : lineEnd)
@@ -117,14 +179,10 @@ export function scanMathSource(source: string): MathSource[] {
         continue
       }
     }
-    if (source[index] === "`") {
-      const run = /^`+/.exec(source.slice(index))?.[0] ?? "`"
-      let close = index + run.length
-      while ((close = source.indexOf(run, close)) >= 0) {
-        if (source[close - 1] !== "`" && source[close + run.length] !== "`") break
-        close += run.length
-      }
-      index = close < 0 ? index + run.length : close + run.length
+    while (commentRanges[commentIndex] && commentRanges[commentIndex]!.end <= index) commentIndex += 1
+    const comment = commentRanges[commentIndex]
+    if (comment && comment.start <= index && index < comment.end) {
+      index = comment.end
       continue
     }
     const image = source[index] === "!" ? /^!\[(?:\\.|[^\]])*\]\((?:\\.|[^)])*\)/.exec(source.slice(index)) : null
@@ -141,7 +199,7 @@ export function scanMathSource(source: string): MathSource[] {
       }
       continue
     }
-    const math = mathSourceAt(source, index)
+    const math = mathSourceAt(source, index, commentRanges)
     if (math) { matches.push(math); index = math.end; continue }
     index += source[index] === "\\" ? 2 : 1
   }

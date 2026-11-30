@@ -37,7 +37,7 @@ The id is a UUID. The folder name is display-only. A missing or invalid manifest
 
 ## Source, assets, and portable links
 
-Markdown is the editable source. Relative media paths stay inside the work folder. Media inserted by Elef may use a content-addressed elef-asset reference; its bytes are stored below that work folder's images directory.
+Markdown is the editable source. CommonMark HTML comments (`<!-- note -->`) remain in that source and are omitted from Elef previews and document output; comment delimiters inside inline or fenced code remain literal. Relative media paths stay inside the work folder. Media inserted by Elef may use a content-addressed elef-asset reference; its bytes are stored below that work folder's images directory.
 
 Document links can carry optional elef_document_key and elef_aliases values in Markdown front matter. Rails and desktop use the shared link parser and resolver. See [ADR-010](adr/010-portable-document-links.md).
 

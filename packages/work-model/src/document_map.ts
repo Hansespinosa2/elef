@@ -197,8 +197,8 @@ export function buildEditorStructure(
   const projectedSource = projection.text
   const originalOffset = projection.originalOffset
   let sourceComments: ReturnType<typeof markdownCommentRanges> | null = null
-  const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(projectedSource) : null
-  const bodyStart = frontMatter?.bodyStart ?? 0
+  const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(source) : null
+  const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
   const beforeNextLine = (offset: number): SourceOffsetAffinity =>
     offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
   const ranges: SlideSourceRange[] = mode === "document"
@@ -355,11 +355,12 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
   const projection = projectMarkdownComments(source)
-  const front = startsWithFrontMatter(source) ? initialFrontMatter(projection.text) : null
-  const bodyStart = front ? projection.originalOffset(front.bodyStart, "after") : 0
+  const front = startsWithFrontMatter(source) ? initialFrontMatter(source) : null
+  const projectedBodyStart = front ? projection.projectedOffset(front.bodyStart) : 0
+  const bodyStart = front ? projection.originalOffset(projectedBodyStart, "after") : 0
   const comments = markdownCommentRanges(source)
   let fence: FenceState | null = null
-  for (const line of sourceLines(projection.text, front?.bodyStart ?? 0)) {
+  for (const line of sourceLines(projection.text, projectedBodyStart)) {
     const incoming = fenceMarker(line.text)
     if (fence) {
       if (incoming) fence = toggleFence(fence, incoming)
@@ -373,7 +374,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     if (!heading) continue
     const start = projection.originalOffset(line.start, "start")
     const contentEnd = projection.originalOffset(line.start + line.text.length, "after")
-    const visibleTitle = line.text.slice(heading[0].length).replace(/[ \t]+#+[ \t]*$/, "").trim()
+    const visibleTitle = line.text.slice(heading[0].length).replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trim()
     if (!visibleTitle && comments.some(comment => comment.start < contentEnd && start < comment.end)) continue
     const headingComments = comments
       .filter(comment => comment.start >= start && comment.end <= contentEnd)
@@ -394,8 +395,14 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
 
 export function sourceAnchorLines(source: unknown): number[] {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
-  const bodyStart = initialFrontMatter(source)?.bodyStart ?? 0
-  const { text, originalOffset } = projectMarkdownComments(source)
+  const frontMatter = initialFrontMatter(source)
+  let bodyStart = frontMatter?.bodyStart ?? 0
+  const { text, originalOffset, sourceCommentRanges } = projectMarkdownComments(source)
+  if (bodyStart) {
+    for (const comment of sourceCommentRanges) {
+      if (comment.from < bodyStart && bodyStart < comment.to) bodyStart = comment.to
+    }
+  }
   const rawLines = sourceLines(source)
   const anchors: number[] = []
   let rawIndex = 0
@@ -408,7 +415,10 @@ export function sourceAnchorLines(source: unknown): number[] {
     while (rawLines[rawIndex] && rawLines[rawIndex]!.end <= offset) rawIndex += 1
     anchors.push(rawIndex + 1)
   }
-  if (bodyStart) bodyLine = rawLines.findIndex(line => line.end === bodyStart) + 2
+  if (bodyStart) {
+    const boundaryLine = rawLines.findIndex(line => line.end >= bodyStart)
+    bodyLine = (boundaryLine < 0 ? rawLines.length : boundaryLine) + 2
+  }
   return anchors.length ? anchors : [bodyLine]
 }
 

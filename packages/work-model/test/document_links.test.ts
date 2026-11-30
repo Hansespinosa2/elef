@@ -84,6 +84,8 @@ test("graph labels come from shared Markdown heading rules with folder-name fall
 
 test("heading extraction skips a heading that contains only a source comment", () => {
   assert.equal(extractFirstMarkdownHeading("# <!-- note -->\n# Public"), "Public")
+  assert.equal(extractFirstMarkdownHeading("# ###\n# Public"), "Public")
+  assert.equal(extractFirstMarkdownHeading("# Build#"), "Build#")
 })
 
 test("Rails graph titles remain authoritative when the record title differs from its source heading", () => {
@@ -128,6 +130,12 @@ test("portable metadata skips nested keys and reads root keys after a leading so
     documentKey: "portable-key",
     aliases: ["Old title"]
   })
+})
+
+test("portable metadata accepts one separator after each consecutive leading note", () => {
+  const source = `---\n<!-- first --> <!-- second --> elef_document_key: "portable"\n---\n# Body`
+  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
+  assert.equal(parsePortableDocumentLinks(`---\n <!-- note --> elef_document_key: "indented"\n---\n`).documentKey, null)
 })
 
 test("portable metadata closes after a same-line leading note", () => {

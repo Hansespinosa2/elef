@@ -685,7 +685,7 @@ function invisibleDirectiveLine(line: string): boolean {
   return /^ {0,3}:::[ \t]*$/.test(line)
 }
 
-function addSyntaxTreeHints(decorations: Range<Decoration>[], state: EditorState): void {
+function addSyntaxTreeHints(decorations: Range<Decoration>[], state: EditorState, activityState: SelectionState = state): void {
   // The Markdown parser is the authority for fenced regions and inline node
   // boundaries. Regex projections above are intentionally conservative; this
   // traversal adds the same styling to parser-recognized nodes without
@@ -702,7 +702,7 @@ function addSyntaxTreeHints(decorations: Range<Decoration>[], state: EditorState
             state,
             node.from,
             node.to,
-            activeRange(state, node.from, node.to) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
+            activeRange(activityState, node.from, node.to) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
           )
           return
         }
@@ -713,7 +713,7 @@ function addSyntaxTreeHints(decorations: Range<Decoration>[], state: EditorState
         const breakAfter = state.sliceDoc(to, to + 2)
         if (breakAfter.startsWith("\r\n")) to += 2
         else if (breakAfter.startsWith("\n")) to += 1
-        if (activeRange(state, node.from, to)) {
+        if (activeRange(activityState, node.from, to)) {
           addMark(decorations, state, node.from, node.to, "cm-live-active-syntax")
         } else {
           decorations.push(Decoration.replace({}).range(node.from, to))
@@ -783,8 +783,7 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
         projection.projectedOffset(range.head)
       ))
     const currentLanguage = state.facet(language)
-    const projectedDirectiveSyntax = source !== originalSource && source.includes(":::")
-    const syntaxState = projectedDirectiveSyntax && currentLanguage
+    const syntaxState = source !== originalSource && currentLanguage
       ? EditorState.create({
         doc: source,
         selection: syntaxSelectionRanges.length
@@ -799,7 +798,7 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
     const widgetReplacementRanges: Array<{ from: number; to: number }> = []
     addBlockMarkup(projectedDecorations, projectedState, source)
     addInlineMarkup(projectedDecorations, projectedState, source, inlineRangesOutsideFences(source))
-    addSyntaxTreeHints(projectedDecorations, syntaxState)
+    addSyntaxTreeHints(projectedDecorations, syntaxState, projectedState)
     for (const decoration of projectedDecorations) {
       if (decoration.from === decoration.to) {
         const mapped = projection.originalOffset(decoration.from, "start")
