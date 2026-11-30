@@ -117,6 +117,12 @@ test("portable Markdown front matter resolves stable keys and aliases in the sha
   assert.deepEqual(graph.edges, [{ source: "source", target: "manifest-uuid" }])
 })
 
+test("front matter delimiters keep accepting nonbreaking trailing whitespace", () => {
+  const source = `---\u00a0\nelef_document_key: "portable-key"\n---\n# Portable title`
+  assert.deepEqual(parsePortableDocumentLinks(source), { documentKey: "portable-key", aliases: [] })
+  assert.equal(extractFirstMarkdownHeading(source), "Portable title")
+})
+
 test("duplicate portable keys and aliases stay unresolved instead of selecting the last document", () => {
   const source = (key: string): string => `---\nelef_document_key: ${JSON.stringify(key)}\nelef_aliases: ["Shared previous title"]\n---\n`
   const resolve = createDocumentLinkResolver([
@@ -198,5 +204,19 @@ test("quoted portable metadata keeps literal comment delimiters", () => {
   assert.deepEqual(parsePortableDocumentLinks(source), {
     documentKey: "my<!--literal-->key",
     aliases: ["literal <!-- content --> here"]
+  })
+})
+
+test("quoted portable metadata stays literal after a leading comment", () => {
+  const source = [
+    "---",
+    '<!-- note --> elef_document_key: "my<!--literal-->key"',
+    '<!-- elef_document_key: "ignored" -->',
+    "---",
+    "# Visible"
+  ].join("\n")
+  assert.deepEqual(parsePortableDocumentLinks(source), {
+    documentKey: "my<!--literal-->key",
+    aliases: []
   })
 })

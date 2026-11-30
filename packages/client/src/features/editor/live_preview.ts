@@ -5,7 +5,7 @@ import { Decoration, EditorView, WidgetType } from "@codemirror/view"
 import type { DecorationSet } from "@codemirror/view"
 import { MERMAID_ERROR_CLASS, renderMermaidSvg } from "./mermaid_runtime.js"
 import { mountPythonExecutionResult, normalizePythonCode, runPythonCode } from "./python_runtime.js"
-import { maskMarkdownComments, parsePythonFenceInfo } from "@elef/work-model/document-map"
+import { parsePythonFenceInfo, projectMarkdownComments } from "@elef/work-model/document-map"
 
 export const livePreviewMode = StateEffect.define<boolean>()
 export const pythonFenceRunEffect = StateEffect.define<number>()
@@ -232,7 +232,18 @@ const replaceDecoration = (widget: WidgetType | null = null) => Decoration.repla
 const markDecoration = (className: string) => Decoration.mark({ class: className })
 const lineDecoration = (className: string) => Decoration.line({ class: className })
 
-function activeRange(state: EditorState, from: number, to: number): boolean {
+type SelectionState = {
+  selection: { ranges: readonly { from: number; to: number }[] }
+}
+
+type ProjectionState = SelectionState & {
+  sliceDoc(from: number, to: number): string
+  originalRanges(from: number, to: number): Array<{ from: number; to: number }>
+  hasOnlyWhitespaceBeforeOnSourceLine(offset: number): boolean
+  isRemovedOffset(offset: number): boolean
+}
+
+function activeRange(state: SelectionState, from: number, to: number): boolean {
   return state.selection.ranges.some((range) => {
     const cursor = range.from === range.to
       ? range.from >= from && range.from <= to
@@ -245,7 +256,7 @@ function safeUrl(url: string): boolean {
   return /^(?:https?:|mailto:|tel:|#|\/|\.\.?\/|[^:]*$)/i.test(url)
 }
 
-function addHidden(decorations: Range<Decoration>[], state: EditorState, from: number, to: number, widget: WidgetType | null = null, context: [number, number] | null = null): void {
+function addHidden(decorations: Range<Decoration>[], state: ProjectionState, from: number, to: number, widget: WidgetType | null = null, context: [number, number] | null = null): void {
   if (from >= to) return
   const [activeFrom = from, activeTo = to] = context || [from, to]
   if (activeRange(state, activeFrom, activeTo)) {
@@ -256,7 +267,29 @@ function addHidden(decorations: Range<Decoration>[], state: EditorState, from: n
   decorations.push(replaceDecoration(widget || new PreviewWidget("syntax", state.sliceDoc(from, to))).range(from, to))
 }
 
-function addMark(decorations: Range<Decoration>[], state: EditorState, from: number, to: number, className: string): void {
+function concealSourceRange(decorations: Range<Decoration>[], state: SelectionState, source: string, from: number, to: number): void {
+  if (from >= to) return
+  const active = activeRange(state, from, to)
+  let lineFrom = from
+  for (let offset = from; offset < to; offset += 1) {
+    if (source[offset] !== "\r" && source[offset] !== "\n") continue
+    if (lineFrom < offset) concealLineRange(decorations, lineFrom, offset, active)
+    if (source[offset] === "\r" && source[offset + 1] === "\n" && offset + 1 < to) offset += 1
+    lineFrom = offset + 1
+  }
+  if (lineFrom < to) concealLineRange(decorations, lineFrom, to, active)
+}
+
+function concealLineRange(decorations: Range<Decoration>[], from: number, to: number, active: boolean): void {
+  if (active) {
+    decorations.push(markDecoration("cm-live-active-syntax").range(from, to))
+    return
+  }
+  decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
+  decorations.push(replaceDecoration().range(from, to))
+}
+
+function addMark(decorations: Range<Decoration>[], state: SelectionState, from: number, to: number, className: string): void {
   if (from >= to) return
   decorations.push(markDecoration(className).range(from, to))
 }
@@ -291,7 +324,7 @@ function inlineRangesOutsideFences(source: string): Array<{ from: number; to: nu
   return ranges
 }
 
-function addInlineMarkup(decorations: Range<Decoration>[], state: EditorState, source: string, ranges: Array<{ from: number; to: number }>): void {
+function addInlineMarkup(decorations: Range<Decoration>[], state: ProjectionState, source: string, ranges: Array<{ from: number; to: number }>): void {
   for (const range of ranges) {
     const segment = source.slice(range.from, range.to)
     const absolute = (offset: number): number => range.from + offset
@@ -392,7 +425,7 @@ function fencedDiagramSource(fencedSource: string): string {
   return fencedSource.split("\n").slice(1, -1).join("\n")
 }
 
-function addMermaidFence(decorations: Range<Decoration>[], state: EditorState, from: number, to: number, fencedSource: string): void {
+function addMermaidFence(decorations: Range<Decoration>[], state: ProjectionState, from: number, to: number, fencedSource: string): void {
   const diagramSource = fencedDiagramSource(fencedSource)
   if (from >= to || !diagramSource.trim()) return
   if (activeRange(state, from, to)) {
@@ -407,7 +440,7 @@ function addMermaidFence(decorations: Range<Decoration>[], state: EditorState, f
 
 function addPythonFence(
   decorations: Range<Decoration>[],
-  state: EditorState,
+  state: ProjectionState,
   from: number,
   to: number,
   fencedSource: string,
@@ -443,7 +476,8 @@ export interface ExecutablePythonFenceRange {
 }
 
 export function findExecutablePythonFenceAt(state: EditorState, pos: number): ExecutablePythonFenceRange | null {
-  const source = maskMarkdownComments(state.doc.toString())
+  const projection = projectMarkdownComments(state.doc.toString())
+  const source = projection.text
   const lines = source.split("\n")
   let offset = 0
   let fence: { marker: string; length: number; start: number; showCode: boolean } | null = null
@@ -455,7 +489,7 @@ export function findExecutablePythonFenceAt(state: EditorState, pos: number): Ex
     if (fenceMatch) {
       if (!fence) {
         const py = parsePythonFenceInfo(fenceMatch[3] ?? "")
-        if (py.executable) {
+        if (py.executable && projection.hasOnlyWhitespaceBeforeOnSourceLine(lineStart + (fenceMatch[1] ?? "").length)) {
           fence = {
             marker: fenceMatch[2]?.[0] ?? "",
             length: (fenceMatch[2] ?? "").length,
@@ -468,10 +502,12 @@ export function findExecutablePythonFenceAt(state: EditorState, pos: number): Ex
         (fenceMatch[2] ?? "").length >= fence.length &&
         (fenceMatch[3] ?? "").trim() === ""
       ) {
-        if (pos >= fence.start && pos <= lineEnd) {
+        const originalFenceStart = projection.originalOffset(fence.start, "start")
+        const originalLineEnd = projection.originalOffset(lineEnd, "after")
+        if (pos >= originalFenceStart && pos <= originalLineEnd) {
           return {
-            from: fence.start,
-            to: lineEnd,
+            from: originalFenceStart,
+            to: originalLineEnd,
             code: fencedDiagramSource(source.slice(fence.start, lineEnd)),
             showCode: fence.showCode
           }
@@ -509,7 +545,7 @@ export function runActivePythonFence(view: EditorView): boolean {
   return true
 }
 
-function addBlockMarkup(decorations: Range<Decoration>[], state: EditorState, source: string): void {
+function addBlockMarkup(decorations: Range<Decoration>[], state: ProjectionState, source: string): void {
   const lines = source.split("\n")
   let offset = 0
   let fence: { marker: string; length: number; start: number; language: string; pythonExecutable: boolean; pythonShowCode: boolean } | null = null
@@ -526,7 +562,7 @@ function addBlockMarkup(decorations: Range<Decoration>[], state: EditorState, so
           length: (fenceMatch[2] ?? "").length,
           start: lineStart,
           language: fenceLanguage(fenceMatch[3] ?? ""),
-          pythonExecutable: pyInfo.executable,
+          pythonExecutable: pyInfo.executable && state.hasOnlyWhitespaceBeforeOnSourceLine(lineStart + (fenceMatch[1] ?? "").length),
           pythonShowCode: pyInfo.showCode
         }
         // A Mermaid or executable Python fence becomes a single block widget once its closing
@@ -692,10 +728,55 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
   }
 
   try {
-    const source = maskMarkdownComments(state.doc.toString())
+    const originalSource = state.doc.toString()
+    const projection = projectMarkdownComments(originalSource)
+    const source = projection.text
+    const projectedState: ProjectionState = {
+      selection: {
+        ranges: state.selection.ranges.flatMap(range => {
+          const from = projection.projectedOffset(range.from)
+          const to = projection.projectedOffset(range.to)
+          return from === to && projection.isRemovedOffset(range.from) ? [] : [{ from, to }]
+        })
+      },
+      sliceDoc(from, to) {
+        return state.sliceDoc(
+          projection.originalOffset(from, "start"),
+          projection.originalOffset(to, "before")
+        )
+      },
+      originalRanges: projection.originalRanges,
+      hasOnlyWhitespaceBeforeOnSourceLine: projection.hasOnlyWhitespaceBeforeOnSourceLine,
+      isRemovedOffset: projection.isRemovedOffset
+    }
     const decorations: Range<Decoration>[] = []
-    addBlockMarkup(decorations, state, source)
-    addInlineMarkup(decorations, state, source, inlineRangesOutsideFences(source))
+    const projectedDecorations: Range<Decoration>[] = []
+    addBlockMarkup(projectedDecorations, projectedState, source)
+    addInlineMarkup(projectedDecorations, projectedState, source, inlineRangesOutsideFences(source))
+    for (const decoration of projectedDecorations) {
+      if (decoration.from === decoration.to) {
+        const position = projection.originalOffset(decoration.from, "start")
+        decorations.push(decoration.value.range(position))
+        continue
+      }
+      const originalRanges = projection.originalRanges(decoration.from, decoration.to)
+      if (decoration.value.spec.widget && originalRanges.length !== 1) {
+        const widget = decoration.value.spec.widget
+        if (widget instanceof PreviewWidget && widget.kind === "syntax") {
+          for (const range of originalRanges) {
+            decorations.push(markDecoration("cm-live-syntax-marker").range(range.from, range.to))
+            decorations.push(replaceDecoration().range(range.from, range.to))
+          }
+        }
+        continue
+      }
+      for (const range of originalRanges) {
+        decorations.push(decoration.value.range(range.from, range.to))
+      }
+    }
+    for (const range of projection.removedRanges) {
+      concealSourceRange(decorations, state, originalSource, range.from, range.to)
+    }
     addSyntaxTreeHints(decorations, state)
     const set = Decoration.set(decorations, true)
     const atomic = Decoration.set(decorations.filter((range) => range.value.spec.widget && range.from < range.to), true)

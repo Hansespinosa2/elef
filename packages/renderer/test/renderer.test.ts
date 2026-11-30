@@ -396,6 +396,34 @@ test("executable python fences render output-first and show-code containers whil
   assert.match(showCodeHtml, /<pre class="elef-python-source">x = 1 \+ 2\nprint\(x\)\n<\/pre><div class="elef-python-output"><\/div><\/div>\n$/)
 })
 
+test("removing a same-line comment does not activate a Python run fence", () => {
+  const html = renderMarkdownBlock("<!-- draft note -->```python run\nprint(1)\n```")
+  assert.doesNotMatch(html, /elef-python-block/)
+  assert.match(html, /<pre><code class="highlight python">/)
+})
+
+test("same-line and multiline comment splices cannot activate a quoted Python run fence", () => {
+  for (const source of [
+    "> <!-- draft -->```python run\n> print(1)\n> ```",
+    "> <!-- draft\n> note -->```python run\n> print(1)\n> ```"
+  ]) {
+    const html = renderMarkdownBlock(source)
+    assert.doesNotMatch(html, /elef-python-block/)
+    assert.match(html, /<pre><code class="highlight python">/)
+  }
+})
+
+test("an existing Python run fence inside a blockquote keeps its execution behavior", () => {
+  const html = renderMarkdownBlock("> ```python run\n> print(1)\n> ```")
+  assert.match(html, /elef-python-block/)
+})
+
+test("a multiline comment cannot activate a Python run fence in a list continuation", () => {
+  const html = renderMarkdownBlock("- <!-- draft\n  note -->```python run\n  print(1)\n  ```")
+  assert.doesNotMatch(html, /elef-python-block/)
+  assert.match(html, /<pre><code class="highlight python">/)
+})
+
 test("source comments are omitted before work structure and Markdown rendering", () => {
   const source = [
     "# Visible heading",
@@ -478,6 +506,12 @@ test("comment parsing respects Markdown and math context around the comment", ()
   assert.doesNotMatch(renderMarkdownBlock("a <!----> <!-- x--y --> b"), /!--|x--y/)
   assert.doesNotMatch(renderMarkdownBlock("\\(a\n\n<!-- hidden -->\n\nb\\)"), /hidden/)
   assert.match(renderMarkdownBlock("$$\n<!-- math -->\n$$"), /katex-display/)
+})
+
+test("multiline comments preserve surrounding list content", () => {
+  const html = renderMarkdownBlock("- <!-- draft\n  hidden --> visible\n- next")
+  assert.match(html, /<li>visible<\/li>\s*<li>next<\/li>/)
+  assert.doesNotMatch(html, /hidden/)
 })
 
 test("standalone comments leave list and reveal adjacency intact", () => {

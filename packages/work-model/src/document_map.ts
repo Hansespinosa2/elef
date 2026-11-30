@@ -1,5 +1,5 @@
 import { markdownCommentRanges, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
-export { maskMarkdownComments, omitMarkdownComments } from "./markdown_comments.js"
+export { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
@@ -368,7 +368,8 @@ export function sourceAnchorLines(source: unknown): number[] {
   let bodyLine = 1
   for (const line of sourceLines(text)) {
     if (!line.text.trim() || /^\s*:::/.test(line.text)) continue
-    const offset = originalOffset(line.start, "after")
+    const firstVisible = line.text.search(/\S/)
+    const offset = originalOffset(line.start + firstVisible, "after")
     if (offset < bodyStart) continue
     while (rawLines[rawIndex] && rawLines[rawIndex]!.end <= offset) rawIndex += 1
     anchors.push(rawIndex + 1)

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
-import { livePreviewField, livePreviewMode } from "../src/features/editor/live_preview.js";
+import { findExecutablePythonFenceAt, livePreviewField, livePreviewMode } from "../src/features/editor/live_preview.js";
 import { elefMetadata } from "../src/features/editor/engine.js";
 
 interface FoundDecoration {
@@ -134,4 +134,83 @@ test("live preview projects executable python fences as widgets when inactive an
     previewState("Title\n\n```python show-code run\nprint(1)\n```\n", EditorSelection.cursor(0))
   );
   assert.ok(!nonExecutable.some((item) => item.spec.startsWith("widget:python")));
+});
+
+test("Python fences after comments keep source offsets without enabling comment-spliced execution", () => {
+  const doc = "<!-- draft note -->\n```python run\nprint(1)\n```\n";
+  const fenceStart = doc.indexOf("```python");
+  const fenceEnd = doc.indexOf("```", fenceStart + 3) + 3;
+  const fence = findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)"));
+  assert.deepEqual(fence, {
+    from: fenceStart,
+    to: fenceEnd,
+    code: "print(1)",
+    showCode: false
+  });
+
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(0)));
+  assert.ok(specsAt(decorations, fenceStart, fenceEnd).includes("widget:python:print(1)"));
+  assert.equal(findExecutablePythonFenceAt(previewState(doc), doc.indexOf("draft")), null);
+
+  const joined = "<!-- draft note -->```python run\nprint(1)\n```\n";
+  assert.equal(findExecutablePythonFenceAt(previewState(joined), joined.indexOf("print(1)")), null);
+  const joinedDecorations = decorationsOf(previewState(joined, EditorSelection.cursor(0)));
+  assert.ok(!joinedDecorations.some((item) => item.spec.startsWith("widget:python:")));
+});
+
+test("Python run fences inside a quote stay static after a comment is removed", () => {
+  const doc = "> <!-- draft -->```python run\n> print(1)\n> ```\n";
+  assert.equal(findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)")), null);
+  assert.ok(!decorationsOf(previewState(doc)).some((item) => item.spec.startsWith("widget:python:")));
+});
+
+test("live preview keeps emphasis across a removed comment", () => {
+  const doc = "x **left <!-- draft --> right** z";
+  const decorations = decorationsOf(previewState(doc));
+  const left = doc.indexOf("left");
+  const leftEnd = doc.indexOf("<!--");
+  const right = doc.indexOf("right");
+  const rightEnd = right + "right".length;
+
+  assert.ok(specsAt(decorations, left, leftEnd).includes("mark:cm-live-strong"));
+  assert.ok(decorations.some(item => item.spec === "mark:cm-live-strong" && item.from <= right && item.to >= rightEnd));
+  assert.ok(!decorations.some((item) => item.spec === "mark:cm-live-strong" && item.from < doc.indexOf("draft") && item.to > doc.indexOf("draft")));
+});
+
+test("live preview hides source comments and reveals the active comment for editing", () => {
+  const doc = "Visible <!-- Unpublished note --> text";
+  const from = doc.indexOf("<!--");
+  const to = doc.indexOf("-->") + 3;
+  const inactive = decorationsOf(previewState(doc, EditorSelection.cursor(0)));
+  assert.ok(inactive.some(item => item.spec === "replace:empty" && item.from <= from && item.to >= to));
+
+  const active = decorationsOf(previewState(doc, EditorSelection.cursor(from + 5)));
+  assert.ok(active.some(item => item.spec === "mark:cm-live-active-syntax" && item.from <= from && item.to >= to));
+  assert.ok(!active.some(item => item.spec === "replace:empty" && item.from < to && item.to > from));
+
+  const sourceMode = previewState(doc).update({ effects: livePreviewMode.of(false) }).state;
+  assert.ok(!decorationsOf(sourceMode).some(item => item.from < to && item.to > from));
+});
+
+test("live preview collapses multiline comment-only source blocks", () => {
+  const doc = "Before\n\n<!-- Draft notes\nprivate details\n-->\n\nAfter";
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(0)));
+  for (const line of ["<!-- Draft notes", "private details", "-->"]) {
+    const from = doc.indexOf(line);
+    assert.ok(decorations.some(item => item.spec === "replace:empty" && item.from <= from && item.to >= from + line.length));
+  }
+  for (const item of decorations.filter(item => item.spec === "replace:empty")) {
+    assert.doesNotMatch(doc.slice(item.from, item.to), /\r|\n/);
+  }
+});
+
+test("live preview hides formatting delimiters split by comments", () => {
+  const doc = "x *<!-- draft -->*word*<!-- draft -->* z";
+  const decorations = decorationsOf(previewState(doc));
+  const word = doc.indexOf("word");
+
+  assert.ok(decorations.some(item => item.spec === "mark:cm-live-strong" && item.from <= word && item.to >= word + 4));
+  for (const star of [...doc.matchAll(/\*/g)].map(match => match.index ?? 0)) {
+    assert.ok(specsAt(decorations, star, star + 1).includes("replace:empty"));
+  }
 });

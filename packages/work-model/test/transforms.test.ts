@@ -158,6 +158,11 @@ test("anchor lines number content lines after front matter", () => {
   assert.throws(() => sourceAnchorLines(null), TypeError)
 })
 
+test("source anchors follow the first visible character after comments", () => {
+  assert.deepEqual(sourceAnchorLines("  <!-- draft\n--> # Title"), [2])
+  assert.deepEqual(sourceAnchorLines("  <!-- one --> <!-- two -->\n  # Title"), [2])
+})
+
 test("rename, source anchors and block removal preserve source notes", () => {
   const source = "<!--\n# Hidden\n-->\n\n# Visible <!-- inline -->\n\n:::align{right}\n\n<!-- keep this -->\n\nBlock"
   assert.equal(replaceFirstHeading(source, "Renamed"), source.replace("Visible", "Renamed"))

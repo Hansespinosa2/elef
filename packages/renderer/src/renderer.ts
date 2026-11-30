@@ -4,6 +4,7 @@ import MarkdownIt from "markdown-it"
 import hljs from "highlight.js/lib/common"
 import katex from "katex"
 import { buildEditorStructure, createDocumentLinkResolver, omitMarkdownComments, parseDocumentLinkAt, parsePythonFenceInfo } from "@elef/work-model"
+import { projectMarkdownComments } from "@elef/work-model/document-map"
 import { mathSourceAt, sourceIsEscaped } from "@elef/work-model/math-source"
 import { analyzeArtList, ART_DIAGNOSTICS } from "@elef/work-model/art-source"
 import { slidePositionClasses, slidePositionLayout } from "@elef/work-model/slide-position-layout"
@@ -139,6 +140,7 @@ interface RenderEnv {
   documentNodes: readonly unknown[]
   resolveDocumentLink: DocumentLinkResolver
   chrome: RendererChrome
+  isCommentSplicedPythonFenceLine?: (line: number) => boolean
 }
 
 interface ResolvedAsset {
@@ -354,7 +356,9 @@ const defaultFenceRenderer = markdown.renderer.rules.fence
 markdown.renderer.rules.fence = (tokens, index, options, env, self) => {
   const token = tokens[index]
   const parsedPython = token ? parsePythonFenceInfo(token.info ?? "") : { executable: false, showCode: false }
-  if (token && parsedPython.executable) {
+  const renderEnv = asRenderEnv(env)
+  const line = token?.map?.[0]
+  if (token && parsedPython.executable && !renderEnv.isCommentSplicedPythonFenceLine?.(line ?? -1)) {
     const code = token.content
     const escapedSource = markdown.utils.escapeHtml(code)
     const showCodeClass = parsedPython.showCode ? " elef-python-show-code" : ""
@@ -375,6 +379,39 @@ markdown.renderer.rules.fence = (tokens, index, options, env, self) => {
   return defaultFenceRenderer ? defaultFenceRenderer(tokens, index, options, env, self) : ""
 }
 
+function openingFence(line: string): { marker: string; length: number; info: string; inContainer: boolean; indent: number } | null {
+  let remaining = line
+  let inContainer = false
+  while (true) {
+    const quote = /^[ \t]{0,3}>[ \t]?/.exec(remaining)
+    if (quote) {
+      remaining = remaining.slice(quote[0].length)
+      inContainer = true
+      continue
+    }
+    const listItem = /^[ \t]{0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.exec(remaining)
+    if (listItem) {
+      remaining = remaining.slice(listItem[0].length)
+      inContainer = true
+      continue
+    }
+    break
+  }
+  const match = /^(\s{0,3})(`{3,}|~{3,})(.*)$/.exec(remaining)
+  if (!match) return null
+  return {
+    marker: match[2] ?? "",
+    length: (match[2] ?? "").length,
+    info: match[3] ?? "",
+    inContainer,
+    indent: line.length - remaining.length + (match[1] ?? "").length
+  }
+}
+
+function followsCommentOnSourceLine(projection: ReturnType<typeof projectMarkdownComments>, offset: number): boolean {
+  return projection.hasCommentEndingOnSourceLineBefore(offset)
+}
+
 export function collectMediaReferences(source = ""): string[] {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   const references: string[] = []
@@ -390,13 +427,32 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
   const documentNodes = options.documentNodes || []
-  return markdown.render(omitMarkdownComments(source), {
+  const projection = projectMarkdownComments(source)
+  const lines = projection.text.split(/\r\n|\r|\n/)
+  const lineOffsets = [0]
+  for (let offset = 0; offset < projection.text.length; offset += 1) {
+    if (projection.text[offset] === "\r" && projection.text[offset + 1] === "\n") {
+      offset += 1
+      lineOffsets.push(offset + 1)
+    } else if (projection.text[offset] === "\n" || projection.text[offset] === "\r") {
+      lineOffsets.push(offset + 1)
+    }
+  }
+  const isCommentSplicedPythonFenceLine = (line: number): boolean => {
+    const fence = openingFence(lines[line] ?? "")
+    if (!fence) return false
+    const offset = (lineOffsets[line] ?? 0) + fence.indent
+    return followsCommentOnSourceLine(projection, offset) ||
+      (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(offset))
+  }
+  return markdown.render(projection.text, {
     mediaBaseUrl: options.mediaBaseUrl || "",
     mediaMap: options.mediaMap || {},
     allowRemoteMedia: options.allowRemoteMedia === true,
     documentNodes,
     resolveDocumentLink: options.resolveDocumentLink || createDocumentLinkResolver(documentNodes as readonly LinkableDocument[]),
-    chrome: options.chrome ?? bareChrome
+    chrome: options.chrome ?? bareChrome,
+    isCommentSplicedPythonFenceLine
   })
 }
 

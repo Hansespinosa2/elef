@@ -6,10 +6,51 @@ import { mathSourceAt } from "./math_source.js"
 interface CommentRange {
   start: number
   end: number
+  inContainer: boolean
 }
 
 const commentOpen = "<!--"
 const commentClose = "-->"
+
+function leadingContainerPrefixLength(prefix: string): number {
+  let remaining = prefix
+  let consumed = 0
+  let foundContainer = false
+  while (true) {
+    const whitespace = /^[ \t]*/.exec(remaining)?.[0] ?? ""
+    remaining = remaining.slice(whitespace.length)
+    consumed += whitespace.length
+    if (!remaining) return foundContainer ? consumed : 0
+    if (remaining.startsWith(">")) {
+      remaining = remaining.slice(1)
+      consumed += 1
+      foundContainer = true
+      continue
+    }
+    const listMarker = /^(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.exec(remaining)
+    if (!listMarker) return foundContainer ? consumed : 0
+    remaining = remaining.slice(listMarker[0].length)
+    consumed += listMarker[0].length
+    foundContainer = true
+  }
+}
+
+function isOnlyContainerPrefix(prefix: string): boolean {
+  const length = leadingContainerPrefixLength(prefix)
+  return !prefix.slice(length).trim()
+}
+
+function startsListItem(prefix: string): boolean {
+  let remaining = prefix
+  while (true) {
+    remaining = remaining.replace(/^[ \t]*/, "")
+    if (remaining.startsWith(">")) {
+      remaining = remaining.slice(1)
+      continue
+    }
+    return /^(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.test(remaining)
+  }
+}
 
 function withinMathContainer(source: string, from: number, to: number, quoteDepth: number, indent: number): boolean {
   if (!quoteDepth && !indent) return true
@@ -63,7 +104,7 @@ function commentParser(source: string): MarkdownConfig {
   }
   return {
     // Elef treats ordinary HTML as text, including block tags.
-    remove: ["HTMLBlock"],
+    remove: ["HTMLBlock", "CommentBlock"],
     parseBlock: [{
       name: "HTMLBlock",
       endLeaf(cx, line) {
@@ -72,17 +113,40 @@ function commentParser(source: string): MarkdownConfig {
       parse(cx, line) {
         const start = cx.lineStart + line.pos
         if (start + commentOpen.length > lastClose || !line.text.startsWith(commentOpen, line.pos)) return false
-        const end = source.indexOf(commentClose, start + commentOpen.length) + commentClose.length
-        while (cx.lineStart + line.text.length < end && cx.nextLine()) {
-          // The closing marker may be on another line.
+        let end = -1
+        let blockEnd = -1
+        let closed = false
+        let reachedContainerBoundary = false
+        let firstLine = true
+        while (true) {
+          if (!firstLine && (line as Line & { depth: number }).depth < (cx as BlockContext & { depth: number }).depth) {
+            reachedContainerBoundary = true
+            break
+          }
+          const closeAt = line.text.indexOf(commentClose, line.pos + (firstLine ? commentOpen.length : 0))
+          if (closeAt >= 0) {
+            end = cx.lineStart + closeAt + commentClose.length
+            blockEnd = cx.lineStart + line.text.length
+            closed = true
+            break
+          }
+          if (!cx.nextLine()) {
+            blockEnd = cx.prevLineEnd()
+            break
+          }
+          firstLine = false
         }
-        const tail = source.slice(end, cx.lineStart + line.text.length)
+        if (!closed) {
+          blockEnd = cx.prevLineEnd()
+          end = blockEnd
+        }
+        const tail = source.slice(end, blockEnd)
         const children = tail.includes(commentOpen) ? cx.parser.parseInline(tail, end) : []
-        cx.addElement(cx.elt("CommentBlock", start, cx.lineStart + line.text.length, [
+        cx.addElement(cx.elt("CommentBlock", start, blockEnd, [
           cx.elt("Comment", start, end),
           ...children
         ]))
-        cx.nextLine()
+        if (!reachedContainerBoundary) cx.nextLine()
         return true
       }
     }, {
@@ -123,7 +187,9 @@ function commentParser(source: string): MarkdownConfig {
 }
 
 export function startsWithFrontMatter(source: string): boolean {
-  return /^(?:\uFEFF)?---[ \t]*(?:[\r\n]|$)/.test(source)
+  const firstBreak = source.search(/[\r\n]/)
+  const firstLine = firstBreak < 0 ? source : source.slice(0, firstBreak)
+  return firstLine.replace(/^\uFEFF/, "").trimEnd() === "---"
 }
 
 // Front matter can contain arbitrary quoted keys and aliases. Mask only
@@ -131,32 +197,57 @@ export function startsWithFrontMatter(source: string): boolean {
 function protectQuotedMetadata(source: string): string {
   if (!startsWithFrontMatter(source)) return source
   const protectedOpeners: number[] = []
-  let commentEnd = 0
+  let insideComment = false
+  let quote: "'" | '"' | null = null
   let closed = false
   let start = source.indexOf("\n") + 1
   while (start > 0 && start < source.length) {
     const newline = source.indexOf("\n", start)
     const end = newline < 0 ? source.length : newline
     const line = source.slice(start, end)
-    if (start >= commentEnd && /^---[ \t]*\r?$/.test(line)) {
+    const visible = line.split("")
+    for (let index = 0; index < line.length;) {
+      if (insideComment) {
+        const close = line.indexOf(commentClose, index)
+        const maskEnd = close < 0 ? line.length : close + commentClose.length
+        for (let masked = index; masked < maskEnd; masked += 1) visible[masked] = " "
+        index = maskEnd
+        if (close < 0) break
+        insideComment = false
+        continue
+      }
+      const character = line[index]
+      if (quote) {
+        if (line.startsWith(commentOpen, index)) protectedOpeners.push(start + index)
+        if (quote === '"' && character === "\\") {
+          index += 2
+          continue
+        }
+        if (character === quote) {
+          if (quote === "'" && line[index + 1] === "'") {
+            index += 2
+            continue
+          }
+          quote = null
+        }
+        index += 1
+        continue
+      }
+      if (line.startsWith(commentOpen, index)) {
+        const close = line.indexOf(commentClose, index + commentOpen.length)
+        const maskEnd = close < 0 ? line.length : close + commentClose.length
+        for (let masked = index; masked < maskEnd; masked += 1) visible[masked] = " "
+        index = maskEnd
+        if (close < 0) insideComment = true
+        continue
+      }
+      if (character === "'" || character === '"') quote = character
+      index += 1
+    }
+    const visibleLine = visible.join("")
+    if (!insideComment && visibleLine.replace(/[\t\s]+$/, "") === "---") {
       closed = true
       break
-    }
-    const key = /^[A-Za-z_][\w-]*\s*:/.exec(line)
-    const tokens = /"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|<!--/g
-    tokens.lastIndex = Math.max(0, commentEnd - start)
-    for (let token = tokens.exec(line); token; token = tokens.exec(line)) {
-      if (token[0] === commentOpen) {
-        const close = source.indexOf(commentClose, start + token.index + commentOpen.length)
-        if (close >= 0) {
-          commentEnd = close + commentClose.length
-          tokens.lastIndex = commentEnd - start
-        }
-      } else if (key && token.index >= key[0].length) {
-        for (const opener of token[0].matchAll(/<!--/g)) {
-          protectedOpeners.push(start + token.index + (opener.index ?? 0))
-        }
-      }
     }
     start = newline + 1
   }
@@ -176,14 +267,60 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   // Lezer treats LF as the line break. Normalize lone CR without shifting offsets.
   const normalized = protectQuotedMetadata(source.replace(/\r(?!\n)/g, "\n"))
   const comments: CommentRange[] = []
-  parser.configure([GFM, commentParser(normalized)]).parse(normalized).iterate({
-    enter(node) {
-      if (node.name === "Comment") {
-        comments.push({ start: node.from, end: node.to })
-        return false
+  let blockquoteDepth = 0
+  let listItemDepth = 0
+  let scannedOffset = 0
+  let quotePrefixOnly = true
+  let lineInQuote = false
+  const scanSource = (end: number, hidden = false, hiddenCommentIsQuoted = false): void => {
+    while (scannedOffset < end) {
+      const character = source[scannedOffset]
+      if (character === "\r") {
+        scannedOffset += source[scannedOffset + 1] === "\n" ? 2 : 1
+        quotePrefixOnly = !hidden
+        lineInQuote = hidden && hiddenCommentIsQuoted
+      } else if (character === "\n") {
+        scannedOffset += 1
+        quotePrefixOnly = !hidden
+        lineInQuote = hidden && hiddenCommentIsQuoted
+      } else {
+        if (!hidden && quotePrefixOnly) {
+          if (character === ">") lineInQuote = true
+          else if (character !== " " && character !== "\t") quotePrefixOnly = false
+        }
+        scannedOffset += 1
       }
     }
+  }
+  parser.configure([GFM, commentParser(normalized)]).parse(normalized).iterate({
+    enter(node) {
+      if (node.name === "Blockquote") {
+        blockquoteDepth += 1
+        return
+      }
+      if (node.name === "ListItem") {
+        listItemDepth += 1
+        return
+      }
+      if (node.name === "Comment") {
+        scanSource(node.from)
+        const commentIsQuoted = blockquoteDepth > 0 || lineInQuote
+        const inContainer = commentIsQuoted || listItemDepth > 0
+        comments.push({
+          start: node.from,
+          end: node.to,
+          inContainer
+        })
+        scanSource(node.to, true, commentIsQuoted)
+        return false
+      }
+    },
+    leave(node) {
+      if (node.name === "Blockquote") blockquoteDepth -= 1
+      if (node.name === "ListItem") listItemDepth -= 1
+    }
   })
+  comments.sort((left, right) => left.start - right.start)
   return comments
 }
 
@@ -192,83 +329,260 @@ export type SourceOffsetAffinity = "before" | "after" | "start"
 export function projectMarkdownComments(source: string): {
   text: string
   originalOffset(offset: number, affinity?: SourceOffsetAffinity): number
+  projectedOffset(offset: number): number
+  originalRanges(from: number, to: number): Array<{ from: number; to: number }>
+  removedRanges: Array<{ from: number; to: number }>
+  hasCommentEndingOnSourceLineBefore(offset: number): boolean
+  hasOnlyWhitespaceBeforeOnSourceLine(offset: number): boolean
+  isRemovedOffset(offset: number): boolean
 } {
   const comments = markdownCommentRanges(source)
-  if (!comments.length) return { text: source, originalOffset: offset => offset }
+  let mapOriginalOffset = (offset: number, _affinity?: SourceOffsetAffinity): number => offset
+  const hasOnlyWhitespaceBeforeOnSourceLine = (offset: number): boolean => {
+    const original = mapOriginalOffset(offset, "after")
+    const lineStart = Math.max(source.lastIndexOf("\n", original - 1), source.lastIndexOf("\r", original - 1)) + 1
+    return !source.slice(lineStart, original).trim()
+  }
+  if (!comments.length) return {
+    text: source,
+    originalOffset: offset => offset,
+    projectedOffset: offset => offset,
+    originalRanges: (from, to) => from < to ? [{ from, to }] : [],
+    removedRanges: [],
+    hasCommentEndingOnSourceLineBefore: () => false,
+    hasOnlyWhitespaceBeforeOnSourceLine,
+    isRemovedOffset: () => false
+  }
+
+  const lineStarts = [0]
+  const lineEnds: number[] = []
+  for (let index = 0; index < source.length; index += 1) {
+    if (source[index] === "\r" && source[index + 1] === "\n") {
+      lineEnds.push(index)
+      lineStarts.push(index + 2)
+      index += 1
+    } else if (source[index] === "\n" || source[index] === "\r") {
+      lineEnds.push(index)
+      lineStarts.push(index + 1)
+    }
+  }
+  lineEnds.push(source.length)
+
+  const removals: Array<{ start: number; end: number }> = []
+  let commentLineIndex = 0
+  for (const comment of comments) {
+    while (lineStarts[commentLineIndex + 1] !== undefined && lineStarts[commentLineIndex + 1]! <= comment.end) {
+      commentLineIndex += 1
+    }
+    const lineStart = lineStarts[commentLineIndex] ?? 0
+    const precedingBreak = source[lineStart - 1]
+    const lineBreakStart = precedingBreak === "\n" && source[lineStart - 2] === "\r"
+      ? lineStart - 2
+      : precedingBreak === "\n" || precedingBreak === "\r" ? lineStart - 1 : lineStart
+    const linePrefix = source.slice(lineStart, comment.end - commentClose.length)
+    const markerPrefixLength = leadingContainerPrefixLength(linePrefix)
+    const indentationLength = /^[ \t]*/.exec(linePrefix)?.[0].length ?? 0
+    const prefixLength = comment.inContainer && comment.start < lineStart
+      ? markerPrefixLength || indentationLength
+      : 0
+    const prefixEnd = lineStart + prefixLength
+    if (prefixLength && prefixEnd <= comment.end) {
+      if (comment.start < lineBreakStart) removals.push({ start: comment.start, end: lineBreakStart })
+      if (prefixEnd < comment.end) removals.push({ start: prefixEnd, end: comment.end })
+    } else {
+      removals.push({ start: comment.start, end: comment.end })
+    }
+  }
+  const prefixes: Array<{ lineStart: number; hasVisibleText: boolean }> = []
+  let sourceCursor = 0
+  let sourceLineStart = 0
+  let hasVisibleText = false
+  const advance = (end: number, hidden: boolean): void => {
+    while (sourceCursor < end) {
+      if (source[sourceCursor] === "\r") {
+        sourceCursor += source[sourceCursor + 1] === "\n" ? 2 : 1
+        sourceLineStart = sourceCursor
+        hasVisibleText = false
+      } else if (source[sourceCursor] === "\n") {
+        sourceCursor += 1
+        sourceLineStart = sourceCursor
+        hasVisibleText = false
+      } else {
+        if (!hidden && !/\s/.test(source[sourceCursor] ?? "")) hasVisibleText = true
+        sourceCursor += 1
+      }
+    }
+  }
+  for (const comment of comments) {
+    advance(comment.start, false)
+    prefixes.push({ lineStart: sourceLineStart, hasVisibleText })
+    advance(comment.end, true)
+  }
+  for (let index = 0; index < comments.length; index += 1) {
+    const comment = comments[index]!
+    const prefix = prefixes[index]!
+    if (prefix.hasVisibleText) continue
+    let end = comment.end
+    while (comments[index + 1] && /^[ \t]*$/.test(source.slice(end, comments[index + 1]!.start))) {
+      index += 1
+      end = comments[index]!.end
+    }
+    while (source[end] === " " || source[end] === "\t") end += 1
+    removals.push({ start: prefix.lineStart, end })
+  }
+  let commentIndex = 0
+  let activeComment: CommentRange | undefined
+  for (let lineIndex = 0; lineIndex < lineStarts.length; lineIndex += 1) {
+    const lineStart = lineStarts[lineIndex] ?? 0
+    while (comments[commentIndex] && comments[commentIndex]!.end <= lineStart) {
+      commentIndex += 1
+      activeComment = undefined
+    }
+    const contentEnd = lineEnds[lineIndex] ?? source.length
+    const lineEnd = lineStarts[lineIndex + 1] ?? contentEnd
+    let cursor = lineStart
+    let hasComment = false
+    let preserveListItemMarker = false
+    while (cursor < contentEnd) {
+      const comment = activeComment ?? comments[commentIndex]
+      if (!comment || comment.start >= contentEnd) break
+      if (comment.end <= cursor) {
+        commentIndex += 1
+        activeComment = undefined
+        continue
+      }
+      hasComment = true
+      if (comment.start >= lineStart && comment.start < contentEnd && comment.end > contentEnd &&
+          startsListItem(source.slice(lineStart, comment.start))) {
+        preserveListItemMarker = true
+      }
+      if (comment.start > cursor && !isOnlyContainerPrefix(source.slice(cursor, comment.start))) break
+      cursor = Math.min(contentEnd, comment.end)
+      if (comment.end > contentEnd) activeComment = comment
+      else {
+        commentIndex += 1
+        activeComment = undefined
+      }
+    }
+    if (hasComment && !preserveListItemMarker && !source.slice(cursor, contentEnd).trim()) {
+      removals.push({ start: lineStart, end: lineEnd })
+    }
+  }
+
+  removals.sort((left, right) => left.start - right.start || left.end - right.end)
+  const merged: Array<{ start: number; end: number }> = []
+  for (const removal of removals) {
+    const previous = merged.at(-1)
+    if (previous && removal.start <= previous.end) previous.end = Math.max(previous.end, removal.end)
+    else merged.push({ ...removal })
+  }
+
   const parts: string[] = []
-  const cuts: Array<{ offset: number; after: number; leading: number }> = []
+  const cuts: Array<{ offset: number; start: number; end: number; removedBefore: number; removedAfter: number }> = []
   let previousEnd = 0
   let removed = 0
-  let prefixBlank = true
-  for (const { start, end } of comments) {
-    const between = source.slice(previousEnd, start)
-    const lineBreak = Math.max(between.lastIndexOf("\r"), between.lastIndexOf("\n"))
-    const linePrefix = between.slice(lineBreak + 1)
-    prefixBlank = (lineBreak >= 0 || prefixBlank) && /^[ \t]*$/.test(linePrefix)
-    let cutStart = start
-    let cutEnd = end
-    if (prefixBlank) {
-      // Leading comment whitespace is a separator. Strip it to avoid
-      // manufacturing indentation before a visible suffix.
-      while (source[cutEnd] === " " || source[cutEnd] === "\t") cutEnd += 1
-    }
-    const eol = source[cutEnd] === "\r" ? (source[cutEnd + 1] === "\n" ? 2 : 1) : source[cutEnd] === "\n" ? 1 : 0
-    const standalone = prefixBlank && (eol > 0 || cutEnd === source.length)
-    if (standalone) {
-      // Drop an entire comment line so it can't loosen a list or interrupt
-      // a contiguous reveal group. Keep its original bytes outside nearby
-      // editable ranges when the cut lands between two projected lines.
-      cutStart -= linePrefix.length
-      cutEnd += eol
-    }
-    parts.push(source.slice(previousEnd, cutStart))
-    const offset = cutStart - removed
-    const previous = cuts.at(-1)
-    const length = cutEnd - cutStart
-    const leading = standalone ? length : 0
-    if (previous?.offset === offset) {
-      if (previous.leading === previous.after) previous.leading += leading
-      previous.after += length
-    } else {
-      cuts.push({ offset, after: removed + length, leading: removed + leading })
-    }
-    removed += length
-    previousEnd = cutEnd
-    if (standalone) prefixBlank = true
+  for (const cut of merged) {
+    parts.push(source.slice(previousEnd, cut.start))
+    const removedBefore = removed
+    removed += cut.end - cut.start
+    cuts.push({
+      offset: cut.start - removedBefore,
+      start: cut.start,
+      end: cut.end,
+      removedBefore,
+      removedAfter: removed
+    })
+    previousEnd = cut.end
   }
   parts.push(source.slice(previousEnd))
+
+  mapOriginalOffset = (offset: number, affinity: SourceOffsetAffinity = "before"): number => {
+    let left = 0
+    let right = cuts.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (cuts[middle]!.offset < offset) left = middle + 1
+      else right = middle
+    }
+    const cut = cuts[left]
+    if (cut?.offset === offset) return affinity === "before" ? cut.start : cut.end
+    const previous = cuts[left - 1]
+    return offset + (previous?.removedAfter ?? 0)
+  }
+
   return {
     text: parts.join(""),
-    originalOffset(offset, affinity = "before") {
+    originalOffset: mapOriginalOffset,
+    projectedOffset(offset) {
       let left = 0
       let right = cuts.length
       while (left < right) {
         const middle = (left + right) >>> 1
-        if (cuts[middle]!.offset < offset) left = middle + 1
+        if (cuts[middle]!.end < offset) left = middle + 1
         else right = middle
       }
       const cut = cuts[left]
-      if (cut?.offset === offset && affinity !== "before") {
-        return offset + (affinity === "start" ? cut.leading : cut.after)
+      if (cut && cut.start <= offset && offset <= cut.end) return cut.offset
+      return offset - (cuts[left - 1]?.removedAfter ?? 0)
+    },
+    originalRanges(from, to) {
+      if (from >= to) return []
+      const ranges: Array<{ from: number; to: number }> = []
+      let left = 0
+      let right = cuts.length
+      while (left < right) {
+        const middle = (left + right) >>> 1
+        if (cuts[middle]!.offset < from) left = middle + 1
+        else right = middle
       }
-      return offset + (cuts[left - 1]?.after ?? 0)
+      let sourceStart = mapOriginalOffset(from, "start")
+      for (let index = left; index < cuts.length && cuts[index]!.offset <= to; index += 1) {
+        const cut = cuts[index]!
+        if (cut.start > sourceStart) ranges.push({ from: sourceStart, to: cut.start })
+        sourceStart = cut.end
+      }
+      const sourceEnd = mapOriginalOffset(to, "before")
+      if (sourceEnd > sourceStart) ranges.push({ from: sourceStart, to: sourceEnd })
+      return ranges
+    },
+    removedRanges: merged.map(cut => ({ from: cut.start, to: cut.end })),
+    hasCommentEndingOnSourceLineBefore(offset) {
+      const original = mapOriginalOffset(offset, "after")
+      let left = 0
+      let right = lineStarts.length
+      while (left < right) {
+        const middle = (left + right) >>> 1
+        if (lineStarts[middle]! <= original) left = middle + 1
+        else right = middle
+      }
+      const lineStart = lineStarts[Math.max(0, left - 1)] ?? 0
+      left = 0
+      right = comments.length
+      while (left < right) {
+        const middle = (left + right) >>> 1
+        if (comments[middle]!.end <= original) left = middle + 1
+        else right = middle
+      }
+      const comment = comments[left - 1]
+      return Boolean(comment && comment.end > lineStart)
+    },
+    hasOnlyWhitespaceBeforeOnSourceLine,
+    isRemovedOffset(offset) {
+      let left = 0
+      let right = cuts.length
+      while (left < right) {
+        const middle = (left + right) >>> 1
+        if (cuts[middle]!.start <= offset) left = middle + 1
+        else right = middle
+      }
+      const cut = cuts[left - 1]
+      return Boolean(cut && cut.start <= offset && offset < cut.end)
     }
   }
 }
 
 export function omitMarkdownComments(source: string): string {
   return projectMarkdownComments(source).text
-}
-
-export function maskMarkdownComments(source: string): string {
-  let start = 0
-  const parts: string[] = []
-  for (const range of markdownCommentRanges(source)) {
-    parts.push(source.slice(start, range.start), source.slice(range.start, range.end).replace(/[^\r\n]/g, " "))
-    start = range.end
-  }
-  parts.push(source.slice(start))
-  return parts.join("")
 }
 
 // Block deletion can span a position/Art directive, its target, and a
