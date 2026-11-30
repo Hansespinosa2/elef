@@ -33,6 +33,20 @@ test("reader single-dollar whitespace and closing-run behavior stays unchanged",
   assert.equal(mathSourceAt("\\(\\)")?.interior, "");
 });
 
+test("math delimiters inside complete HTML comments do not close formulas", () => {
+  const source = "Before $x <!-- draft$ --> + y$ after"
+  const start = source.indexOf("$")
+  assert.deepEqual(mathSourceAt(source, start), {
+    start,
+    end: source.indexOf("$ after") + 1,
+    interior: "x <!-- draft$ --> + y",
+    open: "$",
+    close: "$",
+    display: false
+  })
+  assert.deepEqual(scanMathSource(source).map(math => math.interior), ["x <!-- draft$ --> + y"])
+})
+
 test("math scanner excludes code, images and link destinations", () => {
   const source = [
     "`$code$` and ``\\(code\\)`` then $x$",

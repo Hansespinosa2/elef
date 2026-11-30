@@ -41,6 +41,15 @@ test("a multiline inline comment preserves the newline after a slide separator",
   assert.equal(slides.length, 2)
 })
 
+test("inline comments do not make otherwise round-trippable paragraphs read-only", () => {
+  const source = "Visible <!-- draft --> text"
+  for (const mode of ["document", "presentation"] as const) {
+    const { editorMap } = buildEditorStructure(source, { mode })
+    const region = editorMap.editable_regions.find(candidate => candidate.kind === "paragraph")
+    assert.equal(region?.editable, true, `${mode} mode`)
+  }
+})
+
 test("document mode keeps one slide over the whole body", () => {
   const source = "---\ntheme: dark\n---\n\n# Doc\n\n---\n\nMore\n"
   const { slides, editorMap } = buildEditorStructure(source, { mode: "document", sourceName: "Doc" })

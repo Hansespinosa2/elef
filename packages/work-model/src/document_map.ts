@@ -1,4 +1,4 @@
-import { markdownCommentRanges, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
+import { markdownCommentRanges, omitMarkdownComments, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
 import { projectFrontMatterComments } from "./front_matter_comments.js"
 export { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
@@ -549,8 +549,10 @@ function editorBlocks(
         }
       }
     }
-    const region = editableRegion(markdown, blockStart, id, slideIndex, blockIndex, kind, slide, mode, currentMultiConstruct)
-    if (markdown !== projectedMarkdown) {
+    const commentsOnlyDifference = markdown !== projectedMarkdown && omitMarkdownComments(markdown) === projectedMarkdown
+    const roundTripMarkdown = commentsOnlyDifference && kind === "paragraph" ? projectedMarkdown : markdown
+    const region = editableRegion(markdown, blockStart, id, slideIndex, blockIndex, kind, slide, mode, currentMultiConstruct, roundTripMarkdown)
+    if (markdown !== projectedMarkdown && !commentsOnlyDifference) {
       region.editable = false
       delete region.empty_heading
     }
@@ -711,10 +713,11 @@ function editableRegion(
   kind: string,
   slide: SlideMetadata,
   mode: string,
-  multiConstruct = false
+  multiConstruct = false,
+  roundTripMarkdown = markdown
 ): MapRegion {
   const id = `slide-${slideIndex + 1}-region-${blockIndex + 1}`
-  const editable = !multiConstruct && clientCanRoundTrip(markdown, kind)
+  const editable = !multiConstruct && clientCanRoundTrip(roundTripMarkdown, kind)
   const heading = !multiConstruct && sourceLines(markdown).length === 1
     ? /^(\s{0,3})(#+)(\s+)(.+?)(\s*#*\s*)$/.exec(markdown)
     : null

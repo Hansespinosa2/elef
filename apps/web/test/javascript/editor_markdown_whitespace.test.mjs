@@ -1,12 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { markdownCommentProjectionUrl } from "./shared/markdown_comment_projection.mjs"
 import { loadPackageSource } from "./shared/package_source.mjs"
 
 // math_source.ts is import-free, so the suite runs the real module from
 // source through a data: URL instead of resolving the work-model bundle.
 const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/work-model/src/math_source.ts")).toString("base64")}`
 const originalModuleSource = await loadPackageSource("packages/editor-runtime/src/controllers/editor_markdown.ts")
-const moduleSource = originalModuleSource.replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
+const moduleSource = originalModuleSource
+  .replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
+  .replaceAll('"@elef/work-model/document-map"', JSON.stringify(markdownCommentProjectionUrl))
 const source = moduleSource.replace('import { cachedKatex, loadKatex } from "../lib/katex_loader.js"', "const cachedKatex = () => ({ renderToString: () => '' }); const loadKatex = () => Promise.resolve(cachedKatex())")
 const editorMarkdown = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
 
@@ -70,6 +73,23 @@ test("just-typed trailing whitespace is evidence, not round-trip noise", () => {
 
 test("trailing whitespace round-trips when nothing was typed", () => {
   assert.equal(editorMarkdown.markdownForVisibleText("See ", "See ", "paragraph", null), "See ")
+})
+
+test("visual text projection hides comments, maps their zero-width gap, and keeps them through edits", () => {
+  const source = "a<!-- note -->b"
+  assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(source, null, 1), source.indexOf("b"))
+  assert.equal(editorMarkdown.markdownForVisibleText(source, "aXb", "paragraph", null), "a<!-- note -->Xb")
+  assert.equal(
+    editorMarkdown.markdownForVisibleText("left <!-- $x$ draft --> right", "left edited right", "paragraph", null),
+    "left <!-- $x$ draft --> edited right"
+  )
+})
+
+test("replacing visible text across a hidden comment preserves the note", () => {
+  assert.equal(
+    editorMarkdown.markdownForVisibleText("before <!-- draft --> after", "rewritten", "paragraph", null),
+    "rewritten<!-- draft -->"
+  )
 })
 
 // The browser mints NBSP when a typed space lands beside another space;

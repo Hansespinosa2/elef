@@ -1,5 +1,6 @@
-// Source comments use CommonMark's <!-- ... --> delimiters. Elef requires a
-// closer, so an unfinished comment cannot hide the rest of a Work.
+// Complete HTML comments are source-only notes: previews, documents, and
+// visual editor text omit them while authored Markdown keeps the bytes.
+// Unfinished comments stay visible so one missing closer cannot hide a Work.
 import { GFM, parser, type BlockContext, type Element, type InlineContext, type Line, type MarkdownConfig } from "@lezer/markdown"
 import { projectFrontMatterComments, protectedFrontMatterCommentOpeners } from "./front_matter_comments.js"
 import { mathSourceAt } from "./math_source.js"
@@ -152,23 +153,37 @@ function commentsInsideExposedFences(source: string, comments: CommentRange[]): 
   }
   if (!comments.some(possibleFenceSuffix)) return comments
 
-  const parts: string[] = []
-  const projectedStarts: number[] = []
-  let cursor = 0
-  let removed = 0
-  for (const [index, comment] of comments.entries()) {
-    projectedStarts[index] = comment.start - removed
-    if (comment.start < cursor) continue
-    parts.push(source.slice(cursor, comment.start))
-    const retainedBreaks = source.slice(comment.start, comment.end).replace(/[^\r\n]/g, "")
-    parts.push(retainedBreaks)
-    removed += comment.end - comment.start - retainedBreaks.length
-    cursor = comment.end
+  const retained = new Set<number>()
+  while (true) {
+    const parts: string[] = []
+    const projectedStarts: number[] = []
+    let cursor = 0
+    let removed = 0
+    for (const [index, comment] of comments.entries()) {
+      projectedStarts[index] = comment.start - removed
+      if (comment.start < cursor) continue
+      parts.push(source.slice(cursor, comment.start))
+      if (retained.has(index)) {
+        parts.push(source.slice(comment.start, comment.end))
+      } else {
+        const retainedBreaks = source.slice(comment.start, comment.end).replace(/[^\r\n]/g, "")
+        parts.push(retainedBreaks)
+        removed += comment.end - comment.start - retainedBreaks.length
+      }
+      cursor = comment.end
+    }
+    parts.push(source.slice(cursor))
+    const projected = parts.join("")
+    const fences = fencedCodeRanges(projected.replace(/\r(?!\n)/g, "\n"))
+    if (!fences.length) return comments.filter((_comment, index) => !retained.has(index))
+    let changed = false
+    for (const [index] of comments.entries()) {
+      if (retained.has(index) || !isInsideFencedCode(projectedStarts[index] ?? -1, fences)) continue
+      retained.add(index)
+      changed = true
+    }
+    if (!changed) return comments.filter((_comment, index) => !retained.has(index))
   }
-  parts.push(source.slice(cursor))
-  const fences = fencedCodeRanges(parts.join(""))
-  if (!fences.length) return comments
-  return comments.filter((_comment, index) => !isInsideFencedCode(projectedStarts[index] ?? -1, fences))
 }
 
 function commentParser(source: string): MarkdownConfig {

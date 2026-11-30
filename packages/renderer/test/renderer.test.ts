@@ -499,7 +499,7 @@ test("source comments are omitted before work structure and Markdown rendering",
     assert.deepEqual(result.editor_map.directives, [])
     const region = result.editor_map.editable_regions.find(region => region.text.includes("hidden inline"))
     assert.ok(region)
-    assert.equal(region.editable, false)
+    assert.equal(region.editable, true)
     assert.equal(source.slice(region.range.start, region.range.end), region.text)
     assert.equal(result.editor_map.editable_regions.at(-1)?.text, "Second slide")
   }

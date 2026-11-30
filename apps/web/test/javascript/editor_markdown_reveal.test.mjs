@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
+import { markdownCommentProjectionUrl } from "./shared/markdown_comment_projection.mjs"
 import { loadPackageSource } from "./shared/package_source.mjs"
 
 // Differ side of visual inline revelation: the projection holds the
@@ -15,7 +16,9 @@ const reveal = await import(
 )
 const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/work-model/src/math_source.ts")).toString("base64")}`
 const originalModuleSource = await loadPackageSource("packages/editor-runtime/src/controllers/editor_markdown.ts")
-const moduleSource = originalModuleSource.replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
+const moduleSource = originalModuleSource
+  .replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
+  .replaceAll('"@elef/work-model/document-map"', JSON.stringify(markdownCommentProjectionUrl))
 const source = moduleSource
   .replace('import { cachedKatex, loadKatex } from "../lib/katex_loader.js"', "const cachedKatex = () => ({ renderToString: () => '' }); const loadKatex = () => Promise.resolve(cachedKatex())")
 const editorMarkdown = await import(

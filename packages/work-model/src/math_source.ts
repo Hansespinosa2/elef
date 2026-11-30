@@ -28,11 +28,26 @@ export function mathSourceAt(source: string, start = 0): MathSource | null {
   const display = open === "$$" || open === "\\["
   if (open === "$" && /\s/.test(source[start + 1] || "")) return null
   let end = start + open.length
-  while ((end = source.indexOf(close, end)) >= 0) {
-    if (!sourceIsEscaped(source, end) && (close !== "$" || source[end + 1] !== "$" && source[end - 1] !== "$")) break
+  let foundClose = false
+  while (end < source.length) {
+    const commentStart = source.indexOf("<!--", end)
+    const closeStart = source.indexOf(close, end)
+    if (closeStart < 0) break
+    if (commentStart >= 0 && commentStart < closeStart) {
+      const commentEnd = source.indexOf("-->", commentStart + 4)
+      if (commentEnd >= 0) {
+        end = commentEnd + 3
+        continue
+      }
+    }
+    end = closeStart
+    if (!sourceIsEscaped(source, end) && (close !== "$" || source[end + 1] !== "$" && source[end - 1] !== "$")) {
+      foundClose = true
+      break
+    }
     end += close.length
   }
-  if (end < 0) return null
+  if (!foundClose) return null
   const interior = source.slice(start + open.length, end)
   if (open === "$" && (!interior || /\s$/.test(interior))) return null
   return { start, end: end + close.length, interior, open, close, display }

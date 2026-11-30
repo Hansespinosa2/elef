@@ -17,6 +17,16 @@ test("comments inside a fence exposed by comment removal remain literal", () => 
   assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
 })
 
+test("retained comments cannot expose later lines inside a projected fence", () => {
+  const source = "<!-- label --> ```text\n<!-- code --> ```\n<!-- literal -->\n```"
+  assert.equal(omitMarkdownComments(source), "```text\n<!-- code --> ```\n<!-- literal -->\n```")
+})
+
+test("exposed fences with lone CR endings keep comments literal inside code", () => {
+  const source = "<!-- label --> ```text\r<!-- literal -->\r```\r"
+  assert.equal(omitMarkdownComments(source), "```text\r<!-- literal -->\r```\r")
+})
+
 test("comments inside inline and display math are omitted while the formula remains", () => {
   assert.equal(omitMarkdownComments("$x <!-- draft --> + y$"), "$x  + y$")
   assert.equal(omitMarkdownComments("$$\nx <!-- draft --> + y\n$$"), "$$\nx  + y\n$$")

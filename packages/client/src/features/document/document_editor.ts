@@ -581,6 +581,7 @@ export class DocumentEditor {
       if (!displayEdit || displayEdit.fromVisible < 0 || displayEdit.toVisible > spanLength) return
       const displayFrom = region.content_range.start + displayMatch.start + displayEdit.fromVisible
       const displayTo = region.content_range.start + displayMatch.start + displayEdit.toVisible
+      if (projectionRangeCrossesHiddenComment(editor.value, displayFrom, displayTo)) return
       this.shiftMapAfterEdit(displayFrom, displayTo, displayEdit.insert.length, blockId)
       editor.replaceRange(displayEdit.insert, displayFrom, displayTo)
       this.suppressProjectionInput = true
@@ -626,6 +627,7 @@ export class DocumentEditor {
     markStage("key-align-end")
     const from = region.content_range.start + mappedFrom
     const to = region.content_range.start + mappedTo
+    if (projectionRangeCrossesHiddenComment(editor.value, from, to)) return
     markStage("key-renderinline-start")
     if (region.kind !== "code") this.blockFragments(blockId).forEach((fragment) => this.deps.renderInlineMath(fragment))
     markStage("key-renderinline-end")

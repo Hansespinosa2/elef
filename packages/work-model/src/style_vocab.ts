@@ -162,7 +162,7 @@ export function topLevelFrontMatterField(
   const commentStartsOnLine = firstComment?.start === line.start
   const commentContinuesOnLine = firstComment !== null && firstComment.start < line.start
   const validPrefix = commentStartsOnLine
-    ? /^[ \t]*$/.test(prefix)
+    ? prefix === "" || prefix === " "
     : commentContinuesOnLine ? prefix === "" || prefix === " " : prefix === ""
   if (!validPrefix) return null
   return { value: match[1] ?? "" }

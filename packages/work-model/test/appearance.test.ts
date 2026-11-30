@@ -100,6 +100,15 @@ test("a multiline note does not hide real YAML indentation before a nested field
   assert.deepEqual(readStyle(updated), { theme: "dark", typography: "book" })
 })
 
+test("a leading note does not turn an indented YAML field into a root appearance setting", () => {
+  const source = "---\nmeta:\n<!-- note -->  theme: light\n---\n# Body"
+  assert.deepEqual(readStyle(source), { theme: "match", typography: "book" })
+
+  const updated = withAppearanceValue(source, "theme", "dark")
+  assert.equal(updated, "---\nmeta:\n<!-- note -->  theme: light\ntheme: dark\n---\n# Body")
+  assert.deepEqual(readStyle(updated), { theme: "dark", typography: "book" })
+})
+
 test("front matter comment scanning stays offset-safe on large and unmatched notes", () => {
   const large = `---\ntheme: dark\n<!-- ${"x".repeat(1_000_000)}\ncontinued -->\n---\n# Body`
   const front = initialFrontMatter(large)
