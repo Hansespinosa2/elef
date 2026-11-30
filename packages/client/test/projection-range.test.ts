@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { parseHTML } from "linkedom";
 import { EditorState } from "@codemirror/state";
 import { history, undo } from "@codemirror/commands";
-import { projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
+import { projectMarkdownComments } from "@elef/work-model/document-map";
+import { expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
 
 function fixture(reversed = false, sameBlock = false) {
   const { document } = parseHTML(`<main><div data-editor-block-id="a" contenteditable="true">First</div><div data-editor-block-id="${sameBlock ? "a" : "b"}" contenteditable="true">Last</div></main>`);
@@ -51,6 +52,33 @@ test("cross-block visual edits can detect hidden comment source in their mapped 
   assert.equal(projectionRangeCrossesHiddenComment(source, 0, 5), false);
   assert.equal(projectionRangeCrossesHiddenComment(source, 3, source.indexOf("Last") + 2), true);
   assert.equal(projectionRangeCrossesHiddenComment("```md\n<!-- literal -->\n```", 0, 30), false);
+});
+
+test("cross-block edits keep comments and replace the selected visible text", () => {
+  const source = "Before <!-- draft --> after";
+  const edit = preserveProjectionComments(source, { from: 0, to: source.length, insert: "rewritten" });
+  assert.equal(`${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`, "rewritten<!-- draft -->");
+});
+
+test("retained comments stay hidden after inserted text ends in a backslash", () => {
+  const source = "before <!-- note --> after";
+  const edit = preserveProjectionComments(source, { from: 0, to: source.length, insert: "rewritten\\" });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+  assert.equal(result, "rewritten\\\\<!-- note -->");
+  assert.equal(projectMarkdownComments(result).text, "rewritten\\\\");
+});
+
+test("edit endpoints inside a hidden comment expand to its boundaries", () => {
+  const source = "left <!-- multiline\n note --> right";
+  const hidden = source.indexOf("<!--");
+  const end = source.indexOf("-->") + 3;
+  const range = expandProjectionRangeToComments(source, hidden + 4, end - 3);
+  assert.deepEqual(range, { from: hidden, to: end });
+
+  const edit = preserveProjectionComments(source, { from: hidden + 4, to: end - 3, insert: "changed" });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+  assert.equal(result, "left changed<!-- multiline\n note --> right");
+  assert.equal((result.match(/<!--/g) ?? []).length, 1);
 });
 
 test("noncancelable compositions and selections outside the projection never commit", () => {

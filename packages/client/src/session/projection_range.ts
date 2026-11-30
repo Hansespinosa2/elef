@@ -26,6 +26,51 @@ export function projectionRangeCrossesHiddenComment(source: string, from: number
   return projectMarkdownComments(source).removedRanges.some(range => range.from < to && range.to > from)
 }
 
+export function expandProjectionRangeToComments(source: string, from: number, to: number): { from: number; to: number } {
+  if (from >= to || !source.includes("<!--")) return { from, to }
+  const comments = projectMarkdownComments(source).removedRanges
+  return expandRangeToComments(from, to, comments)
+}
+
+function expandRangeToComments(from: number, to: number, comments: readonly { from: number; to: number }[]): { from: number; to: number } {
+  let expandedFrom = from
+  let expandedTo = to
+  for (const range of comments) {
+    if (range.from < expandedFrom && expandedFrom < range.to) expandedFrom = range.from
+    if (range.from < expandedTo && expandedTo < range.to) expandedTo = range.to
+  }
+  return { from: expandedFrom, to: expandedTo }
+}
+
+export function preserveProjectionComments(source: string, edit: ProjectionRangeEdit): ProjectionRangeEdit {
+  if (edit.from >= edit.to || !source.includes("<!--")) return edit
+  const comments = projectMarkdownComments(source).removedRanges
+  const expanded = expandRangeToComments(edit.from, edit.to, comments)
+  const crossed = comments.filter(range => range.from < expanded.to && range.to > expanded.from)
+  if (!crossed.length) return { ...edit, ...expanded }
+  let insert = edit.insert
+  for (const range of crossed) {
+    const preserved = source.slice(range.from, range.to)
+    if (!insert.includes(preserved)) {
+      if (hasOddTrailingBackslashes(source, expanded.from, insert)) insert += "\\"
+      insert += preserved
+    }
+  }
+  return { from: expanded.from, to: expanded.to, insert }
+}
+
+function hasOddTrailingBackslashes(source: string, sourceOffset: number, insertion: string): boolean {
+  let count = 0
+  let cursor = insertion.length - 1
+  while (cursor >= 0 && insertion[cursor] === "\\") {
+    count += 1
+    cursor -= 1
+  }
+  if (cursor >= 0) return count % 2 === 1
+  for (cursor = sourceOffset - 1; cursor >= 0 && source[cursor] === "\\"; cursor -= 1) count += 1
+  return count % 2 === 1
+}
+
 export function projectionWrapSelection(
   event: ProjectionRangeInput,
   root: Element,

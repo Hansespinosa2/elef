@@ -21,7 +21,9 @@ function previewState(doc: string, selection = EditorSelection.cursor(0)): Edito
 
 function decorationsOf(state: EditorState): FoundDecoration[] {
   const found: FoundDecoration[] = [];
-  state.field(livePreviewField).decorations.between(0, state.doc.length, (from, to, value) => {
+  const preview = state.field(livePreviewField);
+  assert.equal(preview.error, null);
+  preview.decorations.between(0, state.doc.length, (from, to, value) => {
     const spec = value.spec as { widget?: { kind?: string; value?: string }; class?: string };
     if (spec.widget) found.push({ from, to, spec: `widget:${spec.widget.kind ?? "?"}:${spec.widget.value ?? ""}` });
     else if (spec.class) found.push({ from, to, spec: `mark:${spec.class}` });
@@ -103,6 +105,14 @@ test("invisible directives collapse until entered", () => {
   const entered = decorationsOf(previewState(doc, EditorSelection.cursor(4)));
   assert.deepEqual(specsAt(entered, 0, 16), ["mark:cm-live-active-syntax"]);
   assert.deepEqual(specsAt(entered, 26, 30), ["replace:empty"]);
+});
+
+test("comments can splice an invisible directive without exposing it", () => {
+  const doc = ":::<!-- note -->step\n\nBody\n";
+  const inactive = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
+
+  assert.ok(specsAt(inactive, 0, 3).includes("replace:empty"));
+  assert.ok(specsAt(inactive, 16, 21).includes("replace:empty"));
 });
 
 test("unknown directives stay visible so broken syntax is never hidden", () => {

@@ -12,11 +12,25 @@ test("comments in a block quote end at the quote boundary", () => {
   assert.equal(extractFirstMarkdownHeading(source), "Public")
 })
 
+test("comment projection cannot turn a thematic break into a front matter opener", () => {
+  const source = "--- <!-- note -->\n# Visible\n\n---\n# Later"
+  assert.equal(extractFirstMarkdownHeading(source), "Visible")
+})
+
 test("inline comments can continue through blank lines into a later paragraph", () => {
   const source = "before <!-- note\n\ncontinued --> after"
   const projected = omitMarkdownComments(source)
   assert.equal(projected, "before  after")
   assert.doesNotMatch(projected, /note|continued|<!--|-->/)
+})
+
+test("inline comments can close inside a later heading", () => {
+  const source = "before <!-- hidden\n\n# Secret --> after\n\n# Visible"
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /hidden|Secret|<!--|-->/)
+  assert.match(projected, /# Visible/)
+  assert.equal(extractFirstMarkdownHeading(source), "Visible")
 })
 
 test("paragraph-spanning comments stay within their block quote or list item", () => {
@@ -37,6 +51,15 @@ test("comments inside a fence exposed by comment removal remain literal", () => 
   assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
 })
 
+test("comments that expose an indented fence keep its literal comment lines", () => {
+  for (const source of [
+    "   <!-- label --> ```text\n<!-- literal -->\n```\n",
+    "<!-- label -->    ```text\n<!-- literal -->\n```\n"
+  ]) {
+    assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
+  }
+})
+
 test("retained comments cannot expose later lines inside a projected fence", () => {
   const source = "<!-- label --> ```text\n<!-- code --> ```\n<!-- literal -->\n```"
   assert.equal(omitMarkdownComments(source), "```text\n<!-- code --> ```\n<!-- literal -->\n```")
@@ -50,6 +73,22 @@ test("exposed fences with lone CR endings keep comments literal inside code", ()
 test("comments inside inline and display math are omitted while the formula remains", () => {
   assert.equal(omitMarkdownComments("$x <!-- draft --> + y$"), "$x  + y$")
   assert.equal(omitMarkdownComments("$$\nx <!-- draft --> + y\n$$"), "$$\nx  + y\n$$")
+  assert.equal(omitMarkdownComments("$x <!--draft$note--> + y$"), "$x  + y$")
+})
+
+test("display math skips a closer inside a source comment", () => {
+  const source = "$$\nx\n<!-- draft\n$$\n-->\ny\n$$"
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /draft/)
+  assert.match(projected, /^\$\$/)
+  assert.match(projected, /y\n\$\$$/)
+})
+
+test("escaped comment openers inside math remain literal", () => {
+  const source = "$x \\<!-- $ --> y$"
+
+  assert.equal(omitMarkdownComments(source), source)
 })
 
 test("display math does not use a fenced-code delimiter as its closer", () => {
@@ -73,8 +112,26 @@ test("unmatched comment openers in a later paragraph do not rescan the suffix", 
   assert.equal(omitMarkdownComments(source), source)
 })
 
+test("many comment openers before a heading closer are scanned once", () => {
+  const source = `prefix ${"<!-- ".repeat(20_000)}\n\n# closing -->\n\n# Public`
+  const projected = omitMarkdownComments(source)
+
+  assert.match(projected, /^prefix /)
+  assert.doesNotMatch(projected, /closing|<!--/)
+  assert.match(projected, /# Public/)
+})
+
 test("front matter headings are found after a delimiter-attached multiline comment", () => {
   const source = "---\ntheme: dark\n--- <!-- note\n# Draft\n-->\n# Public"
+  assert.equal(extractFirstMarkdownHeading(source), "Public")
+})
+
+test("a second block comment on the closing line can span lines without hiding later headings", () => {
+  const source = "<!-- first --> <!-- second\n# Draft\n-->\n# Public"
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /second|Draft/)
+  assert.match(projected, /# Public/)
   assert.equal(extractFirstMarkdownHeading(source), "Public")
 })
 
@@ -176,6 +233,11 @@ test("comment markers inside YAML block scalar data stay literal", () => {
   assert.doesNotMatch(projectedCrlf, /<!-- hidden CRLF -->/)
 })
 
+test("YAML mapping keys beginning with a dash keep explicit block scalar comments literal", () => {
+  const source = "---\n-foo: |2\n  <!-- literal -->\n  value\n---\n# Visible"
+  assert.match(omitMarkdownComments(source), /<!-- literal -->/)
+})
+
 test("a standalone Markdown comment leaves block-scalar context intact", () => {
   const source = [
     "---",
@@ -268,6 +330,11 @@ test("a multiline comment-only list item leaves no empty bullet", () => {
   assert.equal(omitMarkdownComments(source), "- visible")
 })
 
+test("a same-line list comment keeps its marker when visible continuation follows", () => {
+  const projected = omitMarkdownComments("- <!-- note -->\n  Item")
+  assert.match(projected, /^-\s*\n {2}Item$/)
+})
+
 test("a multiline list comment keeps its item when visible continuation follows", () => {
   const source = "- <!-- draft\n  note -->\n  visible\n- next"
   assert.equal(omitMarkdownComments(source), "- \n  \n  visible\n- next")
@@ -276,4 +343,12 @@ test("a multiline list comment keeps its item when visible continuation follows"
 test("many inline comments are projected in one pass", () => {
   const source = `visible ${"<!-- note --> ".repeat(50_000)}`
   assert.equal(omitMarkdownComments(source).trim(), "visible")
+})
+
+test("comment-heavy fence exposure uses a single forward prefix scan", () => {
+  const source = `${"<!-- note --> ".repeat(5_000)}\`\`\`text\n<!-- literal -->\n\`\`\``
+  const projected = omitMarkdownComments(source)
+  assert.doesNotMatch(projected, /<!-- note -->/)
+  assert.match(projected, /<!-- literal -->/)
+  assert.match(projected, /```text/)
 })

@@ -33,11 +33,17 @@ function metadataBlockScalarIndent(line: string, index: number): number | null |
 
 function metadataMappingKeyIndent(line: string, index: number): number {
   let cursor = /^[ \t]*/.exec(line)?.[0].length ?? 0
-  while ((line[cursor] === "-" || line[cursor] === "?") && /\s|$/.test(line[cursor + 1] ?? "")) {
+  while ((line[cursor] === "-" || line[cursor] === "?") && (!line[cursor + 1] || /\s/.test(line[cursor + 1] ?? ""))) {
     cursor += 1
     while (/\s/.test(line[cursor] ?? "")) cursor += 1
   }
   return cursor <= index ? cursor : /^[ \t]*/.exec(line)?.[0].length ?? 0
+}
+
+function metadataBlockMappingKeyBeforeColon(line: string, index: number, maskedRanges: readonly { start: number; end: number }[]): boolean {
+  const prefix = maskFrontMatterLine(line, maskedRanges).slice(0, index)
+  const key = prefix.replace(/^[ \t]*(?:(?:-|\?)[ \t]+)*/, "")
+  return /^[A-Za-z_][\w-]*[ \t]*$/.test(key)
 }
 
 function metadataCommentOnlyLine(line: string, alreadyInsideComment: boolean): boolean {
@@ -274,7 +280,11 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
         linePrefixOnlyIndicators = false
         index += 1
         continue
-      } else if (character === ":" && metadataColonSeparator(line, index, flowClosers.length > 0)) {
+      } else if (character === ":" && metadataColonSeparator(
+        line,
+        index,
+        flowClosers.length > 0 || scalarExpected || metadataBlockMappingKeyBeforeColon(line, index, maskedRanges)
+      )) {
         scalarExpected = true
         blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
         plainScalarIndent = null

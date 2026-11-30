@@ -492,17 +492,18 @@ test("presentation flush discards pending edits whose base no longer matches", (
   mount.destroy();
 });
 
-test("presentation cross-block beforeinput commits one source edit before the DOM can mutate", () => {
+test("presentation cross-block beforeinput retains hidden notes in the selected range", () => {
   const { mount, editor, block } = syncFixture();
   const second = block.ownerDocument.createElement("div");
   second.dataset.editorBlockId = "b2"; second.textContent = "Last";
   second.setAttribute("contenteditable", "true");
   block.setAttribute("contenteditable", "true");
   block.parentElement?.append(second);
-  editor.value = "First\n\nLast";
+  editor.value = "First\n\n<!-- note -->\n\nLast";
+  const lastStart = editor.value.indexOf("Last");
   mount.editor.map!.editable_regions = [
     { id: "r1", block_id: "b1", kind: "paragraph", editable: true, content_range: { start: 0, end: 5 } },
-    { id: "r2", block_id: "b2", kind: "paragraph", editable: true, content_range: { start: 7, end: 11 } },
+    { id: "r2", block_id: "b2", kind: "paragraph", editable: true, content_range: { start: lastStart, end: lastStart + 4 } },
   ];
   mount.editor.getSelection = () => ({
     isCollapsed: false, anchorNode: block.firstChild, anchorOffset: 3, focusNode: second.firstChild, focusOffset: 2,
@@ -515,8 +516,11 @@ test("presentation cross-block beforeinput commits one source edit before the DO
   let prevented = false;
   mount.editor.projectionBeforeinput({ target: block, inputType: "insertText", data: "X", preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
-  assert.equal(editor.value, "FirXst");
-  assert.deepEqual(changes, [{ insert: "X", from: 3, to: 9 }]);
+  assert.match(editor.value, /^FirX[\s\S]*<!-- note -->[\s\S]*st$/);
+  assert.equal(changes.length, 1);
+  assert.equal((changes[0] as { from: number }).from, 3);
+  assert.equal((changes[0] as { to: number }).to, lastStart + 2);
+  assert.match((changes[0] as { insert: string }).insert, /<!-- note -->/);
   assert.deepEqual(mount.editor.pendingCaretRestore, { sourceOffset: 4, preferredBlockId: null });
   mount.destroy();
 });
@@ -1347,11 +1351,16 @@ test("presentation visual wrapping declines code blocks and active display math 
   mathSpan.setAttribute("data-editor-math-source", "x + y");
   mathSpan.textContent = "$$x + y$$";
   mathBlock.append(mathSpan);
-  canvas.append(codeBlock, mathBlock);
+  const commentBlock = document.createElement("div");
+  commentBlock.setAttribute("data-editor-block-id", "n1");
+  commentBlock.setAttribute("contenteditable", "true");
+  Object.defineProperty(commentBlock, "contentEditable", { value: "true" });
+  commentBlock.textContent = "before after";
+  canvas.append(codeBlock, mathBlock, commentBlock);
   form.append(canvas);
 
   const editorState = fakeEditor();
-  editorState.value = "```js\nconst x = 1\n```\n\n$$x + y$$";
+  editorState.value = "```js\nconst x = 1\n```\n\n$$x + y$$\n\nbefore <!-- note --> after";
   let wrapCalls = 0;
   let blurred = 0;
   codeBlock.blur = () => { blurred += 1; };
@@ -1361,6 +1370,7 @@ test("presentation visual wrapping declines code blocks and active display math 
   map.editable_regions = [
     { id: "r1", block_id: "c1", kind: "code", editable: true, content_range: { start: 0, end: 21 } },
     { id: "r2", block_id: "m1", kind: "paragraph", editable: true, content_range: { start: 23, end: 32 } },
+    { id: "r3", block_id: "n1", kind: "paragraph", editable: true, content_range: { start: editorState.value.indexOf("before"), end: editorState.value.length } },
   ];
 
   let selection = {
@@ -1414,5 +1424,24 @@ test("presentation visual wrapping declines code blocks and active display math 
   assert.equal(wrapCalls, 0);
   assert.equal(blurred, 0);
   assert.equal(mount.editor.pendingCaretRestore, undefined);
+
+  active = commentBlock as unknown as Element;
+  selection = {
+    isCollapsed: false,
+    anchorNode: commentBlock.firstChild,
+    anchorOffset: 0,
+    focusNode: commentBlock.firstChild,
+    focusOffset: 12,
+  };
+  let prevented = false;
+  mount.editor.projectionBeforeinput({
+    target: commentBlock as unknown as EventTarget,
+    inputType: "insertText",
+    data: "`",
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(wrapCalls, 0);
+  assert.equal(editorState.value.includes("<!-- note -->"), true);
   mount.destroy();
 });

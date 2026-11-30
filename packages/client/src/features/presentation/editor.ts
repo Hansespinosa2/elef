@@ -33,7 +33,7 @@ import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/pr
 import { tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource } from "../../session/table_motion.js"
 import { tableVisibleOffset } from "../../session/table_motion.js"
 import { activeDisplayMathForNodes, mathEndPlacement, mathMatchForSpan } from "../../session/projection_math.js"
-import { projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
+import { expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
 import { paintProjectionSelections } from "../../session/projection_selections.js"
 
@@ -458,25 +458,27 @@ export class PresentationEditor {
     if (wrapped) {
       event.preventDefault?.()
       const { from, to, anchor, head, marker } = wrapped
-      if (projectionRangeCrossesHiddenComment(editor.value, from, to)) return
-      const selected = editor.value.slice(from, to)
+      if (marker === "`" && projectionRangeCrossesHiddenComment(editor.value, from, to)) return
+      const safeRange = expandProjectionRangeToComments(editor.value, from, to)
+      const selected = editor.value.slice(safeRange.from, safeRange.to)
       const result = wrapMarkdownText(selected, marker)
       if (result.text === selected) return
       const forward = anchor <= head
-      const newAnchor = from + (forward ? result.from : result.to)
-      const newHead = from + (forward ? result.to : result.from)
+      const newAnchor = safeRange.from + (forward ? result.from : result.to)
+      const newHead = safeRange.from + (forward ? result.to : result.from)
       this.pendingCaretRestore = { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null }
-      editor.replaceRangeWithSelection(result.text, from, to,
-        { from: newAnchor - from, to: newHead - from })
+      editor.replaceRangeWithSelection(result.text, safeRange.from, safeRange.to,
+        { from: newAnchor - safeRange.from, to: newHead - safeRange.from })
       ;(this.activeElement() as HTMLElement | null)?.blur()
       return
     }
     const ranged = projectionRangeEdit(event, canvas, selection, sourceOffset)
     if (ranged) {
       event.preventDefault?.()
-      if (projectionRangeCrossesHiddenComment(editor.value, ranged.from, ranged.to)) return
-      this.pendingCaretRestore = { sourceOffset: ranged.from + ranged.insert.length, preferredBlockId: null }
-      editor.replaceRange(ranged.insert, ranged.from, ranged.to)
+      const safeEdit = preserveProjectionComments(editor.value, ranged)
+      const retainedEscape = safeEdit.insert.startsWith(ranged.insert) && safeEdit.insert[ranged.insert.length] === "\\" ? 1 : 0
+      this.pendingCaretRestore = { sourceOffset: safeEdit.from + ranged.insert.length + retainedEscape, preferredBlockId: null }
+      editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       ;(this.activeElement() as HTMLElement | null)?.blur()
       return
     }
@@ -523,9 +525,9 @@ export class PresentationEditor {
       if (!displayEdit || displayEdit.fromVisible < 0 || displayEdit.toVisible > spanLength) return
       const displayFrom = region.content_range.start + displayMatch.start + displayEdit.fromVisible
       const displayTo = region.content_range.start + displayMatch.start + displayEdit.toVisible
-      if (projectionRangeCrossesHiddenComment(editor.value, displayFrom, displayTo)) return
-      this.shiftMapAfterEdit(displayFrom, displayTo, displayEdit.insert.length, region.block_id)
-      editor.replaceRange(displayEdit.insert, displayFrom, displayTo)
+      const safeEdit = preserveProjectionComments(editor.value, { from: displayFrom, to: displayTo, insert: displayEdit.insert })
+      this.shiftMapAfterEdit(safeEdit.from, safeEdit.to, safeEdit.insert.length, region.block_id)
+      editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       this.suppressProjectionInput = true
       return
     }
@@ -561,10 +563,10 @@ export class PresentationEditor {
     if (touchesConcealedBoundary((_source, visible) => mapOffset(visible), slice, edit.fromVisible, edit.toVisible)) return
     const from = region.content_range.start + mappedFrom
     const to = region.content_range.start + mappedTo
-    if (projectionRangeCrossesHiddenComment(editor.value, from, to)) return
+    const safeEdit = preserveProjectionComments(editor.value, { from, to, insert: edit.insert })
     if (region.kind !== "code") this.deps.renderInlineMath(block)
-    this.shiftMapAfterEdit(from, to, edit.insert.length, region.block_id)
-    editor.replaceRange(edit.insert, from, to)
+    this.shiftMapAfterEdit(safeEdit.from, safeEdit.to, safeEdit.insert.length, region.block_id)
+    editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
     // The commit above is complete and the map already shifted: the input
     // event that follows this beforeinput must not arm a redundant
     // pending entry, which would reconcile the (possibly whitespace-lagging)

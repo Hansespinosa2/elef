@@ -1,6 +1,14 @@
-const source = `export function projectMarkdownComments(markdown) {
-  const removedRanges = [...markdown.matchAll(/<!--[\\s\\S]*?-->/g)].map(match => ({ from: match.index, to: match.index + match[0].length }))
-  return { removedRanges }
-}`
+import { build } from "esbuild"
+import { fileURLToPath } from "node:url"
 
-export const markdownCommentProjectionUrl = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
+const entry = fileURLToPath(new URL("../../../../../packages/work-model/src/markdown_comments.ts", import.meta.url))
+const { outputFiles } = await build({
+  entryPoints: [entry],
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  target: "node20",
+  write: false
+})
+
+export const markdownCommentProjectionUrl = `data:text/javascript;base64,${Buffer.from(outputFiles[0].text).toString("base64")}`

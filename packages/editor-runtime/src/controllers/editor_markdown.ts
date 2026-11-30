@@ -45,7 +45,7 @@ export function markdownForVisibleText(markdown: string, text: string, kind: str
   const sourceAtoms = sourceAtomCounts(source, commentRanges)
   const expectedAtoms = protectedElements.length + activeCount
   if (element?.querySelectorAll && sourceAtoms.total !== expectedAtoms &&
-    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms.total, protectedElements.length, expectedAtoms)) return source
+    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms.total, protectedElements.length, expectedAtoms, commentRanges)) return source
   // Revealed inline constructs project their source slices; a pairing
   // mismatch (null map from the host) refuses, the batch staying in the
   // DOM for the next flush. Absent maps are the legacy concealed path.
@@ -95,7 +95,7 @@ export function sourceOffsetForVisiblePosition(source: string, element: Element 
   const sourceAtoms = sourceAtomCounts(source, commentRanges).total
   const expectedAtoms = protectedElements.length + activeCount
   if (sourceAtoms !== expectedAtoms &&
-    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms, protectedElements.length, expectedAtoms)) return null
+    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms, protectedElements.length, expectedAtoms, commentRanges)) return null
 
   if (revealActives === null) return null
   const actives: RevealActives = revealActives ?? new Map()
@@ -390,8 +390,19 @@ function markdownForImage(source: string, element: Element | null, fallback: str
 
   const caption = element?.querySelector?.(".editor-media-caption") as HTMLElement | null | undefined
   const alt = visibleText(caption?.innerText || caption?.textContent || fallback)
+  const originalAlt = image[2] ?? ""
+  const projection = projectMarkdownComments(originalAlt)
+  if (alt === projection.text) return source
+  const bounds = commonEditBounds(projection.text, alt)
+  const visibleEnd = projection.text.length - bounds.suffix
+  const from = projection.originalOffset(bounds.prefix, "after")
+  const to = bounds.prefix === visibleEnd
+    ? from
+    : projection.originalOffset(visibleEnd, "before")
+  const inserted = alt.slice(bounds.prefix, alt.length - bounds.suffix)
+  const editedAlt = replaceSourceRangeKeepingComments(originalAlt, from, to, inserted, projection.removedRanges)
   const title = image[4] ? ` ${image[4]}` : ""
-  return `${image[1]}![${alt}](${image[3]}${title})${image[5]}`
+  return `${image[1]}![${editedAlt}](${image[3]}${title})${image[5]}`
 }
 
 function activeDisplayMathBlock(source: string, allMathElements: HTMLElement[]): string | null {
@@ -484,7 +495,9 @@ function preserveSegmentedByMarkers(
     output.push(preserved)
     previousOffset += previousPart.length
   }
-  return output.join("")
+  const sourceStart = projection.boundaries[0] ?? 0
+  const sourceEnd = projection.boundaries[projection.text.length] ?? source.length
+  return source.slice(0, sourceStart) + output.join("") + source.slice(sourceEnd)
 }
 
 function preserveProjectedMarkdown(source: string, value: string, projection: InlineProjection, { preserveLineBreaks = false, trailingExtra = "" }: { preserveLineBreaks?: boolean; trailingExtra?: string } = {}, commentRanges: readonly HiddenCommentRange[] = hiddenCommentRanges(source)): string | null {
@@ -597,9 +610,35 @@ function replaceSourceRangeKeepingComments(
   insertion: string,
   commentRanges: readonly HiddenCommentRange[]
 ): string {
-  const crossed = commentRanges.filter(range => range.from < to && range.to > from)
-  if (!crossed.length) return `${source.slice(0, from)}${insertion}${source.slice(to)}`
-  return `${source.slice(0, from)}${insertion}${crossed.map(range => source.slice(range.from, range.to)).join("")}${source.slice(to)}`
+  let safeFrom = from
+  let safeTo = to
+  for (const range of commentRanges) {
+    if (range.from < safeFrom && safeFrom < range.to) safeFrom = range.from
+    if (range.from < safeTo && safeTo < range.to) safeTo = range.to
+  }
+  const crossed = commentRanges.filter(range => range.from < safeTo && range.to > safeFrom)
+  if (!crossed.length) return `${source.slice(0, safeFrom)}${insertion}${source.slice(safeTo)}`
+  let preservedInsertion = insertion
+  for (const range of crossed) {
+    const comment = source.slice(range.from, range.to)
+    if (!preservedInsertion.includes(comment)) {
+      if (hasOddTrailingBackslashes(source, safeFrom, preservedInsertion)) preservedInsertion += "\\"
+      preservedInsertion += comment
+    }
+  }
+  return `${source.slice(0, safeFrom)}${preservedInsertion}${source.slice(safeTo)}`
+}
+
+function hasOddTrailingBackslashes(source: string, sourceOffset: number, insertion: string): boolean {
+  let count = 0
+  let cursor = insertion.length - 1
+  while (cursor >= 0 && insertion[cursor] === "\\") {
+    count += 1
+    cursor -= 1
+  }
+  if (cursor >= 0) return count % 2 === 1
+  for (cursor = sourceOffset - 1; cursor >= 0 && source[cursor] === "\\"; cursor -= 1) count += 1
+  return count % 2 === 1
 }
 
 function isLagWhitespace(char: string | undefined): boolean {
@@ -985,23 +1024,34 @@ export function allMathElementsFor(element: Element | null): HTMLElement[] {
   return [...(element?.querySelectorAll<HTMLElement>("[data-editor-math-source], [data-editor-math-active]") || [])]
 }
 
-function hasMatchingActiveMathDelimiter(source: string, allMathElements: HTMLElement[], sourceAtoms: number, protectedAtomCount: number, expectedAtoms: number): boolean {
+function hasMatchingActiveMathDelimiter(source: string, allMathElements: HTMLElement[], sourceAtoms: number, protectedAtomCount: number, expectedAtoms: number, commentRanges: readonly HiddenCommentRange[]): boolean {
   const missingAtoms = expectedAtoms - sourceAtoms
   if (missingAtoms <= 0 || sourceAtoms < protectedAtomCount) return false
 
   // An active span can outlive the source token while its empty delimiters
   // are being edited. Count that mismatch only when a delimiter pair appears
   // at the same math position in the source and DOM.
-  return matchingEmptyActiveMathCount(source, allMathElements) === missingAtoms
+  return matchingEmptyActiveMathCount(source, allMathElements, commentRanges) === missingAtoms
 }
 
-function matchingEmptyActiveMathCount(source: string, allMathElements: HTMLElement[], state: { mathIndex: number; count: number } = { mathIndex: 0, count: 0 }): number {
+function matchingEmptyActiveMathCount(
+  source: string,
+  allMathElements: HTMLElement[],
+  commentRanges: readonly HiddenCommentRange[],
+  sourceOffset = 0,
+  state: { mathIndex: number; count: number } = { mathIndex: 0, count: 0 }
+): number {
   for (let index = 0; index < source.length;) {
+    const comment = commentRangeAt(commentRanges, sourceOffset + index)
+    if (comment) {
+      index += Math.min(source.length, comment.to - sourceOffset) - index
+      continue
+    }
     const token = inlineTokenAt(source.slice(index), null, source[index - 1])
     if (token) {
       if (token.kind === "math") state.mathIndex += 1
       else if (token.kind === "link" || token.kind === "format") {
-        matchingEmptyActiveMathCount(token.content, allMathElements, state)
+        matchingEmptyActiveMathCount(token.content, allMathElements, commentRanges, sourceOffset + index + (token.contentOffset ?? 0), state)
       }
       index += token.length
       continue

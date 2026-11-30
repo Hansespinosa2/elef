@@ -149,9 +149,13 @@ test("portable metadata updates replace complete values around retained comments
 })
 
 test("front matter delimiters keep accepting nonbreaking trailing whitespace", () => {
-  const source = `---\u00a0\nelef_document_key: "portable-key"\n---\n# Portable title`
-  assert.deepEqual(parsePortableDocumentLinks(source), { documentKey: "portable-key", aliases: [] })
-  assert.equal(extractFirstMarkdownHeading(source), "Portable title")
+  for (const source of [
+    `---\u00a0\nelef_document_key: "portable-key"\n---\n# Portable title`,
+    `---\nelef_document_key: "portable-key"\n---\u00a0\n# Portable title`
+  ]) {
+    assert.deepEqual(parsePortableDocumentLinks(source), { documentKey: "portable-key", aliases: [] })
+    assert.equal(extractFirstMarkdownHeading(source), "Portable title")
+  }
 })
 
 test("duplicate portable keys and aliases stay unresolved instead of selecting the last document", () => {
@@ -235,6 +239,13 @@ test("quoted portable metadata keeps literal comment delimiters", () => {
   assert.deepEqual(parsePortableDocumentLinks(source), {
     documentKey: "my<!--literal-->key",
     aliases: ["literal <!-- content --> here"]
+  })
+})
+
+test("quoted portable values remain literal when no space follows the colon", () => {
+  assert.deepEqual(parsePortableDocumentLinks(`---\nelef_document_key:"A <!-- literal --> B"\nelef_aliases:["An <!-- alias -->"]\n---\n`), {
+    documentKey: "A <!-- literal --> B",
+    aliases: ["An <!-- alias -->"]
   })
 })
 

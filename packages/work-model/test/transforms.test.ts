@@ -1,6 +1,7 @@
 import { deleteSlide, moveBlock, moveSlide } from "../src/document_transforms.js"
 import test from "node:test"
 import assert from "node:assert/strict"
+import { extractFirstMarkdownHeading } from "../src/heading.js"
 import {
   frontMatterHasKey,
   buildEditorMap,
@@ -166,6 +167,14 @@ test("heading replacement inserts a heading when none exists", () => {
   assert.equal(replaceFirstHeading("---\ntitle: x\n---\nBody\n", "New"), "---\ntitle: x\n---\n# New\n\nBody\n")
   assert.equal(replaceFirstHeading("Body\r\n", "New"), "# New\r\n\r\nBody\r\n")
   assert.equal(replaceFirstHeading("Body\rmore\r", "New"), "# New\r\rBody\rmore\r")
+  for (const source of [
+    "---\ntheme: dark\n--- <!-- keep\nnotes\n-->\nBody",
+    "---\ntheme: dark\n--- <!-- keep\nnotes\n-->"
+  ]) {
+    const updated = replaceFirstHeading(source, "New")
+    assert.ok(updated.includes("<!-- keep\nnotes\n-->"))
+    assert.equal(extractFirstMarkdownHeading(updated), "New")
+  }
   assert.throws(() => replaceFirstHeading(null, "New"), TypeError)
 })
 
@@ -230,6 +239,16 @@ test("moving a slide keeps same-line separator comments in one contiguous delimi
   assert.ok(moved)
   assert.equal((moved.match(/<!-- note -->/g) || []).length, 1)
   assert.equal(buildEditorMap(moved).slides.length, 3)
+})
+
+test("moving a slide keeps a multiline note attached to the separator it exposes", () => {
+  const source = "A\n<!-- note\n--> ---\nB"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 2)
+  const moved = moveSlide(source, map, 1, 0)
+  assert.ok(moved)
+  assert.equal((moved.match(/<!-- note/g) ?? []).length, 1)
+  assert.equal(buildEditorMap(moved).slides.length, 2)
 })
 
 test("end-of-source separators and moved blocks own their full comment ranges", () => {

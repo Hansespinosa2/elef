@@ -47,6 +47,17 @@ test("math delimiters inside complete HTML comments do not close formulas", () =
   assert.deepEqual(scanMathSource(source).map(math => math.interior), ["x <!-- draft$ --> + y"])
 })
 
+test("escaped HTML comment openers remain literal inside math", () => {
+  const source = "$x \\<!-- literal$ marker --> + y$"
+  assert.equal(mathSourceAt(source)?.interior, "x \\<!-- literal")
+  assert.deepEqual(scanMathSource(source).map(math => math.interior), ["x \\<!-- literal"])
+})
+
+test("escaped closers without comments do not trigger repeated comment scans", () => {
+  const source = `$x${"\\$".repeat(10_000)}y$`
+  assert.equal(mathSourceAt(source)?.end, source.length)
+})
+
 test("math scanner excludes code, images and link destinations", () => {
   const source = [
     "`$code$` and ``\\(code\\)`` then $x$",

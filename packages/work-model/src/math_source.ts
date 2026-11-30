@@ -17,9 +17,20 @@ export function sourceIsEscaped(source: string, index: number): boolean {
   return slashes % 2 === 1
 }
 
+function nextUnescapedCommentStart(source: string, from: number): number {
+  let start = source.indexOf("<!--", from)
+  while (start >= 0 && sourceIsEscaped(source, start)) start = source.indexOf("<!--", start + 4)
+  return start
+}
+
 // The reader's existing rule: an unescaped matching delimiter closes;
 // a single dollar surrounded by another dollar cannot close inline math.
-export function mathSourceAt(source: string, start = 0): MathSource | null {
+export function mathSourceAt(
+  source: string,
+  start = 0,
+  commentRanges?: readonly { start: number; end: number }[],
+  sourceOffset = 0
+): MathSource | null {
   if (sourceIsEscaped(source, start)) return null
   const bracket = source[start] === "\\" && (source[start + 1] === "(" || source[start + 1] === "[")
   if (!bracket && source[start] !== "$") return null
@@ -29,14 +40,41 @@ export function mathSourceAt(source: string, start = 0): MathSource | null {
   if (open === "$" && /\s/.test(source[start + 1] || "")) return null
   let end = start + open.length
   let foundClose = false
+  let commentIndex = 0
+  if (commentRanges) {
+    const absoluteStart = sourceOffset + start
+    let left = 0
+    let right = commentRanges.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (commentRanges[middle]!.end <= absoluteStart) left = middle + 1
+      else right = middle
+    }
+    commentIndex = left
+    const containingComment = commentRanges[commentIndex]
+    if (containingComment && containingComment.start <= absoluteStart && absoluteStart < containingComment.end) return null
+  }
+  let commentStart = commentRanges
+    ? (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset
+    : nextUnescapedCommentStart(source, end)
+  let closeStart = source.indexOf(close, end)
   while (end < source.length) {
-    const commentStart = source.indexOf("<!--", end)
-    const closeStart = source.indexOf(close, end)
     if (closeStart < 0) break
     if (commentStart >= 0 && commentStart < closeStart) {
+      if (commentRanges) {
+        const comment = commentRanges[commentIndex]
+        if (!comment) break
+        end = comment.end - sourceOffset
+        commentIndex += 1
+        commentStart = (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset
+        closeStart = source.indexOf(close, end)
+        continue
+      }
       const commentEnd = source.indexOf("-->", commentStart + 4)
       if (commentEnd >= 0) {
         end = commentEnd + 3
+        commentStart = nextUnescapedCommentStart(source, end)
+        closeStart = source.indexOf(close, end)
         continue
       }
     }
@@ -46,6 +84,7 @@ export function mathSourceAt(source: string, start = 0): MathSource | null {
       break
     }
     end += close.length
+    closeStart = source.indexOf(close, end)
   }
   if (!foundClose) return null
   const interior = source.slice(start + open.length, end)

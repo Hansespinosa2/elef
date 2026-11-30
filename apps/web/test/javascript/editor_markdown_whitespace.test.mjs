@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { parseHTML } from "linkedom"
 import { markdownCommentProjectionUrl } from "./shared/markdown_comment_projection.mjs"
 import { loadPackageSource } from "./shared/package_source.mjs"
 
@@ -12,6 +13,7 @@ const moduleSource = originalModuleSource
   .replaceAll('"@elef/work-model/markdown-comments"', JSON.stringify(markdownCommentProjectionUrl))
 const source = moduleSource.replace('import { cachedKatex, loadKatex } from "../lib/katex_loader.js"', "const cachedKatex = () => ({ renderToString: () => '' }); const loadKatex = () => Promise.resolve(cachedKatex())")
 const editorMarkdown = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+const markdownComments = await import(markdownCommentProjectionUrl)
 
 test("end-insertions land past invisible trailing whitespace", () => {
   assert.equal(editorMarkdown.markdownForVisibleText("See ", "Seex", "paragraph", null), "See x")
@@ -90,6 +92,51 @@ test("replacing visible text across a hidden comment preserves the note", () => 
     editorMarkdown.markdownForVisibleText("before <!-- draft --> after", "rewritten", "paragraph", null),
     "rewritten<!-- draft -->"
   )
+})
+
+test("a retained note remains hidden after replacement text ending in a backslash", () => {
+  const source = "before <!-- note --> after"
+  const changed = editorMarkdown.markdownForVisibleText(source, "rewritten\\", "paragraph", null)
+  assert.match(changed, /rewritten\\\\<!-- note -->/)
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "rewritten\\\\")
+})
+
+test("image caption reconciliation retains comments in alt text", () => {
+  const source = "![alt<!-- note --> text](images/photo.png)"
+  const { document } = parseHTML('<figure><figcaption class="editor-media-caption">alt text</figcaption></figure>')
+  const figure = document.querySelector("figure")
+  assert.equal(editorMarkdown.markdownForVisibleText(source, "alt text", "image", figure), source)
+
+  const { document: changedDocument } = parseHTML('<figure><figcaption class="editor-media-caption">changed text</figcaption></figure>')
+  const changed = editorMarkdown.markdownForVisibleText(source, "changed text", "image", changedDocument.querySelector("figure"))
+  assert.match(changed, /<!-- note -->/)
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "![changed text](images/photo.png)")
+
+  const trailingComment = "![abc<!-- note -->](images/photo.png)"
+  const { document: trailingDocument } = parseHTML('<figure><figcaption class="editor-media-caption">abcX</figcaption></figure>')
+  const trailingChanged = editorMarkdown.markdownForVisibleText(trailingComment, "abcX", "image", trailingDocument.querySelector("figure"))
+  assert.equal((trailingChanged.match(/<!-- note -->/g) ?? []).length, 1)
+  assert.equal(markdownComments.projectMarkdownComments(trailingChanged).text, "![abcX](images/photo.png)")
+})
+
+test("segmented protected-atom edits retain trailing formatting delimiters", () => {
+  const source = "**before <!-- note --> ![alt](images/photo.png) after**"
+  const { document } = parseHTML('<div><strong>before <span data-editor-image-source="![alt](images/photo.png)"></span> afterX</strong></div>')
+  const container = document.querySelector("div")
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const changed = editorMarkdown.markdownForVisibleText(source, "", "paragraph", container)
+    assert.match(changed, /\*\*$/)
+    assert.match(changed, /<!-- note -->/)
+    assert.equal(
+      markdownComments.projectMarkdownComments(changed).text,
+      "**before  ![alt](images/photo.png) afterX**",
+    )
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
 })
 
 // The browser mints NBSP when a typed space lands beside another space;

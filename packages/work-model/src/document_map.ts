@@ -241,7 +241,7 @@ export function buildEditorStructure(
       : {
           start: leadingSameLineCommentStart(
             source,
-            originalOffset(range.delimiterStart, "start"),
+            originalOffset(range.delimiterStart, "after"),
             sourceComments ??= markdownCommentRanges(source)
           ),
           end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd))
@@ -334,7 +334,6 @@ export function readStyleOverrides(source: string): { theme: string | null; typo
 }
 
 function leadingSameLineCommentStart(source: string, delimiterStart: number, comments: readonly { start: number; end: number }[]): number {
-  const lineStart = Math.max(source.lastIndexOf("\n", delimiterStart - 1), source.lastIndexOf("\r", delimiterStart - 1)) + 1
   let result = delimiterStart
   let left = 0
   let right = comments.length
@@ -345,7 +344,8 @@ function leadingSameLineCommentStart(source: string, delimiterStart: number, com
   }
   for (let index = left - 1; index >= 0; index -= 1) {
     const comment = comments[index]!
-    if (comment.start < lineStart || source.slice(comment.end, result).trim()) break
+    const gap = source.slice(comment.end, result)
+    if (/[\r\n]/.test(gap) || gap.trim()) break
     result = comment.start
   }
   return result
@@ -356,7 +356,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
   const projection = projectMarkdownComments(source)
   const front = startsWithFrontMatter(source) ? initialFrontMatter(projection.text) : null
-  const bodyStart = initialFrontMatter(source)?.bodyStart ?? 0
+  const bodyStart = front ? projection.originalOffset(front.bodyStart, "after") : 0
   const comments = markdownCommentRanges(source)
   let fence: FenceState | null = null
   for (const line of sourceLines(projection.text, front?.bodyStart ?? 0)) {

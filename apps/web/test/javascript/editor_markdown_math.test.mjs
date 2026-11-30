@@ -6,6 +6,7 @@ import { loadPackageSource } from "./shared/package_source.mjs"
 // math_source.ts is import-free, so the suite runs the real module from
 // source through a data: URL instead of resolving the work-model bundle.
 const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/work-model/src/math_source.ts")).toString("base64")}`
+const markdownComments = await import(markdownCommentProjectionUrl)
 const originalModuleSource = await loadPackageSource("packages/editor-runtime/src/controllers/editor_markdown.ts")
 const moduleSource = originalModuleSource
   .replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
@@ -83,6 +84,25 @@ test("insertions on both sides of a protected atom commit without leaking marker
     const block = document.querySelector("div")
     const result = editorMarkdown.markdownForVisibleText("Inline math:$E = mc^2$", "", "paragraph", block, { documentMode: true })
     assert.equal(result, "Inline math: $E = mc^2$.")
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test("segmented edits keep a leading source note before a protected math atom", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div><span class="katex" data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">rendered</span> tail</div>'
+  )
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    const source = "<!-- note -->$x$ tail"
+    const changed = editorMarkdown.markdownForVisibleText(source, "", "paragraph", block)
+    assert.equal(changed, source)
+    assert.equal(markdownComments.projectMarkdownComments(changed).text, "$x$ tail")
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument

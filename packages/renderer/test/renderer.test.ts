@@ -232,6 +232,13 @@ test("paragraph-spanning comments are omitted from preview output", () => {
   assert.doesNotMatch(html, /note|continued|<!--|-->/)
 })
 
+test("comments closed inside a later heading stay hidden in previews", () => {
+  const html = renderMarkdownBlock("before <!-- hidden\n\n# Secret --> after\n\n# Visible")
+
+  assert.doesNotMatch(html, /hidden|Secret|<!--|-->/)
+  assert.match(html, /<h1>Visible<\/h1>/)
+})
+
 test("bare projection carries no editor chrome, Stimulus hooks or controls", () => {
   const documentHtml = renderPreviewCore({
     kind: "document",
@@ -308,6 +315,15 @@ test("CRLF sources keep multi-line blocks editable in visual mode", () => {
   seen.length = 0
   renderPreviewCore({ source, title: "CRLF" }, { chrome })
   assert.deepEqual(seen, [true, true, true])
+
+  seen.length = 0
+  const commentedSource = "Before <!-- reviewer note --> after"
+  renderPreviewCore({ kind: "document", source: commentedSource }, { chrome })
+  assert.deepEqual(seen, [true])
+
+  seen.length = 0
+  renderPreviewCore({ source: commentedSource }, { chrome })
+  assert.deepEqual(seen, [true])
 })
 
 test("ART-SRC-INVALID-PARITY: invalid Art is consumed with only its stable Art diagnostic", () => {

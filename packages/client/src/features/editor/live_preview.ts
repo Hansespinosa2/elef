@@ -1,6 +1,6 @@
-import { StateEffect, StateField } from "@codemirror/state"
-import type { EditorState, Range } from "@codemirror/state"
-import { syntaxTree } from "@codemirror/language"
+import { EditorSelection, EditorState, StateEffect, StateField } from "@codemirror/state"
+import type { Range } from "@codemirror/state"
+import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language"
 import { Decoration, EditorView, WidgetType } from "@codemirror/view"
 import type { DecorationSet } from "@codemirror/view"
 import { MERMAID_ERROR_CLASS, renderMermaidSvg } from "./mermaid_runtime.js"
@@ -749,7 +749,7 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
           ? projection.isRemovedOffset(range.from)
           : projection.removedRanges.some(removed => range.from < removed.to && range.to > removed.from)
       )
-      return { ...range, projectedFrom, projectedTo, collapsedByComment }
+      return { ...range, anchor: range.anchor, head: range.head, projectedFrom, projectedTo, collapsedByComment }
     })
     const projectedState: ProjectionState = {
       selection: {
@@ -776,14 +776,34 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
       hasCommentEndingOnSourceLineBefore: projection.hasCommentEndingOnSourceLineBefore,
       isRemovedOffset: projection.isRemovedOffset
     }
+    const syntaxSelectionRanges = selections
+      .filter(range => !range.collapsedByComment)
+      .map(range => EditorSelection.range(
+        projection.projectedOffset(range.anchor),
+        projection.projectedOffset(range.head)
+      ))
+    const currentLanguage = state.facet(language)
+    const projectedDirectiveSyntax = source !== originalSource && source.includes(":::")
+    const syntaxState = projectedDirectiveSyntax && currentLanguage
+      ? EditorState.create({
+        doc: source,
+        selection: syntaxSelectionRanges.length
+          ? EditorSelection.create(syntaxSelectionRanges)
+          : EditorSelection.cursor(0),
+        extensions: currentLanguage.extension
+      })
+      : state
+    if (syntaxState !== state) ensureSyntaxTree(syntaxState, syntaxState.doc.length, 100)
     const decorations: Range<Decoration>[] = []
     const projectedDecorations: Range<Decoration>[] = []
     const widgetReplacementRanges: Array<{ from: number; to: number }> = []
     addBlockMarkup(projectedDecorations, projectedState, source)
     addInlineMarkup(projectedDecorations, projectedState, source, inlineRangesOutsideFences(source))
+    addSyntaxTreeHints(projectedDecorations, syntaxState)
     for (const decoration of projectedDecorations) {
       if (decoration.from === decoration.to) {
-        const position = projection.originalOffset(decoration.from, "start")
+        const mapped = projection.originalOffset(decoration.from, "start")
+        const position = decoration.value.spec.attributes ? state.doc.lineAt(mapped).from : mapped
         decorations.push(decoration.value.range(position))
         continue
       }
@@ -817,7 +837,6 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
       if (widgetReplacement && widgetReplacement.from <= range.from && range.to <= widgetReplacement.to) continue
       concealSourceRange(decorations, state, range.from, range.to)
     }
-    addSyntaxTreeHints(decorations, state)
     const set = Decoration.set(decorations, true)
     const atomic = Decoration.set(decorations.filter((range) => range.value.spec.widget && range.from < range.to), true)
     return { decorations: set, atomic, error: null }
