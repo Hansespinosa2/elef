@@ -499,7 +499,6 @@ export function collectMediaReferences(source = ""): string[] {
 export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions = {}): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
-  const documentNodes = options.documentNodes || []
   const projection = projectMarkdownComments(source)
   const lines = projection.text.split(/\r\n|\r|\n/)
   const lineOffsets = [0]
@@ -513,7 +512,7 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
   }
   const isCommentSplicedPythonFenceLine = (line: number): boolean => {
     const fence = openingFence(lines[line] ?? "")
-    if (!fence) return false
+    if (!fence) return true
     const lineStart = lineOffsets[line] ?? 0
     const offset = lineStart + fence.indent
     const lineEnd = lineStart + (lines[line]?.length ?? 0)
@@ -522,7 +521,20 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
       projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
       (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(offset))
   }
-  return markdown.render(projection.text, {
+  return renderProjectedMarkdown(projection.text, options, isCommentSplicedPythonFenceLine)
+}
+
+function renderAlreadyProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
+  return renderProjectedMarkdown(source, options, line => options.isCommentSplicedPythonFenceLine?.(line) ?? true)
+}
+
+function renderProjectedMarkdown(
+  source: string,
+  options: MarkdownBlockOptions,
+  isCommentSplicedPythonFenceLine: (line: number) => boolean
+): string {
+  const documentNodes = options.documentNodes || []
+  return markdown.render(source, {
     mediaBaseUrl: options.mediaBaseUrl || "",
     mediaMap: options.mediaMap || {},
     allowRemoteMedia: options.allowRemoteMedia === true,
@@ -535,6 +547,20 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
 
 export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  return renderArtBlockWithRenderer(source, env, hostMode, renderMarkdownBlock)
+}
+
+function renderAlreadyProjectedArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
+  if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  return renderArtBlockWithRenderer(source, env, hostMode, renderAlreadyProjectedMarkdownBlock)
+}
+
+function renderArtBlockWithRenderer(
+  source: string,
+  env: MarkdownBlockOptions,
+  hostMode: string,
+  renderContent: (source: string, options: MarkdownBlockOptions) => string
+): string {
   const analysis = analyzeArtList(source)
   let status = hostMode === "fixed" ? "pending" : "ready"
   let layout = analysis?.mode === "sequence" ? "sequence-vertical" : "peers-wrap"
@@ -549,7 +575,7 @@ export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, h
     diagnostic = ART_DIAGNOSTICS.UNSUPPORTED_CONTENT
   }
 
-  let content = renderMarkdownBlock(source, env)
+  let content = renderContent(source, env)
   content = content.replace(/<(ul|ol)(?=\s|>)/, (opening: string, tag: string) => {
     let decorated = /\bclass=/.test(opening)
       ? opening.replace(/\bclass=(['"])(.*?)\1/, (_match: string, quote: string, value: string) => `class=${quote}${value} elef-art-list${quote}`)
@@ -663,8 +689,8 @@ function renderDocument(
     let rendered = region?.empty_heading
       ? "<h1><br></h1>"
       : mapped?.art
-        ? renderArtBlock(block.markdown, blockEnv, "flowing")
-        : renderMarkdownBlock(structured.source, blockEnv)
+        ? renderAlreadyProjectedArtBlock(block.markdown, blockEnv, "flowing")
+        : renderAlreadyProjectedMarkdownBlock(structured.source, blockEnv)
     if (mapped !== undefined && valid && structured.caretToken) {
       rendered = emptyStructuredLine(rendered, structured.caretToken, mapped.kind)
     }
@@ -766,8 +792,8 @@ function renderPresentation(
       const attributes = chrome.presentationBlockAttributes({ valid, mapped, region, label })
       const blockEnv = markdownOptionsForParsedBlock(env, sourceContext, block.markdown, mapped)
       const rendered = mapped?.art
-        ? renderArtBlock(block.markdown, blockEnv, "fixed")
-        : renderMarkdownBlock(block.markdown, blockEnv)
+        ? renderAlreadyProjectedArtBlock(block.markdown, blockEnv, "fixed")
+        : renderAlreadyProjectedMarkdownBlock(block.markdown, blockEnv)
       const content = valid && mapped !== undefined && mapped.kind === "image"
         ? chrome.mediaFigure({ rendered, alt: /^\s*!\[([^\]]*)\]/.exec(block.markdown)?.[1] || "" })
         : rendered
@@ -824,7 +850,7 @@ function renderPresentation(
       ? `<div class="slide-margin slide-margin-top" aria-hidden="true">${margin.subsection ? `<span class="slide-margin-subsection">${escapeHtml(slide.subsection || "")}</span>` : ""}${margin.section ? `<span class="slide-margin-section">${escapeHtml(slide.section || "")}</span>` : ""}</div>`
       : ""
     const bottomMargin = margin.slide_count || margin.footnote
-      ? `<div class="slide-margin slide-margin-bottom" aria-hidden="true">${margin.slide_count ? `<span class="slide-margin-count">${index + 1} / ${slides.length}</span>` : ""}${margin.footnote && slide.footnote ? `<span class="slide-margin-footnote" aria-label="Footnote"><span class="slide-margin-footnote-marker">*</span><span class="slide-margin-footnote-text">${renderMarkdownBlock(slide.footnote, env)}</span></span>` : ""}</div>`
+      ? `<div class="slide-margin slide-margin-bottom" aria-hidden="true">${margin.slide_count ? `<span class="slide-margin-count">${index + 1} / ${slides.length}</span>` : ""}${margin.footnote && slide.footnote ? `<span class="slide-margin-footnote" aria-label="Footnote"><span class="slide-margin-footnote-marker">*</span><span class="slide-margin-footnote-text">${renderAlreadyProjectedMarkdownBlock(slide.footnote, env)}</span></span>` : ""}</div>`
       : ""
     const frameArtHost = !slide.title && contentBlocks.some((block) => block.art)
     return chrome.slideFrame({ index, layout: slide.layout, toolbar, topMargin, content: `${titleMarkup}${slideContent}${trailingEmpty}${empty}`, bottomMargin, artHost: frameArtHost, revealEventCount: slide.reveal_event_count })

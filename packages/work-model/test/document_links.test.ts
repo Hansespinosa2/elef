@@ -11,6 +11,7 @@ import {
   linkableDocumentTitles,
   parsePortableDocumentLinks
 } from "../src/document_links.js"
+import { withFrontMatterValue } from "../src/style_vocab.js"
 
 test("document link extraction ignores escaped, inline, fenced, and indented code", () => {
   const source = [
@@ -115,6 +116,17 @@ test("portable Markdown front matter resolves stable keys and aliases in the sha
   assert.equal(graph.nodes[1]?.documentKey, "portable-key")
   assert.deepEqual(graph.nodes[1]?.aliases, ["Old title", "Earlier name"])
   assert.deepEqual(graph.edges, [{ source: "source", target: "manifest-uuid" }])
+})
+
+test("portable metadata updates replace complete values around retained comments", () => {
+  const source = `---\nelef_document_key: "portable-key"\nelef_aliases: ["A" <!-- keep -->, "B"]\n---\n# Body`
+  const updated = withFrontMatterValue(source, "elef_aliases", '["C"]')
+  assert.equal(updated, `---\nelef_document_key: "portable-key"\nelef_aliases: ["C"] <!-- keep -->\n---\n# Body`)
+  assert.deepEqual(parsePortableDocumentLinks(updated), { documentKey: "portable-key", aliases: ["C"] })
+
+  const removed = withFrontMatterValue(source, "elef_aliases", null)
+  assert.equal(removed, `---\nelef_document_key: "portable-key"\n<!-- keep -->\n---\n# Body`)
+  assert.deepEqual(parsePortableDocumentLinks(removed), { documentKey: "portable-key", aliases: [] })
 })
 
 test("front matter delimiters keep accepting nonbreaking trailing whitespace", () => {

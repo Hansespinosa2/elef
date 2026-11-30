@@ -530,6 +530,17 @@ test("keeps a multiline inline comment inside a single source block", () => {
   assert.doesNotMatch(html, /working note/)
 })
 
+test("preview blocks are not projected a second time after source projection", () => {
+  const source = "<<!-- seam -->!--visible-->"
+  const direct = renderMarkdownBlock(source)
+  assert.match(direct, /&lt;!--visible--&gt;/)
+
+  for (const kind of ["document", "presentation"]) {
+    const preview = renderPreviewCore({ source, kind }).html
+    assert.match(preview, /&lt;!--visible--&gt;/)
+  }
+})
+
 test("comment parsing respects Markdown and math context around the comment", () => {
   assert.equal(renderMarkdownBlock("<!-- hidden -->    **visible**"), "<p><strong>visible</strong></p>\n")
   assert.equal(renderMarkdownBlock("> <!--\n> hidden\n> --> visible"), "<blockquote>\n<p>visible</p>\n</blockquote>\n")

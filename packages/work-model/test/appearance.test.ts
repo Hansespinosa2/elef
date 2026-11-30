@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { presentationTheme, PRESENTATION_THEMES, readStyle, withAppearanceValue } from "../src/index.js"
+import { initialFrontMatter, presentationTheme, PRESENTATION_THEMES, readStyle, withAppearanceValue } from "../src/index.js"
 
 test("appearance writes preserve unrelated metadata, body bytes, Unicode, and line endings", () => {
   for (const eol of ["\n", "\r\n", "\r"]) {
@@ -24,6 +24,13 @@ test("workspace defaults remove only the chosen override", () => {
   assert.equal(withAppearanceValue(both, "theme", ""), "---\ntypography: technical\n---\n" + body)
   assert.throws(() => withAppearanceValue(body, "author", "somebody"), TypeError)
   assert.throws(() => withAppearanceValue(body, "theme", "dark\nextra: value"), TypeError)
+})
+
+test("clearing an appearance setting keeps a preceding comment separated from the closing delimiter", () => {
+  const source = '---\nelef_document_key: "portable-key"\n<!-- keep --> theme: dark\n---\n# Body'
+  const updated = withAppearanceValue(source, "theme", "")
+  assert.equal(updated, '---\nelef_document_key: "portable-key"\n<!-- keep -->\n---\n# Body')
+  assert.ok(initialFrontMatter(updated))
 })
 
 test("legacy style pairs map onto three presentation themes", () => {

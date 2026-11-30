@@ -183,29 +183,45 @@ function updateFrontMatterLine(
   if (!valuePrefix) return source
   const valueStart = line.start + valuePrefix[0].length
   const lineComments = comments.filter(comment => comment.start < line.end && line.start < comment.end)
+  const lineEnding = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
+  const contentEnd = line.end - lineEnding.length
+  const commentsStayOnLine = lineComments.every(comment => comment.start >= line.start && comment.end <= contentEnd)
   if (!lineComments.length) {
-    const ending = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
-    const replacement = value === null || value === undefined ? "" : `${key}: ${value}${ending}`
+    const replacement = value === null || value === undefined ? "" : `${key}: ${value}${lineEnding}`
     return replaceFrontMatterKeepingComments(source, line.start, line.end, replacement)
   }
 
   const remove = value === null || value === undefined
   if (remove) {
+    if (commentsStayOnLine) {
+      const firstComment = lineComments[0]!
+      const indentation = /^[ \t]*/.exec(source.slice(line.start, firstComment.start))?.[0] ?? ""
+      const retained = lineComments.map(comment => source.slice(comment.start, comment.end)).join(" ")
+      return source.slice(0, line.start) + indentation + retained + lineEnding + source.slice(line.end)
+    }
     const commentAfterKey = lineComments.find(comment => comment.start >= keyStart && comment.start < line.end)
     const commentBeforeKey = lineComments.some(comment => comment.start < keyStart && comment.end > line.start)
     const removeStart = commentBeforeKey ? keyStart : line.start
-    const removeEnd = commentAfterKey?.start ?? line.end
+    const removeEnd = commentAfterKey?.start ?? (commentBeforeKey ? contentEnd : line.end)
     return source.slice(0, removeStart) + source.slice(removeEnd)
   }
 
   const trailingComment = lineComments.find(comment => comment.start >= valueStart && comment.start < line.end)
   if (trailingComment) {
+    const visibleSuffix = trailingComment.end <= contentEnd &&
+      Boolean(line.text.slice(trailingComment.end - line.start).trim())
+    if (visibleSuffix && commentsStayOnLine) {
+      const retained = lineComments
+        .filter(comment => comment.start >= valueStart)
+        .map(comment => source.slice(comment.start, comment.end))
+        .join(" ")
+      return source.slice(0, valueStart) + value + ` ${retained}${lineEnding}` + source.slice(line.end)
+    }
     const oldValue = source.slice(valueStart, trailingComment.start)
     const trailingWhitespace = /[ \t]*$/.exec(oldValue)?.[0] ?? ""
     return source.slice(0, valueStart) + value + trailingWhitespace + source.slice(trailingComment.start)
   }
-  const ending = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
-  return source.slice(0, valueStart) + value + ending + source.slice(line.end)
+  return source.slice(0, valueStart) + value + lineEnding + source.slice(line.end)
 }
 
 export function withFrontMatterValue(source: unknown, key: string, value: string | null | undefined): string {
