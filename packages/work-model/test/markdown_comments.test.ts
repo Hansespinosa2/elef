@@ -17,6 +17,11 @@ test("comments inside a fence exposed by comment removal remain literal", () => 
   assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
 })
 
+test("comments inside inline and display math are omitted while the formula remains", () => {
+  assert.equal(omitMarkdownComments("$x <!-- draft --> + y$"), "$x  + y$")
+  assert.equal(omitMarkdownComments("$$\nx <!-- draft --> + y\n$$"), "$$\nx  + y\n$$")
+})
+
 test("display math does not use a fenced-code delimiter as its closer", () => {
   const source = "$$\nx\n```text\n$$\n```\n<!-- draft -->\n```"
   assert.doesNotMatch(omitMarkdownComments(source), /draft/)
@@ -31,6 +36,16 @@ test("a comment-only line with adjacent comments is removed as one unit", () => 
 test("unmatched comment openers after the last closer do not rescan the suffix", () => {
   const source = `--> ${"<!--".repeat(5_000)}`
   assert.equal(omitMarkdownComments(source), source)
+})
+
+test("unmatched comment openers in a later paragraph do not rescan the suffix", () => {
+  const source = `Earlier paragraph.\n\n--> ${"<!--".repeat(5_000)}`
+  assert.equal(omitMarkdownComments(source), source)
+})
+
+test("front matter headings are found after a delimiter-attached multiline comment", () => {
+  const source = "---\ntheme: dark\n--- <!-- note\n# Draft\n-->\n# Public"
+  assert.equal(extractFirstMarkdownHeading(source), "Public")
 })
 
 test("apostrophes in plain front matter values do not protect later comments", () => {

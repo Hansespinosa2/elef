@@ -33,7 +33,7 @@ import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/pr
 import { tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource } from "../../session/table_motion.js"
 import { tableVisibleOffset } from "../../session/table_motion.js"
 import { activeDisplayMathForNodes, mathEndPlacement, mathMatchForSpan } from "../../session/projection_math.js"
-import { projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
+import { projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
 import { paintProjectionSelections } from "../../session/projection_selections.js"
 
@@ -458,6 +458,7 @@ export class PresentationEditor {
     if (wrapped) {
       event.preventDefault?.()
       const { from, to, anchor, head, marker } = wrapped
+      if (projectionRangeCrossesHiddenComment(editor.value, from, to)) return
       const selected = editor.value.slice(from, to)
       const result = wrapMarkdownText(selected, marker)
       if (result.text === selected) return
@@ -473,6 +474,7 @@ export class PresentationEditor {
     const ranged = projectionRangeEdit(event, canvas, selection, sourceOffset)
     if (ranged) {
       event.preventDefault?.()
+      if (projectionRangeCrossesHiddenComment(editor.value, ranged.from, ranged.to)) return
       this.pendingCaretRestore = { sourceOffset: ranged.from + ranged.insert.length, preferredBlockId: null }
       editor.replaceRange(ranged.insert, ranged.from, ranged.to)
       ;(this.activeElement() as HTMLElement | null)?.blur()

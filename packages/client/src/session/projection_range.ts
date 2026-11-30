@@ -2,6 +2,8 @@
 // fragments). Browsers cannot reliably edit that range as one operation.
 // Resolve both endpoints before mutation and commit the same source range
 // the editing engine would replace in source mode.
+import { projectMarkdownComments } from "@elef/work-model/document-map"
+
 export interface ProjectionRangeInput {
   readonly inputType: string
   readonly data?: string | null | undefined
@@ -17,6 +19,11 @@ export interface ProjectionRangeEdit {
   from: number
   to: number
   insert: string
+}
+
+export function projectionRangeCrossesHiddenComment(source: string, from: number, to: number): boolean {
+  if (from >= to || !source.includes("<!--")) return false
+  return projectMarkdownComments(source).removedRanges.some(range => range.from < to && range.to > from)
 }
 
 export function projectionWrapSelection(

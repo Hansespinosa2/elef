@@ -304,8 +304,10 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
       .slice(1, front.closingLine)
       .every(line => line === matching || !line.text.trim())
     if (onlyRemovedMetadataRemains) {
-      const blank = /^\r?\n/.exec(source.slice(front.bodyStart))?.[0].length ?? 0
-      return replaceFrontMatterKeepingComments(source, 0, front.bodyStart + blank)
+      const delimiterNote = frontMatterComments.find(comment => comment.start < front.bodyStart && comment.end > front.bodyStart)
+      const cleanupEnd = delimiterNote?.end ?? front.bodyStart
+      const blank = /^(?:\r\n|\r|\n)/.exec(source.slice(cleanupEnd))?.[0].length ?? 0
+      return replaceFrontMatterKeepingComments(source, 0, cleanupEnd + blank)
     }
     return updateFrontMatterLine(source, matching, key, value, frontMatterComments)
   }

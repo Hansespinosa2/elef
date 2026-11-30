@@ -236,9 +236,20 @@ export function buildEditorStructure(
     const empty = emptyEditorBlocks(source, index, blocks)
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
+    const delimiterRange = range.delimiterStart === null || range.delimiterEnd === null
+      ? null
+      : {
+          start: leadingSameLineCommentStart(
+            source,
+            originalOffset(range.delimiterStart, "start"),
+            sourceComments ??= markdownCommentRanges(source)
+          ),
+          end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd))
+        }
+    const projectedRangeEnd = range.delimiterStart === null ? source.length : originalOffset(range.end, "start")
     const sourceRange = {
       start: originalOffset(range.start, index > 0 || bodyStart > 0 ? beforeNextLine(range.start) : "before"),
-      end: range.delimiterStart === null ? source.length : originalOffset(range.end, "start")
+      end: delimiterRange && delimiterRange.start < projectedRangeEnd ? delimiterRange.start : projectedRangeEnd
     }
     const slideMap: MapSlide = {
       id: `slide-${index + 1}`,
@@ -246,16 +257,7 @@ export function buildEditorStructure(
       layout: metadata.layout,
       range: sourceRange,
       source_range: { ...sourceRange },
-      delimiter_range: range.delimiterStart === null || range.delimiterEnd === null
-        ? null
-        : {
-            start: leadingSameLineCommentStart(
-              source,
-              originalOffset(range.delimiterStart, "start"),
-              sourceComments ??= markdownCommentRanges(source)
-            ),
-            end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd))
-          },
+      delimiter_range: delimiterRange,
       blocks,
       directives: result.directives,
       art_diagnostics: artResolution.diagnostics.map((diagnostic): MapArtDiagnostic => ({

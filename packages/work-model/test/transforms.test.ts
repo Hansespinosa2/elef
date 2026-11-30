@@ -99,6 +99,10 @@ test("front matter removal strips the last key and its empty block", () => {
     withFrontMatterValue("---\ntheme: dark\n<!-- note -->\n---\n# Body", "theme", null),
     "<!-- note -->\n# Body"
   )
+  assert.equal(
+    withFrontMatterValue("---\ntheme: dark\n--- <!-- note\ncontinuation -->\n# Body", "theme", null),
+    "<!-- note\ncontinuation -->\n# Body"
+  )
   assert.equal(withFrontMatterValue("# T\n", "theme", null), "# T\n")
   assert.equal(withFrontMatterValue("---\ntitle: A\n---\n# T\n", "theme", null), "---\ntitle: A\n---\n# T\n")
 })
@@ -204,7 +208,7 @@ test("slide operations keep source notes on separators and preserve contiguous r
   const delimiter = map.slides[0]?.delimiter_range
   assert.equal(delimiter?.start, map.slides[0]?.range.end)
   assert.equal(delimiter?.end, map.slides[1]?.range.start)
-  assert.equal(deleteSlide(source, map.slides, 0), "<!-- keep -->\nB")
+  assert.equal(deleteSlide(source, map.slides, 0), "<!-- preface -->\n<!-- keep -->\nB")
   assert.equal(deleteSlide(source, map.slides, 1), "A\n<!-- preface -->\n<!-- keep -->\n")
   const moved = moveSlide(source, map, 1, 0)
   assert.match(moved ?? "", /<!-- preface -->/)
@@ -215,6 +219,17 @@ test("deleting a slide keeps a note immediately before its separator", () => {
   const source = "A\n<!-- keep --> ---\nB"
   const map = buildEditorMap(source)
   assert.equal(deleteSlide(source, map.slides, 0), "<!-- keep -->\nB")
+})
+
+test("moving a slide keeps same-line separator comments in one contiguous delimiter range", () => {
+  const source = "A\n<!-- note --> ---\nB\n---\nC"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 3)
+  assert.equal(map.slides[0]?.range.end, map.slides[0]?.delimiter_range?.start)
+  const moved = moveSlide(source, map, 0, 2)
+  assert.ok(moved)
+  assert.equal((moved.match(/<!-- note -->/g) || []).length, 1)
+  assert.equal(buildEditorMap(moved).slides.length, 3)
 })
 
 test("end-of-source separators and moved blocks own their full comment ranges", () => {

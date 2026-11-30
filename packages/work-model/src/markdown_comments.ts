@@ -1,7 +1,7 @@
 // Source comments use CommonMark's <!-- ... --> delimiters. Elef requires a
 // closer, so an unfinished comment cannot hide the rest of a Work.
-import { GFM, parser, type BlockContext, type Line, type MarkdownConfig } from "@lezer/markdown"
-import { protectedFrontMatterCommentOpeners } from "./front_matter_comments.js"
+import { GFM, parser, type BlockContext, type Element, type InlineContext, type Line, type MarkdownConfig } from "@lezer/markdown"
+import { projectFrontMatterComments, protectedFrontMatterCommentOpeners } from "./front_matter_comments.js"
 import { mathSourceAt } from "./math_source.js"
 export { startsWithFrontMatter } from "./front_matter_comments.js"
 
@@ -93,6 +93,24 @@ function withinMathContainer(source: string, from: number, to: number, quoteDept
     start = newline + 1
   }
   return true
+}
+
+function mathCommentChildren(
+  source: string,
+  cx: Pick<BlockContext, "elt"> | Pick<InlineContext, "elt">,
+  from: number,
+  to: number,
+  lastClose: number
+): Element[] {
+  const children: Element[] = []
+  let opener = source.indexOf(commentOpen, from)
+  while (opener >= 0 && opener < to && opener + commentOpen.length <= lastClose) {
+    const close = source.indexOf(commentClose, opener + commentOpen.length)
+    if (close < 0 || close + commentClose.length > to) break
+    children.push(cx.elt("Comment", opener, close + commentClose.length))
+    opener = source.indexOf(commentOpen, close + commentClose.length)
+  }
+  return children
 }
 
 function fencedCodeRanges(source: string): Array<{ start: number; end: number }> {
@@ -248,7 +266,7 @@ function commentParser(source: string): MarkdownConfig {
         while (cx.lineStart + line.text.length < end && cx.nextLine()) {
           // Display math owns its complete block, including Markdown-looking text.
         }
-        cx.addElement(cx.elt("InlineCode", start, end))
+        cx.addElement(cx.elt("InlineCode", start, end, mathCommentChildren(source, cx, start, end, lastClose)))
         cx.nextLine()
         return true
       }
@@ -258,7 +276,7 @@ function commentParser(source: string): MarkdownConfig {
       before: "HTMLTag",
       parse(cx, next, pos) {
         const opener = pos - cx.offset
-        if (next !== 60 || !cx.text.startsWith(commentOpen, opener) || opener + commentOpen.length > lastClose) return -1
+        if (next !== 60 || !cx.text.startsWith(commentOpen, opener) || pos + commentOpen.length > lastClose) return -1
         const close = cx.text.indexOf(commentClose, opener + commentOpen.length)
         return close < 0 ? -1 : cx.addElement(cx.elt("Comment", pos, cx.offset + close + commentClose.length))
       }
@@ -268,7 +286,14 @@ function commentParser(source: string): MarkdownConfig {
       parse(cx, next, pos) {
         if (next !== 36 && next !== 92) return -1
         const math = mathSourceAt(cx.text, pos - cx.offset)
-        return math ? cx.addElement(cx.elt("InlineCode", pos, cx.offset + math.end)) : -1
+        return math
+          ? cx.addElement(cx.elt(
+              "InlineCode",
+              pos,
+              cx.offset + math.end,
+              mathCommentChildren(source, cx, pos, cx.offset + math.end, lastClose)
+            ))
+          : -1
       }
     }]
   }
@@ -298,6 +323,7 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   let listItemDepth = 0
   const listItemEnds: number[] = []
   let scannedOffset = 0
+  let scannedLineStart = 0
   let quotePrefixOnly = true
   let lineInQuote = false
   const scanSource = (end: number, hidden = false, hiddenCommentIsQuoted = false): void => {
@@ -305,10 +331,12 @@ export function markdownCommentRanges(source: string): CommentRange[] {
       const character = source[scannedOffset]
       if (character === "\r") {
         scannedOffset += source[scannedOffset + 1] === "\n" ? 2 : 1
+        scannedLineStart = scannedOffset
         quotePrefixOnly = !hidden
         lineInQuote = hidden && hiddenCommentIsQuoted
       } else if (character === "\n") {
         scannedOffset += 1
+        scannedLineStart = scannedOffset
         quotePrefixOnly = !hidden
         lineInQuote = hidden && hiddenCommentIsQuoted
       } else {
@@ -336,7 +364,7 @@ export function markdownCommentRanges(source: string): CommentRange[] {
         const commentIsQuoted = blockquoteDepth > 0 || lineInQuote
         const inContainer = commentIsQuoted || listItemDepth > 0
         const body = source.slice(node.from, node.to)
-        const lineStart = Math.max(source.lastIndexOf("\n", node.from - 1), source.lastIndexOf("\r", node.from - 1)) + 1
+        const lineStart = scannedLineStart
         const containerPrefix = !body.endsWith(commentClose) && inContainer
           ? leadingContainerPrefixLength(source.slice(lineStart, node.from))
           : 0
@@ -360,8 +388,17 @@ export function markdownCommentRanges(source: string): CommentRange[] {
       }
     }
   })
+  for (const comment of projectFrontMatterComments(source).comments) {
+    comments.push({ start: comment.start, end: comment.end, inContainer: false })
+  }
   comments.sort((left, right) => left.start - right.start)
-  return commentsInsideExposedFences(source, comments)
+  const unique: CommentRange[] = []
+  for (const comment of comments) {
+    const previous = unique.at(-1)
+    if (previous?.start === comment.start && previous.end === comment.end) continue
+    unique.push(comment)
+  }
+  return commentsInsideExposedFences(source, unique)
 }
 
 export type SourceOffsetAffinity = "before" | "after" | "start"

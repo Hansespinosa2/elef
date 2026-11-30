@@ -112,7 +112,6 @@ export function deleteSlide(source: string, slides: readonly TransformSlide[] | 
   if (!range) return null
   let from: number
   let to: number
-  let delimiter = slide.delimiter_range
   if (index === 0) {
     from = range.start
     to = slide.delimiter_range?.end || range.end
@@ -120,16 +119,13 @@ export function deleteSlide(source: string, slides: readonly TransformSlide[] | 
     const previous = list[index - 1]
     const previousDelimiter = previous?.delimiter_range
     if (!previousDelimiter) return null
-    delimiter = previousDelimiter
     from = previousDelimiter.start
     to = range.end
   } else {
     from = range.start
     to = slide.delimiter_range?.end || range.end
   }
-  const separator = delimiter ? source.slice(delimiter.start, delimiter.end) : ""
-  const retained = replaceSourceKeepingComments(separator, 0, separator.length)
-  return `${source.slice(0, from)}${retained}${source.slice(to)}`
+  return replaceSourceKeepingComments(source, from, to)
 }
 
 export function moveSlide(source: string, map: TransformMap | null | undefined, index: number, target: number): string | null {

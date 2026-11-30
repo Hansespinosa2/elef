@@ -215,6 +215,16 @@ test("shared Markdown block renderer supports both KaTeX delimiter families and 
   assert.match(html, /href="https:\/\/example\.com"/)
 })
 
+test("Markdown comments inside inline and display math do not reach KaTeX", () => {
+  const inline = renderMarkdownBlock("Before $x <!-- draft --> + y$ after")
+  const display = renderMarkdownBlock("$$\nx <!-- draft --> + y\n$$")
+
+  assert.match(inline, /class="katex"/)
+  assert.doesNotMatch(inline, /draft|math-error/)
+  assert.match(display, /class="katex-display"/)
+  assert.doesNotMatch(display, /draft|math-error/)
+})
+
 test("bare projection carries no editor chrome, Stimulus hooks or controls", () => {
   const documentHtml = renderPreviewCore({
     kind: "document",
@@ -578,7 +588,7 @@ test("standalone comments leave list and reveal adjacency intact", () => {
   const preview = renderPreviewCore({ source: ":::step\n<!-- draft -->\nReveal me" })
   assert.deepEqual(preview.warnings, [])
   assert.equal(preview.editor_map.slides[0]?.reveal_event_count, 1)
-  assert.match(renderMarkdownBlock("> $$\n> <!-- math -->\n> $$"), /&lt;!-- math --&gt;/)
+  assert.doesNotMatch(renderMarkdownBlock("> $$\n> <!-- math -->\n> $$"), /&lt;!-- math --&gt;/)
   assert.doesNotMatch(renderMarkdownBlock("> $$\n\n<!-- hidden -->\n\n> $$"), /hidden/)
-  assert.match(renderMarkdownBlock("paragraph\n$$\n<!-- math -->\n$$"), /&lt;!-- math --&gt;/)
+  assert.doesNotMatch(renderMarkdownBlock("paragraph\n$$\n<!-- math -->\n$$"), /&lt;!-- math --&gt;/)
 })

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseHTML } from "linkedom";
 import { EditorState } from "@codemirror/state";
 import { history, undo } from "@codemirror/commands";
-import { projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
+import { projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
 
 function fixture(reversed = false, sameBlock = false) {
   const { document } = parseHTML(`<main><div data-editor-block-id="a" contenteditable="true">First</div><div data-editor-block-id="${sameBlock ? "a" : "b"}" contenteditable="true">Last</div></main>`);
@@ -44,6 +44,13 @@ test("cross-block clipboard replacement keeps the plain source text", () => {
     dataTransfer: { getData: () => "One\n\nTwo" },
   }, root, selection, offset);
   assert.deepEqual(edit, { from: 3, to: 9, insert: "One\n\nTwo" });
+});
+
+test("cross-block visual edits can detect hidden comment source in their mapped range", () => {
+  const source = "First\n\n<!-- draft -->\n\nLast";
+  assert.equal(projectionRangeCrossesHiddenComment(source, 0, 5), false);
+  assert.equal(projectionRangeCrossesHiddenComment(source, 3, source.indexOf("Last") + 2), true);
+  assert.equal(projectionRangeCrossesHiddenComment("```md\n<!-- literal -->\n```", 0, 30), false);
 });
 
 test("noncancelable compositions and selections outside the projection never commit", () => {

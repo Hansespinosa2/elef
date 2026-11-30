@@ -12,7 +12,7 @@ import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/pr
 import { fragmentedTableSourceOffset, tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource } from "../../session/table_motion.js"
 import { activeDisplayMathForNodes, mathEndPlacement, mathMatchForSpan } from "../../session/projection_math.js"
 import { markStage } from "../../session/stage_marks.js"
-import { projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
+import { projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
 import { paintProjectionSelections } from "../../session/projection_selections.js"
 import { appendPageFragment } from "./page_fragments.js"
@@ -463,6 +463,7 @@ export class DocumentEditor {
     if (wrapped) {
       event.preventDefault?.()
       const { from, to, anchor, head, marker } = wrapped
+      if (projectionRangeCrossesHiddenComment(editor.value, from, to)) return
       const selected = editor.value.slice(from, to)
       const result = wrapMarkdownText(selected, marker)
       if (result.text === selected) return
@@ -478,6 +479,7 @@ export class DocumentEditor {
     const ranged = projectionRangeEdit(event, this.projectionTarget, selection, sourceOffset)
     if (ranged) {
       event.preventDefault?.()
+      if (projectionRangeCrossesHiddenComment(editor.value, ranged.from, ranged.to)) return
       this.pendingCaretRestore = { sourceOffset: ranged.from + ranged.insert.length, preferredBlockId: null }
       editor.replaceRange(ranged.insert, ranged.from, ranged.to)
       ;(document.activeElement as HTMLElement | null)?.blur()
