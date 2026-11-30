@@ -194,14 +194,12 @@ test("live preview hides source comments and reveals the active comment for edit
 
 test("live preview collapses multiline comment-only source blocks", () => {
   const doc = "Before\n\n<!-- Draft notes\nprivate details\n-->\n\nAfter";
+  const from = doc.indexOf("<!--");
+  const to = doc.indexOf("-->") + 3;
   const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(0)));
-  for (const line of ["<!-- Draft notes", "private details", "-->"]) {
-    const from = doc.indexOf(line);
-    assert.ok(decorations.some(item => item.spec === "replace:empty" && item.from <= from && item.to >= from + line.length));
-  }
-  for (const item of decorations.filter(item => item.spec === "replace:empty")) {
-    assert.doesNotMatch(doc.slice(item.from, item.to), /\r|\n/);
-  }
+  const hiddenBlock = decorations.find(item => item.spec === "replace:empty" && item.from <= from && item.to >= to);
+  assert.ok(hiddenBlock);
+  assert.match(doc.slice(hiddenBlock.from, hiddenBlock.to), /\r|\n/);
 });
 
 test("live preview hides formatting delimiters split by comments", () => {

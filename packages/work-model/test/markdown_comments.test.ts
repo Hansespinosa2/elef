@@ -18,6 +18,107 @@ test("a comment-only line with adjacent comments is removed as one unit", () => 
   assert.equal(extractFirstMarkdownHeading(source), "Title")
 })
 
+test("apostrophes in plain front matter values do not protect later comments", () => {
+  const source = [
+    "---",
+    "title: owner's doc",
+    "subtitle: note - &item \"literal <!-- dash in scalar -->\"",
+    "summary: note, &item \"literal <!-- comma in scalar -->\"",
+    "summary2: note [ &item \"literal <!-- bracket in scalar -->\"",
+    "<!-- hidden -->",
+    "---",
+    "# Visible"
+  ].join("\n")
+  const projected = omitMarkdownComments(source)
+  assert.doesNotMatch(projected, /<!-- dash in scalar -->/)
+  assert.doesNotMatch(projected, /<!-- comma in scalar -->/)
+  assert.doesNotMatch(projected, /<!-- bracket in scalar -->/)
+  assert.doesNotMatch(projected, /<!-- hidden -->/)
+  assert.equal(extractFirstMarkdownHeading(source), "Visible")
+})
+
+test("comment markers inside quoted front matter values stay literal", () => {
+  const source = [
+    "---",
+    "title: \"Draft <!-- kept --> title\"",
+    "subtitle: 'It''s <!-- also kept -->'",
+    "items:",
+    "  - &item \"literal <!-- anchored -->\"",
+    "  - \"literal <!-- sequence -->\"",
+    "  - - \"literal <!-- nested sequence -->\"",
+    "  ? \"literal <!-- explicit key -->\": value",
+    "flow: [\"literal <!-- flow sequence -->\", {key: \"literal <!-- flow map -->\"}]",
+    "flowKey: {? \"literal <!-- flow key -->\" : value}",
+    "<!-- hidden -->",
+    "---",
+    "# Visible"
+  ].join("\n")
+  const projected = omitMarkdownComments(source)
+  assert.match(projected, /<!-- kept -->/)
+  assert.match(projected, /<!-- also kept -->/)
+  assert.match(projected, /<!-- anchored -->/)
+  assert.match(projected, /<!-- sequence -->/)
+  assert.match(projected, /<!-- nested sequence -->/)
+  assert.match(projected, /<!-- explicit key -->/)
+  assert.match(projected, /<!-- flow sequence -->/)
+  assert.match(projected, /<!-- flow map -->/)
+  assert.match(projected, /<!-- flow key -->/)
+  assert.doesNotMatch(projected, /<!-- hidden -->/)
+})
+
+test("comment markers inside multiline quoted front matter values stay literal", () => {
+  const source = "---\ntitle: \"A description\n  with <!-- literal --> inside\"\n<!-- hidden -->\n---\n# Visible"
+  const projected = omitMarkdownComments(source)
+  assert.match(projected, /<!-- literal -->/)
+  assert.doesNotMatch(projected, /<!-- hidden -->/)
+})
+
+test("quote punctuation in an indented plain-scalar continuation stays literal", () => {
+  for (const separator of ["", "\n"]) {
+    const source = `---\nnote: plain\n${separator}  \"with <!-- hidden --> text\"\n---\n# Visible`
+    assert.doesNotMatch(omitMarkdownComments(source), /<!-- hidden -->/)
+  }
+})
+
+test("comment markers inside YAML block scalar data stay literal", () => {
+  const source = [
+    "---",
+    "description: |",
+    "  Here is <!-- literal --> content",
+    "summary: >-",
+    "  Folded <!-- also literal --> data",
+    "<!-- hidden -->",
+    "---",
+    "# Visible"
+  ].join("\n")
+  const projected = omitMarkdownComments(source)
+  assert.match(projected, /<!-- literal -->/)
+  assert.match(projected, /<!-- also literal -->/)
+  assert.doesNotMatch(projected, /<!-- hidden -->/)
+
+  const crlf = [
+    "---",
+    "description: |",
+    "  Here <!-- CRLF literal --> content",
+    "<!-- hidden CRLF -->",
+    "---",
+    "# Visible"
+  ].join("\r\n")
+  const projectedCrlf = omitMarkdownComments(crlf)
+  assert.match(projectedCrlf, /<!-- CRLF literal -->/)
+  assert.doesNotMatch(projectedCrlf, /<!-- hidden CRLF -->/)
+})
+
+test("explicit YAML block-scalar indentation ends at its declared boundary", () => {
+  const source = "---\ndescription: |2\n  data\n <!-- hidden -->\nsummary: value\n---\n# Visible"
+  assert.doesNotMatch(omitMarkdownComments(source), /<!-- hidden -->/)
+})
+
+test("quote-heavy plain front matter remains a linear scan", () => {
+  const source = `---\ntitle: plain ${'"'.repeat(8_000)}\n<!-- hidden -->\n---\n# Visible`
+  assert.doesNotMatch(omitMarkdownComments(source), /<!-- hidden -->/)
+})
+
 test("a comment closed on a quoted continuation line does not hide following headings", () => {
   const source = "> <!-- draft\n> still hidden -->\n# Public"
   assert.equal(extractFirstMarkdownHeading(source), "Public")

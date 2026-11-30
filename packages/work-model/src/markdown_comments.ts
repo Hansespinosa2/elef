@@ -192,13 +192,32 @@ export function startsWithFrontMatter(source: string): boolean {
   return firstLine.replace(/^\uFEFF/, "").trimEnd() === "---"
 }
 
+function metadataColonSeparator(line: string, index: number, inFlow: boolean): boolean {
+  const next = line[index + 1] ?? ""
+  return !next || /\s/.test(next) || (inFlow && /[\[\]{},:'"]/.test(next))
+}
+
+function metadataBlockScalarIndent(line: string, index: number): number | null | false {
+  const suffix = line.slice(index + 1).replace(/\r$/, "")
+  const match = /^(?:(?:([+-])?([1-9])([+-])?)|([+-]))?(?:[ \t]+(?:#.*)?)?$/.exec(suffix)
+  if (!match) return false
+  return match[2] ? Number(match[2]) : null
+}
+
 // Front matter can contain arbitrary quoted keys and aliases. Mask only
 // their opening '<' for the Markdown parser, keeping UTF-16 offsets intact.
+// Track scalar and flow boundaries in this pass so punctuation inside a plain
+// scalar cannot make a later quote look like a YAML token boundary.
 function protectQuotedMetadata(source: string): string {
   if (!startsWithFrontMatter(source)) return source
   const protectedOpeners: number[] = []
   let insideComment = false
   let quote: "'" | '"' | null = null
+  let scalarExpected = true
+  let plainScalarIndent: number | null = null
+  let blockScalarParentIndent: number | null = null
+  let blockScalarContentIndent: number | null = null
+  const flowClosers: string[] = []
   let closed = false
   let start = source.indexOf("\n") + 1
   while (start > 0 && start < source.length) {
@@ -206,6 +225,29 @@ function protectQuotedMetadata(source: string): string {
     const end = newline < 0 ? source.length : newline
     const line = source.slice(start, end)
     const visible = line.split("")
+    const lineIndent = /^[ \t]*/.exec(line)?.[0].length ?? 0
+    if (blockScalarParentIndent !== null) {
+      if (!line.trim()) {
+        start = newline + 1
+        continue
+      }
+      if (blockScalarContentIndent === null && lineIndent > blockScalarParentIndent) {
+        blockScalarContentIndent = lineIndent
+      }
+      if (blockScalarContentIndent !== null && lineIndent >= blockScalarContentIndent) {
+        for (const match of line.matchAll(/<!--/g)) protectedOpeners.push(start + (match.index ?? 0))
+        start = newline + 1
+        continue
+      }
+      blockScalarParentIndent = null
+      blockScalarContentIndent = null
+    }
+    if (quote === null && !insideComment && flowClosers.length === 0) {
+      const continuesPlainScalar = plainScalarIndent !== null && (!line.trim() || lineIndent > plainScalarIndent)
+      scalarExpected = !continuesPlainScalar
+      if (!continuesPlainScalar) plainScalarIndent = null
+    }
+    let linePrefixOnlyIndicators = true
     for (let index = 0; index < line.length;) {
       if (insideComment) {
         const close = line.indexOf(commentClose, index)
@@ -241,11 +283,82 @@ function protectQuotedMetadata(source: string): string {
         if (close < 0) insideComment = true
         continue
       }
-      if (character === "'" || character === '"') quote = character
+      if (/\s/.test(character ?? "")) {
+        index += 1
+        continue
+      }
+      if (character === "#" && (index === 0 || /\s/.test(line[index - 1] ?? ""))) break
+      if (flowClosers.at(-1) === character) {
+        flowClosers.pop()
+        scalarExpected = false
+        plainScalarIndent = null
+        linePrefixOnlyIndicators = false
+        index += 1
+        continue
+      }
+      if (scalarExpected) {
+        const blockScalarIndent = character === "|" || character === ">"
+          ? metadataBlockScalarIndent(line, index)
+          : false
+        if (flowClosers.length === 0 && blockScalarIndent !== false) {
+          blockScalarParentIndent = lineIndent
+          blockScalarContentIndent = blockScalarIndent === null ? null : lineIndent + blockScalarIndent
+          scalarExpected = false
+          plainScalarIndent = null
+          linePrefixOnlyIndicators = false
+          break
+        }
+        if (character === "'" || character === '"') {
+          quote = character
+          scalarExpected = false
+          plainScalarIndent = null
+          linePrefixOnlyIndicators = false
+          index += 1
+          continue
+        }
+        if (linePrefixOnlyIndicators && (character === "-" || character === "?") && /\s|$/.test(line[index + 1] ?? "")) {
+          index += 1
+          continue
+        }
+        if (flowClosers.length > 0 && character === "?" && /\s|$/.test(line[index + 1] ?? "")) {
+          linePrefixOnlyIndicators = false
+          index += 1
+          continue
+        }
+        if (character === "&" || character === "!") {
+          linePrefixOnlyIndicators = false
+          index += 1
+          while (index < line.length && !/\s/.test(line[index] ?? "")) index += 1
+          continue
+        }
+        if (character === "[" || character === "{") {
+          flowClosers.push(character === "[" ? "]" : "}")
+          plainScalarIndent = null
+          linePrefixOnlyIndicators = false
+          index += 1
+          continue
+        }
+        scalarExpected = false
+        if (flowClosers.length === 0) plainScalarIndent = lineIndent
+        linePrefixOnlyIndicators = false
+      } else if (flowClosers.length > 0 && character === ",") {
+        scalarExpected = true
+        linePrefixOnlyIndicators = false
+        index += 1
+        continue
+      } else if (character === ":" && metadataColonSeparator(line, index, flowClosers.length > 0)) {
+        scalarExpected = true
+        plainScalarIndent = null
+        linePrefixOnlyIndicators = false
+        index += 1
+        continue
+      } else {
+        linePrefixOnlyIndicators = false
+      }
       index += 1
     }
     const visibleLine = visible.join("")
-    if (!insideComment && visibleLine.replace(/[\t\s]+$/, "") === "---") {
+    if (!insideComment && quote === null && flowClosers.length === 0 && visibleLine.replace(/[\t\s]+$/, "") === "---") {
       closed = true
       break
     }

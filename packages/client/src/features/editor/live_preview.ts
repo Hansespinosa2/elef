@@ -267,21 +267,11 @@ function addHidden(decorations: Range<Decoration>[], state: ProjectionState, fro
   decorations.push(replaceDecoration(widget || new PreviewWidget("syntax", state.sliceDoc(from, to))).range(from, to))
 }
 
-function concealSourceRange(decorations: Range<Decoration>[], state: SelectionState, source: string, from: number, to: number): void {
+// These decorations are stored on a StateField and provided directly, which
+// lets comment-only blocks collapse along with their line breaks.
+function concealSourceRange(decorations: Range<Decoration>[], state: SelectionState, from: number, to: number): void {
   if (from >= to) return
-  const active = activeRange(state, from, to)
-  let lineFrom = from
-  for (let offset = from; offset < to; offset += 1) {
-    if (source[offset] !== "\r" && source[offset] !== "\n") continue
-    if (lineFrom < offset) concealLineRange(decorations, lineFrom, offset, active)
-    if (source[offset] === "\r" && source[offset + 1] === "\n" && offset + 1 < to) offset += 1
-    lineFrom = offset + 1
-  }
-  if (lineFrom < to) concealLineRange(decorations, lineFrom, to, active)
-}
-
-function concealLineRange(decorations: Range<Decoration>[], from: number, to: number, active: boolean): void {
-  if (active) {
+  if (activeRange(state, from, to)) {
     decorations.push(markDecoration("cm-live-active-syntax").range(from, to))
     return
   }
@@ -775,7 +765,7 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
       }
     }
     for (const range of projection.removedRanges) {
-      concealSourceRange(decorations, state, originalSource, range.from, range.to)
+      concealSourceRange(decorations, state, range.from, range.to)
     }
     addSyntaxTreeHints(decorations, state)
     const set = Decoration.set(decorations, true)
