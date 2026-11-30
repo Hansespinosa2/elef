@@ -912,6 +912,13 @@ export function expandDeletionAcrossEmptyInlineCode(
   const codeSpan = /^(`+)([^`\r\n]+?)\1/.exec(source.slice(codeStart))
   if (!codeSpan || codeSpan[1] !== marker || from !== codeStart + marker.length) return null
   const codeEnd = codeStart + codeSpan[0].length
+  let isInlineCode = false
+  parser.configure([GFM]).parse(source).iterate({
+    enter(node) {
+      if (node.name === "InlineCode" && node.from === codeStart && node.to === codeEnd) isInlineCode = true
+    }
+  })
+  if (!isInlineCode) return null
   return to >= codeEnd ? { from: codeStart, to } : null
 }
 
@@ -935,7 +942,34 @@ export function prepareMarkdownCommentInsertion(
     ? "\r\n"
     : lineEndingSegments.some(segment => segment.includes("\r")) &&
       !lineEndingSegments.some(segment => segment.includes("\n")) ? "\r" : "\n"
-  if (fence) {
+  const retainedCommentIsInsideCrossingNode = (nodeName: string, combined: string, boundary: number): boolean => {
+    const retainedComment = retainedComments.indexOf(commentOpen)
+    const retainedOpener = retainedComment < 0 ? -1 : boundary + retainedComment
+    const trailingOpener = trailingCommentRange && trailingCommentRange.start >= 0 &&
+      trailingCommentRange.end > trailingCommentRange.start &&
+      trailingCommentRange.end <= trailingSource.length &&
+      trailingSource.startsWith(commentOpen, trailingCommentRange.start)
+      ? boundary + retainedComments.length + trailingCommentRange.start
+      : -1
+    if (retainedOpener < 0 && trailingOpener < 0) return false
+    let contains = false
+    parser.configure([GFM]).parse(combined).iterate({
+      enter(node) {
+        if (!contains && node.name === nodeName && node.from < boundary && node.to > boundary &&
+            (retainedOpener >= node.from && retainedOpener < node.to ||
+             trailingOpener >= node.from && trailingOpener < node.to)) contains = true
+      }
+    })
+    return contains
+  }
+  const fenceBoundary = leadingSource.length + protectedSource.length
+  const fenceCombined = `${leadingSource}${protectedSource}${retainedComments}${trailingSource}`
+  const hasTrailingCommentRange = Boolean(trailingCommentRange && trailingCommentRange.start >= 0 &&
+    trailingCommentRange.end > trailingCommentRange.start &&
+    trailingCommentRange.end <= trailingSource.length &&
+    trailingSource.startsWith(commentOpen, trailingCommentRange.start))
+  if (fence && (!hasTrailingCommentRange || retainedComments.includes(commentOpen) ||
+      retainedCommentIsInsideCrossingNode("FencedCode", fenceCombined, fenceBoundary))) {
     const separated = /[\r\n]$/.test(protectedSource) ? protectedSource : `${protectedSource}${lineEnding}`
     protectedSource = `${separated}${fence.prefix}${fence.marker}${lineEnding}`
   }
@@ -951,18 +985,8 @@ export function prepareMarkdownCommentInsertion(
     parser.configure([GFM]).parse(combined).iterate({
       enter(node) {
         if (!crossing && node.name === nodeName && node.from < boundary && node.to > boundary) {
-          if (node.name === "InlineCode") {
-            const retainedComment = retainedComments.indexOf(commentOpen)
-            const retainedOpener = retainedComment < 0 ? -1 : boundary + retainedComment
-            const trailingOpener = trailingCommentRange && trailingCommentRange.start >= 0 &&
-              trailingCommentRange.end > trailingCommentRange.start &&
-              trailingCommentRange.end <= trailingSource.length &&
-              trailingSource.startsWith(commentOpen, trailingCommentRange.start)
-              ? boundary + retainedComments.length + trailingCommentRange.start
-              : -1
-            if (!(retainedOpener >= 0 && retainedOpener < node.to) &&
-                !(trailingOpener >= 0 && trailingOpener < node.to)) return
-          }
+          if ((node.name === "InlineCode" || node.name === "CodeBlock") &&
+              !retainedCommentIsInsideCrossingNode(node.name, combined, boundary)) return
           const marker = node.name === "InlineCode"
             ? /^`+/.exec(combined.slice(node.from))?.[0] ?? ""
             : ""

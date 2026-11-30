@@ -680,7 +680,7 @@ function replaceSourceRangeKeepingComments(
         adjacentBefore ? source.slice(adjacentBefore.from, adjacentBefore.to) : "",
         source.slice(adjacentAfter?.from ?? safeTo),
         source.slice(0, safeFrom),
-        undefined,
+        adjacentAfter ? { start: 0, end: adjacentAfter.to - adjacentAfter.from } : undefined,
         source
       )
     } else {

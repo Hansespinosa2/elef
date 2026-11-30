@@ -363,6 +363,17 @@ test("deleting all inline-code content beside a later note leaves no visible del
   assert.equal(projected.text.replace(/[ \t]+/g, " "), "cd tail");
 });
 
+test("inline-looking text in fenced code is not treated as an empty inline span", () => {
+  const source = "```md\n`a` cd\n```\n<!-- note -->";
+  const from = source.indexOf("a");
+  const to = source.indexOf("cd");
+  const edit = preserveProjectionComments(source, { from, to, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(result, "```md\n`cd\n```\n<!-- note -->");
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+});
+
 test("an unrelated later note does not cancel inserted inline formatting", () => {
   const tick = String.fromCharCode(96);
   const source = "Before\n\nword" + tick + "<!-- note -->";
