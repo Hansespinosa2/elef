@@ -308,3 +308,20 @@ test("the first slide insertion boundary follows the complete front-matter note"
     withSecondSlide.slice(0, multiline.indexOf("# Body"))
   )
 })
+
+test("a body separator note does not move the first slide boundary", () => {
+  const source = "---\ntheme: dark\n---\n<!-- note --> ---\n# Body"
+  const map = buildEditorMap(source)
+
+  assert.equal(map.front_matter?.body_start, source.indexOf("<!-- note -->"))
+  const firstSlide = map.slides[0]
+  assert.ok(firstSlide)
+  assert.ok(firstSlide.range.start <= firstSlide.range.end)
+
+  const moveSource = "---\ntheme: dark\n---\n# First\n<!-- note --> ---\n# Body"
+  const moveMap = buildEditorMap(moveSource)
+  const moved = moveSlide(moveSource, moveMap, 0, 1)
+  assert.ok(moved)
+  assert.equal((moved.match(/<!-- note -->/g) ?? []).length, 1)
+  assert.equal(buildEditorMap(moved).slides.length, 2)
+})

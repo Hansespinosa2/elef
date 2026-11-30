@@ -673,6 +673,13 @@ function replaceSourceRangeKeepingComments(
         source.slice(adjacentAfter?.from ?? safeTo),
         source.slice(0, safeFrom)
       )
+    } else if (/[`~]/.test(safeInsertion) && nextCommentRangeAt(commentRanges, safeTo)) {
+      safeInsertion = prepareMarkdownCommentInsertion(
+        safeInsertion,
+        "",
+        source.slice(safeTo),
+        source.slice(0, safeFrom)
+      )
     }
     return `${source.slice(0, safeFrom)}${safeInsertion}${source.slice(safeTo)}`
   }

@@ -309,6 +309,36 @@ test("inline fence length runs use the source prefix before a retained note", ()
   }
 });
 
+test("inline delimiter edits keep a later note hidden across whitespace", () => {
+  const tick = String.fromCharCode(96);
+  const source = "before <!-- secret " + tick + " note --> after";
+  const edit = preserveProjectionComments(source, { from: 0, to: 6, insert: tick });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(result, "\\" + tick + source.slice(6));
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projected.text, /secret/);
+
+  const collapsed = preserveProjectionComments(source, { from: 6, to: 6, insert: tick });
+  const collapsedResult = source.slice(0, collapsed.from) + collapsed.insert + source.slice(collapsed.to);
+  const collapsedProjection = projectMarkdownComments(collapsedResult);
+  assert.equal(collapsedProjection.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(collapsedProjection.text, /secret/);
+});
+
+test("a retained note cannot close an inline-code span left by deletion", () => {
+  const tick = String.fromCharCode(96);
+  const source = tick + "a" + tick + " cd<!-- note " + tick + " --> tail";
+  const edit = preserveProjectionComments(source, { from: 2, to: 6, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(result, tick + "a" + tick + "<!-- note " + tick + " --> tail");
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projected.text, /note/);
+});
+
 test("deleting text before a note keeps its opener unescaped", () => {
   const source = "a\\x<!-- note -->";
   const from = source.indexOf("x");

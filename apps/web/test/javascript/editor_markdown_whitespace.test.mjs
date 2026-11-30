@@ -198,6 +198,27 @@ test("visual fence insertion keeps an adjacent note outside a preceding paragrap
   assert.equal(markdownComments.projectMarkdownComments(changed).sourceCommentRanges.length, 1)
 })
 
+test("visual replacement keeps a later note hidden across whitespace", () => {
+  const tick = String.fromCharCode(96)
+  const source = "before <!-- secret " + tick + " note --> after"
+  const changed = editorMarkdown.markdownForVisibleText(source, tick + "  after", "paragraph", null)
+  const projected = markdownComments.projectMarkdownComments(changed)
+
+  assert.equal(projected.sourceCommentRanges.length, 1)
+  assert.doesNotMatch(projected.text, /secret/)
+  assert.ok(projected.text.startsWith("\\" + tick))
+})
+
+test("visual replacement closes code formatting before retaining a note", () => {
+  const tick = String.fromCharCode(96)
+  const source = tick + "a" + tick + " cd<!-- note " + tick + " --> tail"
+  const changed = editorMarkdown.markdownForVisibleText(source, "a tail", "paragraph", null)
+  const projected = markdownComments.projectMarkdownComments(changed)
+
+  assert.equal(projected.sourceCommentRanges.length, 1)
+  assert.doesNotMatch(projected.text, /note/)
+})
+
 test("segmented protected-atom edits retain trailing formatting delimiters", () => {
   const source = "**before <!-- note --> ![alt](images/photo.png) after**"
   const { document } = parseHTML('<div><strong>before <span data-editor-image-source="![alt](images/photo.png)"></span> afterX</strong></div>')

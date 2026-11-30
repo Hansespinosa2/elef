@@ -201,7 +201,7 @@ export function buildEditorStructure(
   const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
   const beforeNextLine = (offset: number): SourceOffsetAffinity =>
     offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
-  const originalBodyStart = frontMatter ? Math.max(frontMatter.bodyStart, originalOffset(bodyStart, "after")) : 0
+  const originalBodyStart = frontMatter ? Math.max(frontMatter.bodyStart, originalOffset(bodyStart, "before")) : 0
   const ranges: SlideSourceRange[] = mode === "document"
     ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
     : slideSourceRanges(projectedSource, bodyStart)

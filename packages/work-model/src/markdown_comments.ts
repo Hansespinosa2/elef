@@ -922,14 +922,17 @@ export function prepareMarkdownCommentInsertion(
   // A source-only note is appended after the user's visible insertion. Keep
   // the note outside an indented code block and prevent a newly typed
   // unmatched code span from pairing with a backtick inside the note.
-  const spansBoundary = (nodeName: string): { from: number } | null => {
+  const spansBoundary = (nodeName: string): { from: number; marker: string } | null => {
     const boundary = leadingSource.length + protectedSource.length
     const combined = `${leadingSource}${protectedSource}${retainedComments}${trailingSource}`
-    let crossing: { from: number } | null = null
+    let crossing: { from: number; marker: string } | null = null
     parser.configure([GFM]).parse(combined).iterate({
       enter(node) {
         if (!crossing && node.name === nodeName && node.from < boundary && node.to > boundary) {
-          crossing = { from: node.from - leadingSource.length }
+          const marker = node.name === "InlineCode"
+            ? /^`+/.exec(combined.slice(node.from))?.[0] ?? ""
+            : ""
+          crossing = { from: node.from - leadingSource.length, marker }
         }
       }
     })
@@ -939,7 +942,13 @@ export function prepareMarkdownCommentInsertion(
   if (spansBoundary("CodeBlock") && !/[\r\n]$/.test(protectedSource)) protectedSource += lineEnding
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const inlineCode = spansBoundary("InlineCode")
-    if (!inlineCode || inlineCode.from < 0 || inlineCode.from >= protectedSource.length) break
+    if (!inlineCode) break
+    if (inlineCode.from < 0) {
+      if (!inlineCode.marker) break
+      protectedSource += inlineCode.marker
+      continue
+    }
+    if (inlineCode.from >= protectedSource.length) break
     protectedSource = `${protectedSource.slice(0, inlineCode.from)}\\${protectedSource.slice(inlineCode.from)}`
   }
   return protectedSource

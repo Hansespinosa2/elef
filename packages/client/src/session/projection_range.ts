@@ -26,6 +26,20 @@ export interface ProjectionRangeEdit {
   insertedLength?: number
 }
 
+function hasCommentFrom(comments: readonly { from: number }[], offset: number, inclusive: boolean): boolean {
+  let left = 0
+  let right = comments.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    const comment = comments[middle]
+    if (!comment) break
+    const startsBefore = inclusive ? comment.from < offset : comment.from <= offset
+    if (startsBefore) left = middle + 1
+    else right = middle
+  }
+  return left < comments.length
+}
+
 export function projectionRangeCrossesHiddenComment(source: string, from: number, to: number): boolean {
   if (from >= to || !source.includes("<!--")) return false
   return projectMarkdownComments(source).sourceCommentRanges.some(range => range.from < to && range.to > from)
@@ -52,7 +66,11 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
   const comments = projectMarkdownComments(source).sourceCommentRanges
   if (edit.from === edit.to) {
     const adjacent = comments.find(range => range.from === edit.from)
-    if (!adjacent) return edit
+    if (!adjacent) {
+      if (!/[`~]/.test(edit.insert) || !hasCommentFrom(comments, edit.from, false)) return edit
+      const insert = prepareMarkdownCommentInsertion(edit.insert, "", source.slice(edit.from), source.slice(0, edit.from))
+      return insert === edit.insert ? edit : { ...edit, insert, insertedLength: insert.length }
+    }
     const prefix = source.slice(0, edit.from) + edit.insert
     if (prefix.endsWith("<!--")) {
       const protectedPrefix = protectUnclosedMarkdownCommentOpeners(prefix)
@@ -99,6 +117,13 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
         insert,
         source.slice(adjacent.from, adjacent.to),
         source.slice(adjacent.to),
+        source.slice(0, expanded.from)
+      )
+    } else if (/[`~]/.test(insert) && hasCommentFrom(comments, expanded.to, true)) {
+      insert = prepareMarkdownCommentInsertion(
+        insert,
+        "",
+        source.slice(expanded.to),
         source.slice(0, expanded.from)
       )
     }

@@ -33,12 +33,20 @@ interface MathContainerRange {
   parent: number | null
 }
 
+interface MathInlineContext {
+  start: number
+  end: number
+  id: number
+}
+
 function markdownRanges(source: string): {
   code: Array<{ start: number; end: number }>
   containers: MathContainerRange[]
+  inlineContexts: MathInlineContext[]
 } {
   const codeRanges: Array<{ start: number; end: number }> = []
   const containers: MathContainerRange[] = []
+  const inlineContexts: MathInlineContext[] = []
   // Lezer consumes LF endings. Replacing lone CR with LF keeps every offset
   // unchanged while allowing fenced code to close correctly on old Mac files.
   const normalized = source.replace(/\r(?!\n)/g, "\n")
@@ -49,6 +57,10 @@ function markdownRanges(source: string): {
       }
       if (node.name === "Blockquote" || node.name === "ListItem") {
         containers.push({ start: node.from, end: node.to, id: containers.length, parent: null })
+      }
+      if (node.name === "Paragraph" || node.name === "ATXHeading" ||
+          node.name === "SetextHeading" || node.name === "TableCell") {
+        inlineContexts.push({ start: node.from, end: node.to, id: inlineContexts.length })
       }
     }
   })
@@ -61,7 +73,7 @@ function markdownRanges(source: string): {
     range.parent = active.at(-1)?.id ?? null
     active.push(range)
   })
-  return { code: codeRanges, containers }
+  return { code: codeRanges, containers, inlineContexts }
 }
 
 function containerContextAt(ranges: readonly MathContainerRange[], offset: number): number[] {
@@ -92,6 +104,38 @@ function sameContainerContext(
   const left = containerContextAt(ranges, leftOffset)
   const right = containerContextAt(ranges, rightOffset)
   return left.length === right.length && left.every((id, index) => id === right[index])
+}
+
+function sameInlineContext(
+  source: string,
+  ranges: readonly MathInlineContext[],
+  containers: readonly MathContainerRange[],
+  leftOffset: number,
+  rightOffset: number
+): boolean {
+  const contextAt = (offset: number): number | null => {
+    let left = 0
+    let right = ranges.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      const range = ranges[middle]
+      if (!range) break
+      if (range.start <= offset) left = middle + 1
+      else right = middle
+    }
+    const range = ranges[left - 1]
+    return range && range.start <= offset && offset < range.end ? range.id : null
+  }
+  const left = contextAt(leftOffset)
+  const right = contextAt(rightOffset)
+  if (left !== null || right !== null) return left !== null && left === right
+
+  // Lezer treats an HTML comment followed by inline text as a CommentBlock.
+  // Since that note is removed before rendering, source after it still has an
+  // inline context. Recover same-paragraph pairs only when no blank line or
+  // quote/list boundary separates the delimiters.
+  return sameContainerContext(containers, leftOffset, rightOffset) &&
+    !/(?:\r\n|\n|\r)[\t ]*(?:\r\n|\n|\r)/.test(source.slice(leftOffset, rightOffset))
 }
 
 function completeCommentRanges(
@@ -215,7 +259,9 @@ function matchingInlineCodeEnd(
   source: string,
   start: number,
   comments: readonly { start: number; end: number }[],
-  commentIndex: number
+  commentIndex: number,
+  inlineContexts: readonly MathInlineContext[],
+  containers: readonly MathContainerRange[]
 ): number | null {
   const tick = String.fromCharCode(96)
   let runEnd = start
@@ -233,6 +279,7 @@ function matchingInlineCodeEnd(
       index += 1
       continue
     }
+    if (!sameInlineContext(source, inlineContexts, containers, start, nextTick)) return null
     let candidateEnd = nextTick
     while (source[candidateEnd] === tick) candidateEnd += 1
     if (candidateEnd - nextTick === runLength) return candidateEnd
@@ -263,7 +310,7 @@ export function scanMathSource(source: string): MathSource[] {
       continue
     }
     if (source[index] === String.fromCharCode(96)) {
-      const codeEnd = matchingInlineCodeEnd(source, index, commentRanges, commentIndex)
+      const codeEnd = matchingInlineCodeEnd(source, index, commentRanges, commentIndex, ranges.inlineContexts, ranges.containers)
       if (codeEnd !== null) {
         index = codeEnd
         continue

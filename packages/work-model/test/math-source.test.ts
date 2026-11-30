@@ -140,6 +140,16 @@ test("comment ranges do not cross sibling list-item boundaries when scanning mat
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x", "y"]);
 });
 
+test("unmatched inline-code delimiters do not hide math in another Markdown block", () => {
+  for (const source of [
+    "- `open\n- $shown$\n- `",
+    "- `open\n\n  $shown$\n\n  `",
+    "| `open | $shown$ | ` |\n| --- | --- | --- |"
+  ]) {
+    assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"]);
+  }
+});
+
 test("math scanning disables repeated closer searches after an unfinished comment", () => {
   const slash = String.fromCharCode(92);
   const source = "$x " + (" <!-- note " + slash + "$").repeat(4_000) + "y$";
