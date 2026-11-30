@@ -1,0 +1,7 @@
+> wdio run wdio.conf.js --spec ./specs/desktop.spec.js --mochaOpts.grep zooms and resets the desktop webview
+[0-0] PASSED in undefined - file:///specs/desktop.spec.js
+[WebKitGTK 605.1.15 linux #0-0] Running: WebKitGTK (v605.1.15) on linux
+[WebKitGTK 605.1.15 linux #0-0] desktop binary workflows and native boundaries
+[WebKitGTK 605.1.15 linux #0-0]    ✓ zooms and resets the desktop webview from the keyboard and View menu
+[WebKitGTK 605.1.15 linux #0-0] 1 passing (376ms)
+Spec Files:	 1 passed, 1 total (100% completed) in 00:00:01  
