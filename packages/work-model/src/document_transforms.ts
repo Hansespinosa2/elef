@@ -250,7 +250,7 @@ export function moveBlock(
   for (const { block, range } of ranged) {
     const start = blockOperationStart(slide, block)
     const raw = source.slice(range.start, range.end)
-    const ending = raw.match(/\r\n|\n|\r$/)?.[0] || ""
+    const ending = raw.match(/(?:\r\n|\n|\r)$/)?.[0] || ""
     const contentEnd = range.end - ending.length
     bodies.push(source.slice(start, contentEnd))
     if (firstStart === null) firstStart = start

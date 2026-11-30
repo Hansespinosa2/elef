@@ -182,3 +182,21 @@ test("commented headings and links do not supply Work metadata", () => {
     end: source.length
   }])
 })
+
+test("quoted portable metadata keeps literal comment delimiters", () => {
+  const source = [
+    "---",
+    "<!--",
+    'elef_document_key: "ignored"',
+    "---",
+    "-->",
+    'elef_document_key: "my<!--literal-->key"',
+    'elef_aliases: ["literal <!-- content --> here"]',
+    "---",
+    "# Visible"
+  ].join("\n")
+  assert.deepEqual(parsePortableDocumentLinks(source), {
+    documentKey: "my<!--literal-->key",
+    aliases: ["literal <!-- content --> here"]
+  })
+})

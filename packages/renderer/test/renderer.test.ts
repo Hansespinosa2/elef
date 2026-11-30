@@ -490,4 +490,6 @@ test("standalone comments leave list and reveal adjacency intact", () => {
   assert.deepEqual(preview.warnings, [])
   assert.equal(preview.editor_map.slides[0]?.reveal_event_count, 1)
   assert.match(renderMarkdownBlock("> $$\n> <!-- math -->\n> $$"), /&lt;!-- math --&gt;/)
+  assert.doesNotMatch(renderMarkdownBlock("> $$\n\n<!-- hidden -->\n\n> $$"), /hidden/)
+  assert.match(renderMarkdownBlock("paragraph\n$$\n<!-- math -->\n$$"), /&lt;!-- math --&gt;/)
 })

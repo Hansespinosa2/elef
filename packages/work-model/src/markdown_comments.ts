@@ -1,6 +1,6 @@
 // Source comments use CommonMark's <!-- ... --> delimiters. Elef requires a
 // closer, so an unfinished comment cannot hide the rest of a Work.
-import { GFM, parser, type MarkdownConfig } from "@lezer/markdown"
+import { GFM, parser, type BlockContext, type Line, type MarkdownConfig } from "@lezer/markdown"
 import { mathSourceAt } from "./math_source.js"
 
 interface CommentRange {
@@ -10,6 +10,23 @@ interface CommentRange {
 
 const commentOpen = "<!--"
 const commentClose = "-->"
+
+function withinMathContainer(source: string, from: number, to: number, quoteDepth: number, indent: number): boolean {
+  if (!quoteDepth && !indent) return true
+  const requiredIndent = new RegExp(`^[ \t]{${indent}}`)
+  for (let start = source.indexOf("\n", from) + 1; start > 0 && start < to;) {
+    const newline = source.indexOf("\n", start)
+    const line = source.slice(start, newline < 0 ? source.length : newline)
+    if (quoteDepth) {
+      const markers = /^(?:[ \t]*>)*/.exec(line)?.[0].match(/>/g)?.length ?? 0
+      if (markers < quoteDepth) return false
+    } else if (line.trim() && !requiredIndent.test(line)) {
+      return false
+    }
+    start = newline + 1
+  }
+  return true
+}
 
 function commentParser(source: string): MarkdownConfig {
   const lastClose = source.lastIndexOf(commentClose)
@@ -23,6 +40,26 @@ function commentParser(source: string): MarkdownConfig {
     const existing = mathClosers.get(key)
     if (existing) existing.push(entry)
     else mathClosers.set(key, [entry])
+  }
+  function displayMathEnd(cx: BlockContext, line: Line): { end: number } | null {
+    if (line.next !== 36 && line.next !== 92) return null
+    const opener = line.text.slice(line.pos).trimEnd()
+    if (opener !== "$$" && opener !== "\\[") return null
+    const closer = opener === "$$" ? "$$" : "\\]"
+    const start = cx.lineStart + line.pos
+    const depth = line.text.slice(0, line.pos).match(/>/g)?.length ?? 0
+    const candidates = mathClosers.get(`${closer}:${depth}`) ?? []
+    let left = 0
+    let right = candidates.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (candidates[middle]!.start <= start) left = middle + 1
+      else right = middle
+    }
+    const candidate = candidates[left]
+    if (!candidate || (!depth && candidate.indent < line.baseIndent) ||
+        !withinMathContainer(source, cx.lineStart, candidate.start, depth, line.baseIndent)) return null
+    return candidate
   }
   return {
     // Elef treats ordinary HTML as text, including block tags.
@@ -51,23 +88,11 @@ function commentParser(source: string): MarkdownConfig {
     }, {
       name: "ElefDisplayMath",
       before: "FencedCode",
+      endLeaf: (cx, line) => displayMathEnd(cx, line) !== null,
       parse(cx, line) {
-        if (line.next !== 36 && line.next !== 92) return false
-        const opener = line.text.slice(line.pos).trimEnd()
-        if (opener !== "$$" && opener !== "\\[") return false
-        const closer = opener === "$$" ? "$$" : "\\]"
+        const candidate = displayMathEnd(cx, line)
+        if (candidate === null) return false
         const start = cx.lineStart + line.pos
-        const depth = line.text.slice(0, line.pos).match(/>/g)?.length ?? 0
-        const candidates = mathClosers.get(`${closer}:${depth}`) ?? []
-        let left = 0
-        let right = candidates.length
-        while (left < right) {
-          const middle = (left + right) >>> 1
-          if (candidates[middle]!.start <= start) left = middle + 1
-          else right = middle
-        }
-        const candidate = candidates[left]
-        if (!candidate || (!depth && candidate.indent < line.baseIndent)) return false
         const end = candidate.end
         while (cx.lineStart + line.text.length < end && cx.nextLine()) {
           // Display math owns its complete block, including Markdown-looking text.
@@ -97,10 +122,59 @@ function commentParser(source: string): MarkdownConfig {
   }
 }
 
+export function startsWithFrontMatter(source: string): boolean {
+  return /^(?:\uFEFF)?---[ \t]*(?:[\r\n]|$)/.test(source)
+}
+
+// Front matter can contain arbitrary quoted keys and aliases. Mask only
+// their opening '<' for the Markdown parser, keeping UTF-16 offsets intact.
+function protectQuotedMetadata(source: string): string {
+  if (!startsWithFrontMatter(source)) return source
+  const protectedOpeners: number[] = []
+  let commentEnd = 0
+  let closed = false
+  let start = source.indexOf("\n") + 1
+  while (start > 0 && start < source.length) {
+    const newline = source.indexOf("\n", start)
+    const end = newline < 0 ? source.length : newline
+    const line = source.slice(start, end)
+    if (start >= commentEnd && /^---[ \t]*\r?$/.test(line)) {
+      closed = true
+      break
+    }
+    const key = /^[A-Za-z_][\w-]*\s*:/.exec(line)
+    const tokens = /"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|<!--/g
+    tokens.lastIndex = Math.max(0, commentEnd - start)
+    for (let token = tokens.exec(line); token; token = tokens.exec(line)) {
+      if (token[0] === commentOpen) {
+        const close = source.indexOf(commentClose, start + token.index + commentOpen.length)
+        if (close >= 0) {
+          commentEnd = close + commentClose.length
+          tokens.lastIndex = commentEnd - start
+        }
+      } else if (key && token.index >= key[0].length) {
+        for (const opener of token[0].matchAll(/<!--/g)) {
+          protectedOpeners.push(start + token.index + (opener.index ?? 0))
+        }
+      }
+    }
+    start = newline + 1
+  }
+  if (!closed || !protectedOpeners.length) return source
+  const parts: string[] = []
+  let offset = 0
+  for (const opener of protectedOpeners) {
+    parts.push(source.slice(offset, opener), " ")
+    offset = opener + 1
+  }
+  parts.push(source.slice(offset))
+  return parts.join("")
+}
+
 export function markdownCommentRanges(source: string): CommentRange[] {
   if (!source.includes(commentOpen) || !source.includes(commentClose)) return []
   // Lezer treats LF as the line break. Normalize lone CR without shifting offsets.
-  const normalized = source.replace(/\r(?!\n)/g, "\n")
+  const normalized = protectQuotedMetadata(source.replace(/\r(?!\n)/g, "\n"))
   const comments: CommentRange[] = []
   parser.configure([GFM, commentParser(normalized)]).parse(normalized).iterate({
     enter(node) {

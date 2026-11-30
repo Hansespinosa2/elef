@@ -1,4 +1,4 @@
-import { deleteSlide, moveSlide } from "../src/document_transforms.js"
+import { deleteSlide, moveBlock, moveSlide } from "../src/document_transforms.js"
 import test from "node:test"
 import assert from "node:assert/strict"
 import {
@@ -187,4 +187,20 @@ test("slide operations keep source notes on separators and preserve contiguous r
   const moved = moveSlide(source, map, 1, 0)
   assert.match(moved ?? "", /<!-- preface -->/)
   assert.match(moved ?? "", /<!-- keep -->/)
+})
+
+test("end-of-source separators and moved blocks own their full comment ranges", () => {
+  const source = "A\n--- <!-- personal -->"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides[0]?.delimiter_range?.end, source.length)
+  assert.equal(map.slides[1]?.range.start, source.length)
+  assert.equal(deleteSlide(source, map.slides, 1), "A\n<!-- personal -->\n")
+
+  const mixedEndings = "A\r\n\r\nB<!--\na\n-->"
+  const slide = buildEditorMap(mixedEndings).slides[0]
+  assert.equal(moveBlock(mixedEndings, slide, 0, 1), "B<!--\na\n-->\r\n\r\nA")
+
+  const metadata = "---\ntheme: light\n--- <!-- note -->"
+  assert.equal(buildEditorMap(metadata).front_matter?.body_start, metadata.length)
+  assert.equal(replaceFirstHeading(metadata, "New"), metadata + "\n# New")
 })

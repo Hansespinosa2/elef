@@ -1,9 +1,9 @@
-import { markdownCommentRanges, projectMarkdownComments, type SourceOffsetAffinity } from "./markdown_comments.js"
+import { markdownCommentRanges, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
 export { maskMarkdownComments, omitMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
-import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, startsWithFrontMatter, type SourceLine } from "./style_vocab.js"
+import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, type SourceLine } from "./style_vocab.js"
 
 // Style vocabulary + front-matter read/write live in style_vocab.ts
 // (dependency-free micro-entry); re-exported here so existing
@@ -197,6 +197,8 @@ export function buildEditorStructure(
   const originalOffset = projection.originalOffset
   const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(projectedSource) : null
   const bodyStart = frontMatter?.bodyStart ?? 0
+  const beforeNextLine = (offset: number): SourceOffsetAffinity =>
+    offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
   const ranges: SlideSourceRange[] = mode === "document"
     ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
     : slideSourceRanges(projectedSource, bodyStart)
@@ -207,8 +209,8 @@ export function buildEditorStructure(
     mode,
     source_length: source.length,
     front_matter: frontMatter ? {
-      range: { start: 0, end: originalOffset(bodyStart) },
-      body_start: originalOffset(bodyStart)
+      range: { start: 0, end: originalOffset(bodyStart, beforeNextLine(bodyStart)) },
+      body_start: originalOffset(bodyStart, beforeNextLine(bodyStart))
     } : null,
     slides: [],
     directives: [],
@@ -233,7 +235,7 @@ export function buildEditorStructure(
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
     const sourceRange = {
-      start: originalOffset(range.start),
+      start: originalOffset(range.start, index > 0 || bodyStart > 0 ? beforeNextLine(range.start) : "before"),
       end: range.delimiterStart === null ? source.length : originalOffset(range.end, "start")
     }
     const slideMap: MapSlide = {
@@ -244,7 +246,7 @@ export function buildEditorStructure(
       source_range: { ...sourceRange },
       delimiter_range: range.delimiterStart === null || range.delimiterEnd === null
         ? null
-        : { start: originalOffset(range.delimiterStart, "start"), end: originalOffset(range.delimiterEnd) },
+        : { start: originalOffset(range.delimiterStart, "start"), end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd)) },
       blocks,
       directives: result.directives,
       art_diagnostics: artResolution.diagnostics.map((diagnostic): MapArtDiagnostic => ({
@@ -323,7 +325,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
   const projection = projectMarkdownComments(source)
   const front = startsWithFrontMatter(source) ? initialFrontMatter(projection.text) : null
-  const bodyStart = projection.originalOffset(front?.bodyStart ?? 0)
+  const bodyStart = initialFrontMatter(source)?.bodyStart ?? 0
   let fence: FenceState | null = null
   for (const line of sourceLines(projection.text, front?.bodyStart ?? 0)) {
     const incoming = fenceMarker(line.text)
@@ -352,7 +354,8 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   const prefix = source.slice(0, bodyStart)
   const eol = source.includes("\r\n") ? "\r\n" : source.includes("\r") ? "\r" : "\n"
   const separator = body.trim() ? eol + eol : ""
-  return `${prefix}# ${normalizedTitle}${separator}${body}`
+  const afterFrontMatter = prefix && !/[\r\n]$/.test(prefix) ? eol : ""
+  return `${prefix}${afterFrontMatter}# ${normalizedTitle}${separator}${body}`
 }
 
 export function sourceAnchorLines(source: unknown): number[] {

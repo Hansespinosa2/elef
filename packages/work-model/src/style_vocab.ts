@@ -1,4 +1,4 @@
-import { projectMarkdownComments, replaceSourceKeepingComments } from "./markdown_comments.js"
+import { projectMarkdownComments, replaceSourceKeepingComments, startsWithFrontMatter } from "./markdown_comments.js"
 
 // Tiny style vocabulary shared without the 179K document map: position
 // words, theme/typography normalization, metadata assist choices, the
@@ -131,10 +131,6 @@ export function sourceLines(source: string, start = 0, end = source.length): Sou
     cursor = lineEnd
   }
   return lines
-}
-
-export function startsWithFrontMatter(source: string): boolean {
-  return /^(?:\uFEFF)?---[ \t]*(?:[\r\n]|$)/.test(source)
 }
 
 export function initialFrontMatter(source: string): FrontMatter | null {
