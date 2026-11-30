@@ -204,6 +204,33 @@ function metadataBlockScalarIndent(line: string, index: number): number | null |
   return match[2] ? Number(match[2]) : null
 }
 
+function metadataMappingKeyIndent(line: string, index: number): number {
+  let cursor = /^[ \t]*/.exec(line)?.[0].length ?? 0
+  while ((line[cursor] === "-" || line[cursor] === "?") && /\s|$/.test(line[cursor + 1] ?? "")) {
+    cursor += 1
+    while (/\s/.test(line[cursor] ?? "")) cursor += 1
+  }
+  return cursor <= index ? cursor : /^[ \t]*/.exec(line)?.[0].length ?? 0
+}
+
+function metadataCommentOnlyLine(line: string, alreadyInsideComment: boolean): boolean {
+  let cursor = 0
+  if (alreadyInsideComment) {
+    const close = line.indexOf(commentClose)
+    if (close < 0) return true
+    cursor = close + commentClose.length
+  }
+  while (cursor < line.length) {
+    while (/\s/.test(line[cursor] ?? "")) cursor += 1
+    if (cursor === line.length) return true
+    if (!line.startsWith(commentOpen, cursor)) return false
+    const close = line.indexOf(commentClose, cursor + commentOpen.length)
+    if (close < 0) return true
+    cursor = close + commentClose.length
+  }
+  return true
+}
+
 // Front matter can contain arbitrary quoted keys and aliases. Mask only
 // their opening '<' for the Markdown parser, keeping UTF-16 offsets intact.
 // Track scalar and flow boundaries in this pass so punctuation inside a plain
@@ -215,6 +242,7 @@ function protectQuotedMetadata(source: string): string {
   let quote: "'" | '"' | null = null
   let scalarExpected = true
   let plainScalarIndent: number | null = null
+  let blockScalarBaseIndent: number | null = null
   let blockScalarParentIndent: number | null = null
   let blockScalarContentIndent: number | null = null
   const flowClosers: string[] = []
@@ -226,7 +254,14 @@ function protectQuotedMetadata(source: string): string {
     const line = source.slice(start, end)
     const visible = line.split("")
     const lineIndent = /^[ \t]*/.exec(line)?.[0].length ?? 0
-    if (blockScalarParentIndent !== null) {
+    const blockScalarContentLine = !insideComment && blockScalarParentIndent !== null && (
+      !line.trim() ||
+      (blockScalarContentIndent === null
+        ? lineIndent > blockScalarParentIndent
+        : lineIndent >= blockScalarContentIndent)
+    )
+    const commentOnlyLine = quote === null && metadataCommentOnlyLine(line, insideComment) && !blockScalarContentLine
+    if (blockScalarParentIndent !== null && !commentOnlyLine) {
       if (!line.trim()) {
         start = newline + 1
         continue
@@ -242,7 +277,7 @@ function protectQuotedMetadata(source: string): string {
       blockScalarParentIndent = null
       blockScalarContentIndent = null
     }
-    if (quote === null && !insideComment && flowClosers.length === 0) {
+    if (quote === null && !insideComment && !commentOnlyLine && flowClosers.length === 0) {
       const continuesPlainScalar = plainScalarIndent !== null && (!line.trim() || lineIndent > plainScalarIndent)
       scalarExpected = !continuesPlainScalar
       if (!continuesPlainScalar) plainScalarIndent = null
@@ -301,8 +336,10 @@ function protectQuotedMetadata(source: string): string {
           ? metadataBlockScalarIndent(line, index)
           : false
         if (flowClosers.length === 0 && blockScalarIndent !== false) {
-          blockScalarParentIndent = lineIndent
-          blockScalarContentIndent = blockScalarIndent === null ? null : lineIndent + blockScalarIndent
+          blockScalarParentIndent = blockScalarBaseIndent ?? lineIndent
+          blockScalarContentIndent = blockScalarIndent === null
+            ? null
+            : blockScalarParentIndent + blockScalarIndent
           scalarExpected = false
           plainScalarIndent = null
           linePrefixOnlyIndicators = false
@@ -317,6 +354,7 @@ function protectQuotedMetadata(source: string): string {
           continue
         }
         if (linePrefixOnlyIndicators && (character === "-" || character === "?") && /\s|$/.test(line[index + 1] ?? "")) {
+          blockScalarBaseIndent = lineIndent
           index += 1
           continue
         }
@@ -348,6 +386,7 @@ function protectQuotedMetadata(source: string): string {
         continue
       } else if (character === ":" && metadataColonSeparator(line, index, flowClosers.length > 0)) {
         scalarExpected = true
+        blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
         plainScalarIndent = null
         linePrefixOnlyIndicators = false
         index += 1

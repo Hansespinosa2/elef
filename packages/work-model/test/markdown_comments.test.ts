@@ -80,6 +80,13 @@ test("quote punctuation in an indented plain-scalar continuation stays literal",
   }
 })
 
+test("a standalone Markdown comment preserves plain-scalar continuation context", () => {
+  const source = "---\ntitle: plain\n<!-- gap -->\n  \"with <!-- hidden --> text\"\n---\n# Visible"
+  const projected = omitMarkdownComments(source)
+  assert.doesNotMatch(projected, /<!-- gap -->/)
+  assert.doesNotMatch(projected, /<!-- hidden -->/)
+})
+
 test("comment markers inside YAML block scalar data stay literal", () => {
   const source = [
     "---",
@@ -109,9 +116,39 @@ test("comment markers inside YAML block scalar data stay literal", () => {
   assert.doesNotMatch(projectedCrlf, /<!-- hidden CRLF -->/)
 })
 
+test("a standalone Markdown comment leaves block-scalar context intact", () => {
+  const source = [
+    "---",
+    "description: |",
+    "  first <!-- literal first -->",
+    "<!-- gap -->",
+    "  second <!-- literal second -->",
+    "summary: value",
+    "---",
+    "# Visible"
+  ].join("\n")
+  const projected = omitMarkdownComments(source)
+  assert.match(projected, /<!-- literal first -->/)
+  assert.doesNotMatch(projected, /<!-- gap -->/)
+  assert.match(projected, /<!-- literal second -->/)
+})
+
 test("explicit YAML block-scalar indentation ends at its declared boundary", () => {
   const source = "---\ndescription: |2\n  data\n <!-- hidden -->\nsummary: value\n---\n# Visible"
   assert.doesNotMatch(omitMarkdownComments(source), /<!-- hidden -->/)
+})
+
+test("explicit YAML indentation accounts for compact sequence mappings", () => {
+  const sibling = "---\nitems:\n  - description: |2\n      data\n    <!-- hidden -->\n  - other: value\n---\n# Visible"
+  const projectedSibling = omitMarkdownComments(sibling)
+  assert.doesNotMatch(projectedSibling, /<!-- hidden -->/)
+  assert.equal(extractFirstMarkdownHeading(projectedSibling), "Visible")
+
+  const scalar = "---\n- foo: |2\n    literal <!-- keep -->\n  <!-- hidden sibling comment -->\n---\n# Visible"
+  const projectedScalar = omitMarkdownComments(scalar)
+  assert.doesNotMatch(projectedScalar, /<!-- hidden sibling comment -->/)
+  assert.match(projectedScalar, /<!-- keep -->/)
+  assert.equal(extractFirstMarkdownHeading(projectedScalar), "Visible")
 })
 
 test("quote-heavy plain front matter remains a linear scan", () => {
