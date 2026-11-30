@@ -9,6 +9,8 @@ interface CommentRange {
   start: number
   end: number
   inContainer: boolean
+  listItemEnd?: number
+  listItemHasVisibleContentAfter?: boolean
 }
 
 const commentOpen = "<!--"
@@ -52,6 +54,27 @@ function startsListItem(prefix: string): boolean {
     }
     return /^(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.test(remaining)
   }
+}
+
+function hasVisibleListItemContentAfter(source: string, comments: readonly CommentRange[], index: number): boolean {
+  const comment = comments[index]
+  const listItemEnd = comment?.listItemEnd
+  if (!comment || listItemEnd === undefined) return false
+  if (comment.listItemHasVisibleContentAfter !== undefined) return comment.listItemHasVisibleContentAfter
+
+  let cursor = Math.min(comment.end, listItemEnd)
+  for (let next = index + 1; next < comments.length; next += 1) {
+    const following = comments[next]!
+    if (following.start >= listItemEnd) break
+    if (source.slice(cursor, following.start).trim()) {
+      comment.listItemHasVisibleContentAfter = true
+      return true
+    }
+    cursor = Math.min(listItemEnd, Math.max(cursor, following.end))
+    if (cursor >= listItemEnd) break
+  }
+  comment.listItemHasVisibleContentAfter = Boolean(source.slice(cursor, listItemEnd).trim())
+  return comment.listItemHasVisibleContentAfter
 }
 
 function withinMathContainer(source: string, from: number, to: number, quoteDepth: number, indent: number): boolean {
@@ -210,6 +233,7 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   const comments: CommentRange[] = []
   let blockquoteDepth = 0
   let listItemDepth = 0
+  const listItemEnds: number[] = []
   let scannedOffset = 0
   let quotePrefixOnly = true
   let lineInQuote = false
@@ -241,16 +265,19 @@ export function markdownCommentRanges(source: string): CommentRange[] {
       }
       if (node.name === "ListItem") {
         listItemDepth += 1
+        listItemEnds.push(node.to)
         return
       }
       if (node.name === "Comment") {
         scanSource(node.from)
         const commentIsQuoted = blockquoteDepth > 0 || lineInQuote
         const inContainer = commentIsQuoted || listItemDepth > 0
+        const listItemEnd = listItemEnds.at(-1)
         comments.push({
           start: node.from,
           end: node.to,
-          inContainer
+          inContainer,
+          ...(listItemEnd !== undefined ? { listItemEnd } : {})
         })
         scanSource(node.to, true, commentIsQuoted)
         return false
@@ -258,7 +285,10 @@ export function markdownCommentRanges(source: string): CommentRange[] {
     },
     leave(node) {
       if (node.name === "Blockquote") blockquoteDepth -= 1
-      if (node.name === "ListItem") listItemDepth -= 1
+      if (node.name === "ListItem") {
+        listItemDepth -= 1
+        listItemEnds.pop()
+      }
     }
   })
   comments.sort((left, right) => left.start - right.start)
@@ -395,11 +425,14 @@ export function projectMarkdownComments(source: string): {
       }
       hasComment = true
       if (comment.start < lineStart && prefixes[commentIndex]?.hasVisibleText) {
-        preserveVisiblePrefixCommentBoundary = true
+        const prefix = prefixes[commentIndex]!
+        const commentOnlyListItem = startsListItem(source.slice(prefix.lineStart, comment.start)) &&
+          !hasVisibleListItemContentAfter(source, comments, commentIndex)
+        if (!commentOnlyListItem) preserveVisiblePrefixCommentBoundary = true
       }
       if (comment.start >= lineStart && comment.start < contentEnd && comment.end > contentEnd &&
           startsListItem(source.slice(lineStart, comment.start))) {
-        preserveListItemMarker = true
+        preserveListItemMarker = hasVisibleListItemContentAfter(source, comments, commentIndex)
       }
       if (comment.start > cursor && !isOnlyContainerPrefix(source.slice(cursor, comment.start))) break
       cursor = Math.min(contentEnd, comment.end)

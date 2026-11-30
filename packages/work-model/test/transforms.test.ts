@@ -94,6 +94,10 @@ test("front matter writes create, replace, and remove values", () => {
 
 test("front matter removal strips the last key and its empty block", () => {
   assert.equal(withFrontMatterValue("---\ntheme: light\n---\n# T\n", "theme", null), "# T\n")
+  assert.equal(
+    withFrontMatterValue("---\ntheme: dark\n<!-- note -->\n---\n# Body", "theme", null),
+    "<!-- note -->\n# Body"
+  )
   assert.equal(withFrontMatterValue("# T\n", "theme", null), "# T\n")
   assert.equal(withFrontMatterValue("---\ntitle: A\n---\n# T\n", "theme", null), "---\ntitle: A\n---\n# T\n")
 })

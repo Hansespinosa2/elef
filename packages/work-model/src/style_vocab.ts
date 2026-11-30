@@ -221,7 +221,10 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const matching = front.lines.slice(1, front.closingLine).find(line => new RegExp(`^\\s*${escapedKey}\\s*:`).test(line.text))
   if (matching) {
-    if (remove && front.closingLine === 2) {
+    const onlyRemovedMetadataRemains = remove && front.lines
+      .slice(1, front.closingLine)
+      .every(line => line === matching || !line.text.trim())
+    if (onlyRemovedMetadataRemains) {
       const blank = /^\r?\n/.exec(source.slice(front.bodyStart))?.[0].length ?? 0
       return replaceFrontMatterKeepingComments(source, 0, front.bodyStart + blank)
     }

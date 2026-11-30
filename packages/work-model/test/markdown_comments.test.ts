@@ -203,6 +203,16 @@ test("a multiline inline comment keeps list indentation at its visible suffix li
   assert.equal(omitMarkdownComments(source), "- \n   visible\n- next")
 })
 
+test("a multiline comment-only list item leaves no empty bullet", () => {
+  const source = "- <!-- draft\n  note -->\n- visible"
+  assert.equal(omitMarkdownComments(source), "- visible")
+})
+
+test("a multiline list comment keeps its item when visible continuation follows", () => {
+  const source = "- <!-- draft\n  note -->\n  visible\n- next"
+  assert.equal(omitMarkdownComments(source), "- \n  \n  visible\n- next")
+})
+
 test("many inline comments are projected in one pass", () => {
   const source = `visible ${"<!-- note --> ".repeat(50_000)}`
   assert.equal(omitMarkdownComments(source).trim(), "visible")
