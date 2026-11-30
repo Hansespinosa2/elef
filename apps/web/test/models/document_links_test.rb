@@ -31,6 +31,13 @@ class DocumentLinksTest < ActiveSupport::TestCase
       DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
   end
 
+  test "link rewriting accepts comments between the opening brackets" do
+    source = "[<!-- note -->[Target]]"
+
+    assert_equal "[[Renamed <!-- note -->]]",
+      DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
+  end
+
   test "rewrites only exact document titles outside code" do
     source = "[[Old title]] [[Old title extended]] `[[Old title]]`\n\n```\n[[Old title]]\n```"
 

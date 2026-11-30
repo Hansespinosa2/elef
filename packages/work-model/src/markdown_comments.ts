@@ -157,6 +157,22 @@ function markdownCodeRanges(source: string): Array<{ start: number; end: number 
   return ranges.sort((left, right) => left.start - right.start)
 }
 
+function maskCodeCommentDelimiters(source: string, ranges: readonly { start: number; end: number }[]): string {
+  if (!ranges.length) return source
+  const parts: string[] = []
+  let cursor = 0
+  for (const range of ranges) {
+    if (range.end <= cursor) continue
+    const start = Math.max(cursor, range.start)
+    parts.push(source.slice(cursor, start))
+    parts.push(source.slice(start, range.end).replace(/<!--|-->/g, delimiter => " ".repeat(delimiter.length)))
+    cursor = range.end
+  }
+  if (cursor === 0) return source
+  parts.push(source.slice(cursor))
+  return parts.join("")
+}
+
 function isInsideFencedCode(offset: number, ranges: readonly { start: number; end: number; inContainer?: boolean }[], inContainer?: boolean): boolean {
   let left = 0
   let right = ranges.length
@@ -317,11 +333,10 @@ function commentsInsideExposedFences(source: string, comments: CommentRange[]): 
   }
 }
 
-function commentParser(source: string): MarkdownConfig {
+function commentParser(source: string, codeRanges: readonly { start: number; end: number }[]): MarkdownConfig {
   const lastClose = source.lastIndexOf(commentClose)
   const mathClosers = new Map<string, Array<{ start: number; end: number; indent: number }>>()
   const closerMatches = [...source.matchAll(/^((?:[ \t]*>)*)([ \t]*)(\$\$|\\\])[ \t]*\r?$/gm)]
-  const codeRanges = closerMatches.length ? markdownCodeRanges(source) : []
   const quotedMetadataOpeners = new Set(protectedFrontMatterCommentOpeners(source))
   const completeComments: Array<{ start: number; end: number }> = []
   let commentStart = source.indexOf(commentOpen)
@@ -409,10 +424,12 @@ function commentParser(source: string): MarkdownConfig {
     parseBlock: [{
       name: "HTMLBlock",
       endLeaf(cx, line) {
-        return cx.lineStart + line.pos + commentOpen.length <= lastClose && line.text.startsWith(commentOpen, line.pos)
+        const start = cx.lineStart + line.pos
+        return !codeRangeAt(codeRanges, start) && start + commentOpen.length <= lastClose && line.text.startsWith(commentOpen, line.pos)
       },
       parse(cx, line) {
         const start = cx.lineStart + line.pos
+        if (codeRangeAt(codeRanges, start)) return false
         if (start + commentOpen.length > lastClose || !line.text.startsWith(commentOpen, line.pos)) return false
         let end = -1
         let blockEnd = -1
@@ -532,6 +549,8 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   if (!source.includes(commentOpen) || !source.includes(commentClose)) return []
   // Lezer treats LF as the line break. Normalize lone CR without shifting offsets.
   const normalized = protectQuotedMetadata(source.replace(/\r(?!\n)/g, "\n"))
+  const codeRanges = markdownCodeRanges(normalized)
+  const parseSource = maskCodeCommentDelimiters(normalized, codeRanges)
   const comments: CommentRange[] = []
   const paragraphs: MarkdownCommentBlockContext[] = []
   const closingBlocks: MarkdownCommentBlockContext[] = []
@@ -567,7 +586,7 @@ export function markdownCommentRanges(source: string): CommentRange[] {
       }
     }
   }
-  parser.configure([GFM, commentParser(normalized)]).parse(normalized).iterate({
+  parser.configure([GFM, commentParser(parseSource, codeRanges)]).parse(parseSource).iterate({
     enter(node) {
       if (node.name === "Blockquote") {
         blockquoteDepth += 1
@@ -794,9 +813,9 @@ export function markdownCommentRanges(source: string): CommentRange[] {
 export function protectUnclosedMarkdownCommentOpeners(source: string): string {
   if (!source.includes(commentOpen)) return source
   let protectedSource = source
+  let codeRanges = markdownCodeRanges(protectedSource)
   let cursor = 0
   while (cursor < protectedSource.length) {
-    const codeRanges = markdownCodeRanges(protectedSource)
     let opener = protectedSource.indexOf(commentOpen, cursor)
     while (opener >= 0) {
       const codeRange = codeRangeAt(codeRanges, opener)
@@ -819,6 +838,7 @@ export function protectUnclosedMarkdownCommentOpeners(source: string): string {
     }
     if (close < 0) {
       protectedSource = `${protectedSource.slice(0, opener)}\\${protectedSource.slice(opener)}`
+      codeRanges = markdownCodeRanges(protectedSource)
       cursor = opener + commentOpen.length
     } else {
       cursor = close + commentClose.length
@@ -895,6 +915,7 @@ function unclosedFenceAtEnd(source: string): { prefix: string; marker: string } 
       if (codeMarkers === 1) {
         const lineStart = Math.max(source.lastIndexOf("\n", node.from - 1), source.lastIndexOf("\r", node.from - 1)) + 1
         const prefix = source.slice(lineStart, node.from)
+          .replace(/(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t])/g, marker => " ".repeat(marker.length))
         const lineEnd = source.slice(node.from).search(/[\r\n]/)
         const openerLine = source.slice(node.from, lineEnd < 0 ? source.length : node.from + lineEnd)
         const marker = /^(`{3,}|~{3,})/.exec(openerLine)?.[0]

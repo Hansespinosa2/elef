@@ -85,6 +85,15 @@ test("visual text projection hides comments, maps their zero-width gap, and keep
   )
 })
 
+test("document link labels omit comments without shifting source boundaries", () => {
+  const source = "[[Target|a<!--n-->b]]"
+  assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(source, null, 1), source.indexOf("b"))
+  assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(source, null, 2), source.indexOf("b") + 1)
+
+  const plain = "[[Target|ab]]"
+  assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(plain, null, 1), plain.indexOf("b"))
+})
+
 test("replacing visible text across a hidden comment preserves the note", () => {
   assert.equal(
     editorMarkdown.markdownForVisibleText("before <!-- draft --> after", "rewritten", "paragraph", null),

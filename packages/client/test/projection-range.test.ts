@@ -70,6 +70,29 @@ test("a zero-width comment opener beside a retained note stays visible and separ
   assert.doesNotMatch(projectMarkdownComments(result).text, /note/);
 });
 
+test("collapsed backslash insertions keep an adjacent hidden comment unescaped", () => {
+  const source = "before<!-- note -->after";
+  const at = source.indexOf("<!--");
+  const oddEdit = preserveProjectionComments(source, { from: at, to: at, insert: "\\" });
+  const oddResult = source.slice(0, oddEdit.from) + oddEdit.insert + source.slice(oddEdit.to);
+  assert.equal(oddResult, "before\\\\<!-- note -->after");
+  assert.equal(projectMarkdownComments(oddResult).text, "before\\\\after");
+
+  const evenEdit = preserveProjectionComments(source, { from: at, to: at, insert: "\\\\" });
+  const evenResult = source.slice(0, evenEdit.from) + evenEdit.insert + source.slice(evenEdit.to);
+  assert.equal(evenResult, "before\\\\<!-- note -->after");
+  assert.equal(projectMarkdownComments(evenResult).text, "before\\\\after");
+});
+
+test("pasting text with an incomplete comment opener preserves the whole insertion", () => {
+  const source = "before<!-- note -->after";
+  const at = source.indexOf("<!--");
+  const edit = preserveProjectionComments(source, { from: at, to: at, insert: "text<!--" });
+  assert.deepEqual(edit, { from: at, to: at, insert: "text\\<!--", insertedLength: 9 });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  assert.equal(projectMarkdownComments(result).text, "beforetext\\<!--after");
+});
+
 test("typing a comment opener incrementally beside a note keeps it separate", () => {
   let source = "before<!-- note -->after";
   for (const character of "<!--") {

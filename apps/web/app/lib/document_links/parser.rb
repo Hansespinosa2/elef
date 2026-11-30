@@ -35,7 +35,7 @@ module DocumentLinks
         source = source.to_s
         replace(source) do |token|
           original = source[token.start...token.end]
-          if token.title == old_title && original&.start_with?("[[") && original.end_with?("]]")
+          if token.title == old_title && original&.end_with?("]]")
             comments = original.scan(/<!--.*?-->/m)
             suffix = comments.empty? ? "" : " #{comments.join(' ')}"
             "[[#{new_title}#{suffix}]]"

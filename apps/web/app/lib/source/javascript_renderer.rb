@@ -5,6 +5,7 @@ module Source
     MAX_MEDIA_REFERENCES = 10_000
     CONTEXT_TIMEOUT_MS = 4_000
     CONTEXT_MAX_MEMORY = 256_000_000
+    MAX_COMMENT_PROJECTION_BATCH_BYTES = CONTEXT_MAX_MEMORY / 8
     CONTEXT_KEY = :elef_javascript_renderer_context
     CONTEXT_PID_KEY = :elef_javascript_renderer_context_pid
 
@@ -19,15 +20,43 @@ module Source
       indexes = markdown_sources.each_index.select { |index| markdown_sources[index].include?("<!--") }
       return markdown_sources if indexes.empty?
 
-      comment_sources = indexes.map { |index| markdown_sources[index] }
-      if comment_sources.any? { |source| source.bytesize > MAX_RENDER_BYTES }
+      if indexes.any? { |index| markdown_sources[index].bytesize > MAX_RENDER_BYTES }
         raise ArgumentError, "Markdown source exceeds the renderer limit"
       end
 
-      projected = context.call("ElefRenderer.omitMarkdownCommentsMany", comment_sources)
-      indexes.each_with_index { |index, position| markdown_sources[index] = projected[position] }
+      renderer = context
+      each_comment_projection_batch(indexes, markdown_sources) do |batch|
+        projected = renderer.call(
+          "ElefRenderer.omitMarkdownCommentsMany",
+          batch.map { |index| markdown_sources[index] }
+        )
+        batch.each_with_index { |index, position| markdown_sources[index] = projected[position] }
+      end
       markdown_sources
     end
+
+    def each_comment_projection_batch(indexes, sources, max_bytes: MAX_COMMENT_PROJECTION_BATCH_BYTES)
+      batch = []
+      batch_bytes = 0
+      indexes.each do |index|
+        source_bytes = sources[index].bytesize
+        if !batch.empty? && batch_bytes + source_bytes > max_bytes
+          yield batch
+          batch = []
+          batch_bytes = 0
+        end
+
+        batch << index
+        batch_bytes += source_bytes
+        if source_bytes > max_bytes
+          yield batch
+          batch = []
+          batch_bytes = 0
+        end
+      end
+      yield batch unless batch.empty?
+    end
+    private_class_method :each_comment_projection_batch
 
     def document_link_tokens(source)
       context.call("ElefRenderer.extractDocumentLinkTokens", source.to_s)

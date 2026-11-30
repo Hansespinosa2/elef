@@ -24,6 +24,17 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
     assert_equal ["Visible", sources.last], Source::JavascriptRenderer.omit_markdown_comments_many(sources)
   end
 
+  test "comment projection batches keep each combined input under its byte budget" do
+    sources = ["unchanged", "<!--a-->", "<!--b-->", "also unchanged", "<!--c-->"]
+    batches = []
+
+    Source::JavascriptRenderer.send(:each_comment_projection_batch, [1, 2, 4], sources, max_bytes: 16) do |batch|
+      batches << batch
+    end
+
+    assert_equal [[1, 2], [4]], batches
+  end
+
   INPUTS = JSON.parse(Rails.root.join("test/javascript/fixtures/renderer-inputs.json").read).freeze
   OUTPUTS = JSON.parse(Rails.root.join("test/javascript/fixtures/renderer-outputs.json").read).freeze
 

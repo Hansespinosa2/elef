@@ -58,15 +58,21 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
       const protectedPrefix = protectUnclosedMarkdownCommentOpeners(prefix)
       const openerStart = prefix.length - "<!--".length
       if (protectedPrefix.slice(openerStart, openerStart + "\\<!--".length) === "\\<!--") {
+        const from = Math.min(openerStart, edit.from)
+        const insert = protectedPrefix.slice(from)
         return {
-          from: openerStart,
-          to: edit.from,
-          insert: `\\${prefix.slice(openerStart)}`,
-          insertedLength: "\\<!--".length
+          from,
+          to: edit.to,
+          insert,
+          insertedLength: insert.length
         }
       }
     }
-    if (!edit.insert.includes("<!--")) return edit
+    if (!edit.insert.includes("<!--")) {
+      if (!hasOddTrailingBackslashes(source, edit.from, edit.insert)) return edit
+      const insert = edit.insert + "\\"
+      return { ...edit, insert, insertedLength: insert.length }
+    }
     const insert = prepareMarkdownCommentInsertion(edit.insert, source.slice(adjacent.from, adjacent.to))
     return { ...edit, insert, insertedLength: insert.length }
   }

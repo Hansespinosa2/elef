@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { extractFirstMarkdownHeading } from "../src/heading.js"
-import { omitMarkdownComments } from "../src/markdown_comments.js"
+import { omitMarkdownComments, prepareMarkdownCommentInsertion } from "../src/markdown_comments.js"
 
 test("comments in a block quote end at the quote boundary", () => {
   const source = "> <!-- draft\n\n# Public\n\n<!-- second -->"
@@ -110,9 +110,31 @@ test("comment markers in indented code stay literal while prose comments are omi
   assert.doesNotMatch(projected, /<!-- hidden -->/)
 })
 
+test("comment delimiters in inline and fenced code stay literal without math closers", () => {
+  const source = "<!-- a --> see `<!-- b`\n\n```html\n<!-- literal -->\n```\n"
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /<!-- a -->/)
+  assert.match(projected, /`<!-- b`/)
+  assert.match(projected, /<!-- literal -->/)
+})
+
 test("retained comments cannot expose later lines inside a projected fence", () => {
   const source = "<!-- label --> ```text\n<!-- code --> ```\n<!-- literal -->\n```"
   assert.equal(omitMarkdownComments(source), "```text\n<!-- code --> ```\n<!-- literal -->\n```")
+})
+
+test("closing an unfinished list fence does not create another list item", () => {
+  const cases: Array<[string, string]> = [
+    ["- ```js\n  text", "  "],
+    ["12. ```js\n    text", "    "],
+    ["> - ```js\n>   text", ">   "]
+  ]
+  for (const [source, closingPrefix] of cases) {
+    const prepared = prepareMarkdownCommentInsertion(source)
+    assert.ok(prepared.endsWith(`\n${closingPrefix}` + "```\n"), JSON.stringify(prepared))
+    assert.equal(prepareMarkdownCommentInsertion(prepared), prepared)
+  }
 })
 
 test("exposed fences with lone CR endings keep comments literal inside code", () => {

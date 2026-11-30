@@ -88,6 +88,26 @@ test("insertions on both sides of a protected atom commit without leaking marker
   }
 })
 
+test("comments at the end of inline math keep atom counts and later edits aligned", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div>A <span data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">x</span> tail!</div>'
+  )
+  const source = "A $x<!-- note -->$ tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "A x tail!", "paragraph", block, { documentMode: true }),
+      "A $x<!-- note -->$ tail!"
+    )
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
 test("segmented edits keep a leading source note before a protected math atom", async () => {
   const { parseHTML } = await import("linkedom")
   const { document } = parseHTML(
