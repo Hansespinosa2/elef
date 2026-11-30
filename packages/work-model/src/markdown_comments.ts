@@ -896,24 +896,42 @@ export function protectUnclosedMarkdownCommentOpeners(source: string): string {
   return protectedSource
 }
 
-// When the edit removes all code content, include its opener in the deletion
-// so comment-boundary repair cannot turn an empty span into visible backticks.
+// When the edit removes all code content, include both delimiters so
+// comment-boundary repair cannot turn an empty span into visible backticks.
 export function expandDeletionAcrossEmptyInlineCode(
   source: string,
   from: number,
   to: number,
   insertion: string
 ): { from: number; to: number } | null {
-  if (insertion || from <= 0 || from >= to) return null
-  const marker = /`+$/.exec(source.slice(0, from))?.[0]
+  if (insertion || from < 0 || from >= to) return null
+  let markerBeforeStart = from
+  while (markerBeforeStart > 0 && source[markerBeforeStart - 1] === "`") markerBeforeStart -= 1
+  const markerBefore = source.slice(markerBeforeStart, from)
+  let markerAtStartEnd = from
+  while (markerAtStartEnd < source.length && source[markerAtStartEnd] === "`") markerAtStartEnd += 1
+  const markerAtStart = source.slice(from, markerAtStartEnd)
+  const marker = markerBefore || markerAtStart
   if (!marker) return null
-  const codeStart = from - marker.length
+  const codeStart = markerBefore ? from - marker.length : from
   if (sourceIsEscaped(source, codeStart)) return null
-  if (from !== codeStart + marker.length) return null
+  const contentStart = codeStart + marker.length
+  if (markerBefore && from !== contentStart) return null
+  const possibleClosers = source.slice(contentStart, Math.min(source.length, to + marker.length))
+  let possibleClosingOffset = possibleClosers.indexOf(marker)
+  let possibleClosingDelimiter = possibleClosingOffset < 0 ? -1 : contentStart + possibleClosingOffset
+  while (possibleClosingDelimiter >= 0 && possibleClosingDelimiter <= to) {
+    const possibleClosingEnd = possibleClosingDelimiter + marker.length
+    if ((possibleClosingDelimiter === 0 || source[possibleClosingDelimiter - 1] !== "`") &&
+        (possibleClosingEnd >= source.length || source[possibleClosingEnd] !== "`")) break
+    possibleClosingOffset = possibleClosers.indexOf(marker, possibleClosingOffset + 1)
+    possibleClosingDelimiter = possibleClosingOffset < 0 ? -1 : contentStart + possibleClosingOffset
+  }
+  if (possibleClosingDelimiter < 0 || possibleClosingDelimiter > to) return null
   let codeEnd = -1
   parser.configure([GFM]).parse(source).iterate({
     enter(node) {
-      if (node.name === "InlineCode" && node.from === codeStart && node.to > from) codeEnd = node.to
+      if (node.name === "InlineCode" && node.from === codeStart && node.to > contentStart) codeEnd = node.to
     }
   })
   const parsedMarker = /^`+/.exec(source.slice(codeStart))?.[0]

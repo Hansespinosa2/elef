@@ -383,6 +383,15 @@ test("deleting a code span that contains a shorter backtick run keeps following 
   assert.equal(projected.text, "cd  tail");
 });
 
+test("deleting a code span through an adjacent hidden comment preserves the note", () => {
+  const source = "`a`<!-- note -->";
+  const edit = preserveProjectionComments(source, { from: 1, to: source.length, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(result, "<!-- note -->");
+  assert.equal(projectMarkdownComments(result).text, "");
+});
+
 test("inline-looking text in fenced code is not treated as an empty inline span", () => {
   const source = "```md\n`a` cd\n```\n<!-- note -->";
   const from = source.indexOf("a");

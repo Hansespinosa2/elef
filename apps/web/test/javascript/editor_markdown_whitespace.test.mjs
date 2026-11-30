@@ -230,6 +230,14 @@ test("deleting visible code before a later note cannot expose its text", () => {
   assert.equal(projected.text.replace(/[ \t]+/g, " "), "cd tail")
 })
 
+test("deleting inline-code content beside a note removes both code delimiters", () => {
+  const source = "`a`<!-- note -->"
+  const changed = editorMarkdown.markdownForVisibleText(source, "", "paragraph", null)
+
+  assert.equal(changed, "<!-- note -->")
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "")
+})
+
 test("fence repair uses the document line ending around retained notes", () => {
   for (const lineEnding of ["\r\n", "\r"]) {
     const source = `Before${lineEnding}${lineEnding}<!-- secret -->${lineEnding}${lineEnding}After`

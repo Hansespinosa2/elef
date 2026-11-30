@@ -665,8 +665,9 @@ function replaceSourceRangeKeepingComments(
     if (range.from < safeTo && safeTo < range.to) safeTo = range.to
   }
   const emptyCodeDeletion = expandDeletionAcrossEmptyInlineCode(source, safeFrom, safeTo, insertion)
-  if (emptyCodeDeletion && !commentRanges.some(range => range.from < emptyCodeDeletion.to && range.to > emptyCodeDeletion.from)) {
+  if (emptyCodeDeletion) {
     safeFrom = emptyCodeDeletion.from
+    safeTo = emptyCodeDeletion.to
   }
   const crossed = commentRanges.filter(range => range.from < safeTo && range.to > safeFrom)
   if (!crossed.length) {
