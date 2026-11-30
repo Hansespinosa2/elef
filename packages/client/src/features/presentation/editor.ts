@@ -54,6 +54,7 @@ export interface PresentationEditorBlock {
 }
 
 export interface PresentationEditorDirective {
+  editable?: boolean
   id: string
   type: string
   range: EditorSourceRange
@@ -1049,6 +1050,7 @@ export class PresentationEditor {
     if (!slide) return
 
     const directive = slide.directives?.find((candidate) => candidate.id === block.position_directive_id)
+    if (directive?.editable === false) return
     const alignment = select.value
     let updated: string
 

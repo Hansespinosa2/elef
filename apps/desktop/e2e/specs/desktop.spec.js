@@ -1701,6 +1701,10 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
     }
   }
 
+  async assertNoPreviewText(text) {
+    assert.ok(!(await $("#desktop-preview").getText()).includes(text), `Unexpected preview text: ${text}`)
+  }
+
   async waitForArtRoots(count) {
     await browser.waitUntil(async () => (await $$("#desktop-preview [data-elef-art-root]")).length === count, {
       timeout: 10_000,

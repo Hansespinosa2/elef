@@ -44,6 +44,7 @@
     }
   },
   "dependencies": {
+    "@lezer/markdown": "1.8.0",
     "markdown-it": "14.3.3"
   },
   "files": [

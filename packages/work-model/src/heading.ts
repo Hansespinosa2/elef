@@ -1,3 +1,5 @@
+import { omitMarkdownComments } from "./markdown_comments.js"
+
 // First-h1 extraction shared by every host. This lives outside the document
 // link/graph slices on purpose: the desktop Stable profile excludes those
 // modules from its bundle (OQ-A4), but host code such as the Tauri title
@@ -9,7 +11,7 @@ interface CodeFence {
 
 export function extractFirstMarkdownHeading(source: string = ""): string | null {
   if (typeof source !== "string") return null
-  const lines = source.split(/\r\n?|\n/)
+  const lines = omitMarkdownComments(source).split(/\r\n?|\n/)
   let firstBodyLine = 0
 
   if (lines[0]?.replace(/^\uFEFF/, "").trimEnd() === "---") {

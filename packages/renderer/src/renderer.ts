@@ -3,7 +3,7 @@
 import MarkdownIt from "markdown-it"
 import hljs from "highlight.js/lib/common"
 import katex from "katex"
-import { buildEditorStructure, createDocumentLinkResolver, parseDocumentLinkAt, parsePythonFenceInfo } from "@elef/work-model"
+import { buildEditorStructure, createDocumentLinkResolver, omitMarkdownComments, parseDocumentLinkAt, parsePythonFenceInfo } from "@elef/work-model"
 import { mathSourceAt, sourceIsEscaped } from "@elef/work-model/math-source"
 import { analyzeArtList, ART_DIAGNOSTICS } from "@elef/work-model/art-source"
 import { slidePositionClasses, slidePositionLayout } from "@elef/work-model/slide-position-layout"
@@ -378,7 +378,7 @@ markdown.renderer.rules.fence = (tokens, index, options, env, self) => {
 export function collectMediaReferences(source = ""): string[] {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   const references: string[] = []
-  for (const token of markdown.parse(source, {})) {
+  for (const token of markdown.parse(omitMarkdownComments(source), {})) {
     for (const child of token.children || []) {
       if (child.type === "image") references.push(child.attrGet("src") || "")
     }
@@ -390,7 +390,7 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
   const documentNodes = options.documentNodes || []
-  return markdown.render(source, {
+  return markdown.render(omitMarkdownComments(source), {
     mediaBaseUrl: options.mediaBaseUrl || "",
     mediaMap: options.mediaMap || {},
     allowRemoteMedia: options.allowRemoteMedia === true,

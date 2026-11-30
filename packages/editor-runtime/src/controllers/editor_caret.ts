@@ -1,3 +1,4 @@
+import { removeSourceKeepingComments } from "@elef/work-model/document-transforms"
 import { scanMathSource } from "@elef/work-model/math-source"
 
 export function visibleOffsetAtPoint(root: Node, target: Node, offset: number): number | null {
@@ -118,7 +119,7 @@ export function removeEmptyBlockSource(source: string, from: number, to: number)
     end += newline.length
   }
 
-  return `${leading}${source.slice(end)}`
+  return removeSourceKeepingComments(source, start, end)
 }
 
 function moveToNeighbor(event: KeyboardEvent, projection: Element, block: Element, selection: Selection, direction: number, preferredX: number | null): boolean {

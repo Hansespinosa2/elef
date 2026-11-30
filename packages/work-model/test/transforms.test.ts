@@ -2,6 +2,8 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import {
   frontMatterHasKey,
+  buildEditorMap,
+  removeBlock,
   normalizeThemeValue,
   normalizeTypographyValue,
   readStyleOverrides,
@@ -153,4 +155,12 @@ test("anchor lines number content lines after front matter", () => {
   assert.deepEqual(sourceAnchorLines("---\ntitle: x\n---\n"), [4])
   assert.deepEqual(sourceAnchorLines("---\r\ntitle: x\r\n---\r\n# T\r\n"), [4])
   assert.throws(() => sourceAnchorLines(null), TypeError)
+})
+
+test("rename, source anchors and block removal preserve source notes", () => {
+  const source = "<!--\n# Hidden\n-->\n\n# Visible <!-- inline -->\n\n:::align{right}\n\n<!-- keep this -->\n\nBlock"
+  assert.equal(replaceFirstHeading(source, "Renamed"), source.replace("Visible", "Renamed"))
+  assert.deepEqual(sourceAnchorLines(source), [5, 11])
+  const slide = buildEditorMap(source, { mode: "presentation" }).slides[0]
+  assert.equal(removeBlock(source, slide, slide?.blocks[1]), source.slice(0, source.indexOf(":::align")) + "<!-- keep this -->\n")
 })

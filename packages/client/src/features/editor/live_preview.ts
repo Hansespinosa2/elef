@@ -5,7 +5,7 @@ import { Decoration, EditorView, WidgetType } from "@codemirror/view"
 import type { DecorationSet } from "@codemirror/view"
 import { MERMAID_ERROR_CLASS, renderMermaidSvg } from "./mermaid_runtime.js"
 import { mountPythonExecutionResult, normalizePythonCode, runPythonCode } from "./python_runtime.js"
-import { parsePythonFenceInfo } from "@elef/work-model/document-map"
+import { maskMarkdownComments, parsePythonFenceInfo } from "@elef/work-model/document-map"
 
 export const livePreviewMode = StateEffect.define<boolean>()
 export const pythonFenceRunEffect = StateEffect.define<number>()
@@ -443,7 +443,7 @@ export interface ExecutablePythonFenceRange {
 }
 
 export function findExecutablePythonFenceAt(state: EditorState, pos: number): ExecutablePythonFenceRange | null {
-  const source = state.doc.toString()
+  const source = maskMarkdownComments(state.doc.toString())
   const lines = source.split("\n")
   let offset = 0
   let fence: { marker: string; length: number; start: number; showCode: boolean } | null = null
@@ -692,7 +692,7 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
   }
 
   try {
-    const source = state.doc.toString()
+    const source = maskMarkdownComments(state.doc.toString())
     const decorations: Range<Decoration>[] = []
     addBlockMarkup(decorations, state, source)
     addInlineMarkup(decorations, state, source, inlineRangesOutsideFences(source))

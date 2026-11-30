@@ -395,3 +395,87 @@ test("executable python fences render output-first and show-code containers whil
   assert.match(showCodeHtml, /^<div class="elef-python-block elef-python-show-code"><pre class="elef-python-code"><code class="highlight python">/)
   assert.match(showCodeHtml, /<pre class="elef-python-source">x = 1 \+ 2\nprint\(x\)\n<\/pre><div class="elef-python-output"><\/div><\/div>\n$/)
 })
+
+test("source comments are omitted before work structure and Markdown rendering", () => {
+  const source = [
+    "# Visible heading",
+    "",
+    "<!--",
+    "# Hidden heading",
+    "",
+    "---",
+    ":::step",
+    ":::position{bottom}",
+    ":::art",
+    "- Hidden item",
+    "![hidden](hidden.png)",
+    "-->",
+    "",
+    "Keep **bold** <!-- hidden inline --> next.",
+    "",
+    "---",
+    "",
+    "# Second slide"
+  ].join("\r\n")
+
+  for (const kind of ["document", "presentation"]) {
+    const result = renderPreviewCore({ source, kind })
+    assert.doesNotMatch(result.html, /Hidden|hidden inline|&lt;!--|<!--/)
+    assert.match(result.html, /Visible heading/)
+    assert.match(result.html, /<strong>bold<\/strong> +next/)
+    assert.match(result.html, /Second slide/)
+    assert.deepEqual(result.warnings, [])
+    assert.equal(result.editor_map.slides.length, kind === "document" ? 1 : 2)
+    assert.deepEqual(result.editor_map.directives, [])
+    const region = result.editor_map.editable_regions.find(region => region.text.includes("hidden inline"))
+    assert.ok(region)
+    assert.equal(region.editable, false)
+    assert.equal(source.slice(region.range.start, region.range.end), region.text)
+    assert.equal(result.editor_map.editable_regions.at(-1)?.text, "Second slide")
+  }
+  assert.deepEqual(collectMediaReferences(source), [])
+})
+
+test("comment delimiters remain literal in Markdown code and escaped prose", () => {
+  const source = [
+    "`<!-- inline -->`",
+    "",
+    "    <!-- indented -->",
+    "",
+    "```html",
+    "<!-- fenced -->",
+    "```",
+    "",
+    "\\<!-- escaped -->",
+    "",
+    "<!-- hidden --><!-- also hidden --> **visible**",
+    "",
+    "<!-- unfinished"
+  ].join("\n")
+  const html = renderMarkdownBlock(source)
+  for (const word of ["inline", "indented", "fenced", "escaped", "unfinished"]) assert.match(html, new RegExp(word))
+  assert.doesNotMatch(html, /hidden|<code>\s*<strong>/)
+  assert.match(html, /<strong>visible<\/strong>/)
+  assert.match(renderMarkdownBlock("<script>script text</script>"), /&lt;script&gt;/)
+})
+
+test("keeps a multiline inline comment inside a single source block", () => {
+  const source = "Before <!-- hidden\r\nworking note --> after.\r\n\r\nFollowing"
+  const { html, editor_map: map } = renderPreviewCore({ source, kind: "document" })
+  const blocks = map.slides[0]?.blocks
+  assert.equal(blocks?.length, 2)
+  assert.equal(blocks?.[0]?.markdown, "Before <!-- hidden\r\nworking note --> after.")
+  assert.equal(blocks?.[1]?.range.start, source.indexOf("Following"))
+  assert.match(html, /<p>Before +after\.<\/p>/)
+  assert.doesNotMatch(html, /working note/)
+})
+
+test("comment parsing respects Markdown and math context around the comment", () => {
+  assert.equal(renderMarkdownBlock("<!-- hidden -->    **visible**"), "<p><strong>visible</strong></p>\n")
+  assert.equal(renderMarkdownBlock("> <!--\n> hidden\n> --> visible"), "<blockquote>\n<p>visible</p>\n</blockquote>\n")
+  assert.match(renderMarkdownBlock("<span>\n<!-- hidden -->"), /&lt;span&gt;/)
+  assert.doesNotMatch(renderMarkdownBlock("<span>\n<!-- hidden -->"), /hidden/)
+  assert.doesNotMatch(renderMarkdownBlock("a <!----> <!-- x--y --> b"), /!--|x--y/)
+  assert.doesNotMatch(renderMarkdownBlock("\\(a\n\n<!-- hidden -->\n\nb\\)"), /hidden/)
+  assert.match(renderMarkdownBlock("$$\n<!-- math -->\n$$"), /katex-display/)
+})

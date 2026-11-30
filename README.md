@@ -19,3 +19,7 @@ Elef is a Markdown authoring and presentation application with a Rails web app a
 - [Mac mini deployment runbook](docs/mac-mini-deployment.md)
 
 The development guide covers the current Omarchy server, clean local setup, the `bin/check` tiers, Rails system tests, and the shared web/desktop parity harness.
+
+### Markdown source comments
+
+Wrap a note or draft in `<!--` and `-->` to keep it in the Markdown source and hide it from the preview and rendered document. For a multi-paragraph draft, put the opening and closing markers on their own lines. The markers are literal in Markdown code spans and code blocks.

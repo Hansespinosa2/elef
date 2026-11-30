@@ -172,3 +172,13 @@ test("malformed portable Markdown metadata safely falls back to the work identit
   const graph = buildDocumentGraph([{ id: "manifest-uuid", name: "Notes", source: "---\nelef_document_key: [bad\n---\n# Notes" }])
   assert.equal(graph.nodes[0]?.documentKey, "manifest-uuid")
 })
+
+test("commented headings and links do not supply Work metadata", () => {
+  const source = "<!--\r\n# Hidden\r\n[[Secret]]\r\n-->\r\n# Visible <!-- note -->\r\n\r\n<!-- draft --> [[Public]]"
+  assert.equal(extractFirstMarkdownHeading(source), "Visible")
+  assert.deepEqual(extractDocumentLinkTokens(source), [{
+    title: "Public",
+    start: source.indexOf("[[Public]]"),
+    end: source.length
+  }])
+})

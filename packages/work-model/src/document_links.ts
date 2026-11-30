@@ -1,3 +1,5 @@
+import { projectMarkdownComments } from "./markdown_comments.js"
+
 export interface DocumentLinkToken {
   title: string;
   start: number;
@@ -69,8 +71,9 @@ interface CodeFence {
   length: number;
 }
 
-export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToken[] {
-  if (typeof source !== "string") return []
+export function extractDocumentLinkTokens(rawSource: string = ""): DocumentLinkToken[] {
+  if (typeof rawSource !== "string") return []
+  const { text: source, originalOffset } = projectMarkdownComments(rawSource)
   const links: DocumentLinkToken[] = []
   let fence: CodeFence | null = null
   let lineStart = 0
@@ -98,7 +101,11 @@ export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToke
         }
         if (!isEscaped(line, start) && !inlineCodeContains(line, start, token.end) &&
             isLinkableDocumentTitle(token.title)) {
-          links.push({ ...token, start: lineStart + token.start, end: lineStart + token.end })
+          links.push({
+            ...token,
+            start: originalOffset(lineStart + token.start, true),
+            end: originalOffset(lineStart + token.end)
+          })
         }
         cursor = token.end
       }

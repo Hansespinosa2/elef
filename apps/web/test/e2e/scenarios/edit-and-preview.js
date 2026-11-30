@@ -1,7 +1,8 @@
 import { undoRedoSessionWorkflow } from "./undo-redo-session.js"
 import { insertImageWorkflow } from "./insert-image.js"
 
-export const SAVED_SOURCE = "# Saved by shared scenario\n\nThe editor autosaved this text.\n\nSee [[E2E linked]].\n"
+const hiddenNote = "Unpublished comment sentinel."
+export const SAVED_SOURCE = `# Saved by shared scenario\n\nThe editor autosaved this text.\n\n<!-- ${hiddenNote} -->\n\nSee [[E2E linked]].\n`
 
 export async function editAndPreviewWorkflow(ui) {
   await ui.openWork()
@@ -32,6 +33,7 @@ export async function editAndPreviewWorkflow(ui) {
   const sourceWithImage = await insertImageWorkflow(ui)
   await ui.showVisualMode()
   await ui.waitForPreview("The editor autosaved this text.")
+  await ui.assertNoPreviewText(hiddenNote)
   const visualSource = sourceWithImage.replace("The editor autosaved this text.", "The visual editor changed this text.")
   await ui.editVisualText("The editor autosaved this text.", "The visual editor changed this text.")
   await ui.waitForSource(visualSource)
@@ -40,12 +42,13 @@ export async function editAndPreviewWorkflow(ui) {
 
   await ui.openWork("E2E document")
   const originalDocument = await ui.readSource()
-  const updatedDocument = `${originalDocument.trimEnd()}\n\nAfter saving, see [[E2E linked]].\n`
+  const updatedDocument = `${originalDocument.trimEnd()}\n\n<!-- ${hiddenNote} -->\n\nAfter saving, see [[E2E linked]].\n`
   await ui.replaceSource(updatedDocument)
   await ui.waitForSource(updatedDocument)
   await ui.waitForSaved(updatedDocument)
   await ui.refreshPreview()
   await ui.showVisualMode()
   await ui.assertDocumentLinkPreview("E2E linked")
+  await ui.assertNoPreviewText(hiddenNote)
   await ui.openWork()
 }

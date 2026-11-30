@@ -1,3 +1,5 @@
+import { markdownCommentRanges, maskMarkdownComments, omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
+export { maskMarkdownComments, omitMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
@@ -190,11 +192,14 @@ export function buildEditorStructure(
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   if (mode !== "presentation" && mode !== "document") throw new TypeError("Unsupported document mode")
 
-  const frontMatter = initialFrontMatter(source)
+  const projection = projectMarkdownComments(source)
+  const projectedSource = projection.text
+  const originalOffset = projection.originalOffset
+  const frontMatter = initialFrontMatter(projectedSource)
   const bodyStart = frontMatter?.bodyStart ?? 0
   const ranges: SlideSourceRange[] = mode === "document"
-    ? [{ start: bodyStart, end: source.length, delimiterStart: null, delimiterEnd: null }]
-    : slideSourceRanges(source, bodyStart)
+    ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
+    : slideSourceRanges(projectedSource, bodyStart)
   const context: MarginContext = { section: null, subsection: null }
   const map: EditorMap = {
     version: 1,
@@ -202,8 +207,8 @@ export function buildEditorStructure(
     mode,
     source_length: source.length,
     front_matter: frontMatter ? {
-      range: { start: 0, end: frontMatter.bodyStart },
-      body_start: frontMatter.bodyStart
+      range: { start: 0, end: originalOffset(bodyStart) },
+      body_start: originalOffset(bodyStart)
     } : null,
     slides: [],
     directives: [],
@@ -213,13 +218,13 @@ export function buildEditorStructure(
   const warnings: string[] = []
 
   ranges.forEach((range, index) => {
-    const sectionSource = source.slice(range.start, range.end)
+    const sectionSource = projectedSource.slice(range.start, range.end)
     const normalizedSection = sectionSource.replace(/\r\n?/g, "\n")
     const idPrefix = `slide-${index + 1}-art`
     const artResolution = resolveArtBindings(sectionSource, { idPrefix })
     const boundaryMap = artResolution.boundary_map
     const metadata = slideMetadata(normalizedSection, context, mode, artResolution, boundaryMap)
-    const result = editorBlocks(source, range.start, range.end, metadata, index, mode, artResolution, boundaryMap)
+    const result = editorBlocks(source, projectedSource, originalOffset, range.start, range.end, metadata, index, mode, artResolution, boundaryMap)
     let blocks = result.blocks
     let regions = result.regions
     // Both modes edit empty paragraphs (Enter opens one): placeholders
@@ -227,23 +232,27 @@ export function buildEditorStructure(
     const empty = emptyEditorBlocks(source, index, blocks)
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
+    const sourceRange = {
+      start: originalOffset(range.start),
+      end: range.end === projectedSource.length ? source.length : originalOffset(range.end)
+    }
     const slideMap: MapSlide = {
       id: `slide-${index + 1}`,
       index,
       layout: metadata.layout,
-      range: { start: range.start, end: range.end },
-      source_range: { start: range.start, end: range.end },
+      range: sourceRange,
+      source_range: { ...sourceRange },
       delimiter_range: range.delimiterStart === null || range.delimiterEnd === null
         ? null
-        : { start: range.delimiterStart, end: range.delimiterEnd },
+        : { start: originalOffset(range.delimiterStart), end: originalOffset(range.delimiterEnd) },
       blocks,
       directives: result.directives,
       art_diagnostics: artResolution.diagnostics.map((diagnostic): MapArtDiagnostic => ({
         ...diagnostic,
         slide_id: `slide-${index + 1}`,
         source_range: {
-          start: range.start + diagnostic.source_range.start,
-          end: range.start + diagnostic.source_range.end
+          start: originalOffset(range.start + diagnostic.source_range.start),
+          end: originalOffset(range.start + diagnostic.source_range.end)
         }
       })),
       editable_regions: regions
@@ -265,13 +274,13 @@ export function buildEditorStructure(
     editorMap: map,
     slides: parsedSlides,
     warnings,
-    style: readStyle(source),
-    marginSettings: marginSettings(source)
+    style: readStyle(projectedSource),
+    marginSettings: marginSettings(projectedSource)
   }
 }
 
 export function readStyle(source: string): EditorStyle {
-  const frontMatter = initialFrontMatter(source)
+  const frontMatter = initialFrontMatter(omitMarkdownComments(source))
   const read = (key: string, fallback: string, vocabulary: Set<string>): string => {
     if (!frontMatter) return fallback
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
@@ -290,7 +299,7 @@ export function readStyle(source: string): EditorStyle {
 }
 
 export function readStyleOverrides(source: string): { theme: string | null; typography: string | null } {
-  const frontMatter = initialFrontMatter(source)
+  const frontMatter = initialFrontMatter(omitMarkdownComments(source))
   const read = (key: string, normalizer: (value: unknown) => string): string | null => {
     if (!frontMatter) return null
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
@@ -312,11 +321,11 @@ export function readStyleOverrides(source: string): { theme: string | null; typo
 export function replaceFirstHeading(source: unknown, title: unknown): string {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
-  const front = initialFrontMatter(source)
-  const bodyStart = front?.bodyStart ?? 0
+  const projection = projectMarkdownComments(source)
+  const front = initialFrontMatter(projection.text)
+  const bodyStart = projection.originalOffset(front?.bodyStart ?? 0)
   let fence: FenceState | null = null
-  for (const line of sourceLines(source)) {
-    if (line.end <= bodyStart) continue
+  for (const line of sourceLines(projection.text, front?.bodyStart ?? 0)) {
     const incoming = fenceMarker(line.text)
     if (fence) {
       if (incoming) fence = toggleFence(fence, incoming)
@@ -328,9 +337,16 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     }
     const heading = /^([ \t]{0,3}#)(?:[ \t]+|$)/.exec(line.text)
     if (!heading) continue
-    const marker = heading[1] ?? ""
-    const ending = source.slice(line.start + line.text.length, line.end)
-    return source.slice(0, line.start) + `${marker} ${normalizedTitle}${ending}` + source.slice(line.end)
+    const start = projection.originalOffset(line.start)
+    const contentEnd = projection.originalOffset(line.start + line.text.length, true)
+    const comments = markdownCommentRanges(source)
+      .filter(comment => comment.start >= start && comment.end <= contentEnd)
+      .map(comment => source.slice(comment.start, comment.end))
+    const eol = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
+    const preceding = comments.filter(comment => /[\r\n]/.test(comment)).map(comment => comment + eol).join("")
+    const inline = comments.filter(comment => !/[\r\n]/.test(comment))
+    const suffix = inline.length ? ` ${inline.join(" ")}` : ""
+    return source.slice(0, start) + `${preceding}${heading[1]} ${normalizedTitle}${suffix}` + source.slice(contentEnd)
   }
   const body = source.slice(bodyStart)
   const prefix = source.slice(0, bodyStart)
@@ -341,13 +357,12 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
 
 export function sourceAnchorLines(source: unknown): number[] {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
-  const front = initialFrontMatter(source)
-  const bodyLine = front ? source.slice(0, front.bodyStart).split("\n").length : 1
-  const rawLines = source.match(/[^\n]*\n?/g) ?? []
+  const visible = maskMarkdownComments(source)
+  const front = initialFrontMatter(visible)
+  const bodyLine = front ? front.closingLine + 2 : 1
   const anchors: number[] = []
-  rawLines.filter(part => part !== "").forEach((raw, index) => {
-    const text = raw.replace(/[\r\n]+$/, "")
-    if (index + 1 < bodyLine || !text.trim() || /^\s*:::/.test(raw)) return
+  sourceLines(visible).forEach((line, index) => {
+    if (index + 1 < bodyLine || !line.text.trim() || /^\s*:::/.test(line.text)) return
     anchors.push(index + 1)
   })
   return anchors.length ? anchors : [bodyLine]
@@ -418,6 +433,8 @@ interface PendingPosition {
 
 function editorBlocks(
   source: string,
+  projectedSource: string,
+  originalOffset: (offset: number, afterComment?: boolean) => number,
   start: number,
   end: number,
   slide: SlideMetadata,
@@ -426,7 +443,7 @@ function editorBlocks(
   artResolution: ArtBindings,
   sourceBoundaryMap: ArtBoundaryMap
 ): { blocks: MapBlock[]; directives: MapDirective[]; regions: MapRegion[] } {
-  const lines = sourceLines(source, start, end)
+  const lines = sourceLines(projectedSource, start, end)
   const artBindings = indexArtBindings(artResolution.bindings, lines.length, start)
   const artDirectivesByLine = new Map(artResolution.directives.map((directive) => [directive.line, directive]))
   const boundaryMap = toBoundarySets(sourceBoundaryMap)
@@ -450,12 +467,13 @@ function editorBlocks(
     const first = current[0]
     const last = current.at(-1)
     if (!first || !last) return
-    const blockStart = first.start
-    const blockEnd = last.end
+    const blockStart = originalOffset(first.start)
+    const blockEnd = originalOffset(last.end, last.end === end && !/[\r\n]/.test(projectedSource[last.end - 1] ?? ""))
     const markdown = source.slice(blockStart, blockEnd).replace(/(?:\r\n|\r|\n)$/, "")
+    const projectedMarkdown = projectedSource.slice(first.start, last.end).replace(/(?:\r\n|\r|\n)$/, "")
     const blockIndex = blocks.length
     const id = `slide-${slideIndex + 1}-block-${blockIndex + 1}`
-    const kind = editableBlockKind(markdown, currentMultiConstruct)
+    const kind = editableBlockKind(projectedMarkdown, currentMultiConstruct)
     const range: SourceRange = { start: blockStart, end: blockEnd }
     const contentRange: SourceRange = { start: blockStart, end: blockStart + markdown.length }
     const block: MapBlock = {
@@ -471,17 +489,21 @@ function editorBlocks(
     }
     const revealEvent = slide.blocks[blockIndex]?.reveal_event
     if (revealEvent !== undefined) block.reveal_event = revealEvent
-    const artBinding = artBindings.byTargetStart.get(blockStart)
+    const artBinding = artBindings.byTargetStart.get(first.start)
     if (artBinding) {
       block.art = {
         directive_id: artBinding.directive_id,
         source_range: {
-          start: start + artBinding.directive_range.start,
-          end: start + artBinding.directive_range.end
+          start: originalOffset(start + artBinding.directive_range.start),
+          end: originalOffset(start + artBinding.directive_range.end)
         }
       }
     }
     const region = editableRegion(markdown, blockStart, id, slideIndex, blockIndex, kind, slide, mode, currentMultiConstruct)
+    if (markdown !== projectedMarkdown) {
+      region.editable = false
+      delete region.empty_heading
+    }
     block.editable_region_id = region.id
     blocks.push(block)
     regions.push(region)
@@ -528,7 +550,11 @@ function editorBlocks(
       flush()
       const text = line.text.trim()
       const artDirective = artDirectivesByLine.get(lineIndex)
-      const directive = editorDirective(line, text, slideIndex, directives.length, mode)
+      const directiveLine = { ...line, start: originalOffset(line.start), end: originalOffset(line.end) }
+      const directive = editorDirective(directiveLine, text, slideIndex, directives.length, mode)
+      if (projectedSource.slice(line.start, line.end) !== source.slice(directiveLine.start, directiveLine.end)) {
+        directive.editable = false
+      }
       if (artDirective) {
         directive.id = artDirective.id
         directive.type = artDirective.type === "art" ? "art" : "art_invalid"

@@ -40,6 +40,7 @@ export interface DocumentEditorBlock {
 }
 
 export interface DocumentEditorDirective {
+  editable?: boolean
   id: string
   type: string
   range: DocumentEditorRange
@@ -1457,6 +1458,7 @@ export class DocumentEditor {
     const slide = map.slides?.find((candidate) => candidate.blocks?.some((item) => item.id === block.id))
     if (!slide) return
     const directive = slide?.directives?.find((candidate) => candidate.id === block.position_directive_id)
+    if (directive?.editable === false) return
 
     const horizontal = control.value
     if (!horizontal) {

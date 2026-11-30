@@ -7,6 +7,9 @@
 // map bookkeeping, commits, and DOM updates stay host-side. No DOM, React,
 // filesystem, network, Rails or Tauri.
 
+import { removeSourceKeepingComments } from "./markdown_comments.js"
+export { removeSourceKeepingComments } from "./markdown_comments.js"
+
 // Minimal structural views of the editor map: the transforms accept any map
 // object with these fields (including the client editors' local shapes),
 // never the full document-map interfaces, so no runtime import couples the
@@ -217,10 +220,8 @@ export function removeBlock(
   const span = blockOperationRange(block, slide)
   if (!span) return null
   const before = source.slice(0, span.from)
-  let after = source.slice(span.to)
-  if (before.trim() === "" && after.startsWith("\n")) after = after.slice(1)
-  else if (after.startsWith("\n") && before.endsWith("\n\n")) after = after.slice(1)
-  return `${before}${after}`
+  const skipBlank = source[span.to] === "\n" && (before.trim() === "" || before.endsWith("\n\n"))
+  return removeSourceKeepingComments(source, span.from, span.to + (skipBlank ? 1 : 0))
 }
 
 export function moveBlock(
