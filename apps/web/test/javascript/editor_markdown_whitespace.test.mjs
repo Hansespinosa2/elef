@@ -225,8 +225,9 @@ test("deleting visible code before a later note cannot expose its text", () => {
   const changed = editorMarkdown.markdownForVisibleText(source, " cd tail", "paragraph", null)
   const projected = markdownComments.projectMarkdownComments(changed)
 
+  assert.equal(changed, "cd <!-- note " + tick + " --> tail")
   assert.equal(projected.sourceCommentRanges.length, 1)
-  assert.doesNotMatch(projected.text, /note/)
+  assert.equal(projected.text.replace(/[ \t]+/g, " "), "cd tail")
 })
 
 test("fence repair uses the document line ending around retained notes", () => {

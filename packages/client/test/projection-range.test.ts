@@ -351,6 +351,18 @@ test("deleting visible code before a later note cannot expose its text", () => {
   assert.doesNotMatch(projected.text, /note/);
 });
 
+test("deleting all inline-code content beside a later note leaves no visible delimiters", () => {
+  const tick = String.fromCharCode(96);
+  const source = tick + "a" + tick + " cd <!-- note " + tick + " --> tail";
+  const edit = preserveProjectionComments(source, { from: 1, to: 4, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(result, "cd <!-- note " + tick + " --> tail");
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.equal(projected.text.replace(/[ \t]+/g, " "), "cd tail");
+});
+
 test("an unrelated later note does not cancel inserted inline formatting", () => {
   const tick = String.fromCharCode(96);
   const source = "Before\n\nword" + tick + "<!-- note -->";

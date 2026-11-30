@@ -896,6 +896,25 @@ export function protectUnclosedMarkdownCommentOpeners(source: string): string {
   return protectedSource
 }
 
+// When the edit removes all code content, include its opener in the deletion
+// so comment-boundary repair cannot turn an empty span into visible backticks.
+export function expandDeletionAcrossEmptyInlineCode(
+  source: string,
+  from: number,
+  to: number,
+  insertion: string
+): { from: number; to: number } | null {
+  if (insertion || from <= 0 || from >= to) return null
+  const marker = /`+$/.exec(source.slice(0, from))?.[0]
+  if (!marker) return null
+  const codeStart = from - marker.length
+  if (sourceIsEscaped(source, codeStart)) return null
+  const codeSpan = /^(`+)([^`\r\n]+?)\1/.exec(source.slice(codeStart))
+  if (!codeSpan || codeSpan[1] !== marker || from !== codeStart + marker.length) return null
+  const codeEnd = codeStart + codeSpan[0].length
+  return to >= codeEnd ? { from: codeStart, to } : null
+}
+
 // Retained comments are appended to visual edits. Keep unfinished Markdown
 // fences from turning those comments into visible code, while preserving
 // comment-like text that the inserted fence already owns.

@@ -3,6 +3,7 @@
 // Resolve both endpoints before mutation and commit the same source range
 // the editing engine would replace in source mode.
 import {
+  expandDeletionAcrossEmptyInlineCode,
   prepareMarkdownCommentInsertion,
   projectMarkdownComments,
   protectUnclosedMarkdownCommentOpeners
@@ -121,7 +122,11 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     return { ...edit, insert, insertedLength: insert.length }
   }
   if (edit.from > edit.to) return edit
-  const expanded = expandRangeToComments(edit.from, edit.to, comments)
+  let expanded = expandRangeToComments(edit.from, edit.to, comments)
+  const emptyCodeDeletion = expandDeletionAcrossEmptyInlineCode(source, expanded.from, expanded.to, edit.insert)
+  if (emptyCodeDeletion && !comments.some(range => range.from < emptyCodeDeletion.to && range.to > emptyCodeDeletion.from)) {
+    expanded = { ...expanded, from: emptyCodeDeletion.from }
+  }
   const crossed = comments.filter(range => range.from < expanded.to && range.to > expanded.from)
   if (!crossed.length) {
     const adjacent = comments.find(range => range.from === expanded.to)

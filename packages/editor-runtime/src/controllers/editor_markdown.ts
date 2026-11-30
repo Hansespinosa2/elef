@@ -2,7 +2,11 @@ import { cachedKatex, loadKatex } from "../lib/katex_loader.js"
 import type { RevealActives, RevealToken } from "./editor_reveal.js"
 
 import { mathSourceAt, scanMathSource } from "@elef/work-model/math-source"
-import { prepareMarkdownCommentInsertion, projectMarkdownComments } from "@elef/work-model/markdown-comments"
+import {
+  expandDeletionAcrossEmptyInlineCode,
+  prepareMarkdownCommentInsertion,
+  projectMarkdownComments
+} from "@elef/work-model/markdown-comments"
 
 type HiddenCommentRange = { from: number; to: number; containerPrefix?: string }
 type MathCommentRange = { start: number; end: number }
@@ -659,6 +663,10 @@ function replaceSourceRangeKeepingComments(
   for (const range of commentRanges) {
     if (range.from < safeFrom && safeFrom < range.to) safeFrom = range.from
     if (range.from < safeTo && safeTo < range.to) safeTo = range.to
+  }
+  const emptyCodeDeletion = expandDeletionAcrossEmptyInlineCode(source, safeFrom, safeTo, insertion)
+  if (emptyCodeDeletion && !commentRanges.some(range => range.from < emptyCodeDeletion.to && range.to > emptyCodeDeletion.from)) {
+    safeFrom = emptyCodeDeletion.from
   }
   const crossed = commentRanges.filter(range => range.from < safeTo && range.to > safeFrom)
   if (!crossed.length) {
