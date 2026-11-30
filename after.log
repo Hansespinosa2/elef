@@ -1,0 +1,48 @@
+
+added 74 packages, and audited 80 packages in 692ms
+
+19 packages are looking for funding
+  run `npm fund` for details
+
+found 0 vulnerabilities
+
+> build:packages
+> npm run build --prefix packages/work-model && npm run renderer:build && npm run build --prefix packages/client && npm run build --prefix packages/editor-runtime
+
+
+> @elef/work-model@0.1.0 build
+> node build.mjs
+
+packages/work-model: dist/elef-work-model.js + dist/document-map.js + dist/document-links.js + dist/document-transforms.js + dist/art-source.js + dist/slide-position-layout.js + dist/elef-work-model.stable.js built
+
+> renderer:build
+> node packages/renderer/build.mjs
+
+packages/renderer: dist/elef-renderer.js + dist/projection.js built (bare entries; the composed IIFE lives in packages/editor-runtime)
+
+> @elef/client@0.1.0 build
+> node build.mjs
+
+packages/client built: dist/elef-client.js + dist/elef-client.stable.js + dist/sanitize.js + dist/presentation-chrome.js + dist/vim-preferences.js + dist/shortcuts.js + dist/port-session.js + dist/pptx-test-internals.js + dist/pptx-engine.js + dist/preview-core.js + dist/pptx-model.js + dist/editor.js + dist/editor-test-internals.js + dist/python-worker.js
+
+> @elef/editor-runtime@0.1.0 build
+> node build.mjs
+
+packages/editor-runtime: dist/ entries bundled (including index.stable.js) + modules transpiled from src/
+≈ tailwindcss v4.3.3
+
+Done in 46ms
+
+Run options: --seed 58967
+
+# Running:
+
+Warning: The code in the `before_fork` block will not execute in the current Puma configuration. The `before_fork` block only executes in Puma's cluster mode. To fix this, either remove the `before_fork` call or increase Puma's worker count above zero. 
+Capybara starting Puma...
+* Version 8.1.3, codename: Puma Psychosis
+* Min threads: 0, max threads: 4
+* Listening on http://127.0.0.1:34521
+.
+
+Finished in 1.315173s, 0.7604 runs/s, 2.2811 assertions/s.
+1 runs, 3 assertions, 0 failures, 0 errors, 0 skips
