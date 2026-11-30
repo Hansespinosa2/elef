@@ -363,6 +363,15 @@ test("deleting all inline-code content beside a later note leaves no visible del
   assert.equal(projected.text.replace(/[ \t]+/g, " "), "cd tail");
 });
 
+test("a closing backtick is not expanded as a new empty inline-code span", () => {
+  const source = "`a`b` cd <!-- note -->";
+  const edit = preserveProjectionComments(source, { from: 3, to: 5, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(result, "`a` cd <!-- note -->");
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+});
+
 test("inline-looking text in fenced code is not treated as an empty inline span", () => {
   const source = "```md\n`a` cd\n```\n<!-- note -->";
   const from = source.indexOf("a");
