@@ -70,10 +70,20 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     }
     if (!edit.insert.includes("<!--")) {
       const insert = hasOddTrailingBackslashes(source, edit.from, edit.insert) ? `${edit.insert}\\` : edit.insert
-      const safeInsert = prepareMarkdownCommentInsertion(insert, source.slice(adjacent.from, adjacent.to), source.slice(adjacent.to))
+      const safeInsert = prepareMarkdownCommentInsertion(
+        insert,
+        source.slice(adjacent.from, adjacent.to),
+        source.slice(adjacent.to),
+        source.slice(0, edit.from)
+      )
       return { ...edit, insert: safeInsert, insertedLength: safeInsert.length }
     }
-    const insert = prepareMarkdownCommentInsertion(edit.insert, source.slice(adjacent.from, adjacent.to), source.slice(adjacent.to))
+    const insert = prepareMarkdownCommentInsertion(
+      edit.insert,
+      source.slice(adjacent.from, adjacent.to),
+      source.slice(adjacent.to),
+      source.slice(0, edit.from)
+    )
     return { ...edit, insert, insertedLength: insert.length }
   }
   if (edit.from > edit.to) return edit
@@ -81,9 +91,17 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
   const crossed = comments.filter(range => range.from < expanded.to && range.to > expanded.from)
   if (!crossed.length) {
     const adjacent = comments.find(range => range.from === expanded.to)
-    const insert = adjacent && hasOddTrailingBackslashes(source, expanded.from, edit.insert)
+    let insert = adjacent && hasOddTrailingBackslashes(source, expanded.from, edit.insert)
       ? `${edit.insert}\\`
       : edit.insert
+    if (adjacent) {
+      insert = prepareMarkdownCommentInsertion(
+        insert,
+        source.slice(adjacent.from, adjacent.to),
+        source.slice(adjacent.to),
+        source.slice(0, expanded.from)
+      )
+    }
     return insert === edit.insert ? { ...edit, ...expanded } : { ...edit, ...expanded, insert, insertedLength: insert.length }
   }
   let insert = edit.insert
@@ -100,7 +118,7 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     }
     retainedComments += preserved
   }
-  insert = prepareMarkdownCommentInsertion(insert, retainedComments, source.slice(expanded.to))
+  insert = prepareMarkdownCommentInsertion(insert, retainedComments, source.slice(expanded.to), source.slice(0, expanded.from))
   return { from: expanded.from, to: expanded.to, insert: `${insert}${retainedComments}`, insertedLength: insert.length }
 }
 

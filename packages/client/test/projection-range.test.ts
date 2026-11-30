@@ -169,6 +169,22 @@ test("retained notes stay outside newly opened fences while code comments stay l
   assert.equal(projectMarkdownComments(quotedResult).text, "> ```html\n> ```\n");
 })
 
+test("fence preparation uses the unchanged prefix around an adjacent note", () => {
+  const inlineSource = "before<!-- note -->after";
+  const at = inlineSource.indexOf("<!--");
+  const inlineEdit = preserveProjectionComments(inlineSource, { from: at, to: at, insert: "```" });
+  const inlineResult = `${inlineSource.slice(0, inlineEdit.from)}${inlineEdit.insert}${inlineSource.slice(inlineEdit.to)}`;
+  assert.equal(inlineEdit.insert, "```");
+  assert.equal(projectMarkdownComments(inlineResult).sourceCommentRanges.length, 1);
+
+  const blockSource = "before\n<!-- note -->after";
+  const blockAt = blockSource.indexOf("<!--");
+  const blockEdit = preserveProjectionComments(blockSource, { from: blockAt, to: blockAt, insert: "```html\n" });
+  const blockResult = `${blockSource.slice(0, blockEdit.from)}${blockEdit.insert}${blockSource.slice(blockEdit.to)}`;
+  assert.equal(blockEdit.insert, "```html\n```\n");
+  assert.equal(projectMarkdownComments(blockResult).sourceCommentRanges.length, 1);
+});
+
 test("retained notes stay hidden beside unmatched inline code and indented code edits", () => {
   const source = "Before\n\n<!-- secret ` note -->\n\nAfter";
   const inline = preserveProjectionComments(source, { from: 0, to: source.length, insert: "rewritten `" });
@@ -268,6 +284,29 @@ test("collapsed code marker insertions cannot expose an adjacent hidden note", (
   const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
   assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
   assert.doesNotMatch(projectMarkdownComments(result).text, /note/);
+});
+
+test("an unmatched code marker inserted before a note stays visible while the note remains hidden", () => {
+  const tick = String.fromCharCode(96);
+  const source = "a cd<!-- note " + tick + " --> tail";
+  const edit = preserveProjectionComments(source, { from: 2, to: 4, insert: tick });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.equal(projected.text, "a \\" + tick + " tail");
+});
+
+test("inline fence length runs use the source prefix before a retained note", () => {
+  for (const marker of ["```", "~~~"]) {
+    const source = `a cd<!-- secret ${marker} --> tail`;
+    const edit = preserveProjectionComments(source, { from: 2, to: 4, insert: marker });
+    const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+    const projected = projectMarkdownComments(result);
+
+    assert.equal(projected.sourceCommentRanges.length, 1, marker);
+    assert.doesNotMatch(projected.text, /secret/, marker);
+  }
 });
 
 test("deleting text before a note keeps its opener unescaped", () => {

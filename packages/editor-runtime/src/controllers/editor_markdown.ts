@@ -670,7 +670,8 @@ function replaceSourceRangeKeepingComments(
       safeInsertion = prepareMarkdownCommentInsertion(
         safeInsertion,
         adjacentBefore ? source.slice(adjacentBefore.from, adjacentBefore.to) : "",
-        source.slice(adjacentAfter?.from ?? safeTo)
+        source.slice(adjacentAfter?.from ?? safeTo),
+        source.slice(0, safeFrom)
       )
     }
     return `${source.slice(0, safeFrom)}${safeInsertion}${source.slice(safeTo)}`
@@ -687,7 +688,12 @@ function replaceSourceRangeKeepingComments(
     }
     retainedComments += comment
   }
-  preservedInsertion = prepareMarkdownCommentInsertion(preservedInsertion, retainedComments, source.slice(safeTo))
+  preservedInsertion = prepareMarkdownCommentInsertion(
+    preservedInsertion,
+    retainedComments,
+    source.slice(safeTo),
+    source.slice(0, safeFrom)
+  )
   return `${source.slice(0, safeFrom)}${preservedInsertion}${retainedComments}${source.slice(safeTo)}`
 }
 

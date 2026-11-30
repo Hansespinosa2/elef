@@ -26,8 +26,19 @@ function nextUnescapedCommentStart(source: string, from: number, before = source
   return start >= before ? -1 : start
 }
 
-function markdownCodeRanges(source: string): Array<{ start: number; end: number }> {
+interface MathContainerRange {
+  start: number
+  end: number
+  id: number
+  parent: number | null
+}
+
+function markdownRanges(source: string): {
+  code: Array<{ start: number; end: number }>
+  containers: MathContainerRange[]
+} {
   const codeRanges: Array<{ start: number; end: number }> = []
+  const containers: MathContainerRange[] = []
   // Lezer consumes LF endings. Replacing lone CR with LF keeps every offset
   // unchanged while allowing fenced code to close correctly on old Mac files.
   const normalized = source.replace(/\r(?!\n)/g, "\n")
@@ -36,26 +47,57 @@ function markdownCodeRanges(source: string): Array<{ start: number; end: number 
       if (node.name === "InlineCode" || node.name === "FencedCode" || node.name === "CodeBlock") {
         codeRanges.push({ start: node.from, end: node.to })
       }
+      if (node.name === "Blockquote" || node.name === "ListItem") {
+        containers.push({ start: node.from, end: node.to, id: containers.length, parent: null })
+      }
     }
   })
-  return codeRanges.sort((left, right) => left.start - right.start)
+  codeRanges.sort((left, right) => left.start - right.start)
+  containers.sort((left, right) => left.start - right.start || right.end - left.end)
+  const active: MathContainerRange[] = []
+  containers.forEach((range, id) => {
+    range.id = id
+    while (active.length && (active.at(-1)?.end ?? 0) <= range.start) active.pop()
+    range.parent = active.at(-1)?.id ?? null
+    active.push(range)
+  })
+  return { code: codeRanges, containers }
 }
 
-function quoteDepthAt(source: string, offset: number): number {
-  const lineStart = Math.max(source.lastIndexOf("\n", offset - 1), source.lastIndexOf("\r", offset - 1)) + 1
-  let rest = source.slice(lineStart, offset)
-  let depth = 0
-  while (true) {
-    const quote = /^[ \t]{0,3}>[ \t]?/.exec(rest)
-    if (!quote) return depth
-    depth += 1
-    rest = rest.slice(quote[0].length)
+function containerContextAt(ranges: readonly MathContainerRange[], offset: number): number[] {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (ranges[middle]!.start <= offset) left = middle + 1
+    else right = middle
   }
+  let active = ranges[left - 1]
+  while (active && !(active.start <= offset && offset < active.end)) {
+    active = active.parent === null ? undefined : ranges[active.parent]
+  }
+  const context: number[] = []
+  while (active) {
+    context.push(active.id)
+    active = active.parent === null ? undefined : ranges[active.parent]
+  }
+  return context
+}
+
+function sameContainerContext(
+  ranges: readonly MathContainerRange[],
+  leftOffset: number,
+  rightOffset: number
+): boolean {
+  const left = containerContextAt(ranges, leftOffset)
+  const right = containerContextAt(ranges, rightOffset)
+  return left.length === right.length && left.every((id, index) => id === right[index])
 }
 
 function completeCommentRanges(
   source: string,
-  codeRanges: readonly { start: number; end: number }[]
+  codeRanges: readonly { start: number; end: number }[],
+  containers: readonly MathContainerRange[]
 ): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = []
   if (!source.includes("<!--")) return ranges
@@ -75,7 +117,6 @@ function completeCommentRanges(
       cursor = codeRange.end
       continue
     }
-    const quoteDepth = quoteDepthAt(source, start)
     let close = source.indexOf("-->", start + 4)
     let closeCode = codeRanges[codeIndex]
     while (closeCode && closeCode.start <= close && close < closeCode.end) {
@@ -84,7 +125,7 @@ function completeCommentRanges(
       closeCode = codeRanges[codeIndex]
     }
     if (close < 0) break
-    if (quoteDepthAt(source, close) !== quoteDepth) {
+    if (!sameContainerContext(containers, start, close)) {
       cursor = start + 4
       continue
     }
@@ -202,8 +243,9 @@ function matchingInlineCodeEnd(
 
 export function scanMathSource(source: string): MathSource[] {
   const matches: MathSource[] = []
-  const codeRanges = markdownCodeRanges(source)
-  const commentRanges = completeCommentRanges(source, codeRanges)
+  const ranges = markdownRanges(source)
+  const codeRanges = ranges.code
+  const commentRanges = completeCommentRanges(source, codeRanges, ranges.containers)
   let codeIndex = 0
   let commentIndex = 0
   let index = 0

@@ -109,6 +109,15 @@ test("replacing text immediately before a hidden note cannot absorb its code spa
   assert.doesNotMatch(markdownComments.projectMarkdownComments(changed).text, /note/);
 });
 
+test("an edit ending at a hidden note keeps a note-owned backtick from opening a code span", () => {
+  const tick = String.fromCharCode(96)
+  const source = "a cd<!-- note " + tick + " --> tail"
+  const changed = editorMarkdown.markdownForVisibleText(source, "a " + tick + " tail", "paragraph", null)
+  assert.equal(markdownComments.projectMarkdownComments(changed).sourceCommentRanges.length, 1)
+  const slash = String.fromCharCode(92)
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "a " + slash + tick + " tail")
+});
+
 test("hidden comment delimiters cannot close visible emphasis during an edit", () => {
   const source = "*a<!--*-->b* tail"
   const changed = editorMarkdown.markdownForVisibleText(source, "ab tailX", "paragraph", null)
@@ -178,6 +187,15 @@ test("visual edits close inserted fences before retaining hidden notes", () => {
   const changed = editorMarkdown.markdownForVisibleText(source, "```html", "paragraph", null)
   assert.equal(changed, "```html\n```\n<!-- secret -->")
   assert.equal(markdownComments.projectMarkdownComments(changed).text, "```html\n```\n")
+})
+
+test("visual fence insertion keeps an adjacent note outside a preceding paragraph", () => {
+  const source = "before<!-- note -->after"
+  const changed = editorMarkdown.markdownForVisibleText(source, "before```after", "paragraph", null)
+
+  assert.equal((changed.match(/<!-- note -->/g) ?? []).length, 1)
+  assert.doesNotMatch(changed, /before```\n```\n/)
+  assert.equal(markdownComments.projectMarkdownComments(changed).sourceCommentRanges.length, 1)
 })
 
 test("segmented protected-atom edits retain trailing formatting delimiters", () => {

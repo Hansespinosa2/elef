@@ -201,7 +201,7 @@ export function buildEditorStructure(
   const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
   const beforeNextLine = (offset: number): SourceOffsetAffinity =>
     offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
-  const originalBodyStart = frontMatter ? originalOffset(bodyStart, "after") : 0
+  const originalBodyStart = frontMatter ? Math.max(frontMatter.bodyStart, originalOffset(bodyStart, "after")) : 0
   const ranges: SlideSourceRange[] = mode === "document"
     ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
     : slideSourceRanges(projectedSource, bodyStart)
@@ -358,7 +358,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   const projection = projectMarkdownComments(source)
   const front = startsWithFrontMatter(source) ? initialFrontMatter(source) : null
   const projectedBodyStart = front ? projection.projectedOffset(front.bodyStart) : 0
-  const bodyStart = front ? projection.originalOffset(projectedBodyStart, "after") : 0
+  const bodyStart = front ? Math.max(front.bodyStart, projection.originalOffset(projectedBodyStart, "after")) : 0
   const comments = markdownCommentRanges(source)
   let fence: FenceState | null = null
   for (const line of sourceLines(projection.text, projectedBodyStart)) {
@@ -384,7 +384,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     const preceding = headingComments.filter(comment => /[\r\n]/.test(comment)).map(comment => comment + eol).join("")
     const inline = headingComments.filter(comment => !/[\r\n]/.test(comment))
     const suffix = inline.join("")
-    const replacement = prepareMarkdownCommentInsertion(`${heading[1]} ${normalizedTitle}`, suffix)
+    const replacement = prepareMarkdownCommentInsertion(`${heading[1]} ${normalizedTitle}`, suffix, "", source.slice(0, start))
     return source.slice(0, start) + `${preceding}${replacement}${inline.length ? ` ${suffix}` : ""}` + source.slice(contentEnd)
   }
   const body = source.slice(bodyStart)

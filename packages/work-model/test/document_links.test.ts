@@ -52,6 +52,11 @@ test("document link title rewrites preserve only comments recognized by shared p
     rewriteDocumentLinkTitle("[<!-- note -->[Target]]", "Target", "Renamed"),
     "[[Renamed<!-- note -->]]"
   )
+
+  const escaped = "[[Target \\<!-- literal -->]]"
+  const escapedTitle = extractDocumentLinkTokens(escaped)[0]?.title
+  assert.equal(escapedTitle, "Target \\<!-- literal -->")
+  assert.equal(rewriteDocumentLinkTitle(escaped, escapedTitle ?? "", "Renamed"), "[[Renamed]]")
 })
 
 test("web and desktop graph inputs use one resolver for titles, aliases, and stable keys", () => {

@@ -899,13 +899,20 @@ export function protectUnclosedMarkdownCommentOpeners(source: string): string {
 // Retained comments are appended to visual edits. Keep unfinished Markdown
 // fences from turning those comments into visible code, while preserving
 // comment-like text that the inserted fence already owns.
-export function prepareMarkdownCommentInsertion(source: string, retainedComments = "", trailingSource = ""): string {
+export function prepareMarkdownCommentInsertion(
+  source: string,
+  retainedComments = "",
+  trailingSource = "",
+  leadingSource = ""
+): string {
   let protectedSource = protectUnclosedMarkdownCommentOpeners(source)
-  const projected = projectMarkdownComments(protectedSource)
+  const context = `${leadingSource}${protectedSource}`
+  const projected = projectMarkdownComments(context)
   const fence = unclosedFenceAtEnd(projected.text)
-  const lineEnding = protectedSource.includes("\r\n")
+  const lineEnding = protectedSource.includes("\r\n") || leadingSource.includes("\r\n")
     ? "\r\n"
-    : protectedSource.includes("\r") && !protectedSource.includes("\n") ? "\r" : "\n"
+    : (protectedSource.includes("\r") || leadingSource.includes("\r")) &&
+      !protectedSource.includes("\n") && !leadingSource.includes("\n") ? "\r" : "\n"
   if (fence) {
     const separated = /[\r\n]$/.test(protectedSource) ? protectedSource : `${protectedSource}${lineEnding}`
     protectedSource = `${separated}${fence.prefix}${fence.marker}${lineEnding}`
@@ -916,13 +923,13 @@ export function prepareMarkdownCommentInsertion(source: string, retainedComments
   // the note outside an indented code block and prevent a newly typed
   // unmatched code span from pairing with a backtick inside the note.
   const spansBoundary = (nodeName: string): { from: number } | null => {
-    const boundary = protectedSource.length
-    const combined = `${protectedSource}${retainedComments}${trailingSource}`
+    const boundary = leadingSource.length + protectedSource.length
+    const combined = `${leadingSource}${protectedSource}${retainedComments}${trailingSource}`
     let crossing: { from: number } | null = null
     parser.configure([GFM]).parse(combined).iterate({
       enter(node) {
         if (!crossing && node.name === nodeName && node.from < boundary && node.to > boundary) {
-          crossing = { from: node.from }
+          crossing = { from: node.from - leadingSource.length }
         }
       }
     })
@@ -932,7 +939,7 @@ export function prepareMarkdownCommentInsertion(source: string, retainedComments
   if (spansBoundary("CodeBlock") && !/[\r\n]$/.test(protectedSource)) protectedSource += lineEnding
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const inlineCode = spansBoundary("InlineCode")
-    if (!inlineCode || inlineCode.from >= protectedSource.length) break
+    if (!inlineCode || inlineCode.from < 0 || inlineCode.from >= protectedSource.length) break
     protectedSource = `${protectedSource.slice(0, inlineCode.from)}\\${protectedSource.slice(inlineCode.from)}`
   }
   return protectedSource
@@ -1062,6 +1069,7 @@ export function projectMarkdownComments(source: string): {
 
   const removals: Array<{ start: number; end: number }> = []
   const delimiterBreakComments = new Set<number>()
+  let openingLineIndex = 0
   let commentLineIndex = 0
   for (const comment of comments) {
     while (lineStarts[commentLineIndex + 1] !== undefined && lineStarts[commentLineIndex + 1]! <= comment.end) {
@@ -1078,8 +1086,11 @@ export function projectMarkdownComments(source: string): {
     const prefixLength = comment.inContainer && comment.start < lineStart
       ? markerPrefixLength || indentationLength
       : 0
-    let openingLineIndex = 0
-    while (lineStarts[openingLineIndex + 1] !== undefined && lineStarts[openingLineIndex + 1]! <= comment.start) openingLineIndex += 1
+    if (frontMatter.closingDelimiterStart !== null) {
+      while (lineStarts[openingLineIndex + 1] !== undefined && lineStarts[openingLineIndex + 1]! <= comment.start) {
+        openingLineIndex += 1
+      }
+    }
     const openingLineStart = lineStarts[openingLineIndex] ?? 0
     const firstBreak = source.slice(comment.start, comment.end).search(/[\r\n]/)
     const suffixOnClosingLine = source.slice(comment.end, lineEnds[commentLineIndex] ?? source.length)
@@ -1322,7 +1333,79 @@ export function projectMarkdownComments(source: string): {
 
 export function omitMarkdownComments(source: string): string {
   if (isWhitespaceAndEmptyComments(source)) return ""
+  const densePrefix = projectDenseEmptyCommentPrefix(source)
+  if (densePrefix !== null) return densePrefix
   return projectMarkdownComments(source).text
+}
+
+function projectDenseEmptyCommentPrefix(source: string): string | null {
+  if (source.length < EMPTY_COMMENT_FAST_PATH_MIN_LENGTH || !source.includes(commentOpen)) return null
+  let cursor = 0
+  let comments = 0
+  let lineIndent = 0
+  let atLineStart = true
+  let lineHasComment = false
+  let lineStart = 0
+  while (cursor < source.length) {
+    if (source.startsWith(commentOpen, cursor)) {
+      if (atLineStart && lineIndent >= 4) return null
+      const close = source.indexOf(commentClose, cursor + commentOpen.length)
+      if (close !== cursor + commentOpen.length) return null
+      cursor = close + commentClose.length
+      comments += 1
+      atLineStart = false
+      lineHasComment = true
+      continue
+    }
+    const character = source.charCodeAt(cursor)
+    if (character === 0x0a || character === 0x0d) {
+      if (!lineHasComment) {
+        if (comments >= 1_000) break
+        return null
+      }
+      cursor += character === 0x0d && source.charCodeAt(cursor + 1) === 0x0a ? 2 : 1
+      atLineStart = true
+      lineIndent = 0
+      lineHasComment = false
+      lineStart = cursor
+      continue
+    }
+    if (character === 0x20) {
+      if (atLineStart) {
+        lineIndent += 1
+        if (lineIndent >= 4) return null
+      }
+      cursor += 1
+      continue
+    }
+    if (character === 0x09 && !atLineStart) {
+      cursor += 1
+      continue
+    }
+    break
+  }
+  if (comments < 1_000) return null
+
+  const suffixStart = lineHasComment ? cursor : lineStart
+  // An inline note that exposes a fence is intentionally retained by the
+  // full projection so a comment cannot splice code into the document.
+  let fenceCursor = suffixStart
+  while (source[fenceCursor] === " " && fenceCursor - suffixStart < 4) fenceCursor += 1
+  const marker = source[fenceCursor]
+  if (marker === "`" || marker === "~") {
+    let fenceLength = 0
+    while (source[fenceCursor + fenceLength] === marker) fenceLength += 1
+    if (fenceLength >= 3) return null
+  }
+  const suffix = source.slice(suffixStart)
+  if (suffix.includes(commentOpen)) {
+    // A dense prefix has no visible Markdown structure, so once it is removed
+    // the suffix can be parsed independently. Keep front matter on the full
+    // source path so leading notes cannot promote a metadata delimiter.
+    if (startsWithFrontMatter(suffix)) return null
+    return projectMarkdownComments(suffix).text
+  }
+  return suffix
 }
 
 // Large note-only inputs do not need a Markdown tree. In particular, avoid
@@ -1330,16 +1413,35 @@ export function omitMarkdownComments(source: string): string {
 function isWhitespaceAndEmptyComments(source: string): boolean {
   if (source.length < EMPTY_COMMENT_FAST_PATH_MIN_LENGTH || !source.includes(commentOpen)) return false
   let comments = 0
+  let lineIndent = 0
+  let atLineStart = true
   for (let cursor = 0; cursor < source.length;) {
     if (source.startsWith(commentOpen, cursor)) {
+      if (atLineStart && lineIndent >= 4) return false
       const close = source.indexOf(commentClose, cursor + commentOpen.length)
       if (close !== cursor + commentOpen.length) return false
       cursor = close + commentClose.length
       comments += 1
+      atLineStart = false
       continue
     }
     const character = source.charCodeAt(cursor)
-    if (character !== 0x09 && character !== 0x0a && character !== 0x0c && character !== 0x0d && character !== 0x20) return false
+    if (character === 0x0a || character === 0x0d) {
+      cursor += 1
+      atLineStart = true
+      lineIndent = 0
+      continue
+    }
+    if (character === 0x09) {
+      if (atLineStart) return false
+      cursor += 1
+      continue
+    }
+    if (character !== 0x20) return false
+    if (atLineStart) {
+      lineIndent += 1
+      if (lineIndent >= 4) return false
+    }
     cursor += 1
   }
   return comments > 0

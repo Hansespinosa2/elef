@@ -8,6 +8,13 @@ test("large whitespace and empty-comment sources project without Markdown conten
   const source = `${"<!---->".repeat(10_000)}\n`
   assert.equal(omitMarkdownComments(source), "")
   assert.equal(omitMarkdownComments(`${source}visible`), "visible")
+  assert.equal(omitMarkdownComments(`${"<!---->".repeat(10_000)}visible suffix.`), "visible suffix.")
+  assert.equal(omitMarkdownComments(`${"<!---->".repeat(10_000)}\n   visible`), "   visible")
+  assert.equal(omitMarkdownComments(`${"<!---->".repeat(10_000)}\r\nvisible`), "visible")
+  assert.equal(omitMarkdownComments(`${"<!---->".repeat(10_000)}\n\nvisible`), "\nvisible")
+  assert.equal(omitMarkdownComments(`${"<!---->".repeat(10_000)}visible<!-- later -->`), "visible")
+  const indentedCode = `    ${"<!---->".repeat(10_000)}`
+  assert.equal(omitMarkdownComments(indentedCode), indentedCode)
 })
 
 test("comments in a block quote end at the quote boundary", () => {

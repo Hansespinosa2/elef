@@ -201,10 +201,19 @@ export function initialFrontMatter(source: string): FrontMatter | null {
   if (!hasRootField) return null
   const closing = lines[closingIndex]
   if (!closing) return null
+  let bodyStart = closing.end
+  const closingNote = projection.comments.find(comment =>
+    comment.start >= closing.start && comment.start < closing.end && comment.end > closing.end
+  )
+  if (closingNote) {
+    bodyStart = closingNote.end
+    if (source.startsWith("\r\n", bodyStart)) bodyStart += 2
+    else if (source[bodyStart] === "\r" || source[bodyStart] === "\n") bodyStart += 1
+  }
   return {
     lines,
     closingLine: closingIndex,
-    bodyStart: closing.end
+    bodyStart
   }
 }
 

@@ -2,6 +2,7 @@ import { addSlide, deleteSlide, moveBlock, moveSlide } from "../src/document_tra
 import test from "node:test"
 import assert from "node:assert/strict"
 import { extractFirstMarkdownHeading } from "../src/heading.js"
+import { initialFrontMatter } from "../src/style_vocab.js"
 import {
   frontMatterHasKey,
   buildEditorMap,
@@ -288,4 +289,22 @@ test("the first slide insertion boundary follows the complete front-matter note"
   assert.ok(inserted.includes("<!-- note -->"))
   assert.match(inserted, /<!-- note -->\n# New slide/)
   assert.match(inserted, /Start writing here\.\n---\n# Body/)
+
+  const multiline = "---\ntheme: dark\n--- <!-- keep\nnotes -->\n# Body\n"
+  assert.equal(initialFrontMatter(multiline)?.bodyStart, multiline.indexOf("# Body"), "front matter body start")
+  const multilineMap = buildEditorMap(multiline)
+  assert.equal(multilineMap.front_matter?.body_start, multiline.indexOf("# Body"), "editor map body start")
+  const multilineInserted = addSlide(multiline, multilineMap.slides, 0)
+  assert.ok(multilineInserted)
+  assert.ok(multilineInserted.includes("--- <!-- keep\nnotes -->\n# New slide"))
+  assert.ok(buildEditorMap(multilineInserted).front_matter)
+
+  const withSecondSlide = `${multiline}\n---\n# Second\n`
+  const secondSlideMap = buildEditorMap(withSecondSlide)
+  const moved = moveSlide(withSecondSlide, secondSlideMap, 0, 1)
+  assert.ok(moved)
+  assert.equal(
+    moved.slice(0, secondSlideMap.front_matter?.range.end),
+    withSecondSlide.slice(0, multiline.indexOf("# Body"))
+  )
 })
