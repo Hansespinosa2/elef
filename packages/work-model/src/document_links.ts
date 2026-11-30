@@ -1,5 +1,6 @@
 import { projectMarkdownComments } from "./markdown_comments.js"
-import { initialFrontMatter } from "./style_vocab.js"
+import { projectFrontMatterComments } from "./front_matter_comments.js"
+import { initialFrontMatter, topLevelFrontMatterField } from "./style_vocab.js"
 
 export interface DocumentLinkToken {
   title: string;
@@ -133,11 +134,12 @@ export function parsePortableDocumentLinks(source: string = ""): PortableDocumen
   const front = initialFrontMatter(source)
   if (!front) return { documentKey: null, aliases: [] }
   const values = new Map<string, string>()
-  for (const { text: line } of front.lines.slice(1, front.closingLine)) {
-    const match = line.match(/^\s*(elef_document_key|elef_aliases)\s*:\s*(.*)$/)
-    const key = match?.[1]
-    const raw = match?.[2] ?? ""
-    if (key && !values.has(key)) values.set(key, raw.trim())
+  const comments = projectFrontMatterComments(source).comments
+  for (const line of front.lines.slice(1, front.closingLine)) {
+    for (const key of ["elef_document_key", "elef_aliases"]) {
+      const field = topLevelFrontMatterField(source, line, key, comments)
+      if (field && !values.has(key)) values.set(key, field.value.trim())
+    }
   }
 
   let documentKey: string | null = null

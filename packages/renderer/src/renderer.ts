@@ -500,6 +500,13 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
   const projection = projectMarkdownComments(source)
+  return renderProjectedMarkdown(projection.text, options, commentSplicedPythonFenceGuard(projection, options))
+}
+
+function commentSplicedPythonFenceGuard(
+  projection: ReturnType<typeof projectMarkdownComments>,
+  options: MarkdownBlockOptions
+): (line: number) => boolean {
   const lines = projection.text.split(/\r\n|\r|\n/)
   const lineOffsets = [0]
   for (let offset = 0; offset < projection.text.length; offset += 1) {
@@ -510,7 +517,7 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
       lineOffsets.push(offset + 1)
     }
   }
-  const isCommentSplicedPythonFenceLine = (line: number): boolean => {
+  return (line: number): boolean => {
     const fence = openingFence(lines[line] ?? "")
     if (!fence) return true
     const lineStart = lineOffsets[line] ?? 0
@@ -521,7 +528,6 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
       projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
       (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(offset))
   }
-  return renderProjectedMarkdown(projection.text, options, isCommentSplicedPythonFenceLine)
 }
 
 function renderAlreadyProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
@@ -547,7 +553,13 @@ function renderProjectedMarkdown(
 
 export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  return renderArtBlockWithRenderer(source, env, hostMode, renderMarkdownBlock)
+  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
+  const projection = projectMarkdownComments(source)
+  const projectedOptions: MarkdownBlockOptions = {
+    ...env,
+    isCommentSplicedPythonFenceLine: commentSplicedPythonFenceGuard(projection, env)
+  }
+  return renderArtBlockWithRenderer(projection.text, projectedOptions, hostMode, renderAlreadyProjectedMarkdownBlock)
 }
 
 function renderAlreadyProjectedArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {

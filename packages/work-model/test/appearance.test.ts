@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { initialFrontMatter, presentationTheme, PRESENTATION_THEMES, readStyle, withAppearanceValue } from "../src/index.js"
+import { initialFrontMatter, omitMarkdownComments, presentationTheme, PRESENTATION_THEMES, readStyle, withAppearanceValue } from "../src/index.js"
 
 test("appearance writes preserve unrelated metadata, body bytes, Unicode, and line endings", () => {
   for (const eol of ["\n", "\r\n", "\r"]) {
@@ -31,6 +31,68 @@ test("clearing an appearance setting keeps a preceding comment separated from th
   const updated = withAppearanceValue(source, "theme", "")
   assert.equal(updated, '---\nelef_document_key: "portable-key"\n<!-- keep -->\n---\n# Body')
   assert.ok(initialFrontMatter(updated))
+})
+
+test("appearance fields after leading notes remain root metadata during reads and writes", () => {
+  const source = "---\nmeta:\n  theme: light\n<!-- note --> theme: dark\ntypography: modern\n---\n# Body"
+  assert.deepEqual(readStyle(source), { theme: "dark", typography: "modern" })
+
+  const changed = withAppearanceValue(source, "theme", "match")
+  assert.match(changed, /  theme: light/)
+  assert.match(changed, /<!-- note --> theme: match/)
+  assert.deepEqual(readStyle(changed), { theme: "match", typography: "modern" })
+
+  const cleared = withAppearanceValue(changed, "theme", "")
+  assert.ok(cleared.includes("<!-- note -->\ntypography: modern"))
+  assert.deepEqual(readStyle(cleared), { theme: "match", typography: "modern" })
+})
+
+test("appearance writes insert values before multiline notes and preserve YAML comments", () => {
+  const emptyValue = "---\ntheme: <!-- keep\nnote -->\ntypography: modern\n---\n# Body"
+  const filled = withAppearanceValue(emptyValue, "theme", "dark")
+  assert.ok(filled.includes("theme: dark <!-- keep\nnote -->"))
+  assert.deepEqual(readStyle(filled), { theme: "dark", typography: "modern" })
+
+  const rationale = "---\ntheme: light <!-- appearance note --> # keep this rationale\n---\n# Body"
+  assert.equal(
+    withAppearanceValue(rationale, "theme", "dark"),
+    "---\ntheme: dark <!-- appearance note --> # keep this rationale\n---\n# Body"
+  )
+})
+
+test("multiline notes after the closing delimiter keep front matter readable", () => {
+  const source = "---\ntheme: dark\n--- <!-- note\ncontinued -->\n# Body"
+  assert.ok(initialFrontMatter(source))
+  assert.deepEqual(readStyle(source), { theme: "dark", typography: "book" })
+  const updated = withAppearanceValue(source, "theme", "light")
+  assert.equal(updated, "---\ntheme: light\n--- <!-- note\ncontinued -->\n# Body")
+  assert.equal((updated.match(/^---$/gm) ?? []).length, 1)
+})
+
+test("front matter scanning closes after malformed flow metadata and respects YAML scalars", () => {
+  const malformed = "---\ntitle: \"Literal <!-- keep -->\"\nitems: [\ntheme: light <!-- preserve me -->\n---\n# Body"
+  assert.ok(initialFrontMatter(malformed))
+  assert.match(omitMarkdownComments(malformed), /<!-- keep -->/)
+  assert.doesNotMatch(omitMarkdownComments(malformed), /<!-- preserve me -->/)
+  const updated = withAppearanceValue(malformed, "theme", "dark")
+  assert.match(updated, /<!-- preserve me -->/)
+  assert.deepEqual(readStyle(updated), { theme: "dark", typography: "book" })
+
+  const scalar = "---\ntheme: dark<!-- literal -->\n---\n# Body"
+  assert.equal(omitMarkdownComments(scalar), scalar)
+  assert.deepEqual(readStyle(scalar), { theme: "match", typography: "book" })
+})
+
+test("front matter comment scanning stays offset-safe on large and unmatched notes", () => {
+  const large = `---\ntheme: dark\n<!-- ${"x".repeat(1_000_000)}\ncontinued -->\n---\n# Body`
+  const front = initialFrontMatter(large)
+  assert.ok(front)
+  assert.equal(large.slice(front.bodyStart), "# Body")
+  assert.equal(readStyle(large).theme, "dark")
+
+  const unmatched = `---\ntheme: dark\nnote: --> ${"<!-- ".repeat(3_000)}\n---\n# Body`
+  assert.ok(initialFrontMatter(unmatched))
+  assert.equal(omitMarkdownComments(unmatched), unmatched)
 })
 
 test("legacy style pairs map onto three presentation themes", () => {

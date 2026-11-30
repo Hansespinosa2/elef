@@ -195,8 +195,9 @@ function commentParser(source: string): MarkdownConfig {
       name: "ElefComment",
       before: "HTMLTag",
       parse(cx, next, pos) {
-        if (next !== 60 || !cx.text.startsWith(commentOpen, pos - cx.offset)) return -1
-        const close = cx.text.indexOf(commentClose, pos - cx.offset + commentOpen.length)
+        const opener = pos - cx.offset
+        if (next !== 60 || !cx.text.startsWith(commentOpen, opener) || opener + commentOpen.length > lastClose) return -1
+        const close = cx.text.indexOf(commentClose, opener + commentOpen.length)
         return close < 0 ? -1 : cx.addElement(cx.elt("Comment", pos, cx.offset + close + commentClose.length))
       }
     }, {

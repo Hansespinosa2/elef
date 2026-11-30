@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { collectMediaReferences, renderMarkdownBlock, renderPreviewCore } from "../src/index.js"
+import { collectMediaReferences, renderArtBlock, renderMarkdownBlock, renderPreviewCore } from "../src/index.js"
 import type { RendererChrome } from "../src/index.js"
 import { renderMarkdownBlock as renderProjectionBlock } from "../src/projection.js"
 import { buildEditorMap, buildEditorStructure } from "@elef/work-model"
@@ -494,6 +494,12 @@ test("source comments are omitted before work structure and Markdown rendering",
     assert.equal(result.editor_map.editable_regions.at(-1)?.text, "Second slide")
   }
   assert.deepEqual(collectMediaReferences(source), [])
+})
+
+test("direct Art rendering classifies the same comment-free list that it renders", () => {
+  const html = renderArtBlock("- First <!-- ![hidden](hidden.png) -->\n- Second")
+  assert.match(html, /data-art-status="ready"/)
+  assert.doesNotMatch(html, /hidden|<!--/)
 })
 
 test("comment delimiters remain literal in Markdown code and escaped prose", () => {

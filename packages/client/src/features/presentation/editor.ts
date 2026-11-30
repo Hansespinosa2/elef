@@ -1241,7 +1241,7 @@ export class PresentationEditor {
       if (!this.confirm("Delete this block?")) return false
       const span = blockOperationRange(block, slide)
       const updated = removeBlockFromSource(source, slide, block)
-      if (updated === null) return false
+      if (updated === null || updated === source) return false
       // Post-delete the offset is a gap boundary; nearest-region
       // resolution lands the caret at the end of the previous block.
       if (span) this.pendingCaretRestore = { sourceOffset: span.from, preferredBlockId: null }
@@ -1287,8 +1287,9 @@ export class PresentationEditor {
     this.flushPendingProjectionEdits()
     const region = this.regionForBlock(block.id)
     const relative = region ? caret.sourceOffset - region.content_range.start : 0
-    const updated = moveBlockInSource(this.sourceValue(), slide, blockIndex, blockIndex + delta)
-    if (updated === null) return false
+    const source = this.sourceValue()
+    const updated = moveBlockInSource(source, slide, blockIndex, blockIndex + delta)
+    if (updated === null || updated === source) return false
     // Numbered block ids are dense among non-empty blocks, so an adjacent
     // swap hands the moved block its neighbor's id; the pending restore
     // resolves the preserved relative caret against the fresh map.
@@ -1306,14 +1307,16 @@ export class PresentationEditor {
   }
 
   deleteSlide(index: number): void {
-    const updated = deleteSlideFromSource(this.sourceValue(), this.map?.slides || [], index)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = deleteSlideFromSource(source, this.map?.slides || [], index)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 
   moveSlide(index: number, target: number): void {
-    const updated = moveSlideInSource(this.sourceValue(), this.map, index, target)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = moveSlideInSource(source, this.map, index, target)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 
@@ -1327,14 +1330,16 @@ export class PresentationEditor {
     const slide = this.map?.slides?.[slideIndex]
     const block = slide?.blocks?.[blockIndex]
     if (!slide || !block) return
-    const updated = removeBlockFromSource(this.sourceValue(), slide, block)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = removeBlockFromSource(source, slide, block)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 
   moveBlock(slideIndex: number, index: number, target: number): void {
-    const updated = moveBlockInSource(this.sourceValue(), this.map?.slides?.[slideIndex], index, target)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = moveBlockInSource(source, this.map?.slides?.[slideIndex], index, target)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 

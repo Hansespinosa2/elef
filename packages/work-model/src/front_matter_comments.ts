@@ -57,6 +57,18 @@ function metadataCommentOnlyLine(line: string, alreadyInsideComment: boolean): b
   return true
 }
 
+function maskFrontMatterLine(line: string, ranges: readonly { start: number; end: number }[]): string {
+  if (!ranges.length) return line
+  const parts: string[] = []
+  let cursor = 0
+  for (const range of ranges) {
+    parts.push(line.slice(cursor, range.start), " ".repeat(range.end - range.start))
+    cursor = range.end
+  }
+  parts.push(line.slice(cursor))
+  return parts.join("")
+}
+
 function scanFrontMatterComments(source: string): FrontMatterCommentScan {
   if (!startsWithFrontMatter(source)) return { comments: [], protectedOpeners: [], closed: false }
 
@@ -68,6 +80,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
   const protectedOpeners: number[] = []
   let insideComment = false
   let commentStart = -1
+  let lastCommentEnd = -1
+  let closingDelimiterCommentStart: number | null = null
   let quote: "'" | '"' | null = null
   let scalarExpected = true
   let plainScalarIndent: number | null = null
@@ -82,7 +96,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
     const newline = normalized.indexOf("\n", start)
     const end = newline < 0 ? normalized.length : newline
     const line = normalized.slice(start, end)
-    const visible = line.split("")
+    const maskedRanges: Array<{ start: number; end: number }> = []
     const lineIndent = /^[ \t]*/.exec(line)?.[0].length ?? 0
     const blockScalarContentLine = !insideComment && blockScalarParentIndent !== null && (
       !line.trim() ||
@@ -119,12 +133,18 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       if (insideComment) {
         const close = line.indexOf(commentClose, index)
         const maskEnd = close < 0 ? line.length : close + commentClose.length
-        for (let masked = index; masked < maskEnd; masked += 1) visible[masked] = " "
+        maskedRanges.push({ start: index, end: maskEnd })
         index = maskEnd
         if (close < 0) break
-        comments.push({ start: commentStart, end: start + close + commentClose.length })
+        const closedCommentStart = commentStart
+        lastCommentEnd = start + close + commentClose.length
+        comments.push({ start: closedCommentStart, end: lastCommentEnd })
         insideComment = false
         commentStart = -1
+        if (closingDelimiterCommentStart === closedCommentStart) {
+          closed = true
+          break
+        }
         continue
       }
 
@@ -148,16 +168,26 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
       if (line.startsWith(commentOpen, index)) {
         const absoluteStart = start + index
-        const pairedClose = normalized.indexOf(commentClose, absoluteStart + commentOpen.length)
+        const followsComment = absoluteStart === lastCommentEnd
+        if (index > 0 && !/\s/.test(line[index - 1] ?? "") && !followsComment) {
+          protectedOpeners.push(absoluteStart)
+          index += commentOpen.length
+          continue
+        }
+        const afterOpener = absoluteStart + commentOpen.length
+        const pairedClose = afterOpener <= lastClose
+          ? normalized.indexOf(commentClose, afterOpener)
+          : -1
         if (pairedClose >= 0 && pairedClose <= lastClose) {
           const close = line.indexOf(commentClose, index + commentOpen.length)
           const maskEnd = close < 0 ? line.length : close + commentClose.length
-          for (let masked = index; masked < maskEnd; masked += 1) visible[masked] = " "
+          maskedRanges.push({ start: index, end: maskEnd })
           if (close < 0) {
             insideComment = true
             commentStart = absoluteStart
           } else {
-            comments.push({ start: absoluteStart, end: start + close + commentClose.length })
+            lastCommentEnd = start + close + commentClose.length
+            comments.push({ start: absoluteStart, end: lastCommentEnd })
           }
           index = maskEnd
           continue
@@ -243,10 +273,14 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       index += 1
     }
 
-    const visibleLine = visible.join("")
-    if (!insideComment && quote === null && flowClosers.length === 0 && visibleLine.replace(/[\t\s]+$/, "") === "---") {
-      closed = true
-      break
+    if (closed) break
+    const visibleLine = maskFrontMatterLine(line, maskedRanges)
+    if (visibleLine.replace(/[\t\s]+$/, "") === "---") {
+      if (!insideComment) {
+        closed = true
+        break
+      }
+      if (commentStart >= start + 3) closingDelimiterCommentStart = commentStart
     }
     start = newline + 1
   }
@@ -265,10 +299,7 @@ export function projectFrontMatterComments(source: string): {
   let cursor = 0
   for (const comment of scan.comments) {
     parts.push(source.slice(cursor, comment.start))
-    for (let offset = comment.start; offset < comment.end; offset += 1) {
-      const character = source[offset] ?? ""
-      parts.push(character === "\r" || character === "\n" ? character : " ")
-    }
+    parts.push(source.slice(comment.start, comment.end).replace(/[^\r\n]/g, " "))
     cursor = comment.end
   }
   parts.push(source.slice(cursor))

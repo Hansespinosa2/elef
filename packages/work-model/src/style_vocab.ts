@@ -1,4 +1,4 @@
-import { projectFrontMatterComments, startsWithFrontMatter } from "./front_matter_comments.js"
+import { projectFrontMatterComments, startsWithFrontMatter, type FrontMatterCommentRange } from "./front_matter_comments.js"
 
 // Tiny style vocabulary shared without the 179K document map: position
 // words, theme/typography normalization, metadata assist choices, the
@@ -118,6 +118,33 @@ export interface FrontMatter {
   bodyStart: number;
 }
 
+export interface FrontMatterField {
+  value: string;
+}
+
+// Front matter fields used by Elef are root mapping entries. A leading HTML
+// comment is masked to spaces for parsing, so use its original source range
+// to distinguish real YAML indentation from the width of the hidden note.
+export function topLevelFrontMatterField(
+  source: string,
+  line: SourceLine,
+  key: string,
+  comments: readonly FrontMatterCommentRange[]
+): FrontMatterField | null {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const match = new RegExp(`^\\s*${escapedKey}\\s*:\\s*(.*)$`).exec(line.text)
+  if (!match) return null
+  const keyInLine = match[0].indexOf(key)
+  if (keyInLine < 0) return null
+  const keyStart = line.start + keyInLine
+  const precedingComment = comments.find(comment => comment.start < keyStart && comment.end > line.start)
+  const prefix = precedingComment
+    ? precedingComment.start > line.start ? source.slice(line.start, precedingComment.start) : ""
+    : source.slice(line.start, keyStart)
+  if (prefix.length !== 0) return null
+  return { value: match[1] ?? "" }
+}
+
 export function sourceLines(source: string, start = 0, end = source.length): SourceLine[] {
   const lines: SourceLine[] = []
   let cursor = start
@@ -181,8 +208,16 @@ function updateFrontMatterLine(
   const keyStart = line.start + Math.max(keyStartInLine, 0)
   const valuePrefix = new RegExp(`^\\s*${escapedKey}\\s*:\\s*`).exec(line.text)
   if (!valuePrefix) return source
-  const valueStart = line.start + valuePrefix[0].length
+  let valueStart = line.start + valuePrefix[0].length
   const lineComments = comments.filter(comment => comment.start < line.end && line.start < comment.end)
+  const colonEnd = line.start + field[0].length
+  const emptyValueComment = lineComments.find(comment =>
+    comment.start >= colonEnd && comment.start < valueStart && !source.slice(colonEnd, comment.start).trim()
+  )
+  if (emptyValueComment) {
+    const whitespace = /^[ \t]*/.exec(source.slice(colonEnd, emptyValueComment.start))?.[0] ?? ""
+    valueStart = colonEnd + whitespace.length
+  }
   const lineEnding = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
   const contentEnd = line.end - lineEnding.length
   const commentsStayOnLine = lineComments.every(comment => comment.start >= line.start && comment.end <= contentEnd)
@@ -211,15 +246,18 @@ function updateFrontMatterLine(
     const visibleSuffix = trailingComment.end <= contentEnd &&
       Boolean(line.text.slice(trailingComment.end - line.start).trim())
     if (visibleSuffix && commentsStayOnLine) {
-      const retained = lineComments
+      const retainedComments = lineComments
         .filter(comment => comment.start >= valueStart)
-        .map(comment => source.slice(comment.start, comment.end))
-        .join(" ")
-      return source.slice(0, valueStart) + value + ` ${retained}${lineEnding}` + source.slice(line.end)
+      const retained = retainedComments.map(comment => source.slice(comment.start, comment.end)).join(" ")
+      const lastComment = retainedComments.at(-1)
+      const suffix = lastComment ? source.slice(lastComment.end, contentEnd) : ""
+      const yamlComment = /^[ \t]+#/.test(suffix) ? suffix : ""
+      return source.slice(0, valueStart) + value + ` ${retained}${yamlComment}${lineEnding}` + source.slice(line.end)
     }
     const oldValue = source.slice(valueStart, trailingComment.start)
     const trailingWhitespace = /[ \t]*$/.exec(oldValue)?.[0] ?? ""
-    return source.slice(0, valueStart) + value + trailingWhitespace + source.slice(trailingComment.start)
+    const separator = trailingWhitespace || (valueStart === trailingComment.start ? " " : "")
+    return source.slice(0, valueStart) + value + separator + source.slice(trailingComment.start)
   }
   return source.slice(0, valueStart) + value + lineEnding + source.slice(line.end)
 }
@@ -234,8 +272,9 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   const ending = (line: SourceLine): string => /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
   const eol = (front?.lines[0] ? ending(front.lines[0]) : "") || (source.includes("\r\n") ? "\r\n" : "\n")
   if (!front) return remove ? source : `---${eol}${key}: ${value}${eol}---${eol}${source}`
-  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const matching = front.lines.slice(1, front.closingLine).find(line => new RegExp(`^\\s*${escapedKey}\\s*:`).test(line.text))
+  const comments = projectFrontMatterComments(source).comments
+  const matching = front.lines.slice(1, front.closingLine)
+    .find(line => topLevelFrontMatterField(source, line, key, comments) !== null)
   if (matching) {
     const onlyRemovedMetadataRemains = remove && front.lines
       .slice(1, front.closingLine)

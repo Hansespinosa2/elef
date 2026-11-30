@@ -82,6 +82,10 @@ test("graph labels come from shared Markdown heading rules with folder-name fall
   assert.deepEqual(graph.nodes.map(({ title }) => title), ["Actual title", "Fallback folder"])
 })
 
+test("heading extraction skips a heading that contains only a source comment", () => {
+  assert.equal(extractFirstMarkdownHeading("# <!-- note -->\n# Public"), "Public")
+})
+
 test("Rails graph titles remain authoritative when the record title differs from its source heading", () => {
   const graph = buildDocumentGraph([
     { id: "record-id", title: "Graph orphan with a long mobile document label", source: "# Orphan" }
@@ -116,6 +120,14 @@ test("portable Markdown front matter resolves stable keys and aliases in the sha
   assert.equal(graph.nodes[1]?.documentKey, "portable-key")
   assert.deepEqual(graph.nodes[1]?.aliases, ["Old title", "Earlier name"])
   assert.deepEqual(graph.edges, [{ source: "source", target: "manifest-uuid" }])
+})
+
+test("portable metadata skips nested keys and reads root keys after a leading source note", () => {
+  const source = `---\nmeta:\n  elef_document_key: "nested-key"\n<!-- note --> elef_document_key: "portable-key"\nelef_aliases: ["Old title"]\n---\n# Current title`
+  assert.deepEqual(parsePortableDocumentLinks(source), {
+    documentKey: "portable-key",
+    aliases: ["Old title"]
+  })
 })
 
 test("portable metadata updates replace complete values around retained comments", () => {

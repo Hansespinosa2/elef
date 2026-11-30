@@ -18,6 +18,11 @@ test("a comment-only line with adjacent comments is removed as one unit", () => 
   assert.equal(extractFirstMarkdownHeading(source), "Title")
 })
 
+test("unmatched comment openers after the last closer do not rescan the suffix", () => {
+  const source = `--> ${"<!--".repeat(5_000)}`
+  assert.equal(omitMarkdownComments(source), source)
+})
+
 test("apostrophes in plain front matter values do not protect later comments", () => {
   const source = [
     "---",

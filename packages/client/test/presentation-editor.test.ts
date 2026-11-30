@@ -270,6 +270,20 @@ test("client presentation editor removes blocks with surrounding blank cleanup",
   mount.destroy();
 });
 
+test("client presentation editor does not commit a deletion that would split a comment", () => {
+  const { form } = mountForm();
+  const editorState = fakeEditor();
+  editorState.value = "<!-- source note -->\n\nFirst\n\n---\n\n# Beta\n\nSecond\n";
+  const mount = mountEditor(form, testMap(), editorState);
+
+  mount.editor.deleteBlock(0, 0);
+
+  assert.equal(editorState.value, "<!-- source note -->\n\nFirst\n\n---\n\n# Beta\n\nSecond\n");
+  assert.equal(editorState.commits.length, 0);
+  assert.equal(mount.editor.operationPending, false);
+  mount.destroy();
+});
+
 test("client presentation editor routes toolbar actions and confirms deletes", () => {
   const { form } = mountForm(
     `<button type="button" data-presentation-editor-action="add-slide-after" data-slide-index="1">Add</button>` +

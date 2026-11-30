@@ -1,9 +1,10 @@
 import { markdownCommentRanges, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
+import { projectFrontMatterComments } from "./front_matter_comments.js"
 export { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
-import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, type SourceLine } from "./style_vocab.js"
+import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, topLevelFrontMatterField, type SourceLine } from "./style_vocab.js"
 
 // Style vocabulary + front-matter read/write live in style_vocab.ts
 // (dependency-free micro-entry); re-exported here so existing
@@ -195,6 +196,7 @@ export function buildEditorStructure(
   const projection = projectMarkdownComments(source)
   const projectedSource = projection.text
   const originalOffset = projection.originalOffset
+  let sourceComments: ReturnType<typeof markdownCommentRanges> | null = null
   const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(projectedSource) : null
   const bodyStart = frontMatter?.bodyStart ?? 0
   const beforeNextLine = (offset: number): SourceOffsetAffinity =>
@@ -246,7 +248,14 @@ export function buildEditorStructure(
       source_range: { ...sourceRange },
       delimiter_range: range.delimiterStart === null || range.delimiterEnd === null
         ? null
-        : { start: originalOffset(range.delimiterStart, "start"), end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd)) },
+        : {
+            start: leadingSameLineCommentStart(
+              source,
+              originalOffset(range.delimiterStart, "start"),
+              sourceComments ??= markdownCommentRanges(source)
+            ),
+            end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd))
+          },
       blocks,
       directives: result.directives,
       art_diagnostics: artResolution.diagnostics.map((diagnostic): MapArtDiagnostic => ({
@@ -283,12 +292,13 @@ export function buildEditorStructure(
 
 export function readStyle(source: string): EditorStyle {
   const frontMatter = initialFrontMatter(source)
+  const comments = projectFrontMatterComments(source).comments
   const read = (key: string, fallback: string, vocabulary: Set<string>): string => {
     if (!frontMatter) return fallback
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
-      const match = new RegExp(`^${key}\\s*:\\s*(.*)$`).exec(line.text)
-      if (!match) continue
-      const cleaned = (match[1] ?? "").trim().replace(/\s+#.*$/, "").trim()
+      const field = topLevelFrontMatterField(source, line, key, comments)
+      if (!field) continue
+      const cleaned = field.value.trim().replace(/\s+#.*$/, "").trim()
       const unquoted = cleaned.match(/^(['"])(.*)\1$/)?.[2] ?? cleaned
       return vocabulary.has(unquoted) ? unquoted : fallback
     }
@@ -302,12 +312,13 @@ export function readStyle(source: string): EditorStyle {
 
 export function readStyleOverrides(source: string): { theme: string | null; typography: string | null } {
   const frontMatter = initialFrontMatter(source)
+  const comments = projectFrontMatterComments(source).comments
   const read = (key: string, normalizer: (value: unknown) => string): string | null => {
     if (!frontMatter) return null
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
-      const match = new RegExp(`^${key}\\s*:\\s*(.*)$`).exec(line.text)
-      if (!match) continue
-      const raw = match[1] ?? ""
+      const field = topLevelFrontMatterField(source, line, key, comments)
+      if (!field) continue
+      const raw = field.value
       const normalized = normalizer(raw)
       const cleaned = raw.trim().replace(/\s+#.*$/, "").trim().replace(/^(['"])(.*)\1$/, "$2")
       return normalized === cleaned ? normalized : null
@@ -318,6 +329,24 @@ export function readStyleOverrides(source: string): { theme: string | null; typo
     theme: read("theme", normalizeThemeValue),
     typography: read("typography", normalizeTypographyValue)
   }
+}
+
+function leadingSameLineCommentStart(source: string, delimiterStart: number, comments: readonly { start: number; end: number }[]): number {
+  const lineStart = Math.max(source.lastIndexOf("\n", delimiterStart - 1), source.lastIndexOf("\r", delimiterStart - 1)) + 1
+  let result = delimiterStart
+  let left = 0
+  let right = comments.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (comments[middle]!.end <= result) left = middle + 1
+    else right = middle
+  }
+  for (let index = left - 1; index >= 0; index -= 1) {
+    const comment = comments[index]!
+    if (comment.start < lineStart || source.slice(comment.end, result).trim()) break
+    result = comment.start
+  }
+  return result
 }
 
 export function replaceFirstHeading(source: unknown, title: unknown): string {

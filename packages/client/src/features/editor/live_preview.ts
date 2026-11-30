@@ -741,19 +741,30 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
     const originalSource = state.doc.toString()
     const projection = projectMarkdownComments(originalSource)
     const source = projection.text
+    const selections = state.selection.ranges.map(range => {
+      const projectedFrom = projection.projectedOffset(range.from)
+      const projectedTo = projection.projectedOffset(range.to)
+      const collapsedByComment = projectedFrom === projectedTo && (
+        range.from === range.to
+          ? projection.isRemovedOffset(range.from)
+          : projection.removedRanges.some(removed => range.from < removed.to && range.to > removed.from)
+      )
+      return { ...range, projectedFrom, projectedTo, collapsedByComment }
+    })
     const projectedState: ProjectionState = {
       selection: {
-        ranges: state.selection.ranges.flatMap(range => {
-          const from = projection.projectedOffset(range.from)
-          const to = projection.projectedOffset(range.to)
-          return from === to && projection.isRemovedOffset(range.from) ? [] : [{ from, to }]
-        })
+        ranges: selections
+          .filter(range => !range.collapsedByComment)
+          .map(range => ({ from: range.projectedFrom, to: range.projectedTo }))
       },
-      sourceSelection: state.selection.ranges.flatMap(range => {
-        if (range.from !== range.to || !projection.isRemovedOffset(range.from)) return []
-        const offset = projection.projectedOffset(range.from)
-        return [{ from: range.from, to: range.to, projectedFrom: offset, projectedTo: offset }]
-      }),
+      sourceSelection: selections
+        .filter(range => range.collapsedByComment)
+        .map(range => ({
+          from: range.from,
+          to: range.to,
+          projectedFrom: range.projectedFrom,
+          projectedTo: range.projectedTo
+        })),
       sliceDoc(from, to) {
         return state.sliceDoc(
           projection.originalOffset(from, "start"),

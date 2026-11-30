@@ -28,7 +28,8 @@ export function extractFirstMarkdownHeading(source: string = ""): string | null 
     if (fence) continue
 
     const heading = line.match(/^\s{0,3}#(?!#)\s+(.+?)\s*#*\s*$/)
-    if (heading) return (heading[1] ?? "").trim()
+    const title = heading?.[1]?.trim()
+    if (title) return title
   }
   return null
 }

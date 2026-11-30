@@ -222,6 +222,10 @@ test("live preview renders an image whose alt text contains a comment", () => {
   const active = decorationsOf(previewState(doc, EditorSelection.cursor(commentFrom + 5)));
   assert.ok(!active.some(item => item.spec === "widget:image:"));
   assert.ok(active.some(item => item.spec === "mark:cm-live-active-syntax" && item.from <= commentFrom && item.to >= commentTo));
+
+  const selected = decorationsOf(previewState(doc, EditorSelection.range(commentFrom + 2, commentTo - 2)));
+  assert.ok(!selected.some(item => item.spec === "widget:image:"));
+  assert.ok(selected.some(item => item.spec === "mark:cm-live-active-syntax" && item.from <= commentFrom && item.to >= commentTo));
 });
 
 test("live preview collapses multiline comment-only source blocks", () => {

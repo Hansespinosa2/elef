@@ -198,6 +198,12 @@ test("slide operations keep source notes on separators and preserve contiguous r
   assert.match(moved ?? "", /<!-- keep -->/)
 })
 
+test("deleting a slide keeps a note immediately before its separator", () => {
+  const source = "A\n<!-- keep --> ---\nB"
+  const map = buildEditorMap(source)
+  assert.equal(deleteSlide(source, map.slides, 0), "<!-- keep -->\nB")
+})
+
 test("end-of-source separators and moved blocks own their full comment ranges", () => {
   const source = "A\n--- <!-- personal -->"
   const map = buildEditorMap(source)
