@@ -1,0 +1,29 @@
+v22.23.3
+ruby 3.4.3 (2025-04-14 revision d0b7e5b6a0) +PRISM [x86_64-linux]
+     0.6s  ./node_modules/.bin/tsc -p packages/contracts/tsconfig.test.json
+     0.1s  node --test tests/host-conformance/conformance-fake.test.js
+     0.1s  node --test tests/spec/editor-markup-vocabulary.test.js
+     2.3s  npm run test:javascript
+     0.4s  npm test --prefix packages/work-model
+     0.3s  npm test --prefix packages/renderer
+     2.6s  ./node_modules/.bin/tsc --noEmit -p packages/client/tsconfig.test.json
+     0.8s  ./node_modules/.bin/tsc --noEmit -p packages/work-model/tsconfig.json
+     0.8s  ./node_modules/.bin/tsc --noEmit -p packages/renderer/tsconfig.json
+     2.6s  ./node_modules/.bin/tsc --noEmit -p packages/editor-runtime/tsconfig.json
+     4.3s  npm test --prefix packages/client
+     0.4s  npm test --prefix apps/desktop/frontend
+     0.2s  npm run test:unit --prefix apps/desktop/e2e
+     0.5s  npm run test:arch-package
+     0.1s  python3 apps/web/script/check_frontend_ownership.py
+     1.1s  python3 tooling/check_boundaries.py
+     0.2s  python3 tooling/check_boundaries.py --self-test
+     0.0s  python3 tooling/check_spec.py
+     0.1s  python3 tooling/ci_affected.py --self-test
+     0.1s  python3 tooling/ci_report.py --self-test
+     8.2s  cargo test --manifest-path Cargo.toml -p local-store --locked
+    25.4s  total (ceiling 180s)
+bin/check quick: PASS (25.4s)
+
+real	0m25.470s
+user	1m21.014s
+sys	0m11.844s
