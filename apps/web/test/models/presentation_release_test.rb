@@ -72,10 +72,10 @@ class PresentationReleaseTest < ActiveSupport::TestCase
     refute @release.stale?
   end
 
-  test "marks a release stale when its renderer version is no longer current" do
+  test "marks a release from the previous renderer version stale" do
     assert_not_predicate @release, :stale?
 
-    @release.update_columns(renderer_version: "retired-renderer")
+    @release.update_columns(renderer_version: "markdown-slides-v1")
 
     assert_predicate @release.reload, :stale?
   end

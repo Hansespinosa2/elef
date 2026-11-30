@@ -2,8 +2,8 @@
 // visual editor text omit them while authored Markdown keeps the bytes.
 // Unfinished comments stay visible so one missing closer cannot hide a Work.
 import { GFM, parser, type BlockContext, type Element, type InlineContext, type Line, type MarkdownConfig } from "@lezer/markdown"
-import { projectFrontMatterComments, protectedFrontMatterCommentOpeners } from "./front_matter_comments.js"
-import { mathSourceAt } from "./math_source.js"
+import { projectFrontMatterComments, protectedFrontMatterCommentOpeners, startsWithFrontMatter } from "./front_matter_comments.js"
+import { mathSourceAt, sourceIsEscaped } from "./math_source.js"
 export { startsWithFrontMatter } from "./front_matter_comments.js"
 
 interface CommentRange {
@@ -334,9 +334,19 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   // Lezer treats LF as the line break. Normalize lone CR without shifting offsets.
   const normalized = protectQuotedMetadata(source.replace(/\r(?!\n)/g, "\n"))
   const comments: CommentRange[] = []
+  const paragraphs: Array<{
+    start: number
+    end: number
+    blockquotes: string[]
+    listItems: string[]
+    listItemEnd?: number
+  }> = []
+  const inlineCodeRanges: Array<{ start: number; end: number }> = []
   let blockquoteDepth = 0
   let listItemDepth = 0
   const listItemEnds: number[] = []
+  const blockquoteStack: string[] = []
+  const listItemStack: string[] = []
   let scannedOffset = 0
   let scannedLineStart = 0
   let quotePrefixOnly = true
@@ -367,11 +377,28 @@ export function markdownCommentRanges(source: string): CommentRange[] {
     enter(node) {
       if (node.name === "Blockquote") {
         blockquoteDepth += 1
+        blockquoteStack.push(`${node.from}:${node.to}`)
         return
       }
       if (node.name === "ListItem") {
         listItemDepth += 1
         listItemEnds.push(node.to)
+        listItemStack.push(`${node.from}:${node.to}`)
+        return
+      }
+      if (node.name === "Paragraph") {
+        const listItemEnd = listItemEnds.at(-1)
+        paragraphs.push({
+          start: node.from,
+          end: node.to,
+          blockquotes: [...blockquoteStack],
+          listItems: [...listItemStack],
+          ...(listItemEnd !== undefined ? { listItemEnd } : {})
+        })
+        return
+      }
+      if (node.name === "InlineCode" || node.name === "FencedCode") {
+        inlineCodeRanges.push({ start: node.from, end: node.to })
         return
       }
       if (node.name === "Comment") {
@@ -396,14 +423,133 @@ export function markdownCommentRanges(source: string): CommentRange[] {
       }
     },
     leave(node) {
-      if (node.name === "Blockquote") blockquoteDepth -= 1
+      if (node.name === "Blockquote") {
+        blockquoteDepth -= 1
+        blockquoteStack.pop()
+      }
       if (node.name === "ListItem") {
         listItemDepth -= 1
         listItemEnds.pop()
+        listItemStack.pop()
       }
     }
   })
-  for (const comment of projectFrontMatterComments(source).comments) {
+
+  // Inline parsing is paragraph-local, so its text window stops at a blank
+  // line even when a complete source comment continues into a later
+  // paragraph. Recover only those cross-paragraph comments, and only when
+  // both delimiters remain inside the same Markdown container. Code spans
+  // and fenced code keep their literal comment markers.
+  const frontMatter = projectFrontMatterComments(source)
+  const canScanParagraphs = !startsWithFrontMatter(source) || frontMatter.closingDelimiterStart !== null
+  let frontMatterBodyStart = 0
+  if (frontMatter.closingDelimiterStart !== null) {
+    let lineBreak = frontMatter.closingDelimiterStart
+    while (lineBreak < source.length && source[lineBreak] !== "\r" && source[lineBreak] !== "\n") lineBreak += 1
+    if (lineBreak < source.length) {
+      frontMatterBodyStart = lineBreak + (source[lineBreak] === "\r" && source[lineBreak + 1] === "\n" ? 2 : 1)
+    } else {
+      frontMatterBodyStart = source.length
+    }
+  }
+  const sortedInlineCode = inlineCodeRanges.sort((left, right) => left.start - right.start)
+  const existingComments = [...comments].sort((left, right) => left.start - right.start)
+  const rangeAt = (offset: number): { start: number; end: number } | undefined => {
+    let left = 0
+    let right = sortedInlineCode.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (sortedInlineCode[middle]!.end <= offset) left = middle + 1
+      else right = middle
+    }
+    const range = sortedInlineCode[left]
+    return range && range.start <= offset && offset < range.end ? range : undefined
+  }
+  const sameContext = (left: readonly string[], right: readonly string[]): boolean =>
+    left.length === right.length && left.every((container, index) => container === right[index])
+  const sortedParagraphs = paragraphs.sort((left, right) => left.start - right.start)
+  const paragraphAt = (offset: number): typeof sortedParagraphs[number] | undefined => {
+    let left = 0
+    let right = sortedParagraphs.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (sortedParagraphs[middle]!.end <= offset) left = middle + 1
+      else right = middle
+    }
+    const paragraph = sortedParagraphs[left]
+    return paragraph && paragraph.start <= offset ? paragraph : undefined
+  }
+  const hasExistingCommentAt = (offset: number): boolean => {
+    let left = 0
+    let right = existingComments.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (existingComments[middle]!.end <= offset) left = middle + 1
+      else right = middle
+    }
+    const comment = existingComments[left]
+    return Boolean(comment && comment.start <= offset && offset < comment.end)
+  }
+  const crossParagraphComments: CommentRange[] = []
+  if (canScanParagraphs) {
+    for (const paragraph of sortedParagraphs) {
+      let opener = source.indexOf(commentOpen, paragraph.start)
+      while (opener >= 0 && opener < paragraph.end) {
+        const nextCode = rangeAt(opener)
+        if (nextCode) {
+          opener = source.indexOf(commentOpen, nextCode.end)
+          continue
+        }
+        if (sourceIsEscaped(source, opener) || hasExistingCommentAt(opener)) {
+          opener = source.indexOf(commentOpen, opener + commentOpen.length)
+          continue
+        }
+        const close = source.indexOf(commentClose, opener + commentOpen.length)
+        if (close < 0) break
+        if (close < paragraph.end) {
+          opener = source.indexOf(commentOpen, opener + commentOpen.length)
+          continue
+        }
+        const closingParagraph = paragraphAt(close)
+        const sameListItem = paragraph.listItemEnd === closingParagraph?.listItemEnd
+        if (closingParagraph && close + commentClose.length <= closingParagraph.end &&
+            sameContext(paragraph.blockquotes, closingParagraph.blockquotes) &&
+            sameContext(paragraph.listItems, closingParagraph.listItems) && sameListItem &&
+            opener >= frontMatterBodyStart) {
+          crossParagraphComments.push({
+            start: opener,
+            end: close + commentClose.length,
+            inContainer: paragraph.blockquotes.length > 0 || paragraph.listItems.length > 0,
+            ...(paragraph.listItemEnd !== undefined ? { listItemEnd: paragraph.listItemEnd } : {})
+          })
+          opener = source.indexOf(commentOpen, close + commentClose.length)
+        } else {
+          opener = source.indexOf(commentOpen, opener + commentOpen.length)
+        }
+      }
+    }
+  }
+  const sortedCrossParagraphComments = crossParagraphComments.sort((left, right) => left.start - right.start)
+  const isInsideCrossParagraphComment = (offset: number): boolean => {
+    let left = 0
+    let right = sortedCrossParagraphComments.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (sortedCrossParagraphComments[middle]!.end <= offset) left = middle + 1
+      else right = middle
+    }
+    const comment = sortedCrossParagraphComments[left]
+    return Boolean(comment && comment.start < offset && offset < comment.end)
+  }
+  let retainedCommentCount = 0
+  for (const comment of comments) {
+    if (isInsideCrossParagraphComment(comment.start)) continue
+    comments[retainedCommentCount] = comment
+    retainedCommentCount += 1
+  }
+  comments.length = retainedCommentCount
+  for (const comment of sortedCrossParagraphComments) comments.push(comment)
+  for (const comment of frontMatter.comments) {
     comments.push({ start: comment.start, end: comment.end, inContainer: false })
   }
   comments.sort((left, right) => left.start - right.start)

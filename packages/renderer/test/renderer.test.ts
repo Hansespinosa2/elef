@@ -225,6 +225,13 @@ test("Markdown comments inside inline and display math do not reach KaTeX", () =
   assert.doesNotMatch(display, /draft|math-error/)
 })
 
+test("paragraph-spanning comments are omitted from preview output", () => {
+  const html = renderMarkdownBlock("before <!-- note\n\ncontinued --> after")
+
+  assert.equal(html, "<p>before  after</p>\n")
+  assert.doesNotMatch(html, /note|continued|<!--|-->/)
+})
+
 test("bare projection carries no editor chrome, Stimulus hooks or controls", () => {
   const documentHtml = renderPreviewCore({
     kind: "document",

@@ -2,7 +2,7 @@ import { cachedKatex, loadKatex } from "../lib/katex_loader.js"
 import type { RevealActives, RevealToken } from "./editor_reveal.js"
 
 import { mathSourceAt, scanMathSource } from "@elef/work-model/math-source"
-import { projectMarkdownComments } from "@elef/work-model/document-map"
+import { projectMarkdownComments } from "@elef/work-model/markdown-comments"
 
 type HiddenCommentRange = { from: number; to: number }
 

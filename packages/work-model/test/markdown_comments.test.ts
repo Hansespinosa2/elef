@@ -12,6 +12,26 @@ test("comments in a block quote end at the quote boundary", () => {
   assert.equal(extractFirstMarkdownHeading(source), "Public")
 })
 
+test("inline comments can continue through blank lines into a later paragraph", () => {
+  const source = "before <!-- note\n\ncontinued --> after"
+  const projected = omitMarkdownComments(source)
+  assert.equal(projected, "before  after")
+  assert.doesNotMatch(projected, /note|continued|<!--|-->/)
+})
+
+test("paragraph-spanning comments stay within their block quote or list item", () => {
+  assert.equal(
+    omitMarkdownComments("> before <!-- note\n>\n> continued --> after"),
+    "> before \n>  after"
+  )
+  assert.equal(
+    omitMarkdownComments("- before <!-- note\n\n  continued --> after"),
+    "- before \n   after"
+  )
+  const quoteBoundary = "> before <!-- note\n\ncontinued --> after"
+  assert.equal(omitMarkdownComments(quoteBoundary), quoteBoundary)
+})
+
 test("comments inside a fence exposed by comment removal remain literal", () => {
   const source = "<!-- label --> ```text\n<!-- literal -->\n```\n"
   assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")

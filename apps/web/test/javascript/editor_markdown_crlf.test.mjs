@@ -9,7 +9,7 @@ const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPacka
 const originalModuleSource = await loadPackageSource("packages/editor-runtime/src/controllers/editor_markdown.ts")
 const moduleSource = originalModuleSource
   .replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
-  .replaceAll('"@elef/work-model/document-map"', JSON.stringify(markdownCommentProjectionUrl))
+  .replaceAll('"@elef/work-model/markdown-comments"', JSON.stringify(markdownCommentProjectionUrl))
 const source = moduleSource.replace('import { cachedKatex, loadKatex } from "../lib/katex_loader.js"', "const cachedKatex = () => ({ renderToString: () => '' }); const loadKatex = () => Promise.resolve(cachedKatex())")
 const editorMarkdown = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
 
