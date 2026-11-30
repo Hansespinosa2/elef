@@ -149,6 +149,22 @@ test("explicit YAML indentation accounts for compact sequence mappings", () => {
   assert.doesNotMatch(projectedScalar, /<!-- hidden sibling comment -->/)
   assert.match(projectedScalar, /<!-- keep -->/)
   assert.equal(extractFirstMarkdownHeading(projectedScalar), "Visible")
+
+  const nestedSequence = "---\n- - |2\n    literal <!-- keep -->\n  <!-- hidden sibling comment -->\n  - sibling\n---\n# Visible"
+  const projectedNestedSequence = omitMarkdownComments(nestedSequence)
+  assert.doesNotMatch(projectedNestedSequence, /<!-- hidden sibling comment -->/)
+  assert.match(projectedNestedSequence, /<!-- keep -->/)
+  assert.equal(extractFirstMarkdownHeading(projectedNestedSequence), "Visible")
+
+  const compactNestedSequence = "---\nitems:\n  - - |2\n      data\n    <!-- hidden -->\n    - sibling\n---\n# Visible"
+  const projectedCompactNestedSequence = omitMarkdownComments(compactNestedSequence)
+  assert.doesNotMatch(projectedCompactNestedSequence, /<!-- hidden -->/)
+  assert.equal(extractFirstMarkdownHeading(projectedCompactNestedSequence), "Visible")
+
+  const compactNestedSequenceInMapping = "---\nitems:\n  - - |2\n      data\n    # <!-- hidden -->\n    - sibling\n---\n# Visible"
+  const projectedCompactNestedSequenceInMapping = omitMarkdownComments(compactNestedSequenceInMapping)
+  assert.doesNotMatch(projectedCompactNestedSequenceInMapping, /<!-- hidden -->/)
+  assert.equal(extractFirstMarkdownHeading(projectedCompactNestedSequenceInMapping), "Visible")
 })
 
 test("quote-heavy plain front matter remains a linear scan", () => {

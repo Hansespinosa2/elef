@@ -354,7 +354,8 @@ function protectQuotedMetadata(source: string): string {
           continue
         }
         if (linePrefixOnlyIndicators && (character === "-" || character === "?") && /\s|$/.test(line[index + 1] ?? "")) {
-          blockScalarBaseIndent = lineIndent
+          // For compact sequences, the current dash column is the scalar parent's indentation.
+          blockScalarBaseIndent = character === "-" ? index : lineIndent
           index += 1
           continue
         }
@@ -595,6 +596,7 @@ export function projectMarkdownComments(source: string): {
     let cursor = lineStart
     let hasComment = false
     let preserveListItemMarker = false
+    let preserveVisiblePrefixCommentBoundary = false
     while (cursor < contentEnd) {
       const comment = activeComment ?? comments[commentIndex]
       if (!comment || comment.start >= contentEnd) break
@@ -604,6 +606,9 @@ export function projectMarkdownComments(source: string): {
         continue
       }
       hasComment = true
+      if (comment.start < lineStart && prefixes[commentIndex]?.hasVisibleText) {
+        preserveVisiblePrefixCommentBoundary = true
+      }
       if (comment.start >= lineStart && comment.start < contentEnd && comment.end > contentEnd &&
           startsListItem(source.slice(lineStart, comment.start))) {
         preserveListItemMarker = true
@@ -616,7 +621,7 @@ export function projectMarkdownComments(source: string): {
         activeComment = undefined
       }
     }
-    if (hasComment && !preserveListItemMarker && !source.slice(cursor, contentEnd).trim()) {
+    if (hasComment && !preserveListItemMarker && !preserveVisiblePrefixCommentBoundary && !source.slice(cursor, contentEnd).trim()) {
       removals.push({ start: lineStart, end: lineEnd })
     }
   }

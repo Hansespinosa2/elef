@@ -164,6 +164,17 @@ test("Python run fences inside a quote stay static after a comment is removed", 
   assert.ok(!decorationsOf(previewState(doc)).some((item) => item.spec.startsWith("widget:python:")));
 });
 
+test("comments cannot splice executable Python fence markers or info", () => {
+  for (const doc of [
+    "``<!-- seam -->`python run\nprint(1)\n```",
+    "```python<!-- seam --> run\nprint(1)\n```",
+    "```python run<!-- seam -->\nprint(1)\n```"
+  ]) {
+    assert.equal(findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)")), null);
+    assert.ok(!decorationsOf(previewState(doc)).some((item) => item.spec.startsWith("widget:python:")));
+  }
+});
+
 test("live preview keeps emphasis across a removed comment", () => {
   const doc = "x **left <!-- draft --> right** z";
   const decorations = decorationsOf(previewState(doc));
@@ -190,6 +201,14 @@ test("live preview hides source comments and reveals the active comment for edit
 
   const sourceMode = previewState(doc).update({ effects: livePreviewMode.of(false) }).state;
   assert.ok(!decorationsOf(sourceMode).some(item => item.from < to && item.to > from));
+});
+
+test("live preview renders an image whose alt text contains a comment", () => {
+  const doc = "Before ![alt<!-- note --> text](images/photo.png)\nAfter";
+  const from = doc.indexOf("![");
+  const to = doc.indexOf(")", from) + 1;
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
+  assert.ok(decorations.some(item => item.from === from && item.to === to && item.spec === "widget:image:"));
 });
 
 test("live preview collapses multiline comment-only source blocks", () => {

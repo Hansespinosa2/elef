@@ -441,8 +441,11 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
   const isCommentSplicedPythonFenceLine = (line: number): boolean => {
     const fence = openingFence(lines[line] ?? "")
     if (!fence) return false
-    const offset = (lineOffsets[line] ?? 0) + fence.indent
+    const lineStart = lineOffsets[line] ?? 0
+    const offset = lineStart + fence.indent
+    const lineEnd = lineStart + (lines[line]?.length ?? 0)
     return followsCommentOnSourceLine(projection, offset) ||
+      projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
       (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(offset))
   }
   return markdown.render(projection.text, {

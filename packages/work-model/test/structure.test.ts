@@ -6,6 +6,7 @@ import {
   buildEditorStructure,
   initialFrontMatter,
   isExecutablePythonFence,
+  omitMarkdownComments,
   parsePythonFenceInfo,
   POSITION_VOCABULARY,
   readStyle
@@ -31,6 +32,13 @@ test("structure splits presentation slides on thematic breaks outside fences", (
   assert.deepEqual(source.slice(first.delimiter_range.start, first.delimiter_range.end), "---\n")
   assert.deepEqual(second.delimiter_range, null)
   assert.equal(source.slice(second.range.start, second.range.end).trim(), "# Two\n\n```\n---\n```")
+})
+
+test("a multiline inline comment preserves the newline after a slide separator", () => {
+  const source = "Before\n--- <!-- note\ncontinued -->\nAfter"
+  assert.equal(omitMarkdownComments(source), "Before\n--- \nAfter")
+  const { slides } = buildEditorStructure(source, { mode: "presentation" })
+  assert.equal(slides.length, 2)
 })
 
 test("document mode keeps one slide over the whole body", () => {

@@ -479,7 +479,9 @@ export function findExecutablePythonFenceAt(state: EditorState, pos: number): Ex
     if (fenceMatch) {
       if (!fence) {
         const py = parsePythonFenceInfo(fenceMatch[3] ?? "")
-        if (py.executable && projection.hasOnlyWhitespaceBeforeOnSourceLine(lineStart + (fenceMatch[1] ?? "").length)) {
+        if (py.executable &&
+            !projection.hasCommentEndingOnSourceLineBefore(lineEnd) &&
+            projection.hasOnlyWhitespaceBeforeOnSourceLine(lineStart + (fenceMatch[1] ?? "").length)) {
           fence = {
             marker: fenceMatch[2]?.[0] ?? "",
             length: (fenceMatch[2] ?? "").length,
@@ -741,6 +743,7 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
     }
     const decorations: Range<Decoration>[] = []
     const projectedDecorations: Range<Decoration>[] = []
+    const widgetReplacementRanges: Array<{ from: number; to: number }> = []
     addBlockMarkup(projectedDecorations, projectedState, source)
     addInlineMarkup(projectedDecorations, projectedState, source, inlineRangesOutsideFences(source))
     for (const decoration of projectedDecorations) {
@@ -757,6 +760,11 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
             decorations.push(markDecoration("cm-live-syntax-marker").range(range.from, range.to))
             decorations.push(replaceDecoration().range(range.from, range.to))
           }
+        } else if (originalRanges.length > 0) {
+          const from = originalRanges[0]!.from
+          const to = originalRanges.at(-1)!.to
+          decorations.push(decoration.value.range(from, to))
+          widgetReplacementRanges.push({ from, to })
         }
         continue
       }
@@ -764,7 +772,14 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
         decorations.push(decoration.value.range(range.from, range.to))
       }
     }
+    widgetReplacementRanges.sort((left, right) => left.from - right.from)
+    let widgetReplacementIndex = 0
     for (const range of projection.removedRanges) {
+      while (widgetReplacementRanges[widgetReplacementIndex] && widgetReplacementRanges[widgetReplacementIndex]!.to <= range.from) {
+        widgetReplacementIndex += 1
+      }
+      const widgetReplacement = widgetReplacementRanges[widgetReplacementIndex]
+      if (widgetReplacement && widgetReplacement.from <= range.from && range.to <= widgetReplacement.to) continue
       concealSourceRange(decorations, state, range.from, range.to)
     }
     addSyntaxTreeHints(decorations, state)

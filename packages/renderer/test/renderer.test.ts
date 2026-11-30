@@ -402,6 +402,17 @@ test("removing a same-line comment does not activate a Python run fence", () => 
   assert.match(html, /<pre><code class="highlight python">/)
 })
 
+test("comments cannot splice an executable Python fence opener or info string", () => {
+  for (const source of [
+    "``<!-- seam -->`python run\nprint(1)\n```",
+    "```python<!-- seam --> run\nprint(1)\n```",
+    "```python run<!-- seam -->\nprint(1)\n```"
+  ]) {
+    const html = renderMarkdownBlock(source)
+    assert.doesNotMatch(html, /elef-python-block/)
+  }
+})
+
 test("same-line and multiline comment splices cannot activate a quoted Python run fence", () => {
   for (const source of [
     "> <!-- draft -->```python run\n> print(1)\n> ```",
