@@ -101,6 +101,14 @@ test("replacing visible text across a hidden comment preserves the note", () => 
   )
 })
 
+test("replacing text immediately before a hidden note cannot absorb its code span", () => {
+  const tick = String.fromCharCode(96);
+  const source = "a cd<!-- note " + tick + " -->";
+  const changed = editorMarkdown.markdownForVisibleText(source, "a" + tick, "paragraph", null);
+  assert.equal(markdownComments.projectMarkdownComments(changed).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(markdownComments.projectMarkdownComments(changed).text, /note/);
+});
+
 test("hidden comment delimiters cannot close visible emphasis during an edit", () => {
   const source = "*a<!--*-->b* tail"
   const changed = editorMarkdown.markdownForVisibleText(source, "ab tailX", "paragraph", null)

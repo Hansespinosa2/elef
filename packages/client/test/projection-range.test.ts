@@ -259,3 +259,32 @@ test("visual wrapping declines code, math, and cross-cell table ranges while all
     offset,
   ), { from: 0, to: 5, anchor: 0, head: 5, marker: "*" });
 });
+
+test("collapsed code marker insertions cannot expose an adjacent hidden note", () => {
+  const tick = String.fromCharCode(96);
+  const source = "before<!-- " + tick + "note" + tick + " -->after";
+  const at = source.indexOf("<!--");
+  const edit = preserveProjectionComments(source, { from: at, to: at, insert: tick });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /note/);
+});
+
+test("deleting text before a note keeps its opener unescaped", () => {
+  const source = "a\\x<!-- note -->";
+  const from = source.indexOf("x");
+  const edit = preserveProjectionComments(source, { from, to: from + 1, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  assert.equal(result, "a\\\\<!-- note -->");
+  assert.equal(projectMarkdownComments(result).text, "a\\\\");
+});
+
+test("retained notes stay hidden when an unchanged suffix contains code delimiters", () => {
+  const tick = String.fromCharCode(96);
+  const source = "before <!-- secret " + tick + " note --> after " + tick + "suffix" + tick;
+  const to = source.indexOf(" after");
+  const edit = preserveProjectionComments(source, { from: 0, to, insert: "rewritten " + tick });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /secret/);
+});

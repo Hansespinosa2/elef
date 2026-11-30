@@ -29,9 +29,16 @@ class WorkSearch
     candidates = candidates.where(kind: @work_type) if @work_type
     candidates = candidates.includes(:document_aliases).to_a
     searchable_titles = searchable_markdown(candidates.map(&:title)).map(&:strip)
-    searchable_aliases = searchable_markdown(candidates.map do |work|
-      work.document? ? work.document_aliases.map(&:alias_name).join(" ") : ""
-    end)
+    alias_entries = candidates.map do |work|
+      work.document? ? work.document_aliases.map(&:alias_name) : []
+    end
+    projected_aliases = searchable_markdown(alias_entries.flatten)
+    alias_cursor = 0
+    searchable_aliases = alias_entries.map do |aliases|
+      values = projected_aliases.slice(alias_cursor, aliases.length) || []
+      alias_cursor += aliases.length
+      values.join(" ")
+    end
     searchable_sources = searchable_markdown(candidates.map(&:source))
 
     candidates.zip(searchable_titles, searchable_aliases, searchable_sources).filter_map do |work, title, aliases, source|

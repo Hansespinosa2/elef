@@ -75,7 +75,14 @@ interface CodeFence {
 
 export function extractDocumentLinkTokens(rawSource: string = ""): DocumentLinkToken[] {
   if (typeof rawSource !== "string") return []
-  const { text: source, originalOffset } = projectMarkdownComments(rawSource)
+  return extractDocumentLinkTokensFromProjection(rawSource, projectMarkdownComments(rawSource))
+}
+
+function extractDocumentLinkTokensFromProjection(
+  rawSource: string,
+  projection: ReturnType<typeof projectMarkdownComments>
+): DocumentLinkToken[] {
+  const { text: source, originalOffset } = projection
   const links: DocumentLinkToken[] = []
   let fence: CodeFence | null = null
   let lineStart = 0
@@ -118,6 +125,32 @@ export function extractDocumentLinkTokens(rawSource: string = ""): DocumentLinkT
   }
 
   return links
+}
+
+export function rewriteDocumentLinkTitle(source: string, oldTitle: string, newTitle: string): string {
+  const projection = projectMarkdownComments(source)
+  const tokens = extractDocumentLinkTokensFromProjection(source, projection)
+  if (!tokens.some(token => token.title === oldTitle)) return source
+
+  const comments = projection.sourceCommentRanges
+  let commentIndex = 0
+  let cursor = 0
+  let result = ""
+  for (const token of tokens) {
+    while (comments[commentIndex] && (comments[commentIndex]?.to ?? 0) <= token.start) commentIndex += 1
+    if (token.title !== oldTitle) continue
+
+    const retained: string[] = []
+    for (let index = commentIndex; index < comments.length; index += 1) {
+      const comment = comments[index]
+      if (!comment || comment.from >= token.end) break
+      if (token.start <= comment.from && comment.to <= token.end) retained.push(source.slice(comment.from, comment.to))
+    }
+    result += source.slice(cursor, token.start)
+    result += `[[${newTitle}${retained.join("")}]]`
+    cursor = token.end
+  }
+  return `${result}${source.slice(cursor)}`
 }
 
 export function extractDocumentLinkTitles(source: string = ""): string[] {

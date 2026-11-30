@@ -1,4 +1,4 @@
-import { deleteSlide, moveBlock, moveSlide } from "../src/document_transforms.js"
+import { addSlide, deleteSlide, moveBlock, moveSlide } from "../src/document_transforms.js"
 import test from "node:test"
 import assert from "node:assert/strict"
 import { extractFirstMarkdownHeading } from "../src/heading.js"
@@ -194,6 +194,15 @@ test("source anchors follow the first visible character after comments", () => {
   assert.deepEqual(sourceAnchorLines("  <!-- draft\n--> # Title"), [2])
   assert.deepEqual(sourceAnchorLines("  <!-- one --> <!-- two -->\n  # Title"), [2])
   assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing note\ncontinued -->\n:::align{center}\n"), [5])
+  assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing note\n--> Tail\n"), [4])
+})
+
+test("heading renames keep retained note delimiters outside a newly typed code span", () => {
+  const tick = String.fromCharCode(96)
+  const source = "# Old <!-- draft " + tick + " -->\n"
+  const renamed = replaceFirstHeading(source, "New" + tick)
+  assert.doesNotMatch(omitMarkdownComments(renamed), /draft/)
+  assert.match(renamed, /<!-- draft/);
 })
 
 test("rename, source anchors and block removal preserve source notes", () => {
@@ -268,4 +277,15 @@ test("end-of-source separators and moved blocks own their full comment ranges", 
   const metadata = "---\ntheme: light\n--- <!-- note -->"
   assert.equal(buildEditorMap(metadata).front_matter?.body_start, metadata.length)
   assert.equal(replaceFirstHeading(metadata, "New"), metadata + "\n# New")
+})
+
+test("the first slide insertion boundary follows the complete front-matter note", () => {
+  const source = "---\ntheme: dark\n--- <!-- note -->\n# Body\n"
+  const map = buildEditorMap(source)
+  assert.equal(map.front_matter?.body_start, source.indexOf("# Body"))
+  const inserted = addSlide(source, map.slides, 0)
+  assert.ok(inserted)
+  assert.ok(inserted.includes("<!-- note -->"))
+  assert.match(inserted, /<!-- note -->\n# New slide/)
+  assert.match(inserted, /Start writing here\.\n---\n# Body/)
 })

@@ -478,6 +478,12 @@ test("same-line and multiline comment splices cannot activate a quoted Python ru
   }
 })
 
+test("nested list continuation indentation before a quoted Python fence is recognized", () => {
+  const fence = String.fromCharCode(96).repeat(3);
+  const source = ["- outer", "  - inner", "    > " + fence + "python run", "    > print(1)", "    > " + fence].join("\n");
+  assert.match(renderMarkdownBlock(source), /elef-python-block/);
+});
+
 test("an existing Python run fence inside a blockquote keeps its execution behavior", () => {
   const html = renderMarkdownBlock("> ```python run\n> print(1)\n> ```")
   assert.match(html, /elef-python-block/)

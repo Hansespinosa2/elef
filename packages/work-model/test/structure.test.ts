@@ -121,6 +121,8 @@ test("margin settings default on and read show-in-margin overrides", () => {
   assert.equal(toggled.marginSettings.section, true)
   const noted = buildEditorStructure("---\n<!-- note --> show-in-margin:\n  section: false\n---\n# Hi\n", { mode: "presentation" })
   assert.equal(noted.marginSettings.section, false)
+  const rationale = buildEditorStructure("---\nshow-in-margin: # rationale\n  section: false\n---\n# Hi\n", { mode: "presentation" })
+  assert.equal(rationale.marginSettings.section, false)
 })
 
 test("standalone source comments do not make the following block or directive read-only", () => {

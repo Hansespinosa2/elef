@@ -124,6 +124,40 @@ test("lone-CR fenced code keeps literal comment markers from hiding body math", 
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"])
 })
 
+test("math scanning keeps inline code after a same-line comment hidden", () => {
+  const tick = String.fromCharCode(96);
+  const source = "<!-- note --> " + tick + "$hidden$" + tick + " $shown$";
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"]);
+});
+
+test("comment ranges do not cross a blockquote boundary when scanning math", () => {
+  const source = ["> <!-- draft", "", "$x$", "", "# Public -->"].join(String.fromCharCode(10));
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"]);
+});
+
+test("math scanning disables repeated closer searches after an unfinished comment", () => {
+  const slash = String.fromCharCode(92);
+  const source = "$x " + (" <!-- note " + slash + "$").repeat(4_000) + "y$";
+  assert.equal(mathSourceAt(source)?.interior.endsWith("y"), true);
+});
+
+test("math scanning keeps inline code after a same-line comment hidden", () => {
+  const tick = String.fromCharCode(96);
+  const source = "<!-- note --> " + tick + "$hidden$" + tick + " $shown$";
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"]);
+});
+
+test("comment ranges do not cross a blockquote boundary when scanning math", () => {
+  const source = ["> <!-- draft", "", "$x$", "", "# Public -->"].join(String.fromCharCode(10));
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"]);
+});
+
+test("math scanning disables repeated closer searches after an unfinished comment", () => {
+  const slash = String.fromCharCode(92);
+  const source = "$x " + (" <!-- note " + slash + "$").repeat(4_000) + "y$";
+  assert.equal(mathSourceAt(source)?.interior.endsWith("y"), true);
+});
+
 test("unclosed code fences consume the remaining source, unmatched inline backticks do not", () => {
   assert.deepEqual(scanMathSource("```\n$x$"), []);
   assert.deepEqual(scanMathSource("`plain $x$").map((math) => math.interior), ["x"]);

@@ -390,7 +390,7 @@ function openingFence(line: string): { marker: string; length: number; info: str
   let remaining = line
   let inContainer = false
   while (true) {
-    const quote = /^[ \t]{0,3}>[ \t]?/.exec(remaining)
+    const quote = /^[ \t]*>[ \t]?/.exec(remaining)
     if (quote) {
       remaining = remaining.slice(quote[0].length)
       inContainer = true

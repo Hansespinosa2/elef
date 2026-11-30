@@ -41,6 +41,18 @@ function markdownCodeRanges(source: string): Array<{ start: number; end: number 
   return codeRanges.sort((left, right) => left.start - right.start)
 }
 
+function quoteDepthAt(source: string, offset: number): number {
+  const lineStart = Math.max(source.lastIndexOf("\n", offset - 1), source.lastIndexOf("\r", offset - 1)) + 1
+  let rest = source.slice(lineStart, offset)
+  let depth = 0
+  while (true) {
+    const quote = /^[ \t]{0,3}>[ \t]?/.exec(rest)
+    if (!quote) return depth
+    depth += 1
+    rest = rest.slice(quote[0].length)
+  }
+}
+
 function completeCommentRanges(
   source: string,
   codeRanges: readonly { start: number; end: number }[]
@@ -63,8 +75,19 @@ function completeCommentRanges(
       cursor = codeRange.end
       continue
     }
-    const close = source.indexOf("-->", start + 4)
+    const quoteDepth = quoteDepthAt(source, start)
+    let close = source.indexOf("-->", start + 4)
+    let closeCode = codeRanges[codeIndex]
+    while (closeCode && closeCode.start <= close && close < closeCode.end) {
+      close = source.indexOf("-->", closeCode.end)
+      codeIndex += 1
+      closeCode = codeRanges[codeIndex]
+    }
     if (close < 0) break
+    if (quoteDepthAt(source, close) !== quoteDepth) {
+      cursor = start + 4
+      continue
+    }
     const end = close + 3
     ranges.push({ start, end })
     cursor = end
@@ -90,6 +113,7 @@ export function mathSourceAt(
   let end = start + open.length
   let foundClose = false
   let commentIndex = 0
+  let searchCommentClosers = true
   if (commentRanges) {
     const absoluteStart = sourceOffset + start
     let left = 0
@@ -109,7 +133,8 @@ export function mathSourceAt(
     : -1
   while (end < source.length) {
     if (closeStart < 0) break
-    if (!commentRanges) commentStart = nextUnescapedCommentStart(source, end, closeStart)
+    if (!commentRanges && searchCommentClosers) commentStart = nextUnescapedCommentStart(source, end, closeStart)
+    else if (!commentRanges) commentStart = -1
     if (commentStart >= 0 && commentStart < closeStart) {
       if (commentRanges) {
         const comment = commentRanges[commentIndex]
@@ -129,6 +154,7 @@ export function mathSourceAt(
       // An incomplete opener has no closer to search for again. It remains
       // visible source, so later math delimiters can still close the span.
       commentStart = -1
+      searchCommentClosers = false
     }
     end = closeStart
     if (!sourceIsEscaped(source, end) && (close !== "$" || source[end + 1] !== "$" && source[end - 1] !== "$")) {
@@ -144,6 +170,36 @@ export function mathSourceAt(
   return { start, end: end + close.length, interior, open, close, display }
 }
 
+function matchingInlineCodeEnd(
+  source: string,
+  start: number,
+  comments: readonly { start: number; end: number }[],
+  commentIndex: number
+): number | null {
+  const tick = String.fromCharCode(96)
+  let runEnd = start
+  while (source[runEnd] === tick) runEnd += 1
+  const runLength = runEnd - start
+  let cursor = runEnd
+  let index = commentIndex
+  while (cursor < source.length) {
+    while (comments[index] && (comments[index]?.end ?? 0) <= cursor) index += 1
+    const nextTick = source.indexOf(tick, cursor)
+    if (nextTick < 0) return null
+    const comment = comments[index]
+    if (comment && comment.start < nextTick) {
+      cursor = comment.end
+      index += 1
+      continue
+    }
+    let candidateEnd = nextTick
+    while (source[candidateEnd] === tick) candidateEnd += 1
+    if (candidateEnd - nextTick === runLength) return candidateEnd
+    cursor = candidateEnd
+  }
+  return null
+}
+
 export function scanMathSource(source: string): MathSource[] {
   const matches: MathSource[] = []
   const codeRanges = markdownCodeRanges(source)
@@ -157,6 +213,19 @@ export function scanMathSource(source: string): MathSource[] {
     if (codeRange && codeRange.start <= index && index < codeRange.end) {
       index = codeRange.end
       continue
+    }
+    while (commentRanges[commentIndex] && (commentRanges[commentIndex]?.end ?? 0) <= index) commentIndex += 1
+    const comment = commentRanges[commentIndex]
+    if (comment && comment.start <= index && index < comment.end) {
+      index = comment.end
+      continue
+    }
+    if (source[index] === String.fromCharCode(96)) {
+      const codeEnd = matchingInlineCodeEnd(source, index, commentRanges, commentIndex)
+      if (codeEnd !== null) {
+        index = codeEnd
+        continue
+      }
     }
     if (index === 0 || source[index - 1] === "\n") {
       const lineEnd = source.indexOf("\n", index)
@@ -178,12 +247,6 @@ export function scanMathSource(source: string): MathSource[] {
         index = lineEnd < 0 ? source.length : lineEnd + 1
         continue
       }
-    }
-    while (commentRanges[commentIndex] && commentRanges[commentIndex]!.end <= index) commentIndex += 1
-    const comment = commentRanges[commentIndex]
-    if (comment && comment.start <= index && index < comment.end) {
-      index = comment.end
-      continue
     }
     const image = source[index] === "!" ? /^!\[(?:\\.|[^\]])*\]\((?:\\.|[^)])*\)/.exec(source.slice(index)) : null
     if (image) { index += image[0].length; continue }

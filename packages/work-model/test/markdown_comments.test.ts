@@ -4,6 +4,12 @@ import test from "node:test"
 import { extractFirstMarkdownHeading } from "../src/heading.js"
 import { omitMarkdownComments, prepareMarkdownCommentInsertion } from "../src/markdown_comments.js"
 
+test("large whitespace and empty-comment sources project without Markdown content", () => {
+  const source = `${"<!---->".repeat(10_000)}\n`
+  assert.equal(omitMarkdownComments(source), "")
+  assert.equal(omitMarkdownComments(`${source}visible`), "visible")
+})
+
 test("comments in a block quote end at the quote boundary", () => {
   const source = "> <!-- draft\n\n# Public\n\n<!-- second -->"
   const projected = omitMarkdownComments(source)
@@ -167,6 +173,36 @@ test("display math does not use a fenced-code delimiter as its closer", () => {
   const source = "$$\nx\n```text\n$$\n```\n<!-- draft -->\n```"
   assert.doesNotMatch(omitMarkdownComments(source), /draft/)
 })
+
+test("comments containing table separators are omitted without breaking table rows", () => {
+  const source = "| A | B |\n| --- | --- |\n| before <!-- draft | secret --> after | value |";
+  const projected = omitMarkdownComments(source);
+  assert.doesNotMatch(projected, /draft|secret/);
+  assert.match(projected, /\| before\s+after \| value \|/);
+});
+
+test("a recovered comment ignores closers inside code spans", () => {
+  const tick = String.fromCharCode(96);
+  const unfinished = ["before <!-- unfinished", "", "example " + tick + "-->" + tick + " stays"].join("\n");
+  assert.equal(omitMarkdownComments(unfinished), unfinished);
+  const laterCloser = unfinished + "\n\n--> after";
+  const projected = omitMarkdownComments(laterCloser);
+  assert.doesNotMatch(projected, /unfinished|stays/);
+  assert.match(projected, /before\s+after/);
+});
+
+test("a multiline note on the front-matter delimiter keeps the body on its own line", () => {
+  const source = "---\ntheme: dark\n--- <!-- close\n--> # Public\n";
+  const projected = omitMarkdownComments(source);
+  assert.match(projected, /^---[ \t]*\n[ \t]*# Public/m);
+  assert.equal(extractFirstMarkdownHeading(source), "Public");
+});
+
+test("adjacent notes in a list preserve the marker when visible item text follows", () => {
+  const source = "- <!-- one --> <!-- two --> visible";
+  const projected = omitMarkdownComments(source);
+  assert.match(projected, /^-.*visible$/);
+});
 
 test("a comment-only line with adjacent comments is removed as one unit", () => {
   const source = "  <!-- one --> <!-- two -->\n  # Title"

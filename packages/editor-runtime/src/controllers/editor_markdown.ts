@@ -662,10 +662,17 @@ function replaceSourceRangeKeepingComments(
   }
   const crossed = commentRanges.filter(range => range.from < safeTo && range.to > safeFrom)
   if (!crossed.length) {
-    const adjacent = commentRanges.find(range => range.from === safeFrom)
-    const safeInsertion = adjacent && insertion.includes("<!--")
-      ? prepareMarkdownCommentInsertion(insertion, source.slice(adjacent.from, adjacent.to))
-      : insertion
+    const adjacentBefore = commentRanges.find(range => range.from === safeFrom)
+    const adjacentAfter = commentRanges.find(range => range.from === safeTo)
+    let safeInsertion = insertion
+    if (adjacentAfter && hasOddTrailingBackslashes(source, safeFrom, safeInsertion)) safeInsertion += "\\"
+    if (adjacentBefore || adjacentAfter) {
+      safeInsertion = prepareMarkdownCommentInsertion(
+        safeInsertion,
+        adjacentBefore ? source.slice(adjacentBefore.from, adjacentBefore.to) : "",
+        source.slice(adjacentAfter?.from ?? safeTo)
+      )
+    }
     return `${source.slice(0, safeFrom)}${safeInsertion}${source.slice(safeTo)}`
   }
   let preservedInsertion = insertion
@@ -680,7 +687,7 @@ function replaceSourceRangeKeepingComments(
     }
     retainedComments += comment
   }
-  preservedInsertion = prepareMarkdownCommentInsertion(preservedInsertion, retainedComments)
+  preservedInsertion = prepareMarkdownCommentInsertion(preservedInsertion, retainedComments, source.slice(safeTo))
   return `${source.slice(0, safeFrom)}${preservedInsertion}${retainedComments}${source.slice(safeTo)}`
 }
 

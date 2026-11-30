@@ -9,7 +9,8 @@ import {
   extractFirstMarkdownHeading,
   isLinkableDocumentTitle,
   linkableDocumentTitles,
-  parsePortableDocumentLinks
+  parsePortableDocumentLinks,
+  rewriteDocumentLinkTitle
 } from "../src/document_links.js"
 import { withFrontMatterValue } from "../src/style_vocab.js"
 
@@ -40,6 +41,17 @@ test("document link tokens preserve UTF-16 source ranges and share title validat
   assert.equal(isLinkableDocumentTitle("Readable title"), true)
   assert.equal(isLinkableDocumentTitle("Title with ]"), false)
   assert.deepEqual(linkableDocumentTitles(["Readable title", "", "Title with `code`"]), ["Readable title"])
+})
+
+test("document link title rewrites preserve only comments recognized by shared projection", () => {
+  assert.equal(
+    rewriteDocumentLinkTitle("[[Ta<!-- draft -->rget]] [[Target \\<!-- literal -->]]", "Target", "Renamed"),
+    "[[Renamed<!-- draft -->]] [[Target \\<!-- literal -->]]"
+  )
+  assert.equal(
+    rewriteDocumentLinkTitle("[<!-- note -->[Target]]", "Target", "Renamed"),
+    "[[Renamed<!-- note -->]]"
+  )
 })
 
 test("web and desktop graph inputs use one resolver for titles, aliases, and stable keys", () => {
@@ -137,6 +149,15 @@ test("portable metadata accepts one separator after each consecutive leading not
   assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
   assert.equal(parsePortableDocumentLinks(`---\n <!-- note --> elef_document_key: "indented"\n---\n`).documentKey, null)
 })
+
+test("portable metadata recognizes a note after a flow separator without whitespace", () => {
+  const source = ["---", 'elef_aliases: ["A",<!-- note --> "B"]', "---"].join("\n");
+  assert.deepEqual(parsePortableDocumentLinks(source).aliases, ["A", "B"]);
+  const closingNote = ["---", 'elef_document_key: "portable"', "<!-- close --> ---"].join("\n");
+  assert.equal(parsePortableDocumentLinks(closingNote).documentKey, "portable");
+  const overSeparated = ["---", 'elef_document_key: "portable"', "<!-- close -->  ---"].join("\n");
+  assert.equal(parsePortableDocumentLinks(overSeparated).documentKey, null);
+});
 
 test("portable metadata closes after a same-line leading note", () => {
   const source = `---\nelef_document_key: "portable"\n<!-- close note --> ---\n# Body`

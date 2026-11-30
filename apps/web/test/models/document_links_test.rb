@@ -27,15 +27,22 @@ class DocumentLinksTest < ActiveSupport::TestCase
 
     assert_equal "See [[Ta<!-- draft -->rget]] and [[Renamed]].",
       DocumentLinks::Parser.rewrite(source, "Other", "Renamed")
-    assert_equal "See [[Renamed <!-- draft -->]] and [[Other]].",
+    assert_equal "See [[Renamed<!-- draft -->]] and [[Other]].",
       DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
   end
 
   test "link rewriting accepts comments between the opening brackets" do
     source = "[<!-- note -->[Target]]"
 
-    assert_equal "[[Renamed <!-- note -->]]",
+    assert_equal "[[Renamed<!-- note -->]]",
       DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
+  end
+
+  test "rewriting preserves link titles and only retains recognized comments" do
+    rewritten = DocumentLinks::Parser.rewrite("[[Target]<!-- note -->]", "Target", "Renamed")
+    assert_equal "Renamed", DocumentLinks::Parser.parse(rewritten).sole.title
+    escaped = '[[Target \\<!-- literal -->]]'
+    assert_equal escaped, DocumentLinks::Parser.rewrite(escaped, "Target", "Renamed")
   end
 
   test "rewrites only exact document titles outside code" do

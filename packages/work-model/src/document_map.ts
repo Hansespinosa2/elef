@@ -1,4 +1,4 @@
-import { markdownCommentRanges, omitMarkdownComments, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
+import { markdownCommentRanges, omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
 import { projectFrontMatterComments } from "./front_matter_comments.js"
 export { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
@@ -201,6 +201,7 @@ export function buildEditorStructure(
   const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
   const beforeNextLine = (offset: number): SourceOffsetAffinity =>
     offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
+  const originalBodyStart = frontMatter ? originalOffset(bodyStart, "after") : 0
   const ranges: SlideSourceRange[] = mode === "document"
     ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
     : slideSourceRanges(projectedSource, bodyStart)
@@ -211,8 +212,8 @@ export function buildEditorStructure(
     mode,
     source_length: source.length,
     front_matter: frontMatter ? {
-      range: { start: 0, end: originalOffset(bodyStart, beforeNextLine(bodyStart)) },
-      body_start: originalOffset(bodyStart, beforeNextLine(bodyStart))
+      range: { start: 0, end: originalBodyStart },
+      body_start: originalBodyStart
     } : null,
     slides: [],
     directives: [],
@@ -248,7 +249,7 @@ export function buildEditorStructure(
         }
     const projectedRangeEnd = range.delimiterStart === null ? source.length : originalOffset(range.end, "start")
     const sourceRange = {
-      start: originalOffset(range.start, index > 0 || bodyStart > 0 ? beforeNextLine(range.start) : "before"),
+      start: index === 0 && frontMatter ? originalBodyStart : originalOffset(range.start, index > 0 ? beforeNextLine(range.start) : "before"),
       end: delimiterRange && delimiterRange.start < projectedRangeEnd ? delimiterRange.start : projectedRangeEnd
     }
     const slideMap: MapSlide = {
@@ -382,8 +383,9 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     const eol = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
     const preceding = headingComments.filter(comment => /[\r\n]/.test(comment)).map(comment => comment + eol).join("")
     const inline = headingComments.filter(comment => !/[\r\n]/.test(comment))
-    const suffix = inline.length ? ` ${inline.join(" ")}` : ""
-    return source.slice(0, start) + `${preceding}${heading[1]} ${normalizedTitle}${suffix}` + source.slice(contentEnd)
+    const suffix = inline.join("")
+    const replacement = prepareMarkdownCommentInsertion(`${heading[1]} ${normalizedTitle}`, suffix)
+    return source.slice(0, start) + `${preceding}${replacement}${inline.length ? ` ${suffix}` : ""}` + source.slice(contentEnd)
   }
   const body = source.slice(bodyStart)
   const prefix = source.slice(0, bodyStart)
@@ -397,7 +399,8 @@ export function sourceAnchorLines(source: unknown): number[] {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   const frontMatter = initialFrontMatter(source)
   let bodyStart = frontMatter?.bodyStart ?? 0
-  const { text, originalOffset, sourceCommentRanges } = projectMarkdownComments(source)
+  const projection = projectMarkdownComments(source)
+  const { text, originalOffset, sourceCommentRanges } = projection
   if (bodyStart) {
     for (const comment of sourceCommentRanges) {
       if (comment.from < bodyStart && bodyStart < comment.to) bodyStart = comment.to
@@ -407,7 +410,8 @@ export function sourceAnchorLines(source: unknown): number[] {
   const anchors: number[] = []
   let rawIndex = 0
   let bodyLine = 1
-  for (const line of sourceLines(text)) {
+  const projectedBodyStart = frontMatter ? projection.projectedOffset(bodyStart) : 0
+  for (const line of sourceLines(text, projectedBodyStart)) {
     if (!line.text.trim() || /^\s*:::/.test(line.text)) continue
     const firstVisible = line.text.search(/\S/)
     const offset = originalOffset(line.start + firstVisible, "after")
@@ -437,7 +441,8 @@ function marginSettings(source: string): MarginSettings {
     const rootKey = /^\s*([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1]
     const rootField = rootKey ? topLevelFrontMatterField(source, entry, rootKey, comments) : null
     if (rootField) {
-      inSettings = rootKey === "show-in-margin" && !rootField.value.trim()
+      const visibleValue = rootField.value.trim()
+      inSettings = rootKey === "show-in-margin" && (!visibleValue || visibleValue.startsWith("#"))
       continue
     }
     if (inSettings && /^\s+([A-Za-z][\w-]*)\s*:\s*(true|false)\s*$/.test(line)) {

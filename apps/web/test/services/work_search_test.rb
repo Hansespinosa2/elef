@@ -72,6 +72,17 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_includes result[:context], "CodeExampleToken"
   end
 
+  test "projects each document alias independently before searching" do
+    work = Document.create!(workspace: @workspace, title: "Alias Owner", source: "# Alias Owner")
+    work.document_aliases.create!(workspace: @workspace, alias_name: "<!--")
+    work.document_aliases.create!(workspace: @workspace, alias_name: "Needle --> Omega")
+
+    results = WorkSearch.call("Needle", workspace: @workspace, type: "document")
+
+    assert_equal [work.id], results.map { |result| result[:id] }
+    assert_equal "alias", results.first[:matched_in]
+  end
+
   test "an oversized commented source does not abort unrelated search results" do
     search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
 

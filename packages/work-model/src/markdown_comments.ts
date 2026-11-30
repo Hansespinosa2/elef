@@ -25,6 +25,7 @@ interface MarkdownCommentBlockContext {
 
 const commentOpen = "<!--"
 const commentClose = "-->"
+const EMPTY_COMMENT_FAST_PATH_MIN_LENGTH = 64_000
 
 function leadingContainerPrefixLength(prefix: string): number {
   let remaining = prefix
@@ -169,6 +170,56 @@ function maskCodeCommentDelimiters(source: string, ranges: readonly { start: num
     cursor = range.end
   }
   if (cursor === 0) return source
+  parts.push(source.slice(cursor))
+  return parts.join("")
+}
+
+function completeMarkdownCommentRanges(
+  source: string,
+  codeRanges: readonly { start: number; end: number }[]
+): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = []
+  const protectedOpeners = new Set(protectedFrontMatterCommentOpeners(source))
+  let codeIndex = 0
+  let cursor = 0
+  while (cursor < source.length) {
+    const start = source.indexOf(commentOpen, cursor)
+    if (start < 0) break
+    if (sourceIsEscaped(source, start) || protectedOpeners.has(start)) {
+      cursor = start + commentOpen.length
+      continue
+    }
+    while (codeRanges[codeIndex] && (codeRanges[codeIndex]?.end ?? 0) <= start) codeIndex += 1
+    const codeRange = codeRanges[codeIndex]
+    if (codeRange && codeRange.start <= start && start < codeRange.end) {
+      cursor = codeRange.end
+      continue
+    }
+    let close = source.indexOf(commentClose, start + commentOpen.length)
+    while (close >= 0) {
+      while (codeRanges[codeIndex] && (codeRanges[codeIndex]?.end ?? 0) <= close) codeIndex += 1
+      const closerCode = codeRanges[codeIndex]
+      if (!closerCode || close < closerCode.start || close >= closerCode.end) break
+      close = source.indexOf(commentClose, closerCode.end)
+    }
+    if (close < 0) break
+    ranges.push({ start, end: close + commentClose.length })
+    cursor = close + commentClose.length
+  }
+  return ranges
+}
+
+function maskCommentTablePipes(source: string, comments: readonly { start: number; end: number }[]): string {
+  if (!comments.length || !source.includes("|")) return source
+  const parts: string[] = []
+  let cursor = 0
+  for (const comment of comments) {
+    const text = source.slice(comment.start, comment.end)
+    if (!text.includes("|")) continue
+    parts.push(source.slice(cursor, comment.start), text.replace(/\|/g, " "))
+    cursor = comment.end
+  }
+  if (!cursor) return source
   parts.push(source.slice(cursor))
   return parts.join("")
 }
@@ -333,35 +384,14 @@ function commentsInsideExposedFences(source: string, comments: CommentRange[]): 
   }
 }
 
-function commentParser(source: string, codeRanges: readonly { start: number; end: number }[]): MarkdownConfig {
+function commentParser(
+  source: string,
+  codeRanges: readonly { start: number; end: number }[],
+  completeComments: readonly { start: number; end: number }[]
+): MarkdownConfig {
   const lastClose = source.lastIndexOf(commentClose)
   const mathClosers = new Map<string, Array<{ start: number; end: number; indent: number }>>()
   const closerMatches = [...source.matchAll(/^((?:[ \t]*>)*)([ \t]*)(\$\$|\\\])[ \t]*\r?$/gm)]
-  const quotedMetadataOpeners = new Set(protectedFrontMatterCommentOpeners(source))
-  const completeComments: Array<{ start: number; end: number }> = []
-  let commentStart = source.indexOf(commentOpen)
-  while (commentStart >= 0) {
-    let left = 0
-    let right = codeRanges.length
-    while (left < right) {
-      const middle = (left + right) >>> 1
-      if (codeRanges[middle]!.end <= commentStart) left = middle + 1
-      else right = middle
-    }
-    const codeRange = codeRanges[left]
-    if (codeRange && codeRange.start < commentStart && commentStart < codeRange.end) {
-      commentStart = source.indexOf(commentOpen, codeRange.end)
-      continue
-    }
-    if (sourceIsEscaped(source, commentStart) || quotedMetadataOpeners.has(commentStart)) {
-      commentStart = source.indexOf(commentOpen, commentStart + commentOpen.length)
-      continue
-    }
-    const commentEnd = source.indexOf(commentClose, commentStart + commentOpen.length)
-    if (commentEnd < 0) break
-    completeComments.push({ start: commentStart, end: commentEnd + commentClose.length })
-    commentStart = source.indexOf(commentOpen, commentEnd + commentClose.length)
-  }
   const nextCompleteComment = (offset: number): { start: number; end: number } | undefined => {
     let left = 0
     let right = completeComments.length
@@ -508,8 +538,10 @@ function commentParser(source: string, codeRanges: readonly { start: number; end
       parse(cx, next, pos) {
         const opener = pos - cx.offset
         if (next !== 60 || !cx.text.startsWith(commentOpen, opener) || pos + commentOpen.length > lastClose) return -1
-        const close = cx.text.indexOf(commentClose, opener + commentOpen.length)
-        return close < 0 ? -1 : cx.addElement(cx.elt("Comment", pos, cx.offset + close + commentClose.length))
+        const comment = nextCompleteComment(pos)
+        return comment?.start === pos && comment.end <= cx.offset + cx.text.length
+          ? cx.addElement(cx.elt("Comment", pos, comment.end))
+          : -1
       }
     }, {
       name: "ElefMath",
@@ -550,8 +582,10 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   // Lezer treats LF as the line break. Normalize lone CR without shifting offsets.
   const normalized = protectQuotedMetadata(source.replace(/\r(?!\n)/g, "\n"))
   const codeRanges = markdownCodeRanges(normalized)
+  const completeComments = completeMarkdownCommentRanges(normalized, codeRanges)
   const parseSource = maskCodeCommentDelimiters(normalized, codeRanges)
   const comments: CommentRange[] = []
+  const tableSafeSource = maskCommentTablePipes(parseSource, completeComments)
   const paragraphs: MarkdownCommentBlockContext[] = []
   const closingBlocks: MarkdownCommentBlockContext[] = []
   const inlineCodeRanges: Array<{ start: number; end: number }> = []
@@ -586,7 +620,7 @@ export function markdownCommentRanges(source: string): CommentRange[] {
       }
     }
   }
-  parser.configure([GFM, commentParser(parseSource, codeRanges)]).parse(parseSource).iterate({
+  parser.configure([GFM, commentParser(tableSafeSource, codeRanges, completeComments)]).parse(tableSafeSource).iterate({
     enter(node) {
       if (node.name === "Blockquote") {
         blockquoteDepth += 1
@@ -751,7 +785,12 @@ export function markdownCommentRanges(source: string): CommentRange[] {
           opener = nextCommentOpener(opener + commentOpen.length)
           continue
         }
-        const close = nextCommentCloser(opener + commentOpen.length)
+        let close = nextCommentCloser(opener + commentOpen.length)
+        while (close >= 0) {
+          const closerCode = rangeAt(close)
+          if (!closerCode) break
+          close = nextCommentCloser(closerCode.end)
+        }
         if (close < 0) break
         if (close < paragraph.end) {
           opener = nextCommentOpener(opener + commentOpen.length)
@@ -805,6 +844,16 @@ export function markdownCommentRanges(source: string): CommentRange[] {
     if (previous?.start === comment.start && previous.end === comment.end) continue
     unique.push(comment)
   }
+  for (let index = unique.length - 1; index >= 0; index -= 1) {
+    const comment = unique[index]
+    const listItemEnd = comment?.listItemEnd
+    if (!comment || listItemEnd === undefined) continue
+    const following = unique[index + 1]
+    const continues = following?.listItemEnd === listItemEnd && following.start < listItemEnd
+    comment.listItemHasVisibleContentAfter = continues
+      ? Boolean(source.slice(comment.end, following.start).trim()) || following.listItemHasVisibleContentAfter === true
+      : Boolean(source.slice(comment.end, listItemEnd).trim())
+  }
   return commentsInsideExposedFences(source, unique)
 }
 
@@ -850,7 +899,7 @@ export function protectUnclosedMarkdownCommentOpeners(source: string): string {
 // Retained comments are appended to visual edits. Keep unfinished Markdown
 // fences from turning those comments into visible code, while preserving
 // comment-like text that the inserted fence already owns.
-export function prepareMarkdownCommentInsertion(source: string, retainedComments = ""): string {
+export function prepareMarkdownCommentInsertion(source: string, retainedComments = "", trailingSource = ""): string {
   let protectedSource = protectUnclosedMarkdownCommentOpeners(source)
   const projected = projectMarkdownComments(protectedSource)
   const fence = unclosedFenceAtEnd(projected.text)
@@ -861,14 +910,14 @@ export function prepareMarkdownCommentInsertion(source: string, retainedComments
     const separated = /[\r\n]$/.test(protectedSource) ? protectedSource : `${protectedSource}${lineEnding}`
     protectedSource = `${separated}${fence.prefix}${fence.marker}${lineEnding}`
   }
-  if (!retainedComments) return protectedSource
+  if (!retainedComments && !trailingSource) return protectedSource
 
   // A source-only note is appended after the user's visible insertion. Keep
   // the note outside an indented code block and prevent a newly typed
   // unmatched code span from pairing with a backtick inside the note.
   const spansBoundary = (nodeName: string): { from: number } | null => {
     const boundary = protectedSource.length
-    const combined = `${protectedSource}${retainedComments}`
+    const combined = `${protectedSource}${retainedComments}${trailingSource}`
     let crossing: { from: number } | null = null
     parser.configure([GFM]).parse(combined).iterate({
       enter(node) {
@@ -940,6 +989,7 @@ export function projectMarkdownComments(source: string): {
   hasOnlyWhitespaceBeforeOnSourceLine(offset: number): boolean
   isRemovedOffset(offset: number): boolean
 } {
+  const frontMatter = projectFrontMatterComments(source)
   const comments = markdownCommentRanges(source)
   let mapOriginalOffset = (offset: number, _affinity?: SourceOffsetAffinity): number => offset
   let sourceLineStarts: number[] | null = null
@@ -1011,6 +1061,7 @@ export function projectMarkdownComments(source: string): {
   lineEnds.push(source.length)
 
   const removals: Array<{ start: number; end: number }> = []
+  const delimiterBreakComments = new Set<number>()
   let commentLineIndex = 0
   for (const comment of comments) {
     while (lineStarts[commentLineIndex + 1] !== undefined && lineStarts[commentLineIndex + 1]! <= comment.end) {
@@ -1027,6 +1078,19 @@ export function projectMarkdownComments(source: string): {
     const prefixLength = comment.inContainer && comment.start < lineStart
       ? markerPrefixLength || indentationLength
       : 0
+    let openingLineIndex = 0
+    while (lineStarts[openingLineIndex + 1] !== undefined && lineStarts[openingLineIndex + 1]! <= comment.start) openingLineIndex += 1
+    const openingLineStart = lineStarts[openingLineIndex] ?? 0
+    const firstBreak = source.slice(comment.start, comment.end).search(/[\r\n]/)
+    const suffixOnClosingLine = source.slice(comment.end, lineEnds[commentLineIndex] ?? source.length)
+    if (frontMatter.closingDelimiterStart === openingLineStart && firstBreak >= 0 && suffixOnClosingLine.trim()) {
+      const breakStart = comment.start + firstBreak
+      const breakLength = source[breakStart] === "\r" && source[breakStart + 1] === "\n" ? 2 : 1
+      removals.push({ start: comment.start, end: breakStart })
+      removals.push({ start: breakStart + breakLength, end: comment.end })
+      delimiterBreakComments.add(comment.start)
+      continue
+    }
     const prefixEnd = lineStart + prefixLength
     if (prefixLength && prefixEnd <= comment.end) {
       if (comment.start < lineBreakStart) removals.push({ start: comment.start, end: lineBreakStart })
@@ -1067,6 +1131,7 @@ export function projectMarkdownComments(source: string): {
   }
   for (let index = 0; index < comments.length; index += 1) {
     const comment = comments[index]!
+    if (delimiterBreakComments.has(comment.start)) continue
     const prefix = prefixes[index]!
     if (prefix.hasVisibleText) continue
     let end = comment.end
@@ -1170,7 +1235,9 @@ export function projectMarkdownComments(source: string): {
     let right = cuts.length
     while (left < right) {
       const middle = (left + right) >>> 1
-      if (cuts[middle]!.offset < offset) left = middle + 1
+      const cut = cuts[middle]
+      if (!cut) break
+      if (cut.offset < offset) left = middle + 1
       else right = middle
     }
     const cut = cuts[left]
@@ -1187,7 +1254,9 @@ export function projectMarkdownComments(source: string): {
       let right = cuts.length
       while (left < right) {
         const middle = (left + right) >>> 1
-        if (cuts[middle]!.end < offset) left = middle + 1
+        const cut = cuts[middle]
+        if (!cut) break
+        if (cut.end < offset) left = middle + 1
         else right = middle
       }
       const cut = cuts[left]
@@ -1252,7 +1321,28 @@ export function projectMarkdownComments(source: string): {
 }
 
 export function omitMarkdownComments(source: string): string {
+  if (isWhitespaceAndEmptyComments(source)) return ""
   return projectMarkdownComments(source).text
+}
+
+// Large note-only inputs do not need a Markdown tree. In particular, avoid
+// allocating one parser node per empty comment when projecting search fields.
+function isWhitespaceAndEmptyComments(source: string): boolean {
+  if (source.length < EMPTY_COMMENT_FAST_PATH_MIN_LENGTH || !source.includes(commentOpen)) return false
+  let comments = 0
+  for (let cursor = 0; cursor < source.length;) {
+    if (source.startsWith(commentOpen, cursor)) {
+      const close = source.indexOf(commentClose, cursor + commentOpen.length)
+      if (close !== cursor + commentOpen.length) return false
+      cursor = close + commentClose.length
+      comments += 1
+      continue
+    }
+    const character = source.charCodeAt(cursor)
+    if (character !== 0x09 && character !== 0x0a && character !== 0x0c && character !== 0x0d && character !== 0x20) return false
+    cursor += 1
+  }
+  return comments > 0
 }
 
 // Block deletion can span a position/Art directive, its target, and a

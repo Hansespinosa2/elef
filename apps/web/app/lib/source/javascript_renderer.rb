@@ -15,6 +15,10 @@ module Source
       context.call("ElefRenderer.buildDocumentGraph", documents).deep_symbolize_keys
     end
 
+    def rewrite_document_link_title(source, old_title, new_title)
+      context.call("ElefRenderer.rewriteDocumentLinkTitle", source.to_s, old_title.to_s, new_title.to_s)
+    end
+
     def omit_markdown_comments_many(sources)
       markdown_sources = Array(sources).map(&:to_s)
       indexes = markdown_sources.each_index.select { |index| markdown_sources[index].include?("<!--") }

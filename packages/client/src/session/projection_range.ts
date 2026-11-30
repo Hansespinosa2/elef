@@ -69,17 +69,23 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
       }
     }
     if (!edit.insert.includes("<!--")) {
-      if (!hasOddTrailingBackslashes(source, edit.from, edit.insert)) return edit
-      const insert = edit.insert + "\\"
-      return { ...edit, insert, insertedLength: insert.length }
+      const insert = hasOddTrailingBackslashes(source, edit.from, edit.insert) ? `${edit.insert}\\` : edit.insert
+      const safeInsert = prepareMarkdownCommentInsertion(insert, source.slice(adjacent.from, adjacent.to), source.slice(adjacent.to))
+      return { ...edit, insert: safeInsert, insertedLength: safeInsert.length }
     }
-    const insert = prepareMarkdownCommentInsertion(edit.insert, source.slice(adjacent.from, adjacent.to))
+    const insert = prepareMarkdownCommentInsertion(edit.insert, source.slice(adjacent.from, adjacent.to), source.slice(adjacent.to))
     return { ...edit, insert, insertedLength: insert.length }
   }
   if (edit.from > edit.to) return edit
   const expanded = expandRangeToComments(edit.from, edit.to, comments)
   const crossed = comments.filter(range => range.from < expanded.to && range.to > expanded.from)
-  if (!crossed.length) return { ...edit, ...expanded }
+  if (!crossed.length) {
+    const adjacent = comments.find(range => range.from === expanded.to)
+    const insert = adjacent && hasOddTrailingBackslashes(source, expanded.from, edit.insert)
+      ? `${edit.insert}\\`
+      : edit.insert
+    return insert === edit.insert ? { ...edit, ...expanded } : { ...edit, ...expanded, insert, insertedLength: insert.length }
+  }
   let insert = edit.insert
   let retainedComments = ""
   for (const range of crossed) {
@@ -94,7 +100,7 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     }
     retainedComments += preserved
   }
-  insert = prepareMarkdownCommentInsertion(insert, retainedComments)
+  insert = prepareMarkdownCommentInsertion(insert, retainedComments, source.slice(expanded.to))
   return { from: expanded.from, to: expanded.to, insert: `${insert}${retainedComments}`, insertedLength: insert.length }
 }
 

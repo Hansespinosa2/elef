@@ -40,10 +40,47 @@ function metadataMappingKeyIndent(line: string, index: number): number {
   return cursor <= index ? cursor : /^[ \t]*/.exec(line)?.[0].length ?? 0
 }
 
-function metadataBlockMappingKeyBeforeColon(line: string, index: number, maskedRanges: readonly { start: number; end: number }[]): boolean {
-  const prefix = maskFrontMatterLine(line, maskedRanges).slice(0, index)
-  const key = prefix.replace(/^[ \t]*(?:(?:-|\?)[ \t]+)*/, "")
-  return /^[A-Za-z_][\w-]*[ \t]*$/.test(key)
+function metadataBlockMappingKeyPrefix(line: string, maskedRanges: readonly { start: number; end: number }[]): (index: number) => boolean {
+  let cursor = 0
+  let rangeIndex = 0
+  let state: "leading" | "key" | "trailing" | "invalid" = "leading"
+  let hasKey = false
+  const advanceCharacter = (character: string, next: string): void => {
+    if (state === "invalid") return
+    if (state === "leading") {
+      if (/[ \t]/.test(character)) return
+      if ((character === "-" || character === "?") && /[ \t]/.test(next)) return
+      if (/[A-Za-z_]/.test(character)) {
+        state = "key"
+        hasKey = true
+        return
+      }
+      state = "invalid"
+      return
+    }
+    if (state === "key" && /[A-Za-z0-9_-]/.test(character)) return
+    if (/[ \t]/.test(character)) {
+      state = "trailing"
+      return
+    }
+    state = "invalid"
+  }
+  return (index: number): boolean => {
+    while (cursor < index) {
+      const range = maskedRanges[rangeIndex]
+      if (range && cursor >= range.start && cursor < range.end) {
+        advanceCharacter(" ", " ")
+        cursor += 1
+        if (cursor >= range.end) rangeIndex += 1
+        continue
+      }
+      const character = line[cursor] ?? ""
+      const next = line[cursor + 1] ?? ""
+      advanceCharacter(character, next)
+      cursor += 1
+    }
+    return hasKey && (state === "key" || state === "trailing")
+  }
 }
 
 function metadataCommentOnlyLine(line: string, alreadyInsideComment: boolean): boolean {
@@ -76,16 +113,24 @@ function maskFrontMatterLine(line: string, ranges: readonly { start: number; end
   return parts.join("")
 }
 
-function removeFrontMatterLineComments(line: string, ranges: readonly { start: number; end: number }[]): string {
-  if (!ranges.length) return line
-  const parts: string[] = []
+function isCommentPrefixedDelimiter(line: string, ranges: readonly { start: number; end: number }[]): boolean {
+  if (!ranges.length || ranges[0]?.start !== 0) return false
   let cursor = 0
-  for (const range of ranges) {
-    parts.push(line.slice(cursor, range.start))
+  for (let index = 0; index < ranges.length; index += 1) {
+    const range = ranges[index]
+    if (!range) return false
+    if (range.start !== cursor) return false
     cursor = range.end
+    const nextComment = ranges[index + 1]
+    if (nextComment) {
+      if (line.slice(cursor, nextComment.start) !== " ") return false
+      cursor = nextComment.start
+    } else {
+      if (line[cursor] !== " ") return false
+      cursor += 1
+    }
   }
-  parts.push(line.slice(cursor))
-  return parts.join("")
+  return line.slice(cursor).replace(/[\t\s]+$/, "") === "---"
 }
 
 function scanFrontMatterComments(source: string): FrontMatterCommentScan {
@@ -117,6 +162,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
     const end = newline < 0 ? normalized.length : newline
     const line = normalized.slice(start, end)
     const maskedRanges: Array<{ start: number; end: number }> = []
+    const hasBlockMappingKeyPrefix = metadataBlockMappingKeyPrefix(line, maskedRanges)
     const lineIndent = /^[ \t]*/.exec(line)?.[0].length ?? 0
     const blockScalarContentLine = !insideComment && blockScalarParentIndent !== null && (
       !line.trim() ||
@@ -189,7 +235,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       if (line.startsWith(commentOpen, index)) {
         const absoluteStart = start + index
         const followsComment = absoluteStart === lastCommentEnd
-        if (index > 0 && !/\s/.test(line[index - 1] ?? "") && !followsComment) {
+        const followsFlowSeparator = flowClosers.length > 0 && scalarExpected && line[index - 1] === ","
+        if (index > 0 && !/\s/.test(line[index - 1] ?? "") && !followsComment && !followsFlowSeparator) {
           protectedOpeners.push(absoluteStart)
           index += commentOpen.length
           continue
@@ -284,7 +331,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
         line,
         index,
         flowClosers.length > 0 || scalarExpected ||
-          (/^[\[\]{},:'"]$/.test(line[index + 1] ?? "") && metadataBlockMappingKeyBeforeColon(line, index, maskedRanges))
+          (/^[\[\]{},:'"]$/.test(line[index + 1] ?? "") && hasBlockMappingKeyPrefix(index))
       )) {
         scalarExpected = true
         blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
@@ -300,8 +347,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
     if (closed) break
     const visibleLine = maskFrontMatterLine(line, maskedRanges)
-    const commentVisibleLine = removeFrontMatterLineComments(line, maskedRanges)
-    const commentPrefixedDelimiter = maskedRanges[0]?.start === 0 && /^ ?---\s*$/.test(commentVisibleLine)
+    const commentPrefixedDelimiter = isCommentPrefixedDelimiter(line, maskedRanges)
     if (visibleLine.replace(/[\t\s]+$/, "") === "---" || commentPrefixedDelimiter) {
       if (!insideComment) {
         closed = true

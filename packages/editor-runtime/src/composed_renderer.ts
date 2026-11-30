@@ -35,6 +35,7 @@ import {
   readStyleOverrides,
   replaceFirstHeading,
   resolveArtBindings,
+  rewriteDocumentLinkTitle,
   sourceAnchorLines,
   withAppearanceValue,
   withFrontMatterValue
@@ -73,6 +74,7 @@ globalThis.ElefRenderer = Object.freeze({
   readStyleOverrides,
   replaceFirstHeading,
   resolveArtBindings,
+  rewriteDocumentLinkTitle,
   sourceAnchorLines,
   withAppearanceValue,
   withFrontMatterValue,
