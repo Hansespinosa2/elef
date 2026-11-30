@@ -13,6 +13,17 @@ const commentClose = "-->"
 
 function commentParser(source: string): MarkdownConfig {
   const lastClose = source.lastIndexOf(commentClose)
+  const mathClosers = new Map<string, Array<{ start: number; end: number; indent: number }>>()
+  for (const match of source.matchAll(/^((?:[ \t]*>)*)([ \t]*)(\$\$|\\\])[ \t]*\r?$/gm)) {
+    const depth = match[1]?.match(/>/g)?.length ?? 0
+    const key = `${match[3]}:${depth}`
+    const start = match.index ?? 0
+    const end = start + match[0].trimEnd().length
+    const entry = { start, end, indent: match[2]?.length ?? 0 }
+    const existing = mathClosers.get(key)
+    if (existing) existing.push(entry)
+    else mathClosers.set(key, [entry])
+  }
   return {
     // Elef treats ordinary HTML as text, including block tags.
     remove: ["HTMLBlock"],
@@ -41,14 +52,23 @@ function commentParser(source: string): MarkdownConfig {
       name: "ElefDisplayMath",
       before: "FencedCode",
       parse(cx, line) {
+        if (line.next !== 36 && line.next !== 92) return false
         const opener = line.text.slice(line.pos).trimEnd()
         if (opener !== "$$" && opener !== "\\[") return false
         const closer = opener === "$$" ? "$$" : "\\]"
         const start = cx.lineStart + line.pos
-        const remaining = source.slice(cx.lineStart + line.text.length)
-        const close = new RegExp(`\n[ \t]*${closer === "$$" ? "\\$\\$" : "\\\\\\]"}[ \t]*(?=\r?\n|$)`).exec(remaining)
-        if (!close) return false
-        const end = cx.lineStart + line.text.length + close.index + close[0].length
+        const depth = line.text.slice(0, line.pos).match(/>/g)?.length ?? 0
+        const candidates = mathClosers.get(`${closer}:${depth}`) ?? []
+        let left = 0
+        let right = candidates.length
+        while (left < right) {
+          const middle = (left + right) >>> 1
+          if (candidates[middle]!.start <= start) left = middle + 1
+          else right = middle
+        }
+        const candidate = candidates[left]
+        if (!candidate || (!depth && candidate.indent < line.baseIndent)) return false
+        const end = candidate.end
         while (cx.lineStart + line.text.length < end && cx.nextLine()) {
           // Display math owns its complete block, including Markdown-looking text.
         }
@@ -93,43 +113,71 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   return comments
 }
 
+export type SourceOffsetAffinity = "before" | "after" | "start"
+
 export function projectMarkdownComments(source: string): {
   text: string
-  originalOffset(offset: number, afterComment?: boolean): number
+  originalOffset(offset: number, affinity?: SourceOffsetAffinity): number
 } {
   const comments = markdownCommentRanges(source)
   if (!comments.length) return { text: source, originalOffset: offset => offset }
   const parts: string[] = []
-  const cuts: Array<{ offset: number; removed: number }> = []
+  const cuts: Array<{ offset: number; after: number; leading: number }> = []
   let previousEnd = 0
   let removed = 0
+  let prefixBlank = true
   for (const { start, end } of comments) {
-    parts.push(source.slice(previousEnd, start))
+    const between = source.slice(previousEnd, start)
+    const lineBreak = Math.max(between.lastIndexOf("\r"), between.lastIndexOf("\n"))
+    const linePrefix = between.slice(lineBreak + 1)
+    prefixBlank = (lineBreak >= 0 || prefixBlank) && /^[ \t]*$/.test(linePrefix)
+    let cutStart = start
     let cutEnd = end
-    // Whitespace after a leading comment is a separator, and can otherwise
-    // turn the visible suffix into an indented code block.
-    let before = start - 1
-    while (source[before] === " " || source[before] === "\t") before -= 1
-    if (before < 0 || source[before] === "\r" || source[before] === "\n") {
+    if (prefixBlank) {
+      // Leading comment whitespace is a separator. Strip it to avoid
+      // manufacturing indentation before a visible suffix.
       while (source[cutEnd] === " " || source[cutEnd] === "\t") cutEnd += 1
     }
-    cuts.push({ offset: start - removed, removed: removed + cutEnd - start })
-    removed += cutEnd - start
+    const eol = source[cutEnd] === "\r" ? (source[cutEnd + 1] === "\n" ? 2 : 1) : source[cutEnd] === "\n" ? 1 : 0
+    const standalone = prefixBlank && (eol > 0 || cutEnd === source.length)
+    if (standalone) {
+      // Drop an entire comment line so it can't loosen a list or interrupt
+      // a contiguous reveal group. Keep its original bytes outside nearby
+      // editable ranges when the cut lands between two projected lines.
+      cutStart -= linePrefix.length
+      cutEnd += eol
+    }
+    parts.push(source.slice(previousEnd, cutStart))
+    const offset = cutStart - removed
+    const previous = cuts.at(-1)
+    const length = cutEnd - cutStart
+    const leading = standalone ? length : 0
+    if (previous?.offset === offset) {
+      if (previous.leading === previous.after) previous.leading += leading
+      previous.after += length
+    } else {
+      cuts.push({ offset, after: removed + length, leading: removed + leading })
+    }
+    removed += length
     previousEnd = cutEnd
+    if (standalone) prefixBlank = true
   }
   parts.push(source.slice(previousEnd))
   return {
     text: parts.join(""),
-    originalOffset(offset, afterComment = false) {
+    originalOffset(offset, affinity = "before") {
       let left = 0
       let right = cuts.length
       while (left < right) {
         const middle = (left + right) >>> 1
-        const cut = cuts[middle]!
-        if (cut.offset < offset || (afterComment && cut.offset === offset)) left = middle + 1
+        if (cuts[middle]!.offset < offset) left = middle + 1
         else right = middle
       }
-      return offset + (cuts[left - 1]?.removed ?? 0)
+      const cut = cuts[left]
+      if (cut?.offset === offset && affinity !== "before") {
+        return offset + (affinity === "start" ? cut.leading : cut.after)
+      }
+      return offset + (cuts[left - 1]?.after ?? 0)
     }
   }
 }
@@ -152,10 +200,10 @@ export function maskMarkdownComments(source: string): string {
 // Block deletion can span a position/Art directive, its target, and a
 // standalone source note between them. Keep complete comments as source
 // and reject a range that would leave an unmatched delimiter.
-export function removeSourceKeepingComments(source: string, start: number, end: number): string {
+export function replaceSourceKeepingComments(source: string, start: number, end: number, replacement = ""): string {
   const comments = markdownCommentRanges(source).filter(comment => comment.start < end && start < comment.end)
   if (comments.some(comment => comment.start < start || end < comment.end)) return source
   const lineEnding = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
   const retained = comments.map(comment => source.slice(comment.start, comment.end) + lineEnding).join("")
-  return source.slice(0, start) + retained + source.slice(end)
+  return source.slice(0, start) + retained + replacement + source.slice(end)
 }

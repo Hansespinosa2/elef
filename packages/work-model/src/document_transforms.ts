@@ -7,8 +7,8 @@
 // map bookkeeping, commits, and DOM updates stay host-side. No DOM, React,
 // filesystem, network, Rails or Tauri.
 
-import { removeSourceKeepingComments } from "./markdown_comments.js"
-export { removeSourceKeepingComments } from "./markdown_comments.js"
+import { replaceSourceKeepingComments } from "./markdown_comments.js"
+export { replaceSourceKeepingComments } from "./markdown_comments.js"
 
 // Minimal structural views of the editor map: the transforms accept any map
 // object with these fields (including the client editors' local shapes),
@@ -112,6 +112,7 @@ export function deleteSlide(source: string, slides: readonly TransformSlide[] | 
   if (!range) return null
   let from: number
   let to: number
+  let delimiter = slide.delimiter_range
   if (index === 0) {
     from = range.start
     to = slide.delimiter_range?.end || range.end
@@ -119,13 +120,16 @@ export function deleteSlide(source: string, slides: readonly TransformSlide[] | 
     const previous = list[index - 1]
     const previousDelimiter = previous?.delimiter_range
     if (!previousDelimiter) return null
+    delimiter = previousDelimiter
     from = previousDelimiter.start
     to = range.end
   } else {
     from = range.start
     to = slide.delimiter_range?.end || range.end
   }
-  return `${source.slice(0, from)}${source.slice(to)}`
+  const separator = delimiter ? source.slice(delimiter.start, delimiter.end) : ""
+  const retained = replaceSourceKeepingComments(separator, 0, separator.length)
+  return `${source.slice(0, from)}${retained}${source.slice(to)}`
 }
 
 export function moveSlide(source: string, map: TransformMap | null | undefined, index: number, target: number): string | null {
@@ -221,7 +225,7 @@ export function removeBlock(
   if (!span) return null
   const before = source.slice(0, span.from)
   const skipBlank = source[span.to] === "\n" && (before.trim() === "" || before.endsWith("\n\n"))
-  return removeSourceKeepingComments(source, span.from, span.to + (skipBlank ? 1 : 0))
+  return replaceSourceKeepingComments(source, span.from, span.to + (skipBlank ? 1 : 0))
 }
 
 export function moveBlock(

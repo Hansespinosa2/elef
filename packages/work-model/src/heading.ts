@@ -1,4 +1,5 @@
 import { omitMarkdownComments } from "./markdown_comments.js"
+import { initialFrontMatter } from "./style_vocab.js"
 
 // First-h1 extraction shared by every host. This lives outside the document
 // link/graph slices on purpose: the desktop Stable profile excludes those
@@ -11,18 +12,11 @@ interface CodeFence {
 
 export function extractFirstMarkdownHeading(source: string = ""): string | null {
   if (typeof source !== "string") return null
-  const lines = omitMarkdownComments(source).split(/\r\n?|\n/)
-  let firstBodyLine = 0
-
-  if (lines[0]?.replace(/^\uFEFF/, "").trimEnd() === "---") {
-    const closingLine = lines.findIndex((line, index) => index > 0 && line.trimEnd() === "---")
-    if (closingLine > 0 && lines.slice(1, closingLine).some(line => /^[A-Za-z_][\w-]*\s*:/.test(line))) {
-      firstBodyLine = closingLine + 1
-    }
-  }
+  const bodyStart = initialFrontMatter(source)?.bodyStart ?? 0
+  const lines = omitMarkdownComments(source.slice(bodyStart)).split(/\r\n?|\n/)
 
   let fence: CodeFence | null = null
-  for (const line of lines.slice(firstBodyLine)) {
+  for (const line of lines) {
     const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/)
     if (marker) {
       const run = marker[1] ?? ""

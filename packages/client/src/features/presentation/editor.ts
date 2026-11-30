@@ -1050,7 +1050,10 @@ export class PresentationEditor {
     if (!slide) return
 
     const directive = slide.directives?.find((candidate) => candidate.id === block.position_directive_id)
-    if (directive?.editable === false) return
+    if (directive?.editable === false) {
+      select.selectedIndex = Array.from(select.options).findIndex(option => option.defaultSelected)
+      return
+    }
     const alignment = select.value
     let updated: string
 

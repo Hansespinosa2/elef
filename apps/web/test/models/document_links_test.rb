@@ -22,6 +22,14 @@ class DocumentLinksTest < ActiveSupport::TestCase
       DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
   end
 
+  test "link rewriting preserves comments within source tokens" do
+    source = "See [[Ta<!-- draft -->rget]] and [[Other]]."
+
+    assert_equal "See [[Ta<!-- draft -->rget]] and [[Renamed]].",
+      DocumentLinks::Parser.rewrite(source, "Other", "Renamed")
+    assert_equal source, DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
+  end
+
   test "rewrites only exact document titles outside code" do
     source = "[[Old title]] [[Old title extended]] `[[Old title]]`\n\n```\n[[Old title]]\n```"
 

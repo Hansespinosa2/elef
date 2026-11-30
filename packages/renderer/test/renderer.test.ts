@@ -479,3 +479,15 @@ test("comment parsing respects Markdown and math context around the comment", ()
   assert.doesNotMatch(renderMarkdownBlock("\\(a\n\n<!-- hidden -->\n\nb\\)"), /hidden/)
   assert.match(renderMarkdownBlock("$$\n<!-- math -->\n$$"), /katex-display/)
 })
+
+test("standalone comments leave list and reveal adjacency intact", () => {
+  assert.equal(renderMarkdownBlock("<!-- a -->    <!-- b -->    visible"), "<p>visible</p>\n")
+  assert.equal(
+    renderMarkdownBlock("- a\n  <!-- hidden\n  -->\n- b"),
+    "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n"
+  )
+  const preview = renderPreviewCore({ source: ":::step\n<!-- draft -->\nReveal me" })
+  assert.deepEqual(preview.warnings, [])
+  assert.equal(preview.editor_map.slides[0]?.reveal_event_count, 1)
+  assert.match(renderMarkdownBlock("> $$\n> <!-- math -->\n> $$"), /&lt;!-- math --&gt;/)
+})

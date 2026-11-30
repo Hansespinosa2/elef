@@ -1,3 +1,5 @@
+import { projectMarkdownComments, replaceSourceKeepingComments } from "./markdown_comments.js"
+
 // Tiny style vocabulary shared without the 179K document map: position
 // words, theme/typography normalization, metadata assist choices, the
 // presentation theme derivation, and pure front-matter read/write (line
@@ -131,10 +133,18 @@ export function sourceLines(source: string, start = 0, end = source.length): Sou
   return lines
 }
 
+export function startsWithFrontMatter(source: string): boolean {
+  return /^(?:\uFEFF)?---[ \t]*(?:[\r\n]|$)/.test(source)
+}
+
 export function initialFrontMatter(source: string): FrontMatter | null {
-  const lines = sourceLines(source)
-  const first = lines[0]
-  if (!first || first.text.replace(/^\uFEFF/, "").replace(/[ \t]+$/, "") !== "---") return null
+  if (!startsWithFrontMatter(source)) return null
+  const { text, originalOffset } = projectMarkdownComments(source)
+  const lines = sourceLines(text).map(line => ({
+    ...line,
+    start: originalOffset(line.start, "start"),
+    end: originalOffset(line.end, line.end === text.length && !/[\r\n]$/.test(text) ? "after" : "before")
+  }))
   const closingIndex = lines.findIndex((line, index) => index > 0 && line.text.replace(/[ \t]+$/, "") === "---")
   if (closingIndex < 0) return null
   const metadataLines = lines.slice(1, closingIndex)
@@ -164,18 +174,18 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   }
   const remove = value === null || value === undefined
   const front = initialFrontMatter(source)
-  const ending = (line: SourceLine): string => source.slice(line.start + line.text.length, line.end)
-  const eol = front?.lines.map(ending).find(Boolean) || (source.includes("\r\n") ? "\r\n" : "\n")
+  const ending = (line: SourceLine): string => /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
+  const eol = (front?.lines[0] ? ending(front.lines[0]) : "") || (source.includes("\r\n") ? "\r\n" : "\n")
   if (!front) return remove ? source : `---${eol}${key}: ${value}${eol}---${eol}${source}`
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const matching = front.lines.slice(1, front.closingLine).find(line => new RegExp(`^\\s*${escapedKey}\\s*:`).test(line.text))
   if (matching) {
     const replacement = remove ? "" : `${key}: ${value}${ending(matching)}`
-    const updated = source.slice(0, matching.start) + replacement + source.slice(matching.end)
     if (remove && front.closingLine === 2) {
-      return source.slice(front.bodyStart).replace(/^\r?\n/, "")
+      const blank = /^\r?\n/.exec(source.slice(front.bodyStart))?.[0].length ?? 0
+      return replaceSourceKeepingComments(source, 0, front.bodyStart + blank)
     }
-    return updated
+    return replaceSourceKeepingComments(source, matching.start, matching.end, replacement)
   }
   if (remove) return source
   const closing = front.lines[front.closingLine]

@@ -1,3 +1,4 @@
+import { deleteSlide, moveSlide } from "../src/document_transforms.js"
 import test from "node:test"
 import assert from "node:assert/strict"
 import {
@@ -163,4 +164,27 @@ test("rename, source anchors and block removal preserve source notes", () => {
   assert.deepEqual(sourceAnchorLines(source), [5, 11])
   const slide = buildEditorMap(source, { mode: "presentation" }).slides[0]
   assert.equal(removeBlock(source, slide, slide?.blocks[1]), source.slice(0, source.indexOf(":::align")) + "<!-- keep this -->\n")
+})
+
+test("appearance updates preserve standalone and multiline source notes in front matter", () => {
+  const source = "---\ntheme: light <!-- Keep\nthis note -->\n<!--\ntheme: ignored\n---\n-->\n---\n# One"
+  const updated = withAppearanceValue(source, "theme", "dark")
+  assert.equal(readStyleOverrides(updated).theme, "dark")
+  assert.ok(updated.includes("<!-- Keep\nthis note -->"))
+  assert.ok(updated.includes("<!--\ntheme: ignored\n---\n-->"))
+  assert.deepEqual(sourceAnchorLines("A <!-- note\nsecret\n--> B\n\nC"), [1, 5])
+})
+
+test("slide operations keep source notes on separators and preserve contiguous ranges", () => {
+  const source = "A\n<!-- preface -->\n--- <!-- keep -->\nB"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 2)
+  const delimiter = map.slides[0]?.delimiter_range
+  assert.equal(delimiter?.start, map.slides[0]?.range.end)
+  assert.equal(delimiter?.end, map.slides[1]?.range.start)
+  assert.equal(deleteSlide(source, map.slides, 0), "<!-- keep -->\nB")
+  assert.equal(deleteSlide(source, map.slides, 1), "A\n<!-- preface -->\n<!-- keep -->\n")
+  const moved = moveSlide(source, map, 1, 0)
+  assert.match(moved ?? "", /<!-- preface -->/)
+  assert.match(moved ?? "", /<!-- keep -->/)
 })

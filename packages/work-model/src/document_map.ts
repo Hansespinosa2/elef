@@ -1,9 +1,9 @@
-import { markdownCommentRanges, maskMarkdownComments, omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
+import { markdownCommentRanges, projectMarkdownComments, type SourceOffsetAffinity } from "./markdown_comments.js"
 export { maskMarkdownComments, omitMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
-import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, type SourceLine } from "./style_vocab.js"
+import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, startsWithFrontMatter, type SourceLine } from "./style_vocab.js"
 
 // Style vocabulary + front-matter read/write live in style_vocab.ts
 // (dependency-free micro-entry); re-exported here so existing
@@ -195,7 +195,7 @@ export function buildEditorStructure(
   const projection = projectMarkdownComments(source)
   const projectedSource = projection.text
   const originalOffset = projection.originalOffset
-  const frontMatter = initialFrontMatter(projectedSource)
+  const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(projectedSource) : null
   const bodyStart = frontMatter?.bodyStart ?? 0
   const ranges: SlideSourceRange[] = mode === "document"
     ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
@@ -234,7 +234,7 @@ export function buildEditorStructure(
     regions = [...regions, ...empty.map(([, region]) => region)]
     const sourceRange = {
       start: originalOffset(range.start),
-      end: range.end === projectedSource.length ? source.length : originalOffset(range.end)
+      end: range.delimiterStart === null ? source.length : originalOffset(range.end, "start")
     }
     const slideMap: MapSlide = {
       id: `slide-${index + 1}`,
@@ -244,14 +244,14 @@ export function buildEditorStructure(
       source_range: { ...sourceRange },
       delimiter_range: range.delimiterStart === null || range.delimiterEnd === null
         ? null
-        : { start: originalOffset(range.delimiterStart), end: originalOffset(range.delimiterEnd) },
+        : { start: originalOffset(range.delimiterStart, "start"), end: originalOffset(range.delimiterEnd) },
       blocks,
       directives: result.directives,
       art_diagnostics: artResolution.diagnostics.map((diagnostic): MapArtDiagnostic => ({
         ...diagnostic,
         slide_id: `slide-${index + 1}`,
         source_range: {
-          start: originalOffset(range.start + diagnostic.source_range.start),
+          start: originalOffset(range.start + diagnostic.source_range.start, "start"),
           end: originalOffset(range.start + diagnostic.source_range.end)
         }
       })),
@@ -274,13 +274,13 @@ export function buildEditorStructure(
     editorMap: map,
     slides: parsedSlides,
     warnings,
-    style: readStyle(projectedSource),
-    marginSettings: marginSettings(projectedSource)
+    style: readStyle(source),
+    marginSettings: marginSettings(source)
   }
 }
 
 export function readStyle(source: string): EditorStyle {
-  const frontMatter = initialFrontMatter(omitMarkdownComments(source))
+  const frontMatter = initialFrontMatter(source)
   const read = (key: string, fallback: string, vocabulary: Set<string>): string => {
     if (!frontMatter) return fallback
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
@@ -299,7 +299,7 @@ export function readStyle(source: string): EditorStyle {
 }
 
 export function readStyleOverrides(source: string): { theme: string | null; typography: string | null } {
-  const frontMatter = initialFrontMatter(omitMarkdownComments(source))
+  const frontMatter = initialFrontMatter(source)
   const read = (key: string, normalizer: (value: unknown) => string): string | null => {
     if (!frontMatter) return null
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
@@ -322,7 +322,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
   const projection = projectMarkdownComments(source)
-  const front = initialFrontMatter(projection.text)
+  const front = startsWithFrontMatter(source) ? initialFrontMatter(projection.text) : null
   const bodyStart = projection.originalOffset(front?.bodyStart ?? 0)
   let fence: FenceState | null = null
   for (const line of sourceLines(projection.text, front?.bodyStart ?? 0)) {
@@ -337,8 +337,8 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     }
     const heading = /^([ \t]{0,3}#)(?:[ \t]+|$)/.exec(line.text)
     if (!heading) continue
-    const start = projection.originalOffset(line.start)
-    const contentEnd = projection.originalOffset(line.start + line.text.length, true)
+    const start = projection.originalOffset(line.start, "start")
+    const contentEnd = projection.originalOffset(line.start + line.text.length, "after")
     const comments = markdownCommentRanges(source)
       .filter(comment => comment.start >= start && comment.end <= contentEnd)
       .map(comment => source.slice(comment.start, comment.end))
@@ -357,14 +357,20 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
 
 export function sourceAnchorLines(source: unknown): number[] {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
-  const visible = maskMarkdownComments(source)
-  const front = initialFrontMatter(visible)
-  const bodyLine = front ? front.closingLine + 2 : 1
+  const bodyStart = initialFrontMatter(source)?.bodyStart ?? 0
+  const { text, originalOffset } = projectMarkdownComments(source)
+  const rawLines = sourceLines(source)
   const anchors: number[] = []
-  sourceLines(visible).forEach((line, index) => {
-    if (index + 1 < bodyLine || !line.text.trim() || /^\s*:::/.test(line.text)) return
-    anchors.push(index + 1)
-  })
+  let rawIndex = 0
+  let bodyLine = 1
+  for (const line of sourceLines(text)) {
+    if (!line.text.trim() || /^\s*:::/.test(line.text)) continue
+    const offset = originalOffset(line.start, "after")
+    if (offset < bodyStart) continue
+    while (rawLines[rawIndex] && rawLines[rawIndex]!.end <= offset) rawIndex += 1
+    anchors.push(rawIndex + 1)
+  }
+  if (bodyStart) bodyLine = rawLines.findIndex(line => line.end === bodyStart) + 2
   return anchors.length ? anchors : [bodyLine]
 }
 
@@ -434,7 +440,7 @@ interface PendingPosition {
 function editorBlocks(
   source: string,
   projectedSource: string,
-  originalOffset: (offset: number, afterComment?: boolean) => number,
+  originalOffset: (offset: number, affinity?: SourceOffsetAffinity) => number,
   start: number,
   end: number,
   slide: SlideMetadata,
@@ -467,8 +473,8 @@ function editorBlocks(
     const first = current[0]
     const last = current.at(-1)
     if (!first || !last) return
-    const blockStart = originalOffset(first.start)
-    const blockEnd = originalOffset(last.end, last.end === end && !/[\r\n]/.test(projectedSource[last.end - 1] ?? ""))
+    const blockStart = originalOffset(first.start, "start")
+    const blockEnd = originalOffset(last.end, last.end === end && !/[\r\n]/.test(projectedSource[last.end - 1] ?? "") ? "after" : "before")
     const markdown = source.slice(blockStart, blockEnd).replace(/(?:\r\n|\r|\n)$/, "")
     const projectedMarkdown = projectedSource.slice(first.start, last.end).replace(/(?:\r\n|\r|\n)$/, "")
     const blockIndex = blocks.length
@@ -494,7 +500,7 @@ function editorBlocks(
       block.art = {
         directive_id: artBinding.directive_id,
         source_range: {
-          start: originalOffset(start + artBinding.directive_range.start),
+          start: originalOffset(start + artBinding.directive_range.start, "start"),
           end: originalOffset(start + artBinding.directive_range.end)
         }
       }
@@ -550,7 +556,7 @@ function editorBlocks(
       flush()
       const text = line.text.trim()
       const artDirective = artDirectivesByLine.get(lineIndex)
-      const directiveLine = { ...line, start: originalOffset(line.start), end: originalOffset(line.end) }
+      const directiveLine = { ...line, start: originalOffset(line.start, "start"), end: originalOffset(line.end) }
       const directive = editorDirective(directiveLine, text, slideIndex, directives.length, mode)
       if (projectedSource.slice(line.start, line.end) !== source.slice(directiveLine.start, directiveLine.end)) {
         directive.editable = false

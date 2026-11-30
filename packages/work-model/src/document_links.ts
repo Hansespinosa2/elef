@@ -1,4 +1,5 @@
 import { projectMarkdownComments } from "./markdown_comments.js"
+import { initialFrontMatter } from "./style_vocab.js"
 
 export interface DocumentLinkToken {
   title: string;
@@ -103,7 +104,7 @@ export function extractDocumentLinkTokens(rawSource: string = ""): DocumentLinkT
             isLinkableDocumentTitle(token.title)) {
           links.push({
             ...token,
-            start: originalOffset(lineStart + token.start, true),
+            start: originalOffset(lineStart + token.start, "after"),
             end: originalOffset(lineStart + token.end)
           })
         }
@@ -129,13 +130,10 @@ export { extractFirstMarkdownHeading }
 
 export function parsePortableDocumentLinks(source: string = ""): PortableDocumentLinks {
   if (typeof source !== "string") return { documentKey: null, aliases: [] }
-  const lines = source.split(/\r\n?|\n/)
-  if (lines[0]?.replace(/^\uFEFF/, "").trimEnd() !== "---") return { documentKey: null, aliases: [] }
-
-  const closingLine = lines.findIndex((line, index) => index > 0 && line.trimEnd() === "---")
-  if (closingLine < 0) return { documentKey: null, aliases: [] }
+  const front = initialFrontMatter(source)
+  if (!front) return { documentKey: null, aliases: [] }
   const values = new Map<string, string>()
-  for (const line of lines.slice(1, closingLine)) {
+  for (const { text: line } of front.lines.slice(1, front.closingLine)) {
     const match = line.match(/^(elef_document_key|elef_aliases)\s*:\s*(.*)$/)
     const key = match?.[1]
     const raw = match?.[2] ?? ""

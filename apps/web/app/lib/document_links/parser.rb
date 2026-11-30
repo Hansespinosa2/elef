@@ -32,8 +32,14 @@ module DocumentLinks
       end
 
       def rewrite(source, old_title, new_title)
+        source = source.to_s
         replace(source) do |token|
-          token.title == old_title ? "[[#{new_title}]]" : "[[#{token.title}]]"
+          original = source[token.start...token.end]
+          if token.title == old_title && original == "[[#{token.title}]]"
+            "[[#{new_title}]]"
+          else
+            original
+          end
         end
       end
 

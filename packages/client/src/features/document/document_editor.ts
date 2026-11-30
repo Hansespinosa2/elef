@@ -1458,7 +1458,10 @@ export class DocumentEditor {
     const slide = map.slides?.find((candidate) => candidate.blocks?.some((item) => item.id === block.id))
     if (!slide) return
     const directive = slide?.directives?.find((candidate) => candidate.id === block.position_directive_id)
-    if (directive?.editable === false) return
+    if (directive?.editable === false) {
+      control.selectedIndex = Array.from(control.options).findIndex(option => option.defaultSelected)
+      return
+    }
 
     const horizontal = control.value
     if (!horizontal) {
