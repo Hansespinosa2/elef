@@ -909,17 +909,17 @@ export function expandDeletionAcrossEmptyInlineCode(
   if (!marker) return null
   const codeStart = from - marker.length
   if (sourceIsEscaped(source, codeStart)) return null
-  const codeSpan = /^(`+)([^`\r\n]+?)\1/.exec(source.slice(codeStart))
-  if (!codeSpan || codeSpan[1] !== marker || from !== codeStart + marker.length) return null
-  const codeEnd = codeStart + codeSpan[0].length
-  let isInlineCode = false
+  if (from !== codeStart + marker.length) return null
+  let codeEnd = -1
   parser.configure([GFM]).parse(source).iterate({
     enter(node) {
-      if (node.name === "InlineCode" && node.from === codeStart && node.to === codeEnd) isInlineCode = true
+      if (node.name === "InlineCode" && node.from === codeStart && node.to > from) codeEnd = node.to
     }
   })
-  if (!isInlineCode) return null
-  return to >= codeEnd ? { from: codeStart, to } : null
+  const parsedMarker = /^`+/.exec(source.slice(codeStart))?.[0]
+  const closingDelimiterStart = codeEnd - marker.length
+  if (parsedMarker !== marker || codeEnd < 0 || to < closingDelimiterStart) return null
+  return { from: codeStart, to: Math.max(to, codeEnd) }
 }
 
 // Retained comments are appended to visual edits. Keep unfinished Markdown

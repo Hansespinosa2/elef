@@ -125,7 +125,7 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
   let expanded = expandRangeToComments(edit.from, edit.to, comments)
   const emptyCodeDeletion = expandDeletionAcrossEmptyInlineCode(source, expanded.from, expanded.to, edit.insert)
   if (emptyCodeDeletion && !comments.some(range => range.from < emptyCodeDeletion.to && range.to > emptyCodeDeletion.from)) {
-    expanded = { ...expanded, from: emptyCodeDeletion.from }
+    expanded = { ...expanded, from: emptyCodeDeletion.from, to: emptyCodeDeletion.to }
   }
   const crossed = comments.filter(range => range.from < expanded.to && range.to > expanded.from)
   if (!crossed.length) {

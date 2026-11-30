@@ -372,6 +372,17 @@ test("a closing backtick is not expanded as a new empty inline-code span", () =>
   assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
 });
 
+test("deleting a code span that contains a shorter backtick run keeps following text visible", () => {
+  const source = "``a`b``cd <!-- note ` --> tail";
+  const edit = preserveProjectionComments(source, { from: 2, to: 5, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(result, "cd <!-- note ` --> tail");
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.equal(projected.text, "cd  tail");
+});
+
 test("inline-looking text in fenced code is not treated as an empty inline span", () => {
   const source = "```md\n`a` cd\n```\n<!-- note -->";
   const from = source.indexOf("a");
