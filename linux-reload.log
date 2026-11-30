@@ -1,0 +1,6 @@
+[0-0] PASSED in undefined - file:///tmp/elef-zoom-evidence.AQTEcV/reload-native.spec.mjs
+[WebKitGTK 605.1.15 linux #0-0] Running: WebKitGTK (v605.1.15) on linux
+[WebKitGTK 605.1.15 linux #0-0] native zoom recovery
+[WebKitGTK 605.1.15 linux #0-0]    ✓ keeps one scale while switching views, then synchronizes after a full reload
+[WebKitGTK 605.1.15 linux #0-0] 1 passing (604ms)
+Spec Files:	 1 passed, 1 total (100% completed) in 00:00:01  
