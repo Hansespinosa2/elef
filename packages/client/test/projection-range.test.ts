@@ -339,6 +339,30 @@ test("a retained note cannot close an inline-code span left by deletion", () => 
   assert.doesNotMatch(projected.text, /note/);
 });
 
+test("deleting visible code before a later note cannot expose its text", () => {
+  const tick = String.fromCharCode(96);
+  const source = tick + "a" + tick + " cd <!-- note " + tick + " --> tail";
+  const commentStart = source.indexOf("<!--");
+  const edit = preserveProjectionComments(source, { from: 1, to: commentStart, insert: "cd " });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projected.text, /note/);
+});
+
+test("an unrelated later note does not cancel inserted inline formatting", () => {
+  const tick = String.fromCharCode(96);
+  const source = "Before\n\nword" + tick + "<!-- note -->";
+  const edit = preserveProjectionComments(source, { from: 0, to: 8, insert: tick });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(result, tick + "word" + tick + "<!-- note -->");
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.equal(projected.text, tick + "word" + tick);
+});
+
 test("deleting text before a note keeps its opener unescaped", () => {
   const source = "a\\x<!-- note -->";
   const from = source.indexOf("x");

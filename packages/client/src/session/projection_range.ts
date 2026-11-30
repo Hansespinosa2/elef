@@ -26,7 +26,11 @@ export interface ProjectionRangeEdit {
   insertedLength?: number
 }
 
-function hasCommentFrom(comments: readonly { from: number }[], offset: number, inclusive: boolean): boolean {
+function firstCommentFrom(
+  comments: readonly { from: number; to: number }[],
+  offset: number,
+  inclusive: boolean
+): { from: number; to: number } | null {
   let left = 0
   let right = comments.length
   while (left < right) {
@@ -37,7 +41,7 @@ function hasCommentFrom(comments: readonly { from: number }[], offset: number, i
     if (startsBefore) left = middle + 1
     else right = middle
   }
-  return left < comments.length
+  return comments[left] ?? null
 }
 
 export function projectionRangeCrossesHiddenComment(source: string, from: number, to: number): boolean {
@@ -67,8 +71,16 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
   if (edit.from === edit.to) {
     const adjacent = comments.find(range => range.from === edit.from)
     if (!adjacent) {
-      if (!/[`~]/.test(edit.insert) || !hasCommentFrom(comments, edit.from, false)) return edit
-      const insert = prepareMarkdownCommentInsertion(edit.insert, "", source.slice(edit.from), source.slice(0, edit.from))
+      const laterComment = firstCommentFrom(comments, edit.from, false)
+      if (!/[`~]/.test(edit.insert) || !laterComment) return edit
+      const insert = prepareMarkdownCommentInsertion(
+        edit.insert,
+        "",
+        source.slice(edit.from),
+        source.slice(0, edit.from),
+        { start: laterComment.from - edit.from, end: laterComment.to - edit.from },
+        source
+      )
       return insert === edit.insert ? edit : { ...edit, insert, insertedLength: insert.length }
     }
     const prefix = source.slice(0, edit.from) + edit.insert
@@ -92,7 +104,9 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
         insert,
         source.slice(adjacent.from, adjacent.to),
         source.slice(adjacent.to),
-        source.slice(0, edit.from)
+        source.slice(0, edit.from),
+        undefined,
+        source
       )
       return { ...edit, insert: safeInsert, insertedLength: safeInsert.length }
     }
@@ -100,7 +114,9 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
       edit.insert,
       source.slice(adjacent.from, adjacent.to),
       source.slice(adjacent.to),
-      source.slice(0, edit.from)
+      source.slice(0, edit.from),
+      undefined,
+      source
     )
     return { ...edit, insert, insertedLength: insert.length }
   }
@@ -117,15 +133,22 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
         insert,
         source.slice(adjacent.from, adjacent.to),
         source.slice(adjacent.to),
-        source.slice(0, expanded.from)
+        source.slice(0, expanded.from),
+        undefined,
+        source
       )
-    } else if (/[`~]/.test(insert) && hasCommentFrom(comments, expanded.to, true)) {
-      insert = prepareMarkdownCommentInsertion(
-        insert,
-        "",
-        source.slice(expanded.to),
-        source.slice(0, expanded.from)
-      )
+    } else {
+      const laterComment = firstCommentFrom(comments, expanded.to, true)
+      if (laterComment) {
+        insert = prepareMarkdownCommentInsertion(
+          insert,
+          "",
+          source.slice(expanded.to),
+          source.slice(0, expanded.from),
+          { start: laterComment.from - expanded.to, end: laterComment.to - expanded.to },
+          source
+        )
+      }
     }
     return insert === edit.insert ? { ...edit, ...expanded } : { ...edit, ...expanded, insert, insertedLength: insert.length }
   }
@@ -143,7 +166,14 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     }
     retainedComments += preserved
   }
-  insert = prepareMarkdownCommentInsertion(insert, retainedComments, source.slice(expanded.to), source.slice(0, expanded.from))
+  insert = prepareMarkdownCommentInsertion(
+    insert,
+    retainedComments,
+    source.slice(expanded.to),
+    source.slice(0, expanded.from),
+    undefined,
+    source
+  )
   return { from: expanded.from, to: expanded.to, insert: `${insert}${retainedComments}`, insertedLength: insert.length }
 }
 

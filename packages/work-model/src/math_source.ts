@@ -58,8 +58,8 @@ function markdownRanges(source: string): {
       if (node.name === "Blockquote" || node.name === "ListItem") {
         containers.push({ start: node.from, end: node.to, id: containers.length, parent: null })
       }
-      if (node.name === "Paragraph" || node.name === "ATXHeading" ||
-          node.name === "SetextHeading" || node.name === "TableCell") {
+      if (node.name === "Paragraph" || node.name === "TableCell" ||
+          node.name.startsWith("ATXHeading") || node.name.startsWith("SetextHeading")) {
         inlineContexts.push({ start: node.from, end: node.to, id: inlineContexts.length })
       }
     }

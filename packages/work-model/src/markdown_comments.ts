@@ -903,16 +903,19 @@ export function prepareMarkdownCommentInsertion(
   source: string,
   retainedComments = "",
   trailingSource = "",
-  leadingSource = ""
+  leadingSource = "",
+  trailingCommentRange?: { start: number; end: number },
+  lineEndingSourceHint = ""
 ): string {
   let protectedSource = protectUnclosedMarkdownCommentOpeners(source)
   const context = `${leadingSource}${protectedSource}`
   const projected = projectMarkdownComments(context)
   const fence = unclosedFenceAtEnd(projected.text)
-  const lineEnding = protectedSource.includes("\r\n") || leadingSource.includes("\r\n")
+  const lineEndingSegments = [lineEndingSourceHint, leadingSource, protectedSource, retainedComments, trailingSource]
+  const lineEnding = lineEndingSegments.some(segment => segment.includes("\r\n"))
     ? "\r\n"
-    : (protectedSource.includes("\r") || leadingSource.includes("\r")) &&
-      !protectedSource.includes("\n") && !leadingSource.includes("\n") ? "\r" : "\n"
+    : lineEndingSegments.some(segment => segment.includes("\r")) &&
+      !lineEndingSegments.some(segment => segment.includes("\n")) ? "\r" : "\n"
   if (fence) {
     const separated = /[\r\n]$/.test(protectedSource) ? protectedSource : `${protectedSource}${lineEnding}`
     protectedSource = `${separated}${fence.prefix}${fence.marker}${lineEnding}`
@@ -929,6 +932,18 @@ export function prepareMarkdownCommentInsertion(
     parser.configure([GFM]).parse(combined).iterate({
       enter(node) {
         if (!crossing && node.name === nodeName && node.from < boundary && node.to > boundary) {
+          if (node.name === "InlineCode") {
+            const retainedComment = retainedComments.indexOf(commentOpen)
+            const retainedOpener = retainedComment < 0 ? -1 : boundary + retainedComment
+            const trailingOpener = trailingCommentRange && trailingCommentRange.start >= 0 &&
+              trailingCommentRange.end > trailingCommentRange.start &&
+              trailingCommentRange.end <= trailingSource.length &&
+              trailingSource.startsWith(commentOpen, trailingCommentRange.start)
+              ? boundary + retainedComments.length + trailingCommentRange.start
+              : -1
+            if (!(retainedOpener >= 0 && retainedOpener < node.to) &&
+                !(trailingOpener >= 0 && trailingOpener < node.to)) return
+          }
           const marker = node.name === "InlineCode"
             ? /^`+/.exec(combined.slice(node.from))?.[0] ?? ""
             : ""
@@ -1409,9 +1424,10 @@ function projectDenseEmptyCommentPrefix(source: string): string | null {
   const suffix = source.slice(suffixStart)
   if (suffix.includes(commentOpen)) {
     // A dense prefix has no visible Markdown structure, so once it is removed
-    // the suffix can be parsed independently. Keep front matter on the full
-    // source path so leading notes cannot promote a metadata delimiter.
-    if (startsWithFrontMatter(suffix)) return null
+    // the suffix can be parsed independently. Prefix front-matter-looking
+    // suffixes with a blank line so leading notes cannot promote their
+    // delimiter to document metadata.
+    if (startsWithFrontMatter(suffix)) return projectMarkdownComments(`\n${suffix}`).text.slice(1)
     return projectMarkdownComments(suffix).text
   }
   return suffix

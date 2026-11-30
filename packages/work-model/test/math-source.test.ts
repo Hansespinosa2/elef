@@ -144,7 +144,8 @@ test("unmatched inline-code delimiters do not hide math in another Markdown bloc
   for (const source of [
     "- `open\n- $shown$\n- `",
     "- `open\n\n  $shown$\n\n  `",
-    "| `open | $shown$ | ` |\n| --- | --- | --- |"
+    "| `open | $shown$ | ` |\n| --- | --- | --- |",
+    "# `open\n## $shown$ `"
   ]) {
     assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"]);
   }

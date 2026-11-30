@@ -219,6 +219,25 @@ test("visual replacement closes code formatting before retaining a note", () => 
   assert.doesNotMatch(projected.text, /note/)
 })
 
+test("deleting visible code before a later note cannot expose its text", () => {
+  const tick = String.fromCharCode(96)
+  const source = tick + "a" + tick + " cd <!-- note " + tick + " --> tail"
+  const changed = editorMarkdown.markdownForVisibleText(source, " cd tail", "paragraph", null)
+  const projected = markdownComments.projectMarkdownComments(changed)
+
+  assert.equal(projected.sourceCommentRanges.length, 1)
+  assert.doesNotMatch(projected.text, /note/)
+})
+
+test("fence repair uses the document line ending around retained notes", () => {
+  for (const lineEnding of ["\r\n", "\r"]) {
+    const source = `Before${lineEnding}${lineEnding}<!-- secret -->${lineEnding}${lineEnding}After`
+    const changed = editorMarkdown.markdownForVisibleText(source, "```html", "paragraph", null, { documentMode: true })
+
+    assert.equal(changed, `\`\`\`html${lineEnding}\`\`\`${lineEnding}<!-- secret -->`)
+  }
+})
+
 test("segmented protected-atom edits retain trailing formatting delimiters", () => {
   const source = "**before <!-- note --> ![alt](images/photo.png) after**"
   const { document } = parseHTML('<div><strong>before <span data-editor-image-source="![alt](images/photo.png)"></span> afterX</strong></div>')

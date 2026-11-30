@@ -17,6 +17,11 @@ test("large whitespace and empty-comment sources project without Markdown conten
   assert.equal(omitMarkdownComments(indentedCode), indentedCode)
 })
 
+test("a dense empty-comment prefix keeps a following thematic break out of front matter parsing", () => {
+  const source = `${"<!---->".repeat(4_500_000)}\n---\ntitle: x\n---\n# visible <!-- draft -->`
+  assert.equal(omitMarkdownComments(source), "---\ntitle: x\n---\n# visible ")
+})
+
 test("comments in a block quote end at the quote boundary", () => {
   const source = "> <!-- draft\n\n# Public\n\n<!-- second -->"
   const projected = omitMarkdownComments(source)
