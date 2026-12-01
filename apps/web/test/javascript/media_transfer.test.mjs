@@ -9,6 +9,7 @@ import { loadPackageSource } from "./shared/package_source.mjs"
 const editorActionsSource = await loadPackageSource("packages/editor-runtime/src/lib/editor_actions.ts")
 const source = (await loadPackageSource("packages/editor-runtime/src/controllers/media_controller.ts"))
   .replace(/^import\s+{[^}]+}\s+from\s+["']@hotwired\/stimulus["'];?\n/m, "class Controller {}\n")
+  .replace('import { runtimeFetch } from "../lib/runtime_fetch.js"', "const runtimeFetch = (_application, ...args) => globalThis.fetch(...args)")
   .replace('from "@elef/work-model/document-transforms"', `from "${import.meta.resolve("@elef/work-model/document-transforms")}"`)
   .replace('import { bindEditorAction } from "../lib/editor_actions.js"', () => editorActionsSource)
 const mediaModule = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
