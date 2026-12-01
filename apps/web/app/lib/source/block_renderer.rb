@@ -73,10 +73,19 @@ module Source
       if slide.blocks.any? { |block| block.position || block.art }
         lines_by_content = {}
         source.to_s.lines.each_with_index { |line, line_index| lines_by_content[line.strip] ||= line_index + 1 }
+        editor_map ||= Source::Document.editor_map(source.to_s, source_name: source_name, mode: :document)
+        mapped_blocks = Array(editor_map.dig(:slides, 0, :blocks)).reject { |mapped| mapped[:empty_placeholder] }
+        projected_mapped_markdown = Source::JavascriptRenderer.omit_markdown_comments_many(
+          mapped_blocks.map { |mapped| mapped[:markdown].to_s }
+        )
         anchor_lines = source_anchor_lines(source)
         rendered = slide.blocks.map.with_index do |block, index|
           classes = position_classes(block.position)
-          line = lines_by_content[block.markdown.to_s.lines.first.to_s.strip] || anchor_lines[index] || 1
+          mapped = mapped_blocks[index]
+          mapped_line = if mapped && projected_mapped_markdown[index] == block.markdown && mapped.dig(:range, :start).is_a?(Integer)
+            source_line_at_offset(source.to_s, mapped[:range][:start])
+          end
+          line = mapped_line || lines_by_content[block.markdown.to_s.lines.first.to_s.strip] || anchor_lines[index] || 1
           content = if block.art
             render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing", static_python_fence_lines: block.static_python_fence_lines)
           else
@@ -125,6 +134,12 @@ module Source
       needle = markdown.to_s.lines.first.to_s.strip
       line = source.to_s.lines.find_index { |candidate| candidate.strip == needle }
       line ? line + 1 : source_anchor_lines(source)[offset] || 1
+    end
+
+    def source_line_at_offset(source, utf16_offset)
+      utf16 = source.encode("UTF-16LE")
+      character_offset = Source::Document.char_offset(utf16, utf16_offset)
+      source[0...character_offset].scan(/\r\n|\r|\n/).length + 1
     end
 
     def valid_editable_mapping?(mapped, region, markdown, source_length)

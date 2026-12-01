@@ -308,6 +308,20 @@ test("pptx model builder ports the server slide payload onto work-model and rend
   assert.deepEqual(Object.keys(model.margin_settings).sort(), ["footnote", "section", "slide_count", "subsection"]);
 });
 
+test("pptx projection preserves executable Python fences and keeps comment-spliced fences static", () => {
+  const executable = buildPptxModel({ source: "```python run\nprint(1 + 1)\n```", title: "Run" });
+  const executableHtml = executable.slides[0]?.blocks[0]?.html ?? "";
+  assert.match(executableHtml, /elef-python-block/);
+
+  const commentSpliced = buildPptxModel({
+    source: "<!-- draft -->```python run\nprint(1 + 1)\n```",
+    title: "Static"
+  });
+  const staticHtml = commentSpliced.slides[0]?.blocks[0]?.html ?? "";
+  assert.doesNotMatch(staticHtml, /elef-python-block/);
+  assert.match(staticHtml, /<pre><code class=\"highlight python\">/);
+});
+
 test("pptx model builder sanitizes filenames like the server", () => {
   assert.equal(normalizeExportFilename("  Quarterly / Forecast?  "), "Quarterly Forecast");
   assert.equal(normalizeExportFilename(""), "Presentation");

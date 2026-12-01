@@ -1,4 +1,4 @@
-import { collectMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock as renderMarkdownBlockCore, renderPreviewCore } from "@elef/renderer"
+import { collectMediaReferences, collectProjectedMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock as renderMarkdownBlockCore, renderProjectedArtBlock as renderProjectedArtBlockCore, renderProjectedMarkdownBlock as renderProjectedMarkdownBlockCore, renderPreviewCore } from "@elef/renderer"
 import type { MarkdownBlockOptions, RenderPreviewInput } from "@elef/renderer"
 import { projectMarkdownComments } from "@elef/work-model/document-map"
 import { editorChrome } from "./preview_chrome.js"
@@ -51,9 +51,20 @@ const buildEditorStructure = (
     slide.blocks.forEach((block, index) => {
       const mapped = mappedBlocks[index]
       if (!mapped) return
-      const lines = staticFenceOffsets
-        .filter(offset => mapped.range.start <= offset && offset < mapped.range.end)
-        .map(offset => lineIndexAt(projection.projectedOffset(offset)) - lineIndexAt(projection.projectedOffset(mapped.range.start)))
+      let left = 0
+      let right = staticFenceOffsets.length
+      while (left < right) {
+        const middle = (left + right) >>> 1
+        if (staticFenceOffsets[middle]! < mapped.range.start) left = middle + 1
+        else right = middle
+      }
+      const blockStartLine = lineIndexAt(projection.projectedOffset(mapped.range.start))
+      const lines: number[] = []
+      for (let fenceIndex = left; fenceIndex < staticFenceOffsets.length; fenceIndex += 1) {
+        const offset = staticFenceOffsets[fenceIndex]!
+        if (offset >= mapped.range.end) break
+        lines.push(lineIndexAt(projection.projectedOffset(offset)) - blockStartLine)
+      }
       if (lines.length) block.static_python_fence_lines = lines
     })
   }
@@ -66,6 +77,26 @@ const renderMarkdownBlockBare = (source?: string, options?: MarkdownBlockOptions
   const bareOptions = { ...options }
   delete bareOptions.chrome
   return renderMarkdownBlockCore(source, bareOptions)
+}
+const renderProjectedMarkdownBlock = (source: string, options?: MarkdownBlockOptions) => {
+  const bareOptions = { ...options }
+  const staticLines = new Set(bareOptions.staticPythonFenceLines ?? [])
+  bareOptions.isCommentSplicedPythonFenceLine = line => staticLines.has(line)
+  return renderProjectedMarkdownBlockCore(source, { ...bareOptions, chrome: editorChrome })
+}
+const renderProjectedMarkdownBlockBare = (source: string, options?: MarkdownBlockOptions) => {
+  const bareOptions = { ...options }
+  delete bareOptions.chrome
+  const staticLines = new Set(bareOptions.staticPythonFenceLines ?? [])
+  bareOptions.isCommentSplicedPythonFenceLine = line => staticLines.has(line)
+  return renderProjectedMarkdownBlockCore(source, bareOptions)
+}
+const renderProjectedArtBlockBare = (source: string, options?: MarkdownBlockOptions, hostMode = "flowing") => {
+  const bareOptions = { ...options }
+  delete bareOptions.chrome
+  const staticLines = new Set(bareOptions.staticPythonFenceLines ?? [])
+  bareOptions.isCommentSplicedPythonFenceLine = line => staticLines.has(line)
+  return renderProjectedArtBlockCore(source, bareOptions, hostMode)
 }
 import {
   buildDocumentGraph,
@@ -110,9 +141,13 @@ declare global {
 
 globalThis.ElefRenderer = Object.freeze({
   collectMediaReferences,
+  collectProjectedMediaReferences,
   renderArtBlock,
   renderMarkdownBlock,
   renderMarkdownBlockBare,
+  renderProjectedMarkdownBlock,
+  renderProjectedMarkdownBlockBare,
+  renderProjectedArtBlockBare,
   renderPreview,
   renderPreviewCore,
   omitMarkdownCommentsMany,

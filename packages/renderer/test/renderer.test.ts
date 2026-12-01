@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { collectMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock, renderPreviewCore } from "../src/index.js"
+import { collectMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock, renderPreviewCore, renderProjectedMarkdownBlock } from "../src/index.js"
 import type { RendererChrome } from "../src/index.js"
 import { renderMarkdownBlock as renderProjectionBlock } from "../src/projection.js"
 import { buildEditorMap, buildEditorStructure } from "@elef/work-model"
@@ -437,6 +437,13 @@ test("executable python fences render output-first and show-code containers whil
   assert.match(showCodeHtml, /<pre class="elef-python-source">x = 1 \+ 2\nprint\(x\)\n<\/pre><div class="elef-python-output"><\/div><\/div>\n$/)
 })
 
+test("Python run fence info accepts Unicode parser line separators", () => {
+  for (const separator of ["\u2028", "\u2029"]) {
+    const html = renderMarkdownBlock(`\`\`\`python${separator}run\nprint(1)\n\`\`\``)
+    assert.match(html, /elef-python-block/)
+  }
+})
+
 test("removing a same-line comment does not activate a Python run fence", () => {
   const html = renderMarkdownBlock("<!-- draft note -->```python run\nprint(1)\n```")
   assert.doesNotMatch(html, /elef-python-block/)
@@ -457,7 +464,8 @@ test("full previews keep Python fences static when comments splice their source 
       "<!-- draft note -->```python run\nprint(1)\n```",
       "``<!-- seam -->`python run\nprint(1)\n```",
       "```python<!-- seam --> run\nprint(1)\n```",
-      "```python run<!-- seam -->\nprint(1)\n```"
+      "```python run<!-- seam -->\nprint(1)\n```",
+      "> <!-- draft note -->```python run\n> print(1)\n> ```"
     ]) {
       const html = renderPreviewCore({ source, kind }).html
       assert.doesNotMatch(html, /elef-python-block/, `${kind} preview must not activate ${JSON.stringify(source)}`)
@@ -584,6 +592,14 @@ test("source comments are omitted before work structure and Markdown rendering",
     assert.equal(result.editor_map.editable_regions.at(-1)?.text, "Second slide")
   }
   assert.deepEqual(collectMediaReferences(source), [])
+})
+
+test("already-projected presentation blocks are not projected a second time", () => {
+  const source = "<<!-- seam -->!--visible-->"
+  const block = buildEditorStructure(source, { mode: "presentation" }).slides[0]?.blocks[0]?.markdown
+  assert.equal(block, "<!--visible-->")
+  assert.match(renderProjectedMarkdownBlock(block ?? ""), /&lt;!--visible--&gt;/)
+  assert.match(renderPreviewCore({ source }).html, /&lt;!--visible--&gt;/)
 })
 
 test("direct Art rendering classifies the same comment-free list that it renders", () => {

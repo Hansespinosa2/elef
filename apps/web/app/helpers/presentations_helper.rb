@@ -3,22 +3,26 @@ module PresentationsHelper
   # render bare blocks, exactly like the PPTX export model: no editor-only
   # attributes (`data-editor-*`, `contenteditable`) leak into read-only
   # output. Only the editable projection carries editor chrome.
-  def render_markdown(markdown, work: @presentation, art: false, host_mode: "fixed", bare: true, static_python_fence_lines: [])
+  def render_markdown(markdown, work: @presentation, art: false, host_mode: "fixed", bare: true, static_python_fence_lines: [], projected: false)
     if art
       return Source::Renderer.render_art_block(
         markdown,
         host_mode: host_mode,
         media_resolver: presentation_media_resolver(work),
-        static_python_fence_lines: static_python_fence_lines
+        static_python_fence_lines: static_python_fence_lines,
+        projected: projected
       )
     end
-    return Source::Renderer.render(markdown, bare: bare, static_python_fence_lines: static_python_fence_lines) unless work&.id
+    unless work&.id
+      return Source::Renderer.render(markdown, bare: bare, static_python_fence_lines: static_python_fence_lines, projected: projected)
+    end
 
     Source::Renderer.render(
       markdown,
       media_resolver: presentation_media_resolver(work),
       bare: bare,
-      static_python_fence_lines: static_python_fence_lines
+      static_python_fence_lines: static_python_fence_lines,
+      projected: projected
     )
   end
 
@@ -28,7 +32,8 @@ module PresentationsHelper
       work: work,
       art: !!editor_block&.dig(:art),
       bare: false,
-      static_python_fence_lines: static_python_fence_lines
+      static_python_fence_lines: static_python_fence_lines,
+      projected: true
     )
     return rendered unless editor_block&.dig(:kind) == "image"
 

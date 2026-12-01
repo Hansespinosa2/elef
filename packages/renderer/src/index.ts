@@ -1,9 +1,13 @@
 export {
   commentSplicedPythonFenceOffsets,
   collectMediaReferences,
+  collectProjectedMediaReferences,
   renderArtBlock,
   renderMarkdownBlock,
-  renderPreviewCore
+  renderProjectedArtBlock,
+  renderProjectedMarkdownBlock,
+  renderPreviewCore,
+  staticPythonFenceLinesForBlock
 } from "./renderer.js"
 export { renderSourceProjection } from "./source_projection.js"
 export type { ProjectionNode, SourceProjection } from "./source_projection.js"

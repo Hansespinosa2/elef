@@ -12,9 +12,9 @@
 // This module ships as the deferred @elef/client/pptx-model entry,
 // never in the boot barrel: the projection (KaTeX, highlight.js,
 // markdown-it) stays out of the boot entry like preview-core.
-import { buildEditorStructure } from "@elef/work-model/document-map"
+import { buildEditorStructure, projectMarkdownComments } from "@elef/work-model/document-map"
 import type { ParsedBlock } from "@elef/work-model/document-map"
-import { collectMediaReferences } from "@elef/renderer"
+import { collectMediaReferences, staticPythonFenceLinesForBlock } from "@elef/renderer"
 import type { MediaMap } from "@elef/renderer"
 import { renderProjectedMarkdownBlock } from "@elef/renderer/projection"
 import type { PptxModel, PptxRegionBlock } from "./pptx.js"
@@ -59,12 +59,22 @@ export interface PptxExportModel extends PptxModel {
 export function buildPptxModel(input: PptxModelInput): PptxExportModel {
   const title = input.title ?? "Untitled"
   const structure = buildEditorStructure(input.source, { sourceName: title, mode: "presentation" })
+  const projection = projectMarkdownComments(input.source)
   const mediaMap = input.mediaMap ?? {}
   const mediaBaseUrl = input.mediaBaseUrl ?? ""
   const documentNodes = input.documentNodes ?? []
   assertAssetsResolvable(input.source, mediaMap, mediaBaseUrl)
-  const render = (markdown: string): string =>
-    renderProjectedMarkdownBlock(markdown, { mediaMap, mediaBaseUrl, allowRemoteMedia: true, documentNodes })
+  const render = (markdown: string, sourceRangeStart?: number): string => {
+    const staticPythonFenceLines = staticPythonFenceLinesForBlock(input.source, markdown, sourceRangeStart, projection)
+    return renderProjectedMarkdownBlock(markdown, {
+      mediaMap,
+      mediaBaseUrl,
+      allowRemoteMedia: true,
+      documentNodes,
+      staticPythonFenceLines,
+      isCommentSplicedPythonFenceLine: line => staticPythonFenceLines.includes(line)
+    })
+  }
   return {
     filename: `${normalizeExportFilename(title)}.pptx`,
     version: input.version ?? "draft",
@@ -77,17 +87,34 @@ export function buildPptxModel(input: PptxModelInput): PptxExportModel {
       fonts: { ...FONTS }
     },
     margin_settings: { ...structure.marginSettings },
-    slides: structure.slides.map((slide, index) => ({
-      index,
-      layout: slide.layout,
-      title_html: slide.title ? render(slide.title) : null,
-      title_position: slide.title ? slide.blocks[0]?.position ?? null : null,
-      blocks: slide.blocks.map((block) => blockPayload(block, render)),
-      regions: slide.regions.map((region) => region.map((block) => blockPayload(block, render))),
-      section: slide.section,
-      subsection: slide.subsection,
-      footnote_html: slide.footnote ? render(slide.footnote) : null
-    }))
+    slides: structure.slides.map((slide, index) => {
+      const sourceRangeStartForBlock = (block: ParsedBlock, blockIndex: number): number | undefined => {
+        const mapped = slide.map.blocks[blockIndex]
+        if (!mapped) return undefined
+        const projectedStart = projection.projectedOffset(mapped.range.start)
+        const projectedEnd = projection.projectedOffset(mapped.range.end)
+        const projectedMarkdown = projection.text.slice(projectedStart, projectedEnd)
+          .replace(/\r\n?/g, "\n")
+          .replace(/\n$/, "")
+        return projectedMarkdown === block.markdown ? mapped.range.start : undefined
+      }
+      const renderBlock = (block: ParsedBlock, blockIndex: number, markdown = block.markdown): string =>
+        render(markdown, sourceRangeStartForBlock(block, blockIndex))
+      return {
+        index,
+        layout: slide.layout,
+        title_html: slide.title ? renderBlock(slide.blocks[0] ?? { markdown: slide.title, position: null }, 0, slide.title) : null,
+        title_position: slide.title ? slide.blocks[0]?.position ?? null : null,
+        blocks: slide.blocks.map((block, blockIndex) => blockPayload(block, markdown => renderBlock(block, blockIndex, markdown))),
+        regions: slide.regions.map(region => region.map(block => {
+          const blockIndex = slide.blocks.indexOf(block)
+          return blockPayload(block, markdown => renderBlock(block, blockIndex, markdown))
+        })),
+        section: slide.section,
+        subsection: slide.subsection,
+        footnote_html: slide.footnote ? render(slide.footnote) : null
+      }
+    })
   }
 }
 

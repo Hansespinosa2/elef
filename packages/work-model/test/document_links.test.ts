@@ -182,6 +182,10 @@ test("portable metadata accepts one separator after each consecutive leading not
   const source = `---\n<!-- first --> <!-- second --> elef_document_key: "portable"\n---\n# Body`
   assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
   assert.equal(parsePortableDocumentLinks(`---\n <!-- note --> elef_document_key: "indented"\n---\n`).documentKey, null)
+  const adjacentWithoutSpace = `---\nelef_document_key: "portable"\n<!-- first --><!-- second --> ---\n# Body`
+  assert.equal(parsePortableDocumentLinks(adjacentWithoutSpace).documentKey, "portable")
+  const overSeparated = `---\nelef_document_key: "portable"\n<!-- first -->  <!-- second --> ---\n# Body`
+  assert.equal(parsePortableDocumentLinks(overSeparated).documentKey, null)
 })
 
 test("portable metadata recognizes a note after a flow separator without whitespace", () => {

@@ -33,13 +33,23 @@ function metadataBlockScalarIndent(line: string, index: number): number | null |
   return match[2] ? Number(match[2]) : null
 }
 
-function metadataMappingKeyIndent(line: string, index: number): number {
-  let cursor = /^[ \t]*/.exec(line)?.[0].length ?? 0
+interface MetadataMappingIndent {
+  leadingWhitespace: number
+  keyColumn: number
+}
+
+function metadataMappingIndent(line: string): MetadataMappingIndent {
+  const leadingWhitespace = /^[ \t]*/.exec(line)?.[0].length ?? 0
+  let cursor = leadingWhitespace
   while ((line[cursor] === "-" || line[cursor] === "?") && (!line[cursor + 1] || /\s/.test(line[cursor + 1] ?? ""))) {
     cursor += 1
     while (/\s/.test(line[cursor] ?? "")) cursor += 1
   }
-  return cursor <= index ? cursor : /^[ \t]*/.exec(line)?.[0].length ?? 0
+  return { leadingWhitespace, keyColumn: cursor }
+}
+
+function metadataMappingKeyIndent(indent: MetadataMappingIndent, index: number): number {
+  return indent.keyColumn <= index ? indent.keyColumn : indent.leadingWhitespace
 }
 
 function metadataBlockMappingKeyPrefix(line: string, maskedRanges: readonly { start: number; end: number }[]): (index: number) => boolean {
@@ -130,7 +140,8 @@ function isCommentPrefixedDelimiter(line: string, ranges: readonly { start: numb
     cursor = range.end
     const nextComment = ranges[index + 1]
     if (nextComment) {
-      if (line.slice(cursor, nextComment.start) !== " ") return false
+      const gap = line.slice(cursor, nextComment.start)
+      if (gap !== "" && gap !== " ") return false
       cursor = nextComment.start
     } else {
       if (line[cursor] === " ") cursor += 1
@@ -170,6 +181,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
     const maskedRanges: Array<{ start: number; end: number }> = []
     const hasBlockMappingKeyPrefix = metadataBlockMappingKeyPrefix(line, maskedRanges)
     const lineIndent = /^[ \t]*/.exec(line)?.[0].length ?? 0
+    const mappingIndent = metadataMappingIndent(line)
     const blockScalarContentLine = !insideComment && blockScalarParentIndent !== null && (
       !line.trim() ||
       (blockScalarContentIndent === null
@@ -361,7 +373,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
           : -1
         scalarExpected = true
         protectCommentDelimitersInPlainScalar = false
-        if (flowClosers.length === 0) blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
+        if (flowClosers.length === 0) blockScalarBaseIndent = metadataMappingKeyIndent(mappingIndent, index)
         plainScalarIndent = null
         linePrefixOnlyIndicators = false
         index += 1

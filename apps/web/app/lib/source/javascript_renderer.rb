@@ -75,14 +75,18 @@ module Source
       context.call("ElefRenderer.linkableDocumentTitles", Array(titles).map(&:to_s))
     end
 
-    def render(markdown, media_resolver: nil, document_nodes: [], allow_remote_media: true, bare: false, static_python_fence_lines: [])
+    def render(markdown, media_resolver: nil, document_nodes: [], allow_remote_media: true, bare: false, static_python_fence_lines: [], projected: false)
       source = markdown.to_s
       raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
 
       renderer = context
-      media_map = resolved_media(renderer, source, media_resolver)
+      media_map = resolved_media(renderer, source, media_resolver, projected: projected)
       renderer.call(
-        bare ? "ElefRenderer.renderMarkdownBlockBare" : "ElefRenderer.renderMarkdownBlock",
+        if projected
+          bare ? "ElefRenderer.renderProjectedMarkdownBlockBare" : "ElefRenderer.renderProjectedMarkdownBlock"
+        else
+          bare ? "ElefRenderer.renderMarkdownBlockBare" : "ElefRenderer.renderMarkdownBlock"
+        end,
         source,
         {
           mediaMap: media_map,
@@ -93,14 +97,14 @@ module Source
       )
     end
 
-    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true, static_python_fence_lines: [])
+    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true, static_python_fence_lines: [], projected: false)
       source = markdown.to_s
       raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
 
       renderer = context
-      media_map = resolved_media(renderer, source, media_resolver)
+      media_map = resolved_media(renderer, source, media_resolver, projected: projected)
       renderer.call(
-        "ElefRenderer.renderArtBlock",
+        projected ? "ElefRenderer.renderProjectedArtBlockBare" : "ElefRenderer.renderArtBlock",
         source,
         {
           mediaMap: media_map,
@@ -217,10 +221,10 @@ module Source
       ).deep_symbolize_keys
     end
 
-    def resolved_media(renderer, source, media_resolver)
+    def resolved_media(renderer, source, media_resolver, projected: false)
       return {} unless media_resolver && source.include?("!")
 
-      renderer.call("ElefRenderer.collectMediaReferences", source)
+      renderer.call(projected ? "ElefRenderer.collectProjectedMediaReferences" : "ElefRenderer.collectMediaReferences", source)
         .first(MAX_MEDIA_REFERENCES)
         .each_with_object({}) do |reference, entries|
           identifier = reference.match?(/\Aelef-asset:[0-9a-f]{64}\z/i) ? reference.delete_prefix("elef-asset:") : reference

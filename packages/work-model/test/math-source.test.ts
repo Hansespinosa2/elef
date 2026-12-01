@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mathSourceAt, scanMathSource, sourceIsEscaped } from "../src/math_source.js";
+import { omitMarkdownComments } from "../src/markdown_comments.js";
 
 test("math delimiters preserve reader offsets, raw content, and display mode", () => {
   for (const [open, close, display] of [["$", "$", false], ["$$", "$$", true], ["\\(", "\\)", false], ["\\[", "\\]", true]] as const) {
@@ -135,6 +136,11 @@ test("comment ranges do not cross a blockquote boundary when scanning math", () 
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"]);
 });
 
+test("an unfinished quote note hides math only through its quote boundary", () => {
+  const source = ["> <!-- draft $hidden$", "", "$x$", "", "<!-- second -->"].join("\n")
+  assert.deepEqual(scanMathSource(source).map(math => math.interior), ["x"])
+})
+
 test("math comment recovery skips another container's closer for a later matching closer", () => {
   const source = [
     "before <!-- note",
@@ -243,21 +249,24 @@ test("unmatched inline-code delimiters do not hide math in another Markdown bloc
   }
 });
 
-test("math scanning disables repeated closer searches after an unfinished comment", () => {
-  const slash = String.fromCharCode(92);
-  const source = "$x " + (" <!-- note " + slash + "$").repeat(4_000) + "y$";
-  assert.equal(mathSourceAt(source)?.interior.endsWith("y"), true);
+test("a single CRLF inside inline code stays in the same inline context", () => {
+  assert.deepEqual(scanMathSource("`$hidden$\r\n` $shown$").map((math) => math.interior), ["shown"]);
 });
 
-test("math scanning keeps inline code after a same-line comment hidden", () => {
-  const tick = String.fromCharCode(96);
-  const source = "<!-- note --> " + tick + "$hidden$" + tick + " $shown$";
-  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"]);
+test("an unmatched backtick run does not expose a shorter suffix as inline code", () => {
+  assert.deepEqual(scanMathSource("``$shown$`").map((math) => math.interior), ["shown"]);
 });
 
-test("comment ranges do not cross a blockquote boundary when scanning math", () => {
-  const source = ["> <!-- draft", "", "$x$", "", "# Public -->"].join(String.fromCharCode(10));
-  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"]);
+test("a comment between an escaped dollar and a display closer does not hide the formula", () => {
+  const source = "$$x\\$<!-- note -->$$";
+  assert.equal(omitMarkdownComments(source), "$$x\\$$$");
+  assert.equal(mathSourceAt(omitMarkdownComments(source))?.display, true);
+  assert.equal(mathSourceAt(source)?.display, true);
+});
+
+test("display closer scanning consumes many comments in one forward pass", () => {
+  const source = `$$${"<!-- $ -->".repeat(1_200)}$$`;
+  assert.equal(mathSourceAt(source)?.display, true);
 });
 
 test("math scanning disables repeated closer searches after an unfinished comment", () => {

@@ -41,6 +41,14 @@ test("a multiline inline comment preserves the newline after a slide separator",
   assert.equal(slides.length, 2)
 })
 
+test("an indented thematic break inside a list item does not split a presentation", () => {
+  const source = "- First\n\n  ---\n\n- Second"
+  assert.equal(buildEditorStructure(source, { mode: "presentation" }).slides.length, 1)
+
+  const exposed = "A\n<!-- label -->  ---\nB"
+  assert.equal(buildEditorStructure(exposed, { mode: "presentation" }).slides.length, 2)
+})
+
 test("inline comments do not make otherwise round-trippable paragraphs read-only", () => {
   const source = "Visible <!-- draft --> text"
   for (const mode of ["document", "presentation"] as const) {
@@ -123,6 +131,11 @@ test("margin settings default on and read show-in-margin overrides", () => {
   assert.equal(noted.marginSettings.section, false)
   const rationale = buildEditorStructure("---\nshow-in-margin: # rationale\n  section: false\n---\n# Hi\n", { mode: "presentation" })
   assert.equal(rationale.marginSettings.section, false)
+  const otherRoot = buildEditorStructure(
+    "---\nshow-in-margin:\n<!-- note --> \"other\":\n  section: false\n---\n# Hi\n",
+    { mode: "presentation" }
+  )
+  assert.equal(otherRoot.marginSettings.section, true)
 })
 
 test("standalone source comments do not make the following block or directive read-only", () => {

@@ -94,6 +94,15 @@ test("document link labels omit comments without shifting source boundaries", ()
   assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(plain, null, 1), plain.indexOf("b"))
 })
 
+test("comments between Markdown link tokens preserve the destination through edits", () => {
+  const source = "[label]<!-- note -->(https://example.com) tail"
+  assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(source, null, 3), source.indexOf("label") + 3)
+  assert.equal(
+    editorMarkdown.markdownForVisibleText(source, "label tail!", "paragraph", null),
+    "[label]<!-- note -->(https://example.com) tail!"
+  )
+})
+
 test("replacing visible text across a hidden comment preserves the note", () => {
   assert.equal(
     editorMarkdown.markdownForVisibleText("before <!-- draft --> after", "rewritten", "paragraph", null),

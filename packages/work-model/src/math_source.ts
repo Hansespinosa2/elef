@@ -22,9 +22,13 @@ export function sourceIsEscaped(source: string, index: number): boolean {
 }
 
 function nextUnescapedCommentStart(source: string, from: number, before = source.length): number {
-  let start = source.indexOf("<!--", from)
-  while (start >= 0 && start < before && sourceIsEscaped(source, start)) start = source.indexOf("<!--", start + 4)
-  return start >= before ? -1 : start
+  const end = Math.min(before, source.length) - 4
+  for (let start = Math.max(0, from); start <= end; start += 1) {
+    if (source[start] !== "<" || !source.startsWith("<!--", start)) continue
+    if (!sourceIsEscaped(source, start)) return start
+    start += 3
+  }
+  return -1
 }
 
 interface MathContainerRange {
@@ -327,7 +331,7 @@ function sameInlineContext(
   // inline context. Recover same-paragraph pairs only when no blank line or
   // quote/list boundary separates the delimiters.
   return sameContainerContext(containers, leftOffset, rightOffset) &&
-    !/(?:\r\n|\n|\r)[\t ]*(?:\r\n|\n|\r)/.test(source.slice(leftOffset, rightOffset))
+    !/(?:\r\n|\r(?!\n)|\n)[\t ]*(?:\r\n|\r(?!\n)|\n)/.test(source.slice(leftOffset, rightOffset))
 }
 
 function completeCommentRanges(
@@ -366,6 +370,14 @@ function completeCommentRanges(
     }
     const close = offsetAtOrAfter(closersByContext.get(containerContextKey(containers, start)), start + 4)
     if (close < 0) {
+      const container = containerContextAt(containers, start)
+        .map(id => containers[id])
+        .find(range => range && range.end > start)
+      if (container) {
+        ranges.push({ start, end: container.end })
+        cursor = container.end
+        continue
+      }
       cursor = start + 4
       continue
     }
@@ -458,18 +470,22 @@ export function mathSourceAt(
         end = comment.end - sourceOffset
         commentIndex += 1
         commentStart = (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset
-        closer = findCloser(end)
-        closeStart = closer?.start ?? -1
-        closeEnd = closer?.end ?? -1
+        if (closeStart < end) {
+          closer = findCloser(end)
+          closeStart = closer?.start ?? -1
+          closeEnd = closer?.end ?? -1
+        }
         continue
       }
       const commentEnd = source.indexOf("-->", commentStart + 4)
       if (commentEnd >= 0) {
         skippedComments.push({ start: commentStart, end: commentEnd + 3 })
         end = commentEnd + 3
-        closer = findCloser(end)
-        closeStart = closer?.start ?? -1
-        closeEnd = closer?.end ?? -1
+        if (closeStart < end) {
+          closer = findCloser(end)
+          closeStart = closer?.start ?? -1
+          closeEnd = closer?.end ?? -1
+        }
         continue
       }
       // An incomplete opener has no closer to search for again. It remains
@@ -488,7 +504,7 @@ export function mathSourceAt(
       foundClose = true
       break
     }
-    end += close.length
+    end += close === "$$" ? 1 : close.length
     closer = findCloser(end)
     closeStart = closer?.start ?? -1
     closeEnd = closer?.end ?? -1
@@ -569,6 +585,9 @@ export function scanMathSource(source: string): MathSource[] {
         index = codeEnd
         continue
       }
+      const tick = String.fromCharCode(96)
+      while (source[index] === tick) index += 1
+      continue
     }
     if (index === 0 || source[index - 1] === "\n") {
       const lineEnd = source.indexOf("\n", index)

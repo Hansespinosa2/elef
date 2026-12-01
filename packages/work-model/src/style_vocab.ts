@@ -132,11 +132,11 @@ export function topLevelFrontMatterField(
   comments: readonly FrontMatterCommentRange[]
 ): FrontMatterField | null {
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const match = new RegExp(`^\\s*${escapedKey}\\s*:\\s*(.*)$`).exec(line.text)
+  const keySyntax = `(?:"${escapedKey}"|'${escapedKey}'|${escapedKey})`
+  const match = new RegExp(`^\\s*${keySyntax}\\s*:\\s*(.*)$`).exec(line.text)
   if (!match) return null
-  const keyInLine = match[0].indexOf(key)
-  if (keyInLine < 0) return null
-  const keyStart = line.start + keyInLine
+  const keyPrefixLength = /^[ \t]*/.exec(line.text)?.[0].length ?? 0
+  const keyStart = line.start + keyPrefixLength
   let left = 0
   let right = comments.length
   while (left < right) {
@@ -235,6 +235,22 @@ function replaceFrontMatterKeepingComments(source: string, start: number, end: n
   return source.slice(0, start) + retained + replacement + source.slice(end)
 }
 
+function lineContainsOnlyCommentsAndWhitespace(
+  source: string,
+  line: SourceLine,
+  comments: readonly { start: number; end: number }[]
+): boolean {
+  const contentEnd = line.end - (/(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0].length ?? 0)
+  let cursor = line.start
+  for (const comment of comments) {
+    if (comment.end <= cursor) continue
+    if (comment.start >= contentEnd) break
+    if (source.slice(cursor, comment.start).trim()) return false
+    cursor = Math.min(contentEnd, Math.max(cursor, comment.end))
+  }
+  return !source.slice(cursor, contentEnd).trim()
+}
+
 function updateFrontMatterLine(
   source: string,
   line: SourceLine,
@@ -319,7 +335,7 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   if (matching) {
     const onlyRemovedMetadataRemains = remove && front.lines
       .slice(1, front.closingLine)
-      .every(line => line === matching || !line.text.trim())
+      .every(line => line === matching || !line.text.trim() || lineContainsOnlyCommentsAndWhitespace(source, line, comments))
     if (onlyRemovedMetadataRemains) {
       const delimiterNote = frontMatterComments.find(comment => comment.start < front.bodyStart && comment.end > front.bodyStart)
       const cleanupEnd = delimiterNote?.end ?? front.bodyStart
@@ -336,6 +352,13 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   if (crossingComment) {
     const previousLineEnding = Math.max(source.lastIndexOf("\n", crossingComment.start - 1), source.lastIndexOf("\r", crossingComment.start - 1))
     insertionStart = previousLineEnding + 1
+    while (true) {
+      const coveringComment = comments.find(comment => comment.start < insertionStart && comment.end > insertionStart)
+      if (!coveringComment) break
+      const lineStart = Math.max(source.lastIndexOf("\n", coveringComment.start - 1), source.lastIndexOf("\r", coveringComment.start - 1)) + 1
+      if (lineStart === insertionStart) break
+      insertionStart = lineStart
+    }
   }
   return source.slice(0, insertionStart) + `${key}: ${value}${eol}` + source.slice(insertionStart)
 }

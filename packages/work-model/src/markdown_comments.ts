@@ -398,9 +398,14 @@ function commentsInsideExposedFences(source: string, comments: CommentRange[]): 
     const projected = parts.join("")
     const fences = fencedCodeRanges(projected.replace(/\r(?!\n)/g, "\n"))
     if (!fences.length) return comments.filter((_comment, index) => !retained.has(index))
+    const unclosedFenceAtEndOfSource = fences.some(range => range.end === projected.length) &&
+      unclosedFenceAtEnd(projected) !== null
     let changed = false
     for (const [index] of comments.entries()) {
-      if (retained.has(index) || !isInsideFencedCode(projectedStarts[index] ?? -1, fences, comments[index]?.inContainer)) continue
+      const projectedStart = projectedStarts[index] ?? -1
+      const atUnclosedFenceEnd = unclosedFenceAtEndOfSource && projectedStart === projected.length
+      if (retained.has(index) || (!atUnclosedFenceEnd &&
+          !isInsideFencedCode(projectedStart, fences, comments[index]?.inContainer))) continue
       retained.add(index)
       changed = true
     }
@@ -899,17 +904,28 @@ export function markdownCommentRanges(source: string): CommentRange[] {
 
 // When an edit retains a hidden note, keep any incomplete opener in the new
 // visible text from pairing with the retained note's closer.
-export function protectUnclosedMarkdownCommentOpeners(source: string): string {
+export function protectUnclosedMarkdownCommentOpeners(
+  source: string,
+  codeContext = source,
+  sourceOffset = 0
+): string {
   if (!source.includes(commentOpen)) return source
+  const codeRanges = codeContext === source && sourceOffset === 0
+    ? markdownCodeRanges(source)
+    : markdownCodeRanges(codeContext)
+      .filter(range => range.start < sourceOffset + source.length && range.end > sourceOffset)
+      .map(range => ({
+        start: Math.max(0, range.start - sourceOffset),
+        end: Math.min(source.length, range.end - sourceOffset)
+      }))
   const firstOpener = source.indexOf(commentOpen)
   const tail = source.slice(firstOpener)
   // Escaping cannot expose code when the source has no code delimiters or
   // indentation markers. Keep this fast path for plain tilde text and already
   // completed comments too; otherwise each unfinished opener reparses the
   // whole source to discover code ranges.
-  const canBatchUnclosedOpeners = !tail.includes("`") && !/~{3,}/.test(tail) && !/(?: {4}|\t)/.test(tail)
+  const canBatchUnclosedOpeners = !tail.includes("`") && !/~{3,}/.test(tail) && !/(?:^|[\r\n])(?: {4}|\t)/.test(tail)
   if (canBatchUnclosedOpeners) {
-    const codeRanges = markdownCodeRanges(source)
     const insertions: number[] = []
     let cursor = 0
     while (cursor < source.length) {
@@ -978,12 +994,12 @@ export function protectUnclosedMarkdownCommentOpeners(source: string): string {
     return parts.join("")
   }
   let protectedSource = source
-  let codeRanges = markdownCodeRanges(protectedSource)
+  let protectedCodeRanges = codeRanges
   let cursor = 0
   while (cursor < protectedSource.length) {
     let opener = protectedSource.indexOf(commentOpen, cursor)
     while (opener >= 0) {
-      const codeRange = codeRangeAt(codeRanges, opener)
+      const codeRange = codeRangeAt(protectedCodeRanges, opener)
       if (codeRange) {
         cursor = codeRange.end
         opener = protectedSource.indexOf(commentOpen, cursor)
@@ -997,13 +1013,21 @@ export function protectUnclosedMarkdownCommentOpeners(source: string): string {
     if (opener < 0) break
     let close = protectedSource.indexOf(commentClose, opener + commentOpen.length)
     while (close >= 0) {
-      const codeRange = codeRangeAt(codeRanges, close)
+      const codeRange = codeRangeAt(protectedCodeRanges, close)
       if (!codeRange) break
       close = protectedSource.indexOf(commentClose, codeRange.end)
     }
     if (close < 0) {
       protectedSource = `${protectedSource.slice(0, opener)}\\${protectedSource.slice(opener)}`
-      codeRanges = markdownCodeRanges(protectedSource)
+      const protectedContext = codeContext === source && sourceOffset === 0
+        ? protectedSource
+        : `${codeContext.slice(0, sourceOffset)}${protectedSource}${codeContext.slice(sourceOffset + source.length)}`
+      protectedCodeRanges = markdownCodeRanges(protectedContext)
+        .filter(range => range.start < sourceOffset + protectedSource.length && range.end > sourceOffset)
+        .map(range => ({
+          start: Math.max(0, range.start - sourceOffset),
+          end: Math.min(protectedSource.length, range.end - sourceOffset)
+        }))
       cursor = opener + commentOpen.length
     } else {
       cursor = close + commentClose.length
@@ -1067,7 +1091,8 @@ export function prepareMarkdownCommentInsertion(
   trailingCommentRange?: { start: number; end: number },
   lineEndingSourceHint = ""
 ): string {
-  let protectedSource = protectUnclosedMarkdownCommentOpeners(source)
+  const codeContext = `${leadingSource}${source}${retainedComments}${trailingSource}`
+  let protectedSource = protectUnclosedMarkdownCommentOpeners(source, codeContext, leadingSource.length)
   const context = `${leadingSource}${protectedSource}`
   const projected = projectMarkdownComments(context)
   const fence = unclosedFenceAtEnd(projected.text)

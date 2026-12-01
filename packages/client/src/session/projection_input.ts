@@ -31,6 +31,11 @@ export interface TranslatedProjectionEdit {
   readonly insert: string
 }
 
+export interface ProjectionCommentRange {
+  readonly from: number
+  readonly to: number
+}
+
 function previousGraphemeBoundary(text: string, offset: number): number {
   if (offset <= 0) return 0
   if (typeof Intl.Segmenter === "function") {
@@ -192,7 +197,12 @@ function touchesEdgeWhitespace(visibleText: string, edit: TranslatedProjectionEd
 // express which side); anything else unrecognized declines so callers
 // fall back to the position map. DOM-end gets end-of-source affinity
 // past an invisible tail; interior carets hug the preceding character.
-export function alignVisibleOffset(slice: string, blockText: string, domOffset: number): number | null {
+export function alignVisibleOffset(
+  slice: string,
+  blockText: string,
+  domOffset: number,
+  projectedCommentRanges = hiddenCommentRanges(slice)
+): number | null {
   // Contenteditable stores typed edge whitespace as non-breaking spaces
   // while the engine commits regular spaces; normalize both sides before
   // comparing. The substitution is one-to-one, so offsets still index the
@@ -200,7 +210,7 @@ export function alignVisibleOffset(slice: string, blockText: string, domOffset: 
   slice = slice.replace(/\u00a0/g, " ")
   blockText = blockText.replace(/\u00a0/g, " ")
   if (domOffset < 0 || domOffset > blockText.length) return null
-  const commentRanges = hiddenCommentRanges(slice)
+  const commentRanges = projectedCommentRanges
   let sourceIndex = 0
   let leadingComment = commentRangeAt(commentRanges, sourceIndex)
   while (leadingComment) {
@@ -416,11 +426,16 @@ function skipAlignSyntax(
   return null
 }
 
-export function alignSourceOffset(slice: string, blockText: string, sourceOffset: number): number | null {
+export function alignSourceOffset(
+  slice: string,
+  blockText: string,
+  sourceOffset: number,
+  projectedCommentRanges = hiddenCommentRanges(slice)
+): number | null {
   slice = slice.replace(/\u00a0/g, " ")
   blockText = blockText.replace(/\u00a0/g, " ")
   if (sourceOffset < 0 || sourceOffset > slice.length) return null
-  const commentRanges = hiddenCommentRanges(slice)
+  const commentRanges = projectedCommentRanges
   let sourceIndex = 0
   let domIndex = 0
   while (sourceIndex < sourceOffset) {
@@ -467,7 +482,11 @@ export function alignSourceOffset(slice: string, blockText: string, sourceOffset
   return domIndex
 }
 
-function hiddenCommentRanges(source: string): Array<{ from: number; to: number }> {
+export function projectionCommentRanges(source: string): ProjectionCommentRange[] {
+  return hiddenCommentRanges(source)
+}
+
+function hiddenCommentRanges(source: string): ProjectionCommentRange[] {
   if (!source.includes("<!--") || !source.includes("-->")) return []
   return projectMarkdownComments(source).removedRanges
 }

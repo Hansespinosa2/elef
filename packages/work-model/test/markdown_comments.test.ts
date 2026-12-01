@@ -152,6 +152,16 @@ test("many unmatched comment openers are protected in one source pass", () => {
 
   const indentedSource = "    <!-- literal -->\n\n<!-- unmatched"
   assert.equal(protectUnclosedMarkdownCommentOpeners(indentedSource), "    <!-- literal -->\n\n\\<!-- unmatched")
+  const tabIndentedSource = "\t<!-- literal -->\n\n<!-- unmatched"
+  assert.equal(protectUnclosedMarkdownCommentOpeners(tabIndentedSource), "\t<!-- literal -->\n\n\\<!-- unmatched")
+})
+
+test("retained-note insertion batches unmatched openers before trailing horizontal whitespace", () => {
+  const count = 3_000
+  const source = `${"<!-- ".repeat(count)}\t`
+  const prepared = prepareMarkdownCommentInsertion(source, "<!-- retained -->")
+
+  assert.equal(prepared.split("\\<!--").length - 1, count)
 })
 
 test("batching unmatched openers tolerates plain tildes and earlier comments", () => {
@@ -217,6 +227,11 @@ test("comments that expose an indented fence keep its literal comment lines", ()
   ]) {
     assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->\n```\n")
   }
+})
+
+test("an unclosed exposed fence keeps a literal comment at end of source", () => {
+  const source = "<!-- label --> ```text\n<!-- literal -->"
+  assert.equal(omitMarkdownComments(source), "```text\n<!-- literal -->")
 })
 
 test("exposed fence checks preserve blockquote context around comment splices", () => {

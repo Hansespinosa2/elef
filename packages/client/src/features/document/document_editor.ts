@@ -5,7 +5,7 @@
 // the shared editing-utilities deps object, then delegates lifecycle and
 // actions. The web Stimulus controller is the thin adapter.
 import { blockOperationRange, directiveLineSpan, exciseRange, insertAlignDirective } from "@elef/work-model/document-transforms"
-import { alignSourceOffset, alignVisibleOffset, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
+import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
 import { routeProjectionKeymapKey, routeProjectionVimKey } from "../../session/projection_keys.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
 import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/projection_assist.js"
@@ -618,9 +618,10 @@ export class DocumentEditor {
     // misplace in-table edits. The concealed check still declines
     // cross-cell ranges to the legacy path, as before.
     const tableGrid = tableGridForBlock(block)
+    const commentRanges = projectionCommentRanges(slice)
     const mapOffset = (visible: number): number | null =>
       (tableGrid ? tableSourceOffset(slice, tableGrid, visible) : null)
-      ?? alignVisibleOffset(slice, visibleText, visible)
+      ?? alignVisibleOffset(slice, visibleText, visible, commentRanges)
     const mappedFrom = mapOffset(edit.fromVisible)
     const mappedTo = mapOffset(edit.toVisible)
     if (mappedFrom === null || mappedTo === null) { markStage("key-align-end"); return }

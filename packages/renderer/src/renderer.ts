@@ -408,7 +408,7 @@ function openingFence(line: string): { marker: string; length: number; info: str
   // This guard only receives lines that Markdown parsed as fences. Allow
   // container continuation indentation here (which can exceed three spaces
   // in nested lists) so the original source line can still be checked.
-  const match = /^([ \t]*)(`{3,}|~{3,})(.*)$/.exec(remaining)
+  const match = /^([ \t]*)(`{3,}|~{3,})([^\r\n]*)$/.exec(remaining)
   if (!match) return null
   return {
     marker: match[2] ?? "",
@@ -451,12 +451,12 @@ function sourceLineIndexAtOffset(lineStarts: number[], offset: number): number {
 function parsedBlockPythonFenceGuard(
   sourceContext: ProjectedSourceContext,
   markdownSource: string,
-  mapped: MapBlock | undefined
+  sourceRangeStart: number | undefined
 ): (line: number) => boolean {
-  if (!mapped) return () => true
+  if (sourceRangeStart === undefined) return () => true
 
   const { projection, lines: sourceLines, lineStarts: sourceLineStarts } = sourceContext
-  const projectedStart = projection.projectedOffset(mapped.range.start)
+  const projectedStart = projection.projectedOffset(sourceRangeStart)
   const blockLine = sourceLineIndexAtOffset(sourceLineStarts, projectedStart)
   const markdownLines = markdownSource.split(/\r\n|\r|\n/)
 
@@ -477,6 +477,23 @@ function parsedBlockPythonFenceGuard(
   }
 }
 
+// Lines classified as static after Markdown comments are omitted. Export
+// builders that already hold projected block text use this to retain the
+// original source context for executable Python fences.
+export function staticPythonFenceLinesForBlock(
+  source: string,
+  markdownSource: string,
+  sourceRangeStart?: number,
+  existingProjection?: ReturnType<typeof projectMarkdownComments>
+): number[] {
+  const projection = existingProjection ?? projectMarkdownComments(source)
+  const guard = parsedBlockPythonFenceGuard(projectedSourceContext(projection), markdownSource, sourceRangeStart)
+  return markdownSource.split(/\r\n|\r|\n/).flatMap((line, index) => {
+    const fence = openingFence(line)
+    return fence && parsePythonFenceInfo(fence.info).executable && guard(index) ? [index] : []
+  })
+}
+
 function markdownOptionsForParsedBlock(
   env: RenderEnv,
   sourceContext: ProjectedSourceContext,
@@ -485,14 +502,19 @@ function markdownOptionsForParsedBlock(
 ): RenderEnv {
   return {
     ...env,
-    isCommentSplicedPythonFenceLine: parsedBlockPythonFenceGuard(sourceContext, markdownSource, mapped)
+    isCommentSplicedPythonFenceLine: parsedBlockPythonFenceGuard(sourceContext, markdownSource, mapped?.range.start)
   }
 }
 
 export function collectMediaReferences(source = ""): string[] {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  return collectProjectedMediaReferences(omitMarkdownComments(source))
+}
+
+export function collectProjectedMediaReferences(source = ""): string[] {
+  if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   const references: string[] = []
-  for (const token of markdown.parse(omitMarkdownComments(source), {})) {
+  for (const token of markdown.parse(source, {})) {
     for (const child of token.children || []) {
       if (child.type === "image") references.push(child.attrGet("src") || "")
     }
@@ -593,8 +615,9 @@ export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, h
   return renderArtBlockWithRenderer(projection.text, projectedOptions, hostMode, renderAlreadyProjectedMarkdownBlock)
 }
 
-function renderAlreadyProjectedArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
+export function renderProjectedArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
   return renderArtBlockWithRenderer(source, env, hostMode, renderAlreadyProjectedMarkdownBlock)
 }
 
@@ -733,7 +756,7 @@ function renderDocument(
     let rendered = region?.empty_heading
       ? "<h1><br></h1>"
       : mapped?.art
-        ? renderAlreadyProjectedArtBlock(block.markdown, blockEnv, "flowing")
+        ? renderProjectedArtBlock(block.markdown, blockEnv, "flowing")
         : renderAlreadyProjectedMarkdownBlock(structured.source, blockEnv)
     if (mapped !== undefined && valid && structured.caretToken) {
       rendered = emptyStructuredLine(rendered, structured.caretToken, mapped.kind)
@@ -836,7 +859,7 @@ function renderPresentation(
       const attributes = chrome.presentationBlockAttributes({ valid, mapped, region, label })
       const blockEnv = markdownOptionsForParsedBlock(env, sourceContext, block.markdown, mapped)
       const rendered = mapped?.art
-        ? renderAlreadyProjectedArtBlock(block.markdown, blockEnv, "fixed")
+        ? renderProjectedArtBlock(block.markdown, blockEnv, "fixed")
         : renderAlreadyProjectedMarkdownBlock(block.markdown, blockEnv)
       const content = valid && mapped !== undefined && mapped.kind === "image"
         ? chrome.mediaFigure({ rendered, alt: /^\s*!\[([^\]]*)\]/.exec(block.markdown)?.[1] || "" })

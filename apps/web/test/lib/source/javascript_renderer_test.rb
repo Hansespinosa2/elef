@@ -24,6 +24,14 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
     assert_equal ["Visible", sources.last], Source::JavascriptRenderer.omit_markdown_comments_many(sources)
   end
 
+  test "presentation blocks can render already-projected Markdown without reclassifying its text" do
+    projected = "<!--visible-->"
+
+    assert_equal "", Source::JavascriptRenderer.render(projected, bare: true)
+    assert_equal "<p>&lt;!--visible--&gt;</p>\n",
+      Source::JavascriptRenderer.render(projected, bare: true, projected: true)
+  end
+
   test "comment projection failures do not discard valid fields in the same batch" do
     projected = Source::JavascriptRenderer.context.call(
       "ElefRenderer.omitMarkdownCommentsMany",

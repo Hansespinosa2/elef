@@ -33,6 +33,16 @@ test("clearing an appearance setting keeps a preceding comment separated from th
   assert.ok(initialFrontMatter(updated))
 })
 
+test("clearing the final appearance field removes its metadata envelope and retains notes", () => {
+  const source = "---\ntheme: dark\n<!-- keep this note -->\n---\n# Body"
+  const updated = withAppearanceValue(source, "theme", "")
+
+  assert.equal(updated, "<!-- keep this note -->\n# Body")
+  assert.equal(initialFrontMatter(updated), null)
+  assert.doesNotMatch(omitMarkdownComments(updated), /keep this note|^---$/m)
+  assert.match(omitMarkdownComments(updated), /# Body/)
+})
+
 test("appearance fields after leading notes remain root metadata during reads and writes", () => {
   const source = "---\nmeta:\n  theme: light\n<!-- note --> theme: dark\ntypography: modern\n---\n# Body"
   assert.deepEqual(readStyle(source), { theme: "dark", typography: "modern" })
@@ -45,6 +55,14 @@ test("appearance fields after leading notes remain root metadata during reads an
   const cleared = withAppearanceValue(changed, "theme", "")
   assert.ok(cleared.includes("<!-- note -->\ntypography: modern"))
   assert.deepEqual(readStyle(cleared), { theme: "match", typography: "modern" })
+})
+
+test("new front matter fields are inserted outside overlapping retained notes", () => {
+  const source = "---\ntitle: A <!-- first\n--> <!-- second\n--> ---\n# Body"
+  const updated = withAppearanceValue(source, "theme", "dark")
+
+  assert.deepEqual(readStyle(updated), { theme: "dark", typography: "book" })
+  assert.ok(updated.indexOf("theme: dark") < updated.indexOf("<!-- first"))
 })
 
 test("appearance writes insert values before multiline notes and preserve YAML comments", () => {

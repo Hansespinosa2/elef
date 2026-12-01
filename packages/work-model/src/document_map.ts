@@ -207,7 +207,7 @@ export function buildEditorStructure(
   const originalBodyStart = frontMatter ? Math.max(frontMatter.bodyStart, originalOffset(bodyStart, "before")) : 0
   const ranges: SlideSourceRange[] = mode === "document"
     ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
-    : slideSourceRanges(projectedSource, bodyStart)
+    : slideSourceRanges(projectedSource, bodyStart, projection)
   const context: MarginContext = { section: null, subsection: null }
   const map: EditorMap = {
     version: 1,
@@ -408,7 +408,8 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   const eol = source.includes("\r\n") ? "\r\n" : source.includes("\r") ? "\r" : "\n"
   const separator = body.trim() ? eol + eol : ""
   const afterFrontMatter = prefix && !/[\r\n]$/.test(prefix) ? eol : ""
-  return `${prefix}${afterFrontMatter}# ${normalizedTitle}${separator}${body}`
+  const heading = prepareMarkdownCommentInsertion(`# ${normalizedTitle}`, "", body, prefix + afterFrontMatter)
+  return `${prefix}${afterFrontMatter}${heading}${separator}${body}`
 }
 
 export function sourceAnchorLines(source: unknown): number[] {
@@ -457,7 +458,8 @@ function marginSettings(source: string): MarginSettings {
   let inSettings = false
   for (const entry of frontMatter.lines.slice(1, frontMatter.closingLine)) {
     const line = entry.text
-    const rootKey = /^\s*([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1]
+    const rootMatch = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w-]*))\s*:/.exec(line)
+    const rootKey = rootMatch?.[1] ?? rootMatch?.[2] ?? rootMatch?.[3]
     const rootField = rootKey ? topLevelFrontMatterField(source, entry, rootKey, comments) : null
     if (rootField) {
       const visibleValue = rootField.value.trim()
@@ -477,7 +479,11 @@ function marginSettings(source: string): MarginSettings {
   return settings
 }
 
-function slideSourceRanges(source: string, bodyStart: number): SlideSourceRange[] {
+function slideSourceRanges(
+  source: string,
+  bodyStart: number,
+  projection: ReturnType<typeof projectMarkdownComments>
+): SlideSourceRange[] {
   const ranges: SlideSourceRange[] = []
   let start = bodyStart
   let fence: FenceState | null = null
@@ -503,7 +509,14 @@ function slideSourceRanges(source: string, bodyStart: number): SlideSourceRange[
     }
     // CommonMark accepts up to three leading spaces before a thematic break.
     // Comment projection can leave source whitespace in front of a separator.
-    if (/^ {0,3}---[ \t]*$/.test(line.text)) {
+    const delimiter = /^( {0,3})---[ \t]*$/.exec(line.text)
+    const indentation = delimiter?.[1]?.length ?? 0
+    const commentExposedIndentation = indentation > 0 && projection.sourceCommentRanges.some(comment => {
+      const lineStart = projection.originalOffset(line.start, "before")
+      const delimiterStart = projection.originalOffset(line.start + indentation, "after")
+      return comment.from < delimiterStart && comment.to <= delimiterStart && comment.to > lineStart
+    })
+    if (delimiter && (indentation === 0 || commentExposedIndentation)) {
       ranges.push({ start, end: line.start, delimiterStart: line.start, delimiterEnd: line.end })
       start = line.end
     }

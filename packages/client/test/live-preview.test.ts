@@ -192,6 +192,11 @@ test("a comment-spliced Python fence stays static when the caret is elsewhere", 
   assert.equal(findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)")), null);
 });
 
+test("an inner Python fence cannot run inside a rejected outer fence", () => {
+  const doc = "``<!-- seam -->`python run\n```python run\nprint(1)\n```\n";
+  assert.equal(findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)")), null);
+});
+
 test("live preview keeps emphasis across a removed comment", () => {
   const doc = "x **left <!-- draft --> right** z";
   const decorations = decorationsOf(previewState(doc));
@@ -297,4 +302,14 @@ test("live preview hides formatting delimiters split by comments", () => {
   for (const star of [...doc.matchAll(/\*/g)].map(match => match.index ?? 0)) {
     assert.ok(specsAt(decorations, star, star + 1).includes("replace:empty"));
   }
+});
+
+test("live preview keeps formatting on visible text across a hidden comment", () => {
+  const doc = "x **left <!-- draft --> right** z";
+  const decorations = decorationsOf(previewState(doc));
+  const left = doc.indexOf("left");
+  const right = doc.indexOf("right");
+
+  assert.ok(decorations.some(item => item.spec === "mark:cm-live-strong" && item.from <= left && item.to > left));
+  assert.ok(decorations.some(item => item.spec === "mark:cm-live-strong" && item.from <= right && item.to > right));
 });

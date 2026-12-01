@@ -26,7 +26,7 @@ import {
   parseAlignment,
   removeBlock as removeBlockFromSource
 } from "@elef/work-model/document-transforms"
-import { alignSourceOffset, alignVisibleOffset, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
+import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
 import { routeProjectionKeymapKey, routeProjectionVimKey } from "../../session/projection_keys.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
 import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/projection_assist.js"
@@ -553,9 +553,10 @@ export class PresentationEditor {
     // texts), so the aligner always maps, and the concealed check uses
     // the same mapping (the caret map would jump the lag and decline).
     const tableGrid = tableGridForBlock(block)
+    const commentRanges = projectionCommentRanges(slice)
     const mapOffset = (visible: number): number | null =>
       (tableGrid ? tableSourceOffset(slice, tableGrid, visible) : null)
-      ?? alignVisibleOffset(slice, visibleText, visible)
+      ?? alignVisibleOffset(slice, visibleText, visible, commentRanges)
     const mappedFrom = mapOffset(edit.fromVisible)
     const mappedTo = mapOffset(edit.toVisible)
     if (mappedFrom === null || mappedTo === null) return

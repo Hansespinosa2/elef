@@ -68,7 +68,19 @@ export function canSkipCommentProjectionForPlainTextEdit(source: string, edit: P
   const isWordCharacter = (character: string | undefined): boolean => Boolean(character && /[\p{L}\p{N}\p{M}]/u.test(character))
   if (!isWordCharacter(source[edit.from - 1])) return false
   const context = source.slice(Math.max(0, edit.from - 4), edit.from) + source.slice(edit.from, edit.from + 4)
+  if (/^\d+$/.test(edit.insert) && extendsMaximumOrderedListMarker(source, edit.from, edit.insert.length)) return false
   return /^[\p{L}\p{N}\p{M} ]*$/u.test(context)
+}
+
+function extendsMaximumOrderedListMarker(source: string, offset: number, insertedDigits: number): boolean {
+  const lineStart = Math.max(source.lastIndexOf("\n", offset - 1), source.lastIndexOf("\r", offset - 1)) + 1
+  const lineEndCandidates = [source.indexOf("\n", offset), source.indexOf("\r", offset)].filter(index => index >= 0)
+  const lineEnd = lineEndCandidates.length ? Math.min(...lineEndCandidates) : source.length
+  const line = source.slice(lineStart, lineEnd)
+  const marker = /^ {0,3}(\d{9})[.)][ \t]/.exec(line)
+  if (!marker) return false
+  const digitStart = lineStart + (marker.index ?? 0) + marker[0].indexOf(marker[1]!)
+  return offset >= digitStart && offset <= digitStart + 9 && insertedDigits > 0
 }
 
 // An opener can be formed across the edit's left or right edge. When a hidden
@@ -79,12 +91,15 @@ function protectBoundaryCommentOpener(
   to: number,
   insert: string,
   retainsComment: boolean,
-  retainedCommentStart?: number
+  retainedCommentStart?: number,
+  retainedText = ""
 ): ProjectionRangeEdit | null {
   if (!retainsComment) return null
-  const candidate = source.slice(0, from) + insert + source.slice(to)
+  const candidate = source.slice(0, from) + insert + retainedText + source.slice(to)
   const insertedEnd = from + insert.length
-  const retainedStartAfterEdit = retainedCommentStart !== undefined && retainedCommentStart >= to
+  const retainedStartAfterEdit = retainedText
+    ? retainedCommentStart
+    : retainedCommentStart !== undefined && retainedCommentStart >= to
     ? retainedCommentStart + insert.length - (to - from)
     : retainedCommentStart
   if (retainedStartAfterEdit !== undefined) {
@@ -154,8 +169,9 @@ function expandRangeToComments(from: number, to: number, comments: readonly { fr
 export function preserveProjectionComments(source: string, edit: ProjectionRangeEdit): ProjectionRangeEdit {
   if (canSkipCommentProjectionForPlainTextEdit(source, edit)) return edit
   if (!source.includes("<!--")) return edit
-  if (edit.from === edit.to && isCommentOpenerFormedInCode(source, edit)) return edit
   const comments = projectMarkdownComments(source).sourceCommentRanges
+  if (edit.from === edit.to && isCommentOpenerFormedInCode(source, edit) &&
+      !comments.some(range => range.from >= edit.from)) return edit
   if (edit.from === edit.to) {
     const adjacent = comments.find(range => range.from === edit.from)
     if (!adjacent) {
@@ -289,7 +305,8 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     expanded.to,
     insert,
     retainedCommentStart !== undefined,
-    retainedCommentStart
+    retainedCommentStart,
+    retainedComments
   )
   if (boundary) {
     safeFrom = boundary.from

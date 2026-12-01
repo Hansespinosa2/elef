@@ -165,6 +165,15 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     assert_equal "position-left position-top", Source::BlockRenderer.position_classes(nil)
   end
 
+  test "maps projected positioned blocks to their original source ranges" do
+    source = "First 😀 paragraph\ncontinued\n\n:::align{center}\n\nSecond<!-- draft --> paragraph"
+    html = Source::BlockRenderer.render(source, documents: [], workspace: Object.new)
+    second_block = Nokogiri::HTML.fragment(html).css(".document-block").last
+
+    assert_equal "6", second_block["data-source-line"]
+    assert_equal "line-6", second_block["data-source-anchor"]
+  end
+
   test "maps document position metadata to its content block in the editable preview" do
     source = "# Alignment\n\nLeft block\n\n:::align{center}\n\nCentered block\n\n:::align{right}\n\nRight block"
     editor_map = Source::Document.editor_map(source, mode: :document)

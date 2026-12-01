@@ -7,7 +7,7 @@
 // map bookkeeping, commits, and DOM updates stay host-side. No DOM, React,
 // filesystem, network, Rails or Tauri.
 
-import { replaceSourceKeepingComments } from "./markdown_comments.js"
+import { markdownCodeRanges, omitMarkdownComments, replaceSourceKeepingComments } from "./markdown_comments.js"
 export { replaceSourceKeepingComments } from "./markdown_comments.js"
 
 // Minimal structural views of the editor map: the transforms accept any map
@@ -125,7 +125,25 @@ export function deleteSlide(source: string, slides: readonly TransformSlide[] | 
     from = range.start
     to = slide.delimiter_range?.end || range.end
   }
-  return replaceSourceKeepingComments(source, from, to)
+  const updated = replaceSourceKeepingComments(source, from, to)
+  return separateUnfinishedQuoteNoteAtJoin(source, updated, to)
+}
+
+function separateUnfinishedQuoteNoteAtJoin(source: string, updated: string, removedThrough: number): string {
+  const suffix = source.slice(removedThrough)
+  if (!suffix || !updated.endsWith(suffix)) return updated
+  const before = updated.slice(0, updated.length - suffix.length)
+  const nextLine = suffix.split(/\r\n|\r|\n/, 1)[0] ?? ""
+  if (!/^[ \t]{0,3}>/.test(nextLine)) return updated
+  const trailingEndings = /(?:\r\n|\r|\n)+$/.exec(before)?.[0] ?? ""
+  if (/(?:\r\n|\r|\n)[ \t]*(?:\r\n|\r|\n)$/.test(before)) return updated
+  const withoutEndings = before.slice(0, before.length - trailingEndings.length)
+  const lineStart = Math.max(withoutEndings.lastIndexOf("\n"), withoutEndings.lastIndexOf("\r")) + 1
+  const previousLine = withoutEndings.slice(lineStart)
+  const opener = previousLine.lastIndexOf("<!--")
+  if (!/^[ \t]{0,3}>/.test(previousLine) || opener < 0 || previousLine.indexOf("-->", opener + 4) >= 0) return updated
+  const lineEnding = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
+  return `${before}${lineEnding}${suffix}`
 }
 
 export function moveSlide(source: string, map: TransformMap | null | undefined, index: number, target: number): string | null {
@@ -163,7 +181,25 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
       !/[\r\n]$/.test(separator) && !/^[ \t]*(?:\r\n|\r|\n)/.test(following.body))
     return `${section.body}${needsLineBreak ? lineEnding : ""}${separator}${needsFollowingLineBreak ? lineEnding : ""}`
   }).join("")
+  for (const section of sections.slice(0, -1)) {
+    if (hasUnclosedMarkdownFence(section.body)) return null
+  }
   return `${source.slice(0, bodyStart)}${body}${finalTrailing}`
+}
+
+function hasUnclosedMarkdownFence(source: string): boolean {
+  const projected = omitMarkdownComments(source)
+  const codeRanges = markdownCodeRanges(projected)
+  return codeRanges.some(range => {
+    const openingLineEnd = projected.slice(range.start).search(/[\r\n]/)
+    const openingLine = projected.slice(range.start, openingLineEnd < 0 ? projected.length : range.start + openingLineEnd)
+    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(openingLine)?.[1]
+    if (!opening) return false
+    const closing = new RegExp(`^ {0,3}${opening[0]}{${opening.length},}[ \\t]*$`)
+    const remainderStart = openingLineEnd < 0 ? projected.length : range.start + openingLineEnd + (projected[range.start + openingLineEnd] === "\r" && projected[range.start + openingLineEnd + 1] === "\n" ? 2 : 1)
+    const remainder = projected.slice(remainderStart)
+    return !remainder.split(/\r\n|\r|\n/).some(line => closing.test(line))
+  })
 }
 
 export function blockOperationStart(

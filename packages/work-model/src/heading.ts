@@ -12,10 +12,10 @@ interface CodeFence {
 
 export function extractFirstMarkdownHeading(source: string = ""): string | null {
   if (typeof source !== "string") return null
-  const visibleSource = omitMarkdownComments(source)
   const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(source) : null
-  const projection = projectMarkdownComments(source)
-  const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
+  const projection = frontMatter ? projectMarkdownComments(source) : null
+  const visibleSource = projection?.text ?? omitMarkdownComments(source)
+  const bodyStart = frontMatter && projection ? projection.projectedOffset(frontMatter.bodyStart) : 0
   const lines = visibleSource.slice(bodyStart).split(/\r\n?|\n/)
 
   let fence: CodeFence | null = null

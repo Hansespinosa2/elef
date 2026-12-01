@@ -68,6 +68,8 @@ test("ordinary collapsed text edits use the bounded comment-projection fast path
   assert.equal(canSkipCommentProjectionForPlainTextEdit("one\ntwo", { from: 4, to: 4, insert: "word" }), false);
   assert.equal(canSkipCommentProjectionForPlainTextEdit(note, { from: 6, to: 6, insert: "--" }), false);
   assert.equal(canSkipCommentProjectionForPlainTextEdit("    <!-- literal code -->", { from: 1, to: 1, insert: "word" }), false);
+  const maximumListMarker = "123456789. item\n\n           <!-- note -->";
+  assert.equal(canSkipCommentProjectionForPlainTextEdit(maximumListMarker, { from: 5, to: 5, insert: "0" }), false);
 });
 
 test("cross-block edits keep comments and replace the selected visible text", () => {
@@ -250,6 +252,40 @@ test("retained notes stay outside newly opened fences while code comments stay l
   assert.equal(quotedResult, "> ```html\n> ```\n<!-- secret -->");
   assert.equal(projectMarkdownComments(quotedResult).text, "> ```html\n> ```\n");
 })
+
+test("an unclosed pasted fence is closed before a retained note even when it contains literal comments", () => {
+  const source = "After<!-- draft -->tail";
+  const insertion = "```html\n<!-- literal -->\n";
+  const edit = preserveProjectionComments(source, { from: 0, to: 0, insert: insertion });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+
+  assert.equal(result, `${insertion}` + "```\n" + source);
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /draft/);
+});
+
+test("an incomplete comment opener pasted into fenced code stays literal beside a later note", () => {
+  const source = "```md\nabcxyz\n```\n<!-- later note -->";
+  const at = source.indexOf("y");
+  const edit = preserveProjectionComments(source, { from: at, to: at + 1, insert: "<!--" });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+
+  assert.equal(result, "```md\nabcx<!--z\n```\n<!-- later note -->");
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.match(projectMarkdownComments(result).text, /abcx<!--z/);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /later note/);
+});
+
+test("a comment opener formed while replacing text cannot consume a retained note's closer", () => {
+  const source = "a<!X--visible\n\n<!-- note -->b\n\nB";
+  const from = source.indexOf("X");
+  const edit = preserveProjectionComments(source, { from, to: source.length, insert: "--" });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.match(projectMarkdownComments(result).text, /\\<!--/);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /note/);
+});
 
 test("fence preparation uses the unchanged prefix around an adjacent note", () => {
   const inlineSource = "before<!-- note -->after";

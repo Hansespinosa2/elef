@@ -489,7 +489,7 @@ export function findExecutablePythonFenceAt(state: EditorState, pos: number): Ex
   const source = projection.text
   const lines = source.split("\n")
   let offset = 0
-  let fence: { marker: string; length: number; start: number; showCode: boolean } | null = null
+  let fence: { marker: string; length: number; start: number; executable: boolean; showCode: boolean } | null = null
 
   for (const line of lines) {
     const lineStart = offset
@@ -498,15 +498,14 @@ export function findExecutablePythonFenceAt(state: EditorState, pos: number): Ex
     if (fenceMatch) {
       if (!fence) {
         const py = parsePythonFenceInfo(fenceMatch[3] ?? "")
-        if (py.executable &&
+        fence = {
+          marker: fenceMatch[2]?.[0] ?? "",
+          length: (fenceMatch[2] ?? "").length,
+          start: lineStart,
+          executable: py.executable &&
             !projection.hasCommentEndingOnSourceLineBefore(lineEnd) &&
-            projection.hasOnlyWhitespaceBeforeOnSourceLine(lineStart + (fenceMatch[1] ?? "").length)) {
-          fence = {
-            marker: fenceMatch[2]?.[0] ?? "",
-            length: (fenceMatch[2] ?? "").length,
-            start: lineStart,
-            showCode: py.showCode
-          }
+            projection.hasOnlyWhitespaceBeforeOnSourceLine(lineStart + (fenceMatch[1] ?? "").length),
+          showCode: py.showCode
         }
       } else if (
         fence.marker === fenceMatch[2]?.[0] &&
@@ -515,7 +514,7 @@ export function findExecutablePythonFenceAt(state: EditorState, pos: number): Ex
       ) {
         const originalFenceStart = projection.originalOffset(fence.start, "start")
         const originalLineEnd = projection.originalOffset(lineEnd, "after")
-        if (pos >= originalFenceStart && pos <= originalLineEnd) {
+        if (fence.executable && pos >= originalFenceStart && pos <= originalLineEnd) {
           return {
             from: originalFenceStart,
             to: originalLineEnd,

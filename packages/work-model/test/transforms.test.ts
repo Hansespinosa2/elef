@@ -170,6 +170,7 @@ test("heading replacement inserts a heading when none exists", () => {
   assert.equal(replaceFirstHeading("---\ntitle: x\n---\nBody\n", "New"), "---\ntitle: x\n---\n# New\n\nBody\n")
   assert.equal(replaceFirstHeading("Body\r\n", "New"), "# New\r\n\r\nBody\r\n")
   assert.equal(replaceFirstHeading("Body\rmore\r", "New"), "# New\r\rBody\rmore\r")
+  assert.equal(replaceFirstHeading("Body <!-- keep -->", "New <!--"), "# New \\<!--\n\nBody <!-- keep -->")
   for (const source of [
     "---\ntheme: dark\n--- <!-- keep\nnotes\n-->\nBody",
     "---\ntheme: dark\n--- <!-- keep\nnotes\n-->"
