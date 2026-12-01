@@ -58,7 +58,7 @@ Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (s
 |---|---|
 | Rails-owned JavaScript (host adapters, web-only behavior) | npm run test:javascript |
 | Host-neutral client UI or behavior | npm run typecheck --prefix packages/client, then npm test --prefix packages/client |
-| Shared Stimulus editor shell (`packages/editor-runtime`) | npm run typecheck --prefix packages/editor-runtime, then npm run test:javascript |
+| Shared Stimulus editor shell (`packages/editor-runtime`) | npm run typecheck --prefix packages/editor-runtime, then npm test --prefix packages/editor-runtime |
 | Pure Work semantics or transforms | npm run typecheck --prefix packages/work-model, then npm test --prefix packages/work-model |
 | Desktop transport/native frontend adapter | npm test --prefix apps/desktop/frontend |
 | E2E harness helpers | npm run test:unit --prefix apps/desktop/e2e |
@@ -97,7 +97,7 @@ Rails system tests use Selenium in headless mode. Keep browser automation headle
 
 ## Generated assets and review
 
-JavaScript unit tests transpile TypeScript package modules from source in memory (`apps/web/test/javascript/shared/package_source.mjs`), so they prove the current sources — never the last build. The explicit smoke lane still consumes shipped bundles and needs them built: the `composed_renderer` bundle suites (`renderer_fixtures`, `renderer_alignment_grammar`), any suite importing a package-entry subpath (`@elef/*/test-internals`, `@elef/client`, `@elef/work-model/*`, `@elef/renderer`), and the desktop e2e lane. `dist/` bundles are never committed: build them once after checkout (and again after changing package sources), then run the suite. `bin/check quick` does not rebuild them; `bin/check affected` rebuilds every bundle first, so always run it before handoff:
+Package-native runners bundle TypeScript package modules from source with esbuild, so they prove the current sources rather than the last build. Rails-only JavaScript suites continue to use `apps/web/test/javascript/shared/package_source.mjs`. The explicit smoke lane still consumes shipped bundles and needs them built: the `composed_renderer` bundle suites (`renderer_fixtures`, `renderer_alignment_grammar`), any suite importing a package-entry subpath (`@elef/*/test-internals`, `@elef/client`, `@elef/work-model/*`, `@elef/renderer`), and the desktop e2e lane. `dist/` bundles are never committed: build them once after checkout (and again after changing package sources), then run the suite. `bin/check quick` does not rebuild them; `bin/check affected` rebuilds every bundle first, so always run it before handoff:
 
 ~~~sh
 npm run build:packages
