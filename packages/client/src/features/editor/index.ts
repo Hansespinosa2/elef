@@ -27,14 +27,9 @@ export {
   renderPythonBlock,
   renderPythonBlocks,
   mountPythonExecutionResult,
-  sanitizePythonSvg,
   sanitizePythonTable,
   clearPythonExecutionCache,
-  setPythonExecutorForTests,
-  setPythonExecutionTimeoutForTests,
   terminatePythonWorker,
-  getPythonWorkerMessageCount,
-  resetPythonWorkerMessageCount
 } from "./python_runtime.js"
 export type {
   PythonThemeConfig,

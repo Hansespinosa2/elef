@@ -587,7 +587,7 @@ assert 'lib/presentation_navigation' not in importmap, (
 assert '"./navigation.js"' in client_presentation, (
     "the client presentation controller must consume key mapping from the shared navigation module"
 )
-assert 'pin "@elef/editor-runtime", to: "editor-runtime/dist/index.js"' in importmap, (
+assert 'pin "@elef/editor-runtime", to: "index.js"' in importmap, (
     "Rails must resolve the shared editor runtime (the controller lookup ships inside its dist)"
 )
 assert '"lib/presentation_navigation"' not in client_presentation, "the shared controller must not keep host-owned key mapping"
@@ -629,10 +629,10 @@ preview_core_entry = (ROOT / "packages/client/src/features/library/preview-core.
 assert '"@elef/renderer"' in preview_core_entry and "renderPreviewCore" in preview_core_entry, (
     "the deferred preview entry must re-export the shared renderer core, not fork it"
 )
-assert 'pin "@elef/client/preview-core", to: "client/dist/preview-core.js"' in importmap, (
+assert 'pin "@elef/client/preview-core", to: "preview-core.js"' in importmap, (
     "Rails must serve the deferred preview renderer entry"
 )
-assert 'pin "elef-renderer", to: "editor-runtime/dist/composed_renderer.js"' in importmap, (
+assert 'pin "elef-renderer", to: "composed_renderer.js"' in importmap, (
     "Rails must serve the editor-runtime-owned composed renderer bundle under the stable elef-renderer pin"
 )
 client_presentation_editor = (ROOT / "packages/client/src/features/presentation/editor.ts").read_text()
@@ -664,10 +664,17 @@ assert '"../lib/presentation_editor_host.js"' in (ROOT / "packages/editor-runtim
 assert '"./projection_editability.js"' in (ROOT / "packages/editor-runtime/src/lib/presentation_editor_host.ts").read_text(), (
     "projection editability must flow through the shared presentation editor host seam"
 )
-assert 'pin "@elef/editor-runtime/editor-chrome", to: "editor-runtime/dist/preview_chrome.js"' in importmap, (
+assert 'pin "@elef/editor-runtime/editor-chrome", to: "preview_chrome.js"' in importmap, (
     "Rails must serve the shared editor chrome entry"
 )
 assert 'pin "lib/' not in importmap, "retired host-owned lib pins must not linger in the Rails importmap"
+assets_initializer = (ROOT / "apps/web/config/initializers/assets.rb").read_text()
+assert 'packages", "*", "dist' in assets_initializer, (
+    "Propshaft may expose only built package dist directories"
+)
+assert 'assets.paths << Rails.root.join("..", "..", "packages")' not in assets_initializer, (
+    "Propshaft must not expose package source, test, or build files"
+)
 assert all(path.is_file() for path in renderer_sources), "renderer sources must stay in shared apps/web/app/javascript or packages"
 assert "desktop/" not in renderer_build, "Rails renderer generation must not reference desktop files"
 bundle_entry = (ROOT / "packages/editor-runtime/src/composed_renderer.ts").read_text()

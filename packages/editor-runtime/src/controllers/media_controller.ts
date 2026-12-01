@@ -24,15 +24,16 @@ const IMAGE_TYPES_BY_EXTENSION: Record<string, string> = {
   bmp: "image/bmp",
   gif: "image/gif",
   heic: "image/heic",
-  heif: "image/heif",
+  heif: "image/heic",
   jpeg: "image/jpeg",
   jpg: "image/jpeg",
   png: "image/png",
-  svg: "image/svg+xml",
   tif: "image/tiff",
   tiff: "image/tiff",
   webp: "image/webp"
 }
+
+const SAFE_IMAGE_CONTENT_TYPES = new Set(Object.values(IMAGE_TYPES_BY_EXTENSION))
 
 export function imageTypeForFilename(filename = ""): string | null {
   const extension = filename.match(/\.([^.]+)$/)?.[1]?.toLowerCase()
@@ -57,10 +58,6 @@ export async function imageTypeFromContents(file: Blob): Promise<string | null> 
   if (header.slice(4, 8) === "ftyp") {
     if (/avif|avis/.test(brand)) return "image/avif"
     if (/heic|heix|hevc|hevx|heim|heis|mif1|msf1/.test(brand)) return "image/heic"
-  }
-
-  if (/^(?:\uFEFF)?\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg(?:\s|>)/i.test(header)) {
-    return "image/svg+xml"
   }
 
   return null
@@ -286,10 +283,11 @@ export default class extends Controller<HTMLElement> {
       const blob = await response.blob()
 
       let type: string | null = blob.type || ""
-      if (!type.startsWith("image/")) {
+      if (!SAFE_IMAGE_CONTENT_TYPES.has(type)) {
+        if (type.startsWith("image/")) return null
         type = imageTypeForFilename(url) || await imageTypeFromContents(blob)
       }
-      if (!type?.startsWith("image/")) return null
+      if (!type || !SAFE_IMAGE_CONTENT_TYPES.has(type)) return null
 
       let filename = "dropped-image"
       try {
@@ -321,14 +319,14 @@ export default class extends Controller<HTMLElement> {
   async fileForSourceUpload(file: File): Promise<File | null> {
     const declaredType = file.type || ""
     let type: string | null
-    if (declaredType.startsWith("image/")) {
+    if (SAFE_IMAGE_CONTENT_TYPES.has(declaredType)) {
       type = declaredType
     } else if (["", "application/octet-stream"].includes(declaredType)) {
       type = imageTypeForFilename(file.name) || await imageTypeFromContents(file)
     } else {
       return null
     }
-    if (!type?.startsWith("image/")) return null
+    if (!type || !SAFE_IMAGE_CONTENT_TYPES.has(type)) return null
 
     const knownExtension = Object.entries(IMAGE_TYPES_BY_EXTENSION).find(([, mimeType]) => mimeType === type)?.[0]
     const filenameExtension = file.name.match(/\.([^.]+)$/)?.[1]?.toLowerCase()

@@ -1,56 +1,60 @@
-export interface WorkerThemeConfig {
-  darkMode: boolean
-  background: string
-  surface: string
-  surfaceAlt: string
-  ink: string
-  muted: string
-  accent: string
-  line: string
-  fontFamily: string
-}
+import type {
+  PythonWorkerRunRequest,
+  WorkerExecutionResult,
+  WorkerRenderFrame,
+  WorkerSliderSpec,
+  WorkerThemeConfig
+} from "./python_types.js"
 
-export interface WorkerSliderSpec {
-  label: string
-  min: number
-  max: number
-  step: number
-  defaultValue: number
-  values: number[]
-}
+export type {
+  WorkerExecutionResult,
+  WorkerRenderFrame,
+  WorkerSliderSpec,
+  WorkerThemeConfig
+} from "./python_types.js"
 
-export interface WorkerRenderFrame {
-  value: number | null
-  stdout: string
-  figuresSvg: string[]
-  dataframeHtml: string | null
-}
-
-export interface WorkerExecutionResult {
-  ok: boolean
-  frames: WorkerRenderFrame[]
-  slider: WorkerSliderSpec | null
-  error: string | null
-}
-
-interface WorkerRunRequest {
-  id: number
-  type: "run"
-  code: string
-  theme: WorkerThemeConfig
-  runtimeBaseUrl?: string
-}
-
-interface PyodideInstance {
+interface PyodidePackageInstance {
   runPythonAsync?: (code: string) => Promise<unknown>
-  loadPackagesFromImports?: (code: string) => Promise<unknown>
+  loadPackage?: (packages: string[] | string) => Promise<unknown>
   globals?: {
     get: (name: string) => unknown
   }
   executeElefPythonBlock?: (code: string, theme: WorkerThemeConfig) => Promise<WorkerExecutionResult> | WorkerExecutionResult
 }
 
-const PYODIDE_PREAMBLE = `
+interface PyodideModule {
+  loadPyodide?: (options: { indexURL: string }) => Promise<PyodidePackageInstance>
+}
+
+const MAX_WORKER_OUTPUT_CHARS_PER_FRAME = 20_000
+const MAX_WORKER_RESULT_CHARS = 600_000
+const MAX_OUTPUT_FIGURES_PER_FRAME = 10
+const MAX_PLOT_SERIES_PER_FIGURE = 10
+const MAX_PLOT_POINTS_PER_SERIES = 100
+const MAX_DATAFRAME_ROWS = 20
+const MAX_DATAFRAME_COLUMNS = 10
+const MAX_DATAFRAME_CELL_CHARS = 50
+
+function constrainWorkerResult(result: WorkerExecutionResult): WorkerExecutionResult {
+  if (result.ok === false) {
+    return { ...result, error: result.error?.slice(0, MAX_WORKER_OUTPUT_CHARS_PER_FRAME) ?? "Python execution failed." }
+  }
+  if (result.frames.length > 25) {
+    return { ok: false, frames: [], slider: null, error: "Python output exceeded the 25 frame limit." }
+  }
+
+  let totalCharacters = 0
+  for (const frame of result.frames) {
+    totalCharacters += frame.stdout.length + (frame.dataframeHtml?.length ?? 0)
+    for (const svg of frame.figuresSvg) totalCharacters += svg.length
+    if (totalCharacters > MAX_WORKER_RESULT_CHARS) {
+      return { ok: false, frames: [], slider: null, error: "Python output exceeded the worker display limit." }
+    }
+  }
+  return result
+}
+
+export const PYODIDE_PREAMBLE = `
 import ast
 import io
 import json
@@ -61,6 +65,32 @@ import types
 
 class _ElefSliderLimitError(ValueError):
     pass
+
+class _ElefOutputLimitError(ValueError):
+    pass
+
+class _ElefOutputBudget:
+    def __init__(self, limit):
+        self.remaining = limit
+        self.exceeded = False
+
+class _ElefBoundedStringIO(io.StringIO):
+    def __init__(self, budget):
+        super().__init__()
+        self.budget = budget
+
+    def write(self, value):
+        if not isinstance(value, str):
+            value = str(value)
+        remaining = self.budget.remaining
+        if len(value) > remaining:
+            if remaining:
+                super().write(value[:remaining])
+            self.budget.remaining = 0
+            self.budget.exceeded = True
+            raise _ElefOutputLimitError("Python output exceeded the 20000 character display limit")
+        self.budget.remaining -= len(value)
+        return super().write(value)
 
 def _elef_build_slider_values(min_val, max_val, step_val, default_val):
     min_f = float(min_val)
@@ -93,11 +123,52 @@ def _elef_build_slider_values(min_val, max_val, step_val, default_val):
     return values, default_out
 
 def _elef_run_single_frame(code_str, theme, slider_override, record_slider):
-    stdout_buf = io.StringIO()
+    output_budget = _ElefOutputBudget(20000)
+    stdout_buf = _ElefBoundedStringIO(output_budget)
     figures_svg = []
     dataframe_html = [None]
     slider_spec = [None]
     slider_calls = [0]
+
+    plt = None
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        plt.close("all")
+        plt.rcParams.update({
+            "figure.facecolor": theme.get("surface", "#fcfaf5"),
+            "axes.facecolor": theme.get("surface", "#fcfaf5"),
+            "axes.edgecolor": theme.get("line", "#d8d0c2"),
+            "axes.labelcolor": theme.get("ink", "#252a27"),
+            "xtick.color": theme.get("muted", "#68716b"),
+            "ytick.color": theme.get("muted", "#68716b"),
+            "text.color": theme.get("ink", "#252a27"),
+            "grid.color": theme.get("line", "#d8d0c2"),
+            "svg.fonttype": "none",
+        })
+        original_figure = plt.figure
+        def _elef_limited_figure(*args, **kwargs):
+            number = args[0] if args else kwargs.get("num")
+            existing = number in plt.get_fignums() if number is not None else False
+            if not existing and len(plt.get_fignums()) >= 10:
+                raise _ElefOutputLimitError("Python output exceeded the 10 figure limit")
+            return original_figure(*args, **kwargs)
+        plt.figure = _elef_limited_figure
+
+        def _capture_open_figures():
+            figure_numbers = list(plt.get_fignums())
+            if len(figure_numbers) > 10:
+                raise _ElefOutputLimitError("Python output exceeded the 10 figure limit")
+            for num in figure_numbers:
+                fig = plt.figure(num)
+                buf = _ElefBoundedStringIO(output_budget)
+                fig.savefig(buf, format="svg", bbox_inches="tight", facecolor=fig.get_facecolor())
+                figures_svg.append(buf.getvalue())
+            plt.close("all")
+        plt.show = lambda *a, **kw: _capture_open_figures()
+    except Exception:
+        plt = None
 
     elef_mod = types.ModuleType("elef")
     def slider(label="Value", min_val=None, max_val=None, step=1, value=None, **kwargs):
@@ -118,7 +189,7 @@ def _elef_run_single_frame(code_str, theme, slider_override, record_slider):
         values, default_val = _elef_build_slider_values(min_val, max_val, step, value)
         if record_slider:
             slider_spec[0] = {
-                "label": str(label),
+                "label": str(label)[:200],
                 "min": values[0],
                 "max": values[-1],
                 "step": step if isinstance(step, (int, float)) else float(step),
@@ -130,41 +201,12 @@ def _elef_run_single_frame(code_str, theme, slider_override, record_slider):
     elef_mod.slider = slider
     sys.modules["elef"] = elef_mod
 
-    plt = None
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as _plt
-        plt = _plt
-        plt.close("all")
-        plt.rcParams.update({
-            "figure.facecolor": theme.get("surface", "#fcfaf5"),
-            "axes.facecolor": theme.get("surface", "#fcfaf5"),
-            "axes.edgecolor": theme.get("line", "#d8d0c2"),
-            "axes.labelcolor": theme.get("ink", "#252a27"),
-            "xtick.color": theme.get("muted", "#68716b"),
-            "ytick.color": theme.get("muted", "#68716b"),
-            "text.color": theme.get("ink", "#252a27"),
-            "grid.color": theme.get("line", "#d8d0c2"),
-            "svg.fonttype": "none",
-        })
-        def _capture_open_figures():
-            for num in list(plt.get_fignums()):
-                fig = plt.figure(num)
-                buf = io.StringIO()
-                fig.savefig(buf, format="svg", bbox_inches="tight", facecolor=fig.get_facecolor())
-                figures_svg.append(buf.getvalue())
-            plt.close("all")
-        plt.show = lambda *a, **kw: _capture_open_figures()
-    except Exception:
-        plt = None
-
     old_stdout, old_stderr = sys.stdout, sys.stderr
     sys.stdout = stdout_buf
     sys.stderr = stdout_buf
     try:
         tree = ast.parse(code_str, filename="<elef-python>", mode="exec")
-         isolated_globals = {"__name__": "__main__"}
+        isolated_globals = {"__name__": "__main__"}
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last_expr = ast.Expression(tree.body[-1].value)
             body_mod = ast.Module(body=tree.body[:-1], type_ignores=[])
@@ -172,23 +214,43 @@ def _elef_run_single_frame(code_str, theme, slider_override, record_slider):
             ast.fix_missing_locations(last_expr)
             exec(compile(body_mod, "<elef-python>", "exec"), isolated_globals)
             last_val = eval(compile(last_expr, "<elef-python>", "eval"), isolated_globals)
-            if last_val is not None and hasattr(last_val, "to_html"):
-                try:
-                    dataframe_html[0] = last_val.to_html(index=True, border=0, classes="dataframe elef-python-dataframe")
-                except TypeError:
-                    dataframe_html[0] = last_val.to_html()
+            if (
+                last_val is not None
+                and last_val.__class__.__module__.startswith("pandas.")
+                and hasattr(last_val, "to_html")
+            ):
+                table_buf = _ElefBoundedStringIO(output_budget)
+                last_val.to_html(
+                    buf=table_buf,
+                    index=True,
+                    border=0,
+                    classes="dataframe elef-python-dataframe",
+                    max_rows=100,
+                    max_cols=20,
+                )
+                dataframe_html[0] = table_buf.getvalue()
         else:
             exec(compile(tree, "<elef-python>", "exec"), isolated_globals)
         if plt is not None and len(plt.get_fignums()) > 0:
-            for num in list(plt.get_fignums()):
+            figure_numbers = list(plt.get_fignums())
+            if len(figure_numbers) > 10:
+                raise _ElefOutputLimitError("Python output exceeded the 10 figure limit")
+            for num in figure_numbers:
                 fig = plt.figure(num)
-                buf = io.StringIO()
+                buf = _ElefBoundedStringIO(output_budget)
                 fig.savefig(buf, format="svg", bbox_inches="tight", facecolor=fig.get_facecolor())
                 figures_svg.append(buf.getvalue())
-            plt.close("all")
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr
+        if plt is not None:
+            try:
+                plt.close("all")
+            except Exception:
+                pass
+
+    if output_budget.exceeded:
+        raise _ElefOutputLimitError("Python output exceeded the 20000 character display limit")
 
     return {
         "value": slider_override,
@@ -222,15 +284,17 @@ def _elef_execute_block(code_str, theme_json):
             "slider": slider,
             "error": None,
         })
-    except Exception:
-        tb = traceback.format_exc()
+    except Exception as error:
+        frames = traceback.extract_tb(error.__traceback__, limit=5)
+        trace = "".join(traceback.format_list(frames))[:10000]
+        message = str(error)[:10000]
         return json.dumps({
             "ok": False,
             "frames": [],
             "slider": None,
-            "error": tb,
-        })
-`.replace("\n isolated_globals =", "\n        isolated_globals =")
+            "error": f"Traceback (most recent call last):\\n{trace}{type(error).__name__}: {message}",
+        }, ensure_ascii=False, separators=(",", ":"))
+`
 
 class NdArray {
   readonly values: number[]
@@ -314,10 +378,13 @@ class DataFrameValue {
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;")
         .replaceAll('"', "&quot;")
-    const headerCells = ["<th></th>", ...this.columns.map((col) => `<th>${escapeHtml(col)}</th>`)].join("")
-    const bodyRows = this.rows
+    const headerCells = ["<th></th>", ...this.columns.slice(0, MAX_DATAFRAME_COLUMNS).map((col) => `<th>${escapeHtml(col.slice(0, MAX_DATAFRAME_CELL_CHARS))}</th>`)].join("")
+    const bodyRows = this.rows.slice(0, MAX_DATAFRAME_ROWS)
       .map((row, rowIndex) => {
-        const cells = row.map((cell) => `<td>${escapeHtml(typeof cell === "number" && !Number.isInteger(cell) ? Number(cell.toFixed(4)) : cell)}</td>`).join("")
+        const cells = row.slice(0, MAX_DATAFRAME_COLUMNS).map((cell) => {
+          const value = typeof cell === "number" && !Number.isInteger(cell) ? Number(cell.toFixed(4)) : cell
+          return `<td>${escapeHtml(String(value ?? "").slice(0, MAX_DATAFRAME_CELL_CHARS))}</td>`
+        }).join("")
         return `<tr><th>${rowIndex}</th>${cells}</tr>`
       })
       .join("")
@@ -532,6 +599,13 @@ function toNumbers(input: unknown): number[] {
   return []
 }
 
+function toPlotNumbers(input: unknown): number[] {
+  if (input instanceof NdArray) return input.values.slice(0, MAX_PLOT_POINTS_PER_SERIES)
+  if (Array.isArray(input)) return input.slice(0, MAX_PLOT_POINTS_PER_SERIES).map((value) => Number(value))
+  if (typeof input === "number") return [input]
+  return []
+}
+
 function applyBinaryOp(op: string, left: unknown, right: unknown): unknown {
   if (left instanceof NdArray || right instanceof NdArray) {
     const lVals = left instanceof NdArray ? left.values : Array.isArray(left) ? left.map(Number) : null
@@ -733,6 +807,15 @@ function executeFallbackSingleFrame(
   let sliderSpec: WorkerSliderSpec | null = null
   let sliderCalls = 0
   let currentFigure: FigureState | null = null
+  let remainingOutputChars = MAX_WORKER_OUTPUT_CHARS_PER_FRAME
+
+  const consumeOutput = (value: string): string => {
+    if (value.length > remainingOutputChars) {
+      throw new Error(`ValueError: Python output exceeded the ${MAX_WORKER_OUTPUT_CHARS_PER_FRAME} character display limit`)
+    }
+    remainingOutputChars -= value.length
+    return value
+  }
 
   const ensureFigure = (): FigureState => {
     if (!currentFigure) {
@@ -743,7 +826,10 @@ function executeFallbackSingleFrame(
 
   const flushFigure = (): void => {
     if (currentFigure && (currentFigure.series.length > 0 || currentFigure.title)) {
-      figuresSvg.push(renderFigureToSvg(currentFigure, theme))
+      if (figuresSvg.length >= MAX_OUTPUT_FIGURES_PER_FRAME) {
+        throw new Error(`ValueError: Python output exceeded the ${MAX_OUTPUT_FIGURES_PER_FRAME} figure limit`)
+      }
+      figuresSvg.push(consumeOutput(renderFigureToSvg(currentFigure, theme)))
     }
     currentFigure = null
   }
@@ -756,49 +842,58 @@ function executeFallbackSingleFrame(
     plot: (xArg: unknown, yArg?: unknown, ...rest: unknown[]) => {
       const fig = ensureFigure()
       const hasY = yArg !== undefined && !(typeof yArg === "string")
-      const yVals = hasY ? toNumbers(yArg) : toNumbers(xArg)
-      const xVals = hasY ? toNumbers(xArg) : yVals.map((_, idx) => idx)
+      const yVals = hasY ? toPlotNumbers(yArg) : toPlotNumbers(xArg)
+      const xVals = hasY ? toPlotNumbers(xArg) : yVals.map((_, idx) => idx)
+      if (fig.series.length >= MAX_PLOT_SERIES_PER_FIGURE) {
+        throw new Error(`ValueError: Python output exceeded the ${MAX_PLOT_SERIES_PER_FIGURE} series per figure limit`)
+      }
       const kw = rest.find((item) => item && typeof item === "object" && "__kw__" in (item as Record<string, unknown>)) as { __kw__: Record<string, unknown> } | undefined
       fig.series.push({
         kind: "line",
         x: xVals,
         y: yVals,
-        label: String(kw?.__kw__?.label ?? ""),
-        ...(typeof kw?.__kw__?.color === "string" ? { color: kw.__kw__.color } : {})
+        label: String(kw?.__kw__?.label ?? "").slice(0, 200),
+        ...(typeof kw?.__kw__?.color === "string" ? { color: kw.__kw__.color.slice(0, 100) } : {})
       })
     },
     scatter: (xArg: unknown, yArg: unknown, ...rest: unknown[]) => {
       const fig = ensureFigure()
+      if (fig.series.length >= MAX_PLOT_SERIES_PER_FIGURE) {
+        throw new Error(`ValueError: Python output exceeded the ${MAX_PLOT_SERIES_PER_FIGURE} series per figure limit`)
+      }
       const kw = rest.find((item) => item && typeof item === "object" && "__kw__" in (item as Record<string, unknown>)) as { __kw__: Record<string, unknown> } | undefined
       fig.series.push({
         kind: "scatter",
-        x: toNumbers(xArg),
-        y: toNumbers(yArg),
-        label: String(kw?.__kw__?.label ?? ""),
-        ...(typeof kw?.__kw__?.color === "string" ? { color: kw.__kw__.color } : {})
+        x: toPlotNumbers(xArg),
+        y: toPlotNumbers(yArg),
+        label: String(kw?.__kw__?.label ?? "").slice(0, 200),
+        ...(typeof kw?.__kw__?.color === "string" ? { color: kw.__kw__.color.slice(0, 100) } : {})
       })
     },
     bar: (xArg: unknown, yArg: unknown, ...rest: unknown[]) => {
       const fig = ensureFigure()
-      const rawX = Array.isArray(xArg) ? xArg : toNumbers(xArg)
+      if (fig.series.length >= MAX_PLOT_SERIES_PER_FIGURE) {
+        throw new Error(`ValueError: Python output exceeded the ${MAX_PLOT_SERIES_PER_FIGURE} series per figure limit`)
+      }
+      const rawX = Array.isArray(xArg) ? xArg.slice(0, MAX_PLOT_POINTS_PER_SERIES) : toPlotNumbers(xArg)
       const xVals = rawX.map((v, idx) => (typeof v === "number" && Number.isFinite(v) ? v : idx))
       const kw = rest.find((item) => item && typeof item === "object" && "__kw__" in (item as Record<string, unknown>)) as { __kw__: Record<string, unknown> } | undefined
       fig.series.push({
         kind: "bar",
         x: xVals,
-        y: toNumbers(yArg),
-        label: String(kw?.__kw__?.label ?? ""),
-        ...(typeof kw?.__kw__?.color === "string" ? { color: kw.__kw__.color } : {})
+        y: toPlotNumbers(yArg),
+        label: String(kw?.__kw__?.label ?? "").slice(0, 200),
+        ...(typeof kw?.__kw__?.color === "string" ? { color: kw.__kw__.color.slice(0, 100) } : {})
       })
     },
     title: (text: unknown) => {
-      ensureFigure().title = String(text ?? "")
+      ensureFigure().title = String(text ?? "").slice(0, 200)
     },
     xlabel: (text: unknown) => {
-      ensureFigure().xlabel = String(text ?? "")
+      ensureFigure().xlabel = String(text ?? "").slice(0, 200)
     },
     ylabel: (text: unknown) => {
-      ensureFigure().ylabel = String(text ?? "")
+      ensureFigure().ylabel = String(text ?? "").slice(0, 200)
     },
     grid: (enabled: unknown = true) => {
       ensureFigure().grid = Boolean(enabled)
@@ -849,7 +944,7 @@ function executeFallbackSingleFrame(
           positional.push(arg)
         }
       }
-      const label = String(kwLabel ?? positional[0] ?? "Value")
+      const label = String(kwLabel ?? positional[0] ?? "Value").slice(0, 200)
       const minVal = Number(kwMin ?? positional[1] ?? 0)
       const maxVal = Number(kwMax ?? positional[2] ?? 10)
       const stepVal = Number(kwStep ?? positional[3] ?? 1)
@@ -910,20 +1005,32 @@ function executeFallbackSingleFrame(
     },
     print: (...args: unknown[]) => {
       const filtered = args.filter((arg) => !(arg && typeof arg === "object" && "__kw__" in (arg as Record<string, unknown>)))
-      const formatted = filtered
-        .map((item) => {
-          if (item instanceof NdArray) return `[${item.values.map((v) => Number(v.toFixed(4))).join(" ")}]`
-          if (item instanceof DataFrameValue) return item.to_html()
-          if (typeof item === "boolean") return item ? "True" : "False"
-          if (item === null || item === undefined) return "None"
-          return String(item)
-        })
-        .join(" ")
-      stdoutLines.push(formatted)
+      const parts: string[] = []
+      let lineLength = Math.max(0, filtered.length - 1)
+      for (const item of filtered) {
+        let value: string
+        if (item instanceof NdArray) {
+          if (item.values.length > MAX_PLOT_POINTS_PER_SERIES) {
+            throw new Error(`ValueError: Python output exceeded the ${MAX_WORKER_OUTPUT_CHARS_PER_FRAME} character display limit`)
+          }
+          value = `[${item.values.map((v) => Number(v.toFixed(4))).join(" ")}]`
+        } else if (item instanceof DataFrameValue) value = item.to_html()
+        else if (typeof item === "boolean") value = item ? "True" : "False"
+        else if (item === null || item === undefined) value = "None"
+        else value = String(item)
+
+        if (lineLength + value.length > remainingOutputChars) {
+          throw new Error(`ValueError: Python output exceeded the ${MAX_WORKER_OUTPUT_CHARS_PER_FRAME} character display limit`)
+        }
+        parts.push(value)
+        lineLength += value.length
+      }
+      const formatted = consumeOutput(`${parts.join(" ")}\n`)
+      stdoutLines.push(formatted.slice(0, -1))
     },
     display: (value: unknown) => {
       if (value instanceof DataFrameValue) {
-        dataframeHtml = value.to_html()
+        dataframeHtml = consumeOutput(value.to_html())
       }
     }
   }
@@ -1356,7 +1463,7 @@ function executeFallbackSingleFrame(
   flushFigure()
 
   if (lastExprValue instanceof DataFrameValue) {
-    dataframeHtml = lastExprValue.to_html()
+    dataframeHtml = consumeOutput(lastExprValue.to_html())
   }
 
   return {
@@ -1374,12 +1481,12 @@ export function executePythonWithBuiltInEngine(code: string, theme: WorkerThemeC
   try {
     const first = executeFallbackSingleFrame(code, theme, null, true)
     if (!first.slider) {
-      return {
+      return constrainWorkerResult({
         ok: true,
         frames: [first.frame],
         slider: null,
         error: null
-      }
+      })
     }
     const frames: WorkerRenderFrame[] = []
     for (const val of first.slider.values) {
@@ -1391,47 +1498,58 @@ export function executePythonWithBuiltInEngine(code: string, theme: WorkerThemeC
         frames.push(next.frame)
       }
     }
-    return {
+    return constrainWorkerResult({
       ok: true,
       frames,
       slider: first.slider,
       error: null
-    }
+    })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    return {
+    return constrainWorkerResult({
       ok: false,
       frames: [],
       slider: null,
       error: `Traceback (most recent call last):\n  File "<elef-python>", line 1, in <module>\n${message}`
-    }
+    })
   }
 }
 
 ;(globalThis as Record<string, unknown>).__elefBuiltInPythonEngine = executePythonWithBuiltInEngine
 
-let pyodidePromise: Promise<PyodideInstance> | null = null
+let pyodidePromise: Promise<PyodidePackageInstance> | null = null
 let activeRuntimeBase = ""
+const workerModuleUrl = new URL(import.meta.url)
+const injectedRuntimeOrigin = (globalThis as { __ELEF_PYTHON_WORKER_RUNTIME_ORIGIN__?: string }).__ELEF_PYTHON_WORKER_RUNTIME_ORIGIN__
+const trustedRuntimeOrigin = injectedRuntimeOrigin || workerModuleUrl.origin
 
-async function getPyodide(runtimeBaseUrl: string): Promise<PyodideInstance> {
-  const normalizedBase = (runtimeBaseUrl || "/python-runtime/").endsWith("/")
-    ? runtimeBaseUrl || "/python-runtime/"
-    : `${runtimeBaseUrl}/`
+function allowedRuntimeUrl(runtimeBaseUrl: string): URL {
+  const candidate = new URL(runtimeBaseUrl, workerModuleUrl)
+  if (candidate.username || candidate.password || candidate.search || candidate.hash) {
+    throw new Error("Python runtime URL is not allowed.")
+  }
+  if (
+    candidate.origin === trustedRuntimeOrigin &&
+    candidate.pathname === "/python-runtime/" &&
+    ["http:", "https:", "file:"].includes(candidate.protocol)
+  ) {
+    return candidate
+  }
+  if (candidate.href === "elefpython://localhost/") return candidate
+  throw new Error("Python runtime URL is not allowed.")
+}
+
+async function getPyodide(runtimeBaseUrl: string): Promise<PyodidePackageInstance> {
+  const resolvedBase = allowedRuntimeUrl(runtimeBaseUrl)
+  const normalizedBase = resolvedBase.href
   if (pyodidePromise && activeRuntimeBase === normalizedBase) return pyodidePromise
   activeRuntimeBase = normalizedBase
   pyodidePromise = (async () => {
     try {
-      const baseHref = typeof self !== "undefined" && self.location ? self.location.href : "http://127.0.0.1/"
-      const resolvedBase = new URL(normalizedBase, baseHref).href
-      if (typeof fetch === "function") {
-        await fetch(`${resolvedBase}runtime-manifest.json`).catch(() => null)
-      }
-      const moduleUrl = `${resolvedBase}pyodide.mjs`
-      const mod = (await import(moduleUrl)) as {
-        loadPyodide?: (options: { indexURL: string }) => Promise<PyodideInstance>
-      }
+      const moduleUrl = new URL("pyodide.mjs", resolvedBase).href
+      const mod = (await import(moduleUrl)) as PyodideModule
       if (typeof mod.loadPyodide === "function") {
-        const instance = await mod.loadPyodide({ indexURL: resolvedBase })
+        const instance = await mod.loadPyodide({ indexURL: resolvedBase.href })
         if (typeof instance.runPythonAsync === "function" && !instance.executeElefPythonBlock) {
           await instance.runPythonAsync(PYODIDE_PREAMBLE)
         }
@@ -1455,31 +1573,43 @@ export async function runPythonWorkerRequest(
 ): Promise<WorkerExecutionResult> {
   const pyodide = await getPyodide(runtimeBaseUrl)
   if (typeof pyodide.executeElefPythonBlock === "function") {
-    return await pyodide.executeElefPythonBlock(code, theme)
+    return constrainWorkerResult(await pyodide.executeElefPythonBlock(code, theme))
   }
   if (typeof pyodide.runPythonAsync === "function" && pyodide.globals) {
-    if (typeof pyodide.loadPackagesFromImports === "function") {
-      try {
-        await pyodide.loadPackagesFromImports(code)
-      } catch {
-        // Ignore package auto-load errors; missing modules raise normal ModuleNotFoundError during execution.
-      }
+    if (typeof pyodide.loadPackage === "function") {
+      await pyodide.loadPackage(pythonPackagesForCode(code))
     }
     const runner = pyodide.globals.get("_elef_execute_block") as ((c: string, t: string) => string) | undefined
     if (typeof runner === "function") {
       const rawJson = runner(code, JSON.stringify(theme))
-      return JSON.parse(String(rawJson)) as WorkerExecutionResult
+      return constrainWorkerResult(JSON.parse(String(rawJson)) as WorkerExecutionResult)
     }
   }
   return executePythonWithBuiltInEngine(code, theme)
 }
 
+export function pythonPackagesForCode(code: string): string[] {
+  const modules = new Set<string>()
+  for (const match of code.matchAll(/^\s*(?:from\s+|import\s+)([A-Za-z_]\w*)/gm)) {
+    const moduleName = match[1]
+    if (moduleName) modules.add(moduleName)
+  }
+  const packageForModule: Record<string, string> = {
+    matplotlib: "matplotlib",
+    numpy: "numpy",
+    pandas: "pandas",
+    scipy: "scipy",
+    sklearn: "scikit-learn"
+  }
+  return [...modules].flatMap((moduleName) => packageForModule[moduleName] ? [packageForModule[moduleName]] : [])
+}
+
 if (typeof self !== "undefined" && typeof self.addEventListener === "function" && typeof document === "undefined") {
-  self.addEventListener("message", async (event: MessageEvent<WorkerRunRequest>) => {
+  self.addEventListener("message", async (event: MessageEvent<PythonWorkerRunRequest>) => {
     const data = event.data
     if (!data || data.type !== "run") return
     try {
-      const result = await runPythonWorkerRequest(data.code, data.theme, data.runtimeBaseUrl)
+      const result = constrainWorkerResult(await runPythonWorkerRequest(data.code, data.theme, data.runtimeBaseUrl))
       self.postMessage({ id: data.id, result })
     } catch (error) {
       self.postMessage({
@@ -1488,9 +1618,10 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function" &
           ok: false,
           frames: [],
           slider: null,
-          error: error instanceof Error ? error.message : String(error)
+          error: (error instanceof Error ? error.message : String(error)).slice(0, MAX_WORKER_OUTPUT_CHARS_PER_FRAME)
         }
       })
     }
   })
+  self.postMessage({ type: "ready", origin: self.location.origin })
 }

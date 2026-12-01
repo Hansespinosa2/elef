@@ -182,7 +182,7 @@ test("imageTypeForFilename detects common image extensions", () => {
   assert.equal(imageTypeForFilename("photo.jpg"), "image/jpeg")
   assert.equal(imageTypeForFilename("photo.jpeg"), "image/jpeg")
   assert.equal(imageTypeForFilename("photo.webp"), "image/webp")
-  assert.equal(imageTypeForFilename("vector.svg"), "image/svg+xml")
+  assert.equal(imageTypeForFilename("vector.svg"), null)
   assert.equal(imageTypeForFilename("animation.gif"), "image/gif")
   assert.equal(imageTypeForFilename("document.pdf"), null)
   assert.equal(imageTypeForFilename("notes.txt"), null)

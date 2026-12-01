@@ -36,6 +36,8 @@ export async function pythonRenderingWorkflow(ui) {
     await ui.refreshPreview()
     await ui.showVisualMode()
     await ui.waitForPythonBlocks(2)
+    await ui.runPythonBlock(0)
+    await ui.runPythonBlock(1)
 
     const initialBlocks = await ui.readPythonBlockSemantics()
     assert.equal(initialBlocks.length, 2)

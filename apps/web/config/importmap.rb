@@ -32,27 +32,28 @@ pin "crelt" # @1.0.7
 pin "style-mod" # @4.1.4
 pin "w3c-keyname" # @2.2.8
 pin "katex", to: "katex.js", preload: false # @0.18.7 ESM build, esbuild-minified in place (262K vs 589K); deferred: live math loads it post-settle, never on open
-pin "elef-renderer", to: "editor-runtime/dist/composed_renderer.js", preload: false # client-shell pages only; fetch on mount
+pin "elef-renderer", to: "composed_renderer.js", preload: false # client-shell pages only; fetch on mount
 pin "mermaid", to: "mermaid.min.js", preload: false # @11.17.2 classic script injected only when diagrams exist; never blanket-fetch 3.5MB
 
-pin "@elef/client", to: "client/dist/elef-client.js"
-pin "@elef/client/preview-core", to: "client/dist/preview-core.js", preload: false # deferred card-preview renderer (KaTeX, highlight.js); library interactions fetch on demand
-pin "@elef/client/sanitize", to: "client/dist/sanitize.js"
-pin "@elef/client/presentation-chrome", to: "client/dist/presentation-chrome.js"
-pin "@elef/client/vim-preferences", to: "client/dist/vim-preferences.js"
-pin "@elef/client/editor", to: "client/dist/editor.js" # CodeMirror editing engine shared by the editor shell
-pin "@elef/client/python-worker", to: "client/dist/python-worker.js", preload: false # dedicated Web Worker spawned only when executable python blocks exist
+pin "@elef/client", to: "elef-client.js"
+pin "@elef/client/preview-core", to: "preview-core.js", preload: false # deferred card-preview renderer (KaTeX, highlight.js); library interactions fetch on demand
+pin "@elef/client/sanitize", to: "sanitize.js"
+pin "@elef/client/presentation-chrome", to: "presentation-chrome.js"
+pin "@elef/client/vim-preferences", to: "vim-preferences.js"
+pin "@elef/client/editor", to: "editor.js" # CodeMirror editing engine shared by the editor shell
+pin "@elef/client/python-worker", to: "python-worker.js", preload: false # dedicated Web Worker spawned only when executable python blocks exist
+pin "@elef/client/python-sandbox", to: "python-sandbox.js", preload: false # opaque-origin web frame that creates the isolated Python worker
 pin "host/rails-http-host", to: "host/rails-http-host.js", preload: false # client-shell pages only; fetch on mount
 pin "host/rails-authoring-settings-transport", to: "host/rails-authoring-settings-transport.js", preload: false # client-shell pages only; fetch on mount
 pin "bug_report_response", to: "bug_report_response.js"
-pin "@elef/work-model", to: "work-model/dist/elef-work-model.js", preload: false # map barrel; open path uses style-vocab only, barrel fetches on demand
-pin "@elef/work-model/document-map", to: "work-model/dist/document-map.js", preload: false # export/library paths only; open path uses style-vocab
-pin "@elef/work-model/document-links", to: "work-model/dist/document-links.js", preload: false # export/library paths only; fetch on demand
-pin "@elef/work-model/document-transforms", to: "work-model/dist/document-transforms.js"
-pin "@elef/work-model/art-source", to: "work-model/dist/art-source.js", preload: false # renderer/export paths only; fetch on demand
-pin "@elef/work-model/slide-position-layout", to: "work-model/dist/slide-position-layout.js", preload: false # export paths only; fetch on demand
-pin "@elef/work-model/style-vocab", to: "work-model/dist/style-vocab.js" # dependency-free vocab + front-matter read/write (open-path safe)
-pin "@elef/work-model/math-source", to: "work-model/dist/math-source.js"
-pin "@elef/editor-runtime", to: "editor-runtime/dist/index.js"
-pin "@elef/editor-runtime/editor-chrome", to: "editor-runtime/dist/preview_chrome.js"
-pin "@elef/editor-runtime/art-layout", to: "editor-runtime/dist/lib/art_layout.js", preload: false # unreferenced on web today; fetch on demand
+pin "@elef/work-model", to: "elef-work-model.js", preload: false # map barrel; open path uses style-vocab only, barrel fetches on demand
+pin "@elef/work-model/document-map", to: "document-map.js", preload: false # export/library paths only; open path uses style-vocab
+pin "@elef/work-model/document-links", to: "document-links.js", preload: false # export/library paths only; fetch on demand
+pin "@elef/work-model/document-transforms", to: "document-transforms.js"
+pin "@elef/work-model/art-source", to: "art-source.js", preload: false # renderer/export paths only; fetch on demand
+pin "@elef/work-model/slide-position-layout", to: "slide-position-layout.js", preload: false # export paths only; fetch on demand
+pin "@elef/work-model/style-vocab", to: "style-vocab.js" # dependency-free vocab + front-matter read/write (open-path safe)
+pin "@elef/work-model/math-source", to: "math-source.js"
+pin "@elef/editor-runtime", to: "index.js"
+pin "@elef/editor-runtime/editor-chrome", to: "preview_chrome.js"
+pin "@elef/editor-runtime/art-layout", to: "lib/art_layout.js", preload: false # unreferenced on web today; fetch on demand

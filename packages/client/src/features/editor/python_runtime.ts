@@ -1,10 +1,9 @@
-import {
-  runPythonWorkerRequest,
-  type WorkerExecutionResult,
-  type WorkerRenderFrame,
-  type WorkerSliderSpec,
-  type WorkerThemeConfig
-} from "./python_worker.js"
+import type {
+  WorkerExecutionResult,
+  WorkerRenderFrame,
+  WorkerSliderSpec,
+  WorkerThemeConfig
+} from "./python_types.js"
 
 export const PYTHON_CONTAINER_SELECTOR = ".elef-python-block"
 export const PYTHON_ERROR_CLASS = "elef-python-error"
@@ -23,57 +22,6 @@ export type PythonExecutor = (
 
 const TRANSPARENT_BACKGROUNDS = ["transparent", "rgba(0, 0, 0, 0)"]
 const DARK_LUMINANCE_THRESHOLD = 0.5
-
-const ALLOWED_SVG_TAGS = new Set([
-  "SVG",
-  "G",
-  "PATH",
-  "RECT",
-  "CIRCLE",
-  "ELLIPSE",
-  "LINE",
-  "POLYLINE",
-  "POLYGON",
-  "TEXT",
-  "TSPAN",
-  "DEFS",
-  "LINEARGRADIENT",
-  "RADIALGRADIENT",
-  "STOP",
-  "CLIPPATH",
-  "MASK",
-  "PATTERN",
-  "MARKER",
-  "SYMBOL",
-  "USE",
-  "TITLE",
-  "DESC",
-  "METADATA",
-  "FILTER",
-  "FEGAUSSIANBLUR",
-  "FEOFFSET",
-  "FEBLEND",
-  "FECOLORMATRIX",
-  "FECOMPONENTTRANSFER",
-  "FECOMPOSITE",
-  "FECONVOLVEMATRIX",
-  "FEDIFFUSELIGHTING",
-  "FEDISPLACEMENTMAP",
-  "FEDROPSHADOW",
-  "FEFLOOD",
-  "FEFUNCA",
-  "FEFUNCB",
-  "FEFUNCG",
-  "FEFUNCR",
-  "FEMERGE",
-  "FEMERGENODE",
-  "FEMORPHOLOGY",
-  "FEPOINTLIGHT",
-  "FESPECULARLIGHTING",
-  "FESPOTLIGHT",
-  "FETILE",
-  "FETURBULENCE"
-])
 
 const ALLOWED_TABLE_TAGS = new Set([
   "TABLE",
@@ -106,6 +54,21 @@ let workerPending = new Map<
   }
 >()
 let workerMessageCount = 0
+let pythonSandboxFrame: HTMLIFrameElement | null = null
+let pythonSandboxReadyPromise: Promise<boolean> | null = null
+let pythonSandboxReady = false
+let pythonSandboxReadyResolver: ((ready: boolean) => void) | null = null
+let pythonSandboxFailureReason: string | null = null
+let pythonSandboxLifecycleController: AbortController | null = null
+let pythonSandboxMessageHandler: ((event: MessageEvent<unknown>) => void) | null = null
+let pythonSandboxInitTimer: ReturnType<typeof setTimeout> | null = null
+let pythonSandboxPending = new Map<
+  number,
+  {
+    resolve: (result: PythonExecutionResult) => void
+    timer: ReturnType<typeof setTimeout>
+  }
+>()
 
 export function getPythonWorkerMessageCount(): number {
   return workerMessageCount
@@ -155,6 +118,7 @@ export function terminatePythonWorker(reason = timeoutErrorMessage()): void {
     })
   }
   workerPending.clear()
+  destroyPythonSandbox(reason)
 }
 
 function isElementNode(node: unknown): node is HTMLElement {
@@ -176,19 +140,48 @@ export function pythonContainers(root: Document | Element): HTMLElement[] {
   return candidates
 }
 
-export function pythonWorkerUrl(): string | null {
+function importmapUrl(specifier: string): string | null {
   if (typeof document === "undefined") return null
   const importmap = document.querySelector('script[type="importmap"]')
   if (importmap) {
     try {
       const parsed = JSON.parse(importmap.textContent || "{}") as { imports?: Record<string, string> }
-      const mappedUrl = parsed.imports?.["@elef/client/python-worker"]
-      if (mappedUrl) return mappedUrl
+      return parsed.imports?.[specifier] || null
     } catch {
       // Static desktop host supplies its packaged worker through a meta tag.
     }
   }
-  return document.querySelector<HTMLMetaElement>('meta[name="elef-python-worker-url"]')?.content || null
+  return null
+}
+
+function trustedLocalModuleUrl(value: string | null, filename: "python-worker" | "python-sandbox"): string | null {
+  if (!value || typeof document === "undefined") return null
+  try {
+    const url = new URL(value, document.baseURI)
+    const pageOrigin = new URL(document.baseURI).origin
+    if (
+      url.origin !== pageOrigin || url.username || url.password || url.search || url.hash ||
+      !new RegExp(`(?:^|/)${filename}(?:-[A-Za-z0-9_-]+)?\\.js$`).test(url.pathname)
+    ) return null
+    return url.href
+  } catch {
+    return null
+  }
+}
+
+export function pythonWorkerUrl(): string | null {
+  if (typeof document === "undefined") return null
+  const mappedUrl = importmapUrl("@elef/client/python-worker")
+  const fallbackUrl = document.querySelector<HTMLMetaElement>('meta[name="elef-python-worker-url"]')?.content || null
+  return trustedLocalModuleUrl(mappedUrl || fallbackUrl, "python-worker")
+}
+
+function pythonSandboxModuleUrl(): string | null {
+  return trustedLocalModuleUrl(importmapUrl("@elef/client/python-sandbox"), "python-sandbox")
+}
+
+export function requiresOpaqueOriginPythonSandbox(): boolean {
+  return typeof document !== "undefined" && Boolean(document.querySelector('meta[name="elef-python-sandbox"][content="required"]'))
 }
 
 export function pythonRuntimeBaseUrl(): string {
@@ -199,6 +192,24 @@ export function pythonRuntimeBaseUrl(): string {
     document.querySelector<HTMLMetaElement>('meta[name="elef-python-runtime-base"]')?.content ||
     "/python-runtime/"
   )
+}
+
+function trustedRuntimeBaseUrl(raw: string, requiresSandbox: boolean): string | null {
+  if (typeof document === "undefined") return null
+  try {
+    const pageUrl = new URL(document.baseURI)
+    const runtimeUrl = new URL(raw, pageUrl)
+    if (runtimeUrl.username || runtimeUrl.password || runtimeUrl.search || runtimeUrl.hash) return null
+    if (
+      runtimeUrl.origin === pageUrl.origin &&
+      runtimeUrl.pathname === "/python-runtime/" &&
+      ["http:", "https:"].includes(runtimeUrl.protocol)
+    ) return runtimeUrl.href
+    if (!requiresSandbox && runtimeUrl.href === "elefpython://localhost/") return runtimeUrl.href
+    return null
+  } catch {
+    return null
+  }
 }
 
 function rgbLuminance(rgbString: string): number | null {
@@ -314,6 +325,63 @@ function cacheKeyFor(code: string, theme: PythonThemeConfig): string {
   return `${normalizePythonCode(code)}\0${theme.darkMode ? "dark" : "light"}\0${theme.surface}\0${theme.accent}`
 }
 
+const MAX_PYTHON_RESULT_CHARS = 600_000
+const MAX_PYTHON_RESULT_FRAMES = 25
+const MAX_PYTHON_CODE_CHARS = 1_000_000
+
+function failedPythonResult(error: string): PythonExecutionResult {
+  return { ok: false, frames: [], slider: null, error }
+}
+
+function normalizePythonResult(value: unknown): PythonExecutionResult {
+  if (!value || typeof value !== "object") return failedPythonResult("Python worker returned an invalid result.")
+  const result = value as Partial<PythonExecutionResult>
+  if (result.ok === false) {
+    return failedPythonResult(typeof result.error === "string" ? result.error.slice(0, 100_000) : "Python execution failed.")
+  }
+  if (result.ok !== true || !Array.isArray(result.frames) || result.frames.length > MAX_PYTHON_RESULT_FRAMES) {
+    return failedPythonResult("Python worker returned an invalid result.")
+  }
+
+  let totalCharacters = 0
+  const frames: PythonRenderFrame[] = []
+  for (const candidate of result.frames) {
+    if (!candidate || typeof candidate !== "object") return failedPythonResult("Python worker returned an invalid result.")
+    const frame = candidate as Partial<PythonRenderFrame>
+    if (
+      !(frame.value === null || (typeof frame.value === "number" && Number.isFinite(frame.value))) ||
+      typeof frame.stdout !== "string" || !Array.isArray(frame.figuresSvg) ||
+      !frame.figuresSvg.every((svg) => typeof svg === "string") ||
+      !(frame.dataframeHtml === null || typeof frame.dataframeHtml === "string")
+    ) return failedPythonResult("Python worker returned an invalid result.")
+    totalCharacters += frame.stdout.length + (frame.dataframeHtml?.length ?? 0) + frame.figuresSvg.reduce((sum, svg) => sum + svg.length, 0)
+    if (totalCharacters > MAX_PYTHON_RESULT_CHARS) return failedPythonResult("Python output exceeded the worker display limit.")
+    frames.push({
+      value: frame.value,
+      stdout: frame.stdout,
+      figuresSvg: frame.figuresSvg,
+      dataframeHtml: frame.dataframeHtml
+    })
+  }
+
+  const slider = result.slider
+  if (slider !== null && slider !== undefined) {
+    if (
+      !slider || typeof slider !== "object" || typeof slider.label !== "string" ||
+      slider.label.length > 256 || ![slider.min, slider.max, slider.step, slider.defaultValue].every(Number.isFinite) ||
+      !Array.isArray(slider.values) || slider.values.length > MAX_PYTHON_RESULT_FRAMES ||
+      !slider.values.every((item) => typeof item === "number" && Number.isFinite(item))
+    ) return failedPythonResult("Python worker returned an invalid result.")
+  }
+
+  return {
+    ok: true,
+    frames,
+    slider: slider ?? null,
+    error: null
+  }
+}
+
 function ensureWorker(workerUrl: string): Worker {
   if (workerInstance) return workerInstance
   const worker = new Worker(workerUrl, { type: "module" })
@@ -324,14 +392,7 @@ function ensureWorker(workerUrl: string): Worker {
     if (!pending) return
     workerPending.delete(id)
     clearTimeout(pending.timer)
-    pending.resolve(
-      event.data?.result ?? {
-        ok: false,
-        frames: [],
-        slider: null,
-        error: "Worker returned an empty Python result."
-      }
-    )
+    pending.resolve(normalizePythonResult(event.data?.result))
   })
   worker.addEventListener("error", (event: ErrorEvent) => {
     const message = event.message || "Python worker crashed."
@@ -356,13 +417,196 @@ function ensureWorker(workerUrl: string): Worker {
   return worker
 }
 
-async function executeWithTimeout(
+function htmlAttribute(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+}
+
+function pythonSandboxSrcdoc(sandboxUrl: string, workerUrl: string, runtimeBaseUrl: string): string | null {
+  if (typeof document === "undefined") return null
+  const nonce = document.querySelector<HTMLMetaElement>('meta[name="csp-nonce"]')?.content
+  if (!nonce) return null
+  try {
+    const appOrigin = new URL(document.baseURI).origin
+    if (!["http:", "https:"].includes(new URL(appOrigin).protocol)) return null
+    const moduleUrl = new URL(sandboxUrl)
+    const workerPath = new URL(workerUrl).pathname
+    moduleUrl.searchParams.set("worker", workerUrl)
+    moduleUrl.searchParams.set("runtime", runtimeBaseUrl)
+    const policy = [
+      "default-src 'none'",
+      `script-src 'nonce-${nonce}' 'wasm-unsafe-eval' ${appOrigin}${moduleUrl.pathname} ${appOrigin}/python-runtime/`,
+      "worker-src data:",
+      `connect-src ${appOrigin}${workerPath} ${appOrigin}/python-runtime/`,
+      "img-src blob:",
+      "style-src 'none'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'"
+    ].join("; ")
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${htmlAttribute(policy)}"></head><body><script type="module" nonce="${htmlAttribute(nonce)}" src="${htmlAttribute(moduleUrl.href)}"></script></body></html>`
+  } catch {
+    return null
+  }
+}
+
+function destroyPythonSandbox(reason = "Python worker isolation was reset."): void {
+  pythonSandboxFailureReason = reason
+  if (pythonSandboxInitTimer) clearTimeout(pythonSandboxInitTimer)
+  pythonSandboxInitTimer = null
+  if (pythonSandboxMessageHandler && typeof window !== "undefined") {
+    window.removeEventListener("message", pythonSandboxMessageHandler)
+  }
+  pythonSandboxMessageHandler = null
+  pythonSandboxFrame?.remove()
+  pythonSandboxFrame = null
+  pythonSandboxReady = false
+  pythonSandboxReadyResolver?.(false)
+  pythonSandboxReadyResolver = null
+  pythonSandboxReadyPromise = null
+  pythonSandboxLifecycleController?.abort()
+  pythonSandboxLifecycleController = null
+  for (const [, pending] of pythonSandboxPending) {
+    clearTimeout(pending.timer)
+    pending.resolve(failedPythonResult(reason))
+  }
+  pythonSandboxPending.clear()
+}
+
+function ensurePythonSandbox(sandboxUrl: string, workerUrl: string, runtimeBaseUrl: string): Promise<boolean> {
+  if (pythonSandboxReady && pythonSandboxFrame) return Promise.resolve(true)
+  if (pythonSandboxReadyPromise) return pythonSandboxReadyPromise
+  const doc = typeof document === "undefined" ? null : document
+  if (!doc?.body) return Promise.resolve(false)
+  pythonSandboxFailureReason = null
+  const srcdoc = pythonSandboxSrcdoc(sandboxUrl, workerUrl, runtimeBaseUrl)
+  if (!srcdoc) return Promise.resolve(false)
+
+  const frame = doc.createElement("iframe")
+  frame.setAttribute("sandbox", "allow-scripts")
+  frame.setAttribute("aria-hidden", "true")
+  frame.setAttribute("title", "Isolated Python runtime")
+  frame.tabIndex = -1
+  frame.hidden = true
+  frame.srcdoc = srcdoc
+  pythonSandboxFrame = frame
+
+  let resolveReady: ((ready: boolean) => void) | null = null
+  const readyPromise = new Promise<boolean>((resolve) => { resolveReady = resolve })
+  pythonSandboxReadyPromise = readyPromise
+  pythonSandboxReadyResolver = resolveReady
+
+  const onMessage = (event: MessageEvent<unknown>): void => {
+    if (event.source !== frame.contentWindow || event.origin !== "null" || !event.data || typeof event.data !== "object") return
+    const message = event.data as { type?: string; id?: number; result?: unknown; error?: string }
+    if (message.type === "ready") {
+      if (pythonSandboxInitTimer) clearTimeout(pythonSandboxInitTimer)
+      pythonSandboxInitTimer = null
+      pythonSandboxReady = true
+      pythonSandboxReadyResolver?.(true)
+      pythonSandboxReadyResolver = null
+      return
+    }
+    if (message.type === "error") {
+      destroyPythonSandbox(message.error || "Python worker isolation is unavailable.")
+      return
+    }
+    if (message.type !== "result" || typeof message.id !== "number") return
+    const pending = pythonSandboxPending.get(message.id)
+    if (!pending) return
+    pythonSandboxPending.delete(message.id)
+    clearTimeout(pending.timer)
+    pending.resolve(normalizePythonResult(message.result))
+  }
+  pythonSandboxMessageHandler = onMessage
+  window.addEventListener("message", onMessage)
+  pythonSandboxLifecycleController = new AbortController()
+  doc.addEventListener("turbo:before-cache", () => destroyPythonSandbox("Python worker was closed when the page changed."), {
+    signal: pythonSandboxLifecycleController.signal
+  })
+  pythonSandboxInitTimer = setTimeout(() => {
+    destroyPythonSandbox("Python worker isolation could not be started.")
+  }, 3_000)
+  doc.body.appendChild(frame)
+  return readyPromise
+}
+
+async function executeInPythonSandbox(
   code: string,
-  theme: PythonThemeConfig
+  theme: PythonThemeConfig,
+  sandboxUrl: string,
+  workerUrl: string,
+  runtimeBaseUrl: string
 ): Promise<PythonExecutionResult> {
-  const globalOverride = (globalThis as { __ELEF_PYTHON_EXECUTOR__?: PythonExecutor }).__ELEF_PYTHON_EXECUTOR__
-  const activeExecutor = customExecutor ?? globalOverride ?? null
-  const runtimeBaseUrl = pythonRuntimeBaseUrl()
+  const ready = await ensurePythonSandbox(sandboxUrl, workerUrl, runtimeBaseUrl)
+  if (!ready || !pythonSandboxFrame?.contentWindow) {
+    return failedPythonResult(pythonSandboxFailureReason || "Python worker isolation is unavailable.")
+  }
+
+  workerRequestId += 1
+  const id = workerRequestId
+  workerMessageCount += 1
+  return new Promise<PythonExecutionResult>((resolve) => {
+    const timeoutMsg = timeoutErrorMessage(executionTimeoutMs)
+    const timer = setTimeout(() => {
+      pythonSandboxPending.delete(id)
+      destroyPythonSandbox(timeoutMsg)
+      resolve(failedPythonResult(timeoutMsg))
+    }, executionTimeoutMs)
+    pythonSandboxPending.set(id, { resolve, timer })
+    try {
+      pythonSandboxFrame?.contentWindow?.postMessage({
+        type: "run",
+        id,
+        code,
+        theme,
+        runtimeBaseUrl
+      }, "*")
+    } catch (error) {
+      pythonSandboxPending.delete(id)
+      clearTimeout(timer)
+      resolve(failedPythonResult(error instanceof Error ? error.message : "Python worker isolation failed."))
+    }
+  })
+}
+
+function executeInPythonWorker(
+  code: string,
+  theme: PythonThemeConfig,
+  workerUrl: string,
+  runtimeBaseUrl: string
+): Promise<PythonExecutionResult> {
+  if (typeof Worker !== "function") return Promise.resolve(failedPythonResult("Python worker isolation is unavailable."))
+  let worker: Worker
+  try {
+    worker = ensureWorker(workerUrl)
+  } catch {
+    return Promise.resolve(failedPythonResult("Python worker isolation could not be started."))
+  }
+
+  workerRequestId += 1
+  const id = workerRequestId
+  workerMessageCount += 1
+  return new Promise<PythonExecutionResult>((resolve) => {
+    const timeoutMsg = timeoutErrorMessage(executionTimeoutMs)
+    const timer = setTimeout(() => {
+      workerPending.delete(id)
+      terminatePythonWorker(timeoutMsg)
+      resolve(failedPythonResult(timeoutMsg))
+    }, executionTimeoutMs)
+    workerPending.set(id, { resolve, timer })
+    try {
+      worker.postMessage({ id, type: "run", code, theme, runtimeBaseUrl })
+    } catch (error) {
+      workerPending.delete(id)
+      clearTimeout(timer)
+      resolve(failedPythonResult(error instanceof Error ? error.message : "Python worker isolation failed."))
+    }
+  })
+}
+
+async function executeWithTimeout(code: string, theme: PythonThemeConfig): Promise<PythonExecutionResult> {
+  const activeExecutor = customExecutor
+  const rawRuntimeBaseUrl = pythonRuntimeBaseUrl()
 
   if (activeExecutor) {
     workerMessageCount += 1
@@ -372,74 +616,30 @@ async function executeWithTimeout(
       const timeoutMsg = timeoutErrorMessage(executionTimeoutMs)
       timer = setTimeout(() => {
         controller.abort()
-        resolve({
-          ok: false,
-          frames: [],
-          slider: null,
-          error: timeoutMsg
-        })
+        resolve(failedPythonResult(timeoutMsg))
       }, executionTimeoutMs)
     })
     try {
       const execPromise = Promise.resolve(
-        activeExecutor(code, theme, { signal: controller.signal, runtimeBaseUrl })
-      ).catch((error: unknown) => ({
-        ok: false,
-        frames: [],
-        slider: null,
-        error: error instanceof Error ? error.message : String(error)
-      }))
+        activeExecutor(code, theme, { signal: controller.signal, runtimeBaseUrl: rawRuntimeBaseUrl })
+      ).then(normalizePythonResult).catch((error: unknown) => failedPythonResult(error instanceof Error ? error.message : String(error)))
       return await Promise.race([execPromise, timeoutPromise])
     } finally {
       if (timer) clearTimeout(timer)
     }
   }
 
+  const requiresSandbox = requiresOpaqueOriginPythonSandbox()
+  const runtimeBaseUrl = trustedRuntimeBaseUrl(rawRuntimeBaseUrl, requiresSandbox)
+  if (!runtimeBaseUrl) return failedPythonResult("Python runtime URL is not allowed.")
   const workerUrl = pythonWorkerUrl()
-  if (workerUrl && typeof Worker === "function") {
-    return new Promise<PythonExecutionResult>((resolve) => {
-      let worker: Worker
-      try {
-        worker = ensureWorker(workerUrl)
-      } catch {
-        workerMessageCount += 1
-        runPythonWorkerRequest(code, theme, runtimeBaseUrl).then(resolve, (error: unknown) =>
-          resolve({
-            ok: false,
-            frames: [],
-            slider: null,
-            error: error instanceof Error ? error.message : String(error)
-          })
-        )
-        return
-      }
-      workerRequestId += 1
-      const id = workerRequestId
-      workerMessageCount += 1
-      const timeoutMsg = timeoutErrorMessage(executionTimeoutMs)
-      const timer = setTimeout(() => {
-        workerPending.delete(id)
-        terminatePythonWorker(timeoutMsg)
-        resolve({
-          ok: false,
-          frames: [],
-          slider: null,
-          error: timeoutMsg
-        })
-      }, executionTimeoutMs)
-      workerPending.set(id, { resolve, timer })
-      worker.postMessage({
-        id,
-        type: "run",
-        code,
-        theme,
-        runtimeBaseUrl
-      })
-    })
+  if (!workerUrl) return failedPythonResult("Python worker URL is not allowed.")
+  if (requiresSandbox) {
+    const sandboxUrl = pythonSandboxModuleUrl()
+    if (!sandboxUrl) return failedPythonResult("Python worker isolation is unavailable.")
+    return executeInPythonSandbox(code, theme, sandboxUrl, workerUrl, runtimeBaseUrl)
   }
-
-  workerMessageCount += 1
-  return await runPythonWorkerRequest(code, theme, runtimeBaseUrl)
+  return executeInPythonWorker(code, theme, workerUrl, runtimeBaseUrl)
 }
 
 export async function runPythonCode(
@@ -448,6 +648,9 @@ export async function runPythonCode(
   options: { force?: boolean } = {}
 ): Promise<PythonExecutionResult> {
   const normalizedCode = normalizePythonCode(code)
+  if (normalizedCode.length > MAX_PYTHON_CODE_CHARS) {
+    return failedPythonResult("Python code exceeds the 1 MB execution limit.")
+  }
   const theme = pythonThemeConfig(element)
   const key = cacheKeyFor(normalizedCode, theme)
   if (options.force) {
@@ -464,51 +667,6 @@ export async function runPythonCode(
   })
   executionCache.set(key, pending)
   return pending
-}
-
-function hasUnsafeUrlReference(value: string): boolean {
-  const matches = value.match(/url\s*\([^)]*\)/gi)
-  if (!matches) return false
-  return matches.some((token) => !/^url\(\s*['"]?#[A-Za-z0-9_.:-]+['"]?\s*\)$/i.test(token.trim()))
-}
-
-export function sanitizePythonSvg(svgMarkup: string, doc: Document): Element | null {
-  const template = doc.createElement("template")
-  template.innerHTML = typeof svgMarkup === "string" ? svgMarkup.trim() : ""
-  const svg = template.content.querySelector("svg")
-  if (!svg) return null
-
-  const elements: Element[] = [svg, ...svg.querySelectorAll("*")]
-
-  for (const el of elements) {
-    const tag = el.tagName.toUpperCase()
-    if (!ALLOWED_SVG_TAGS.has(tag)) {
-      el.remove()
-      continue
-    }
-    for (const attr of [...el.attributes]) {
-      const name = attr.name.toLowerCase()
-      const value = attr.value.trim()
-      if (name.startsWith("on") || name === "srcdoc" || name === "formaction") {
-        el.removeAttribute(attr.name)
-        continue
-      }
-      if (name === "href" || name === "xlink:href") {
-        if (!/^#[A-Za-z0-9_.:-]+$/.test(value)) {
-          el.removeAttribute(attr.name)
-        }
-        continue
-      }
-      if (hasUnsafeUrlReference(value)) {
-        el.removeAttribute(attr.name)
-        continue
-      }
-      if (name === "style" && /(?:@import|expression\s*\(|javascript:|data:|-moz-binding)/i.test(value)) {
-        el.removeAttribute(attr.name)
-      }
-    }
-  }
-  return svg
 }
 
 export function sanitizePythonTable(tableMarkup: string, doc: Document): DocumentFragment {
@@ -558,9 +716,15 @@ function buildFrameElement(frame: PythonRenderFrame, index: number, active: bool
   if (frame.figuresSvg && frame.figuresSvg.length > 0) {
     const figuresWrap = doc.createElement("div")
     figuresWrap.className = "elef-python-figures"
-    for (const rawSvg of frame.figuresSvg) {
-      const cleanSvg = sanitizePythonSvg(rawSvg, doc)
-      if (cleanSvg) figuresWrap.appendChild(cleanSvg)
+    for (const svgMarkup of frame.figuresSvg) {
+      const svgUrl = URL.createObjectURL(new Blob([svgMarkup], { type: "image/svg+xml" }))
+      const image = doc.createElement("img")
+      image.className = "elef-python-svg"
+      image.alt = `Python figure ${index + 1}`
+      image.decoding = "async"
+      image.referrerPolicy = "no-referrer"
+      image.src = svgUrl
+      figuresWrap.appendChild(image)
     }
     if (figuresWrap.childNodes.length > 0) {
       frameEl.appendChild(figuresWrap)
@@ -587,6 +751,9 @@ function buildFrameElement(frame: PythonRenderFrame, index: number, active: bool
 export function mountPythonExecutionResult(container: HTMLElement, result: PythonExecutionResult): void {
   const doc = container.ownerDocument || document
   const outputTarget = container.querySelector<HTMLElement>(".elef-python-output") ?? container
+  for (const image of outputTarget.querySelectorAll<HTMLImageElement>('img.elef-python-svg[src^="blob:"]')) {
+    URL.revokeObjectURL(image.src)
+  }
   outputTarget.replaceChildren()
   container.classList.remove(PYTHON_ERROR_CLASS)
   outputTarget.classList.remove(PYTHON_ERROR_CLASS)
@@ -679,19 +846,51 @@ export function mountPythonExecutionResult(container: HTMLElement, result: Pytho
   outputTarget.appendChild(framesContainer)
 }
 
+export function mountPythonRunButton(container: HTMLElement, code: string): HTMLButtonElement {
+  const doc = container.ownerDocument || document
+  const existing = container.querySelector<HTMLButtonElement>("button.elef-python-viewer-run-button")
+  if (existing) return existing
+
+  const outputTarget = container.querySelector<HTMLElement>(".elef-python-output")
+  const toolbar = doc.createElement("div")
+  toolbar.className = "elef-python-editor-toolbar elef-python-viewer-toolbar"
+  const button = doc.createElement("button")
+  button.type = "button"
+  button.className = "elef-python-run-button elef-python-viewer-run-button"
+  button.textContent = "Run Python"
+  button.setAttribute("aria-label", "Run this Python block")
+  button.title = "Run Python code in an isolated worker"
+  const hint = doc.createElement("span")
+  hint.className = "elef-python-run-hint"
+  hint.textContent = "Run imported code only if you trust its source."
+  stopInteractiveEventPropagation(toolbar)
+  button.addEventListener("click", async (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    button.disabled = true
+    button.textContent = "Running…"
+    container.dataset.processed = "loading"
+    const result = await runPythonCode(code, container, { force: true })
+    if (container.isConnected || !container.ownerDocument?.defaultView) {
+      mountPythonExecutionResult(container, result)
+    }
+    container.dataset.processed = "true"
+    button.disabled = false
+    button.textContent = result.ok ? "Run again" : "Try again"
+  })
+  toolbar.append(button, hint)
+  container.insertBefore(toolbar, outputTarget ?? null)
+  return button
+}
+
 export async function renderPythonBlock(
   container: HTMLElement,
   options: { force?: boolean; sourceOverride?: string } = {}
-): Promise<PythonExecutionResult> {
+): Promise<void> {
   const sourceEl = container.querySelector<HTMLElement>(".elef-python-source")
   const code = options.sourceOverride ?? sourceEl?.textContent ?? ""
-  container.dataset.processed = "loading"
-  const result = await runPythonCode(code, container, { force: Boolean(options.force) })
-  if (container.isConnected || !container.ownerDocument?.defaultView) {
-    mountPythonExecutionResult(container, result)
-  }
+  mountPythonRunButton(container, code)
   container.dataset.processed = "true"
-  return result
 }
 
 export async function renderPythonBlocks(root: Document | Element): Promise<boolean> {

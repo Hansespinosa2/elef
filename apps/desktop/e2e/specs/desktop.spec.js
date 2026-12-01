@@ -1715,6 +1715,19 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
     })
   }
 
+  async runPythonBlock(index) {
+    await browser.waitUntil(async () => {
+      const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+      return buttons.length > index
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not expose a Run control` })
+    const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+    await buttons[index].click()
+    await browser.waitUntil(async () => {
+      const frames = await $$("#desktop-preview .elef-python-block")
+      return (await frames[index].$(".elef-python-frame").isExisting())
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not finish running` })
+  }
+
   async readPythonBlockSemantics() {
     return browser.execute(() => [...document.querySelectorAll("#desktop-preview .elef-python-block")].map(block => {
       const activeFrame = block.querySelector(".elef-python-frame:not([hidden])") || block
@@ -1723,7 +1736,7 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
         mode: block.classList.contains("elef-python-show-code") ? "run-show-code" : "run",
         processed: block.dataset.processed,
         hasCode: Boolean(block.querySelector(":scope > pre.elef-python-code")),
-        svgCount: activeFrame.querySelectorAll(".elef-python-figures svg").length,
+        svgCount: activeFrame.querySelectorAll(".elef-python-figures img.elef-python-svg").length,
         tableCount: activeFrame.querySelectorAll(".elef-python-dataframe-wrap table").length,
         stdout: activeFrame.querySelector(".elef-python-stdout")?.textContent || "",
         sliderValue: sliderValue?.textContent || null
