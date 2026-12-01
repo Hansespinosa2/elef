@@ -122,14 +122,16 @@ test("the native entry point only wires Tauri APIs into the shared application",
   assert.doesNotMatch(stableFileLibraryTransport, /document_graph/)
 })
 
-test("desktop media URLs and fetch interception stay in native transport", async () => {
+test("desktop media URLs and fetch injection stay in native transport", async () => {
   const mediaTransport = await read("apps/desktop/frontend/src/media-transport.js")
   assert.doesNotMatch(application, /elef(?:-preview|-upload|asset):\/\//)
   assert.doesNotMatch(application, /globalThis\.fetch\s*=/)
   assert.doesNotMatch(application, /__elefPreviewTrace/)
   assert.equal(document.querySelector("#desktop-editor-form").dataset.previewUrlValue, "")
   assert.match(mediaTransport, /export function mediaUrlsForWorkFolder\(/)
-  assert.match(bootstrap, /globalThis\.fetch = createPreviewFetch/)
+  assert.match(bootstrap, /const fetchImpl = createPreviewFetch/)
+  assert.match(bootstrap, /return \{ fetchImpl, readTrace: \(\) => previewTrace\.slice\(\) \}/)
+  assert.doesNotMatch(bootstrap, /globalThis\.fetch\s*=/)
   assert.match(bootstrap, /mediaUrlsForWorkFolder,/)
 })
 
