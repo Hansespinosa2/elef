@@ -220,6 +220,9 @@ test("portable metadata closes when the delimiter follows a note without padding
 test("a non-indicator dash keeps comment-like text inside a YAML plain scalar", () => {
   const source = `---\n- -"x <!-- draft -->"\n---\n# Body`
   assert.match(omitMarkdownComments(source), /<!-- draft -->/)
+
+  const indentedSource = `---\n  - -"x <!-- draft -->"\n---\n# Body`
+  assert.match(omitMarkdownComments(indentedSource), /<!-- draft -->/)
 })
 
 test("a sequence mapping comment after its key colon remains a comment", () => {

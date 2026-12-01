@@ -140,10 +140,12 @@ test("body comment recovery starts immediately after a same-line front matter no
 
 test("many unmatched comment openers are protected in one source pass", () => {
   const count = 3_000
-  const source = "<!-- unmatched ".repeat(count)
+  const source = `text ${"<!-- unmatched ".repeat(count)}`
   const protectedSource = protectUnclosedMarkdownCommentOpeners(source)
 
+  assert.ok(protectedSource.startsWith("text "))
   assert.equal(protectedSource.split("\\<!--").length - 1, count)
+  assert.equal(prepareMarkdownCommentInsertion(source), protectedSource)
 
   const fencedSource = "<!-- unmatched\n```md\n<!-- literal\n```"
   assert.equal(protectUnclosedMarkdownCommentOpeners(fencedSource), "\\<!-- unmatched\n```md\n<!-- literal\n```")
