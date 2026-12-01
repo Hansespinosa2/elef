@@ -11,7 +11,6 @@ use crate::library::{LibraryStatus, library_status};
 #[derive(Default)]
 pub(crate) struct DesktopState {
     pub(crate) library: RwLock<Option<Arc<Library>>>,
-    pub(crate) root: RwLock<Option<PathBuf>>,
     pub(crate) pending_import: std::sync::Mutex<Option<PendingImport>>,
     pub(crate) open_files: std::sync::Mutex<VecDeque<PathBuf>>,
     #[cfg(any(
@@ -61,10 +60,8 @@ impl DesktopState {
     pub(crate) fn use_library(&self, path: PathBuf) -> Result<LibraryStatus, CommandError> {
         let library = Arc::new(Library::open(path)?);
         library.enable_watching()?;
-        let root = library.root().to_path_buf();
-        let status = library_status(&library, &root)?;
+        let status = library_status(&library, library.root())?;
         *self.library.write().expect("library state lock poisoned") = Some(library);
-        *self.root.write().expect("root state lock poisoned") = Some(root.clone());
         Ok(status)
     }
 

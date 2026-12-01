@@ -65,12 +65,15 @@ pub(crate) async fn choose_library_root(
 pub(crate) fn get_library_status(
     state: State<'_, DesktopState>,
 ) -> Result<Option<LibraryStatus>, CommandError> {
-    let root = state.root.read().expect("root state lock poisoned").clone();
-    let Some(root) = root else {
+    let library = state
+        .library
+        .read()
+        .expect("library state lock poisoned")
+        .clone();
+    let Some(library) = library else {
         return Ok(None);
     };
-    let library = state.current_library()?;
-    Ok(Some(library_status(&library, &root)?))
+    Ok(Some(library_status(&library, library.root())?))
 }
 #[tauri::command]
 pub(crate) fn read_library_config(
@@ -189,15 +192,8 @@ mod tests {
             .expect("open the library selected by the previous Stable release");
         let canonical_library_root =
             fs::canonicalize(&library_root).expect("canonicalize the opened library root");
-        assert_eq!(
-            state
-                .root
-                .read()
-                .expect("read selected library root")
-                .as_ref(),
-            Some(&canonical_library_root)
-        );
         let library = state.current_library().expect("restored library is active");
+        assert_eq!(library.root(), canonical_library_root.as_path());
         let work = library
             .open_work_folder(LEGACY_WORK_ID)
             .expect("open the existing presentation without migrating its identity");
