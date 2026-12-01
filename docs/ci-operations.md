@@ -66,7 +66,9 @@ Both `dev` and `main` auto-deploy to the Mac mini servers on a green full pass; 
 
 There are no exemptions: the verifier gates `dev` and `main` identically, and with enforcement off every merge to either branch passes full PR CI. `dev` may still go red after merge (flakes, systemic failures) — that is what the slow lane surfaces and the shepherd loop cleans up — but no branch is exempt from the full-suite gate, and nothing in this doc authorizes leaving `dev` red.
 
-Schema 4 versions the expanded evidence-job manifest. The deployment verifier rejects schema 3 attestations; any PR whose CI was recorded before this contract change must rerun CI before its merge can authorize deployment.
+Schema 4 versions the expanded evidence-job manifest. Before completing a fresh PR CI run after this contract change, update the PR branch to include the new workflow. Rerunning a schema 3 run keeps its original commit, ref, and workflow revision, so it cannot create a schema 4 attestation.
+
+The verifier intentionally rejects schema 3 attestations and does not advance the deployment ref when a merge has only pre-cutover evidence. Recovery requires a new PR candidate containing the current workflow, a fresh passing PR CI run that records schema 4 for that candidate, and a merge whose tree matches the attested tree. Rerunning an old workflow run alone cannot authorize deployment.
 
 ## Manual promotion (user only)
 

@@ -67,6 +67,44 @@ function actionReferences(workflow) {
   return [...workflow.matchAll(/^[ ]*(?:-[ ]+)?uses:\s*([^\s#]+)/gm)].map(match => match[1])
 }
 
+function stepBlock(workflow, stepStart) {
+  const lineEnd = workflow.indexOf("\n", stepStart)
+  const line = workflow.slice(stepStart, lineEnd < 0 ? workflow.length : lineEnd)
+  const sequenceUses = /^([ ]*)-[ ]+uses:/.exec(line)
+  const propertyUses = /^([ ]*)uses:/.exec(line)
+  assert.ok(sequenceUses || propertyUses, "step parser must start on a uses field")
+  const indentation = sequenceUses ? sequenceUses[1].length : propertyUses[1].length - 2
+  let blockStart = stepStart
+
+  if (!sequenceUses) {
+    const before = workflow.slice(0, stepStart)
+    const sequenceItem = new RegExp(`^${" ".repeat(indentation)}- `, "gm")
+    const precedingItems = [...before.matchAll(sequenceItem)]
+    assert.ok(precedingItems.length > 0, "uses fields must belong to a workflow step")
+    blockStart = precedingItems.at(-1).index
+  }
+
+  const blockLines = workflow.slice(blockStart).split("\n")
+  let consumed = blockLines[0].length + 1
+  let blockEnd = workflow.length
+  for (const candidate of blockLines.slice(1)) {
+    const candidateIndent = candidate.match(/^[ ]*/)[0].length
+    if (candidate.trim() && candidateIndent <= indentation) {
+      blockEnd = blockStart + consumed
+      break
+    }
+    consumed += candidate.length + 1
+  }
+  return workflow.slice(blockStart, blockEnd)
+}
+
+function assertStableRustToolchains(workflow, file) {
+  for (const match of workflow.matchAll(/^[ ]*(?:-[ ]+)?uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}\s*(?:#.*)?$/gm)) {
+    const block = stepBlock(workflow, match.index)
+    assert.match(block, /\n\s+with:\n\s+toolchain:\s+stable(?:\s|$)/, `${file} must specify stable explicitly when rust-toolchain is SHA-pinned`)
+  }
+}
+
 const parserCanary = [
   "jobs:",
   "  scan_ruby:",
@@ -84,6 +122,23 @@ assert.deepEqual(runBodies(parserCanary), [
   "          echo ${{ github.base_ref }}"
 ])
 assert.match(parserCanary, /^  ([a-z0-9_-]+):$/m, "job parsing must recognize underscore IDs such as scan_ruby")
+const rustPinCanary = [
+  "jobs:",
+  "  audit:",
+  "    steps:",
+  "      - name: Set up Rust",
+  "        uses: dtolnay/rust-toolchain@0123456789012345678901234567890123456789 # reviewed pin"
+].join("\n")
+assert.throws(() => assertStableRustToolchains(rustPinCanary, "canary"), /must specify stable explicitly/)
+assert.doesNotThrow(() => assertStableRustToolchains(`${rustPinCanary}\n        with:\n          toolchain: stable`, "canary"))
+assert.doesNotThrow(() => assertStableRustToolchains([
+  "jobs:",
+  "  audit:",
+  "    steps:",
+  "      - uses: dtolnay/rust-toolchain@0123456789012345678901234567890123456789 # reviewed pin",
+  "        with:",
+  "          toolchain: stable"
+].join("\n"), "sequence canary"))
 
 // Every external Action is pinned to an immutable commit. Dependabot keeps
 // those reviewed pins current through the github-actions ecosystem updater.
@@ -94,10 +149,7 @@ for (const [file, workflow] of workflows) {
     if (reference.startsWith("./")) continue
     assert.match(reference, /@[0-9a-f]{40}$/, `${file} action must use a full commit SHA: ${reference}`)
   }
-  for (const match of workflow.matchAll(/^[ ]*(?:-[ ]+)?uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}\s*$/gm)) {
-    const actionBlock = workflow.slice(match.index, match.index + 180)
-    assert.match(actionBlock, /\n\s+with:\n\s+toolchain:\s+stable(?:\s|$)/, `${file} must specify stable explicitly when rust-toolchain is SHA-pinned`)
-  }
+  assertStableRustToolchains(workflow, file)
   assert.match(workflow, /^permissions:\s*(?:\{\}|\n)/m, `${file} must declare top-level permissions`)
 
   const missingTimeouts = []
