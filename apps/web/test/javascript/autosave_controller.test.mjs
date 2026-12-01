@@ -90,6 +90,58 @@ test("disconnect closes the IndexedDB connection after its open request settles"
   assert.equal(controller.database, null)
 })
 
+test("disconnect keeps IndexedDB open through legacy draft adoption", async () => {
+  let closed = 0
+  let releaseLegacyRead
+  let markLegacyReadStarted
+  const legacyReadStarted = new Promise(resolve => { markLegacyReadStarted = resolve })
+  const legacyRead = new Promise(resolve => { releaseLegacyRead = resolve })
+  const database = { close() { closed += 1 } }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: { querySelector: () => null },
+    active: true,
+    database: Promise.resolve(database),
+    flow: { dispose() {} },
+    editorReadyCleanup: null,
+    requestTimeout: null,
+    requestController: null,
+    hasConflictTarget: false,
+    isNewWork: true,
+    localDraftKey: "document:new:/documents/new:tab-1",
+    legacyLocalDraftKey: "document:new:/documents/new",
+    snapshot: () => "",
+    readDraft: async key => {
+      if (key === "document:new:/documents/new:tab-1") return null
+      markLegacyReadStarted()
+      return legacyRead
+    },
+    writeDraft: async () => {
+      assert.notEqual(controller.database, null)
+      assert.equal(closed, 0)
+      return true
+    },
+    deleteDraft: async () => {
+      assert.notEqual(controller.database, null)
+      assert.equal(closed, 0)
+      return true
+    }
+  })
+  controller.restorePromise = controller.restoreLocalDraft()
+  await legacyReadStarted
+
+  controller.disconnect()
+  assert.notEqual(controller.database, null)
+  assert.equal(closed, 0)
+
+  releaseLegacyRead({ key: "document:new:/documents/new", snapshot: "# Legacy", values: ["# Legacy"], updatedAt: Date.now() })
+  await controller.restorePromise
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(closed, 1)
+  assert.equal(controller.database, null)
+})
+
 test("Rails autosave rebuilds its payload after recovery storage finishes", async () => {
   const sourceField = { name: "presentation[source]", value: "# Before" }
   const titleField = { name: "presentation[title]", value: "Before" }

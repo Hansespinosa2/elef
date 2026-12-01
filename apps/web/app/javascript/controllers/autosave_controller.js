@@ -61,14 +61,23 @@ export default class extends Controller {
     // activated: one session per edited work, disposed on disconnect).
     this.flow = this.createSession()
     this.attachSessionToEditor()
-    this.restoreLocalDraft()
+    this.restorePromise = this.restoreLocalDraft()
   }
 
   disconnect() {
     this.active = false
     const database = this.database
-    this.database = null
-    Promise.resolve(database).then((opened) => opened?.close()).catch(() => {})
+    const closeDatabase = () => {
+      if (this.database === database) this.database = null
+      return Promise.resolve(database).then((opened) => opened?.close()).catch(() => {})
+    }
+    // Legacy-key adoption can span a read, write, and delete. Keep the handle
+    // available until that sequence settles, then release it for Turbo visits.
+    if (this.restorePromise) {
+      void Promise.resolve(this.restorePromise).catch(() => {}).then(closeDatabase)
+    } else {
+      void closeDatabase()
+    }
     if (this.hasConflictTarget) {
       this.conflictTarget.removeEventListener("cancel", this.preventConflictDismiss)
       this.conflictTarget.removeEventListener("click", this.resolveConflictClick)
