@@ -2,6 +2,7 @@ import { Controller } from "@hotwired/stimulus"
 import { mediaInsertText } from "@elef/work-model/document-transforms"
 import { bindEditorAction } from "../lib/editor_actions.js"
 import { runtimeFetch } from "../lib/runtime_fetch.js"
+import { ensureRuntimeMediaPersisted } from "../lib/runtime_media_persistence.js"
 
 interface MediaTransferItem {
   kind: string;
@@ -18,10 +19,6 @@ interface MediaTransfer {
 interface SourceRange {
   from: number;
   to: number;
-}
-
-interface PreviewControllerHandle {
-  urlValue: string;
 }
 
 interface AutosaveControllerHandle {
@@ -440,91 +437,7 @@ export default class extends Controller<HTMLElement> {
 
   async ensurePersisted(): Promise<boolean> {
     if (this.enabledValue && this.uploadUrlValue) return true
-
-    const form = (this.element.closest("form") || this.element) as HTMLFormElement
-    const kind = this.hasWorkKindValue ? this.workKindValue : "presentation"
-    const fallbackTitle = kind === "document" ? "Untitled document" : "Untitled presentation"
-    const title = form.querySelector<HTMLInputElement>(`input[name="${kind}[title]"]`)?.value || fallbackTitle
-    const source = this.editor?.value || form.querySelector<HTMLTextAreaElement>(`textarea[name="${kind}[source]"]`)?.value || ""
-    const theme = form.querySelector<HTMLSelectElement>(`select[name="${kind}[theme]"]`)?.value || ""
-    const typography = form.querySelector<HTMLSelectElement>(`select[name="${kind}[typography]"]`)?.value || ""
-
-    const csrfToken = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content || ""
-    const body = new FormData()
-    body.append(`${kind}[title]`, title)
-    body.append(`${kind}[source]`, source)
-    body.append(`${kind}[theme]`, theme)
-    body.append(`${kind}[typography]`, typography)
-    body.append("editor_mode", form.querySelector<HTMLInputElement>('[name="editor_mode"]')?.value || "visual")
-
-    const response = await fetch(form.action, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "X-CSRF-Token": csrfToken
-      },
-      body
-    })
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      throw new Error(errorData.errors?.join(", ") || `Failed to save new ${kind} before upload.`)
-    }
-
-    const data = await response.json()
-    this.enabledValue = true
-    this.uploadUrlValue = data.upload_url
-    const workUrl = data.upload_url.replace(/\/assets\/?$/, "")
-    if (form) {
-      form.action = workUrl
-      let methodInput = form.querySelector<HTMLInputElement>('input[name="_method"]')
-      if (!methodInput) {
-        methodInput = document.createElement("input")
-        methodInput.type = "hidden"
-        methodInput.name = "_method"
-        methodInput.value = "patch"
-        form.prepend(methodInput)
-      }
-      let lockInput = form.querySelector<HTMLInputElement>(`input[name="${kind}[lock_version]"]`)
-      if (!lockInput) {
-        lockInput = document.createElement("input")
-        lockInput.type = "hidden"
-        lockInput.name = `${kind}[lock_version]`
-        form.prepend(lockInput)
-      }
-      lockInput.value = data.lock_version ?? 0
-
-      let baseRevInput = form.querySelector<HTMLInputElement>(`input[name="${kind}[base_revision]"]`)
-      if (!baseRevInput) {
-        baseRevInput = document.createElement("input")
-        baseRevInput.type = "hidden"
-        baseRevInput.name = `${kind}[base_revision]`
-        form.prepend(baseRevInput)
-      }
-      baseRevInput.value = data.revision_token || ""
-
-      let sessionInput = form.querySelector<HTMLInputElement>(`input[name="${kind}[edit_session_id]"]`)
-      if (!sessionInput) {
-        sessionInput = document.createElement("input")
-        sessionInput.type = "hidden"
-        sessionInput.name = `${kind}[edit_session_id]`
-        sessionInput.value = typeof globalThis.crypto?.randomUUID === "function" ? crypto.randomUUID() : Math.random().toString(36).slice(2)
-        form.prepend(sessionInput)
-      }
-
-      const previewController = this.application.getControllerForElementAndIdentifier(this.element, "preview") as (Controller & PreviewControllerHandle) | null
-      if (previewController) {
-        previewController.urlValue = `${workUrl}/preview`
-      }
-      const autosaveController = this.application.getControllerForElementAndIdentifier(this.element, "autosave") as (Controller & AutosaveControllerHandle) | null
-      if (autosaveController) {
-        autosaveController.workIdValue = data.id
-        autosaveController.saveEnabledValue = true
-        autosaveController.updateRevisionTokens(data)
-      }
-    }
-    window.history.replaceState({}, "", data.edit_url || `${workUrl}/edit`)
-    return true
+    return ensureRuntimeMediaPersisted(this.application, this)
   }
 
   async upload(file: File, range: SourceRange | null, { rangeId = null }: { rangeId?: number | null } = {}): Promise<void> {

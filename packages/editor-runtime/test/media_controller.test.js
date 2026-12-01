@@ -1,20 +1,18 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { loadPackageSource } from "./shared/package_source.mjs"
+import MediaController, {
+  imageTypeForFilename,
+  isMediaTransferTypes,
+  urlFromTransfer
+} from "../src/controllers/media_controller.ts"
 
-// editor_actions.ts is import-free, so the suite inlines the real module
-// source. document-transforms keeps resolving the real work-model bundle:
-// media drop paths expand real snippets, so this file stays in the dist
-// smoke lane for that entry (see docs/development.md).
-const editorActionsSource = await loadPackageSource("packages/editor-runtime/src/lib/editor_actions.ts")
-const source = (await loadPackageSource("packages/editor-runtime/src/controllers/media_controller.ts"))
-  .replace(/^import\s+{[^}]+}\s+from\s+["']@hotwired\/stimulus["'];?\n/m, "class Controller {}\n")
-  .replace('import { runtimeFetch } from "../lib/runtime_fetch.js"', "const runtimeFetch = (_application, ...args) => globalThis.fetch(...args)")
-  .replace('from "@elef/work-model/document-transforms"', `from "${import.meta.resolve("@elef/work-model/document-transforms")}"`)
-  .replace('import { bindEditorAction } from "../lib/editor_actions.js"', () => editorActionsSource)
-const mediaModule = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
-
-const { isMediaTransferTypes, urlFromTransfer, imageTypeForFilename } = mediaModule
+function makeMediaController(properties = {}) {
+  const controller = Object.create(MediaController.prototype)
+  for (const [name, value] of Object.entries({ hasStatusTarget: false, ...properties })) {
+    Object.defineProperty(controller, name, { value, writable: true, configurable: true })
+  }
+  return controller
+}
 
 test("isMediaTransferTypes recognizes OS file drops across browsers", () => {
   assert.equal(isMediaTransferTypes(["Files"]), true)
@@ -63,7 +61,7 @@ test("isMediaTransferTypes defensively handles non-Array DOMStringList objects w
 })
 
 test("filesFromTransfer prefers the file list and reads items only as a fallback", () => {
-  const media = new mediaModule.default()
+  const media = makeMediaController()
   const listed = { name: "same.png" }
   const duplicate = { name: "same.png" }
   let duplicateReads = 0
@@ -86,16 +84,18 @@ test("filesFromTransfer prefers the file list and reads items only as a fallback
 })
 
 test("sourceDragOver accepts a DOMStringList Files transfer and marks it for copying", () => {
-  const media = new mediaModule.default()
+  const media = makeMediaController({
+    element: {
+      dataset: { editorMode: "source" },
+      querySelector: () => ({ editorController: { editingMode: "source", view: {} } })
+    }
+  })
   const surface = {
     classList: { classes: new Set(), add(value) { this.classes.add(value) } },
     closest() { return this }
   }
   const editor = { editingMode: "source", view: {} }
-  media.element = {
-    dataset: { editorMode: "source" },
-    querySelector: () => ({ editorController: editor })
-  }
+  media.element.querySelector = () => ({ editorController: editor })
   const types = { 0: "Files", length: 1, item: () => "Files" }
   const event = {
     currentTarget: surface,
@@ -112,15 +112,17 @@ test("sourceDragOver accepts a DOMStringList Files transfer and marks it for cop
 })
 
 test("pasting a file outside the editor does not intercept the event or upload it", () => {
-  const media = new mediaModule.default()
+  const media = makeMediaController({
+    element: {
+      dataset: { editorMode: "source" },
+      querySelector: () => ({ editorController: { editingMode: "source", view: {} } })
+    }
+  })
   const originalDocument = globalThis.document
   const editor = { editingMode: "source", view: {}, selectionStart: 0, selectionEnd: 0 }
   let uploadAttempts = 0
   globalThis.document = { activeElement: null }
-  media.element = {
-    dataset: { editorMode: "source" },
-    querySelector: () => ({ editorController: editor })
-  }
+  media.element.querySelector = () => ({ editorController: editor })
   media.upload = () => { uploadAttempts += 1 }
   const event = {
     target: { closest: () => null },

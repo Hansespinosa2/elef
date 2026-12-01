@@ -52,6 +52,7 @@ sequenceDiagram
 - The child-process kill matrix runs 50 times per point in Linux and macOS CI, confirming complete old-or-new source bytes and stale-temp cleanup. It does not simulate physical power loss; temp-file `sync_all` and parent-directory sync after rename are the durability path, but device-level power loss is not directly verified.
 - Conflict handling is exercised by core save checks, save-flow unit tests, and the shared webview conflict scenario. CI measures the final fingerprint-check-to-rename interval against the 250 ms p95 budget. This narrows the accepted race; it does not eliminate an external write in that final interval.
 - Safe on synced folders in the common cases; a sync tool producing a conflicted copy is handled by the source-file rule ([data-format.md](../data-format.md)).
+- Media upload pre-save is a Rails host callback injected into the shared editor runtime; desktop opens a persisted local Work and sends media through its Tauri command client. Rails form fields and CSRF handling do not belong in the shared media controller.
 
 ## Revisit when
 

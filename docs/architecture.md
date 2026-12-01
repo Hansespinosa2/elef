@@ -67,7 +67,7 @@ apps/desktop/frontend/build.mjs resolves `@elef/editor-runtime` (and the `@elef/
 
 The shared application calls named library services. The desktop entry creates one Tauri command client and injects it into library, editor, media, authoring, export, diagnostic, and update adapters; Tauri command names and IPC stay inside `apps/desktop/frontend/src`. The editor transport adapter alone owns source `base_hash` state. Rails-owned frontend code does not invoke Tauri commands.
 
-The desktop media adapter owns its preview, upload, and work-asset URL schemes. It injects a fetch callback into the shared editor runtime for preview and media requests; it does not replace the webview's global `fetch`. Shared frontend modules receive desktop URLs as opaque values, and Rails-owned JavaScript does not name desktop protocols.
+The desktop media adapter owns its preview, upload, and work-asset URL schemes and injects a fetch callback into the shared editor runtime. Rails injects its `ensureMediaPersisted` callback from `apps/web/app/javascript/host/rails-media-persistence.js`, which owns form submission, CSRF, and new-work URL updates. The webview's global `fetch` is never replaced, shared frontend modules receive desktop URLs as opaque values, and Rails-owned JavaScript does not name desktop protocols.
 
 apps/web/app/views/desktop_host.html is a static desktop host shell consumed by the build, not a Rails response. Shared editor, library, and graph behavior lives in `packages/client`; shared styles live in Rails-owned `apps/web/app/assets`.
 

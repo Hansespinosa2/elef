@@ -1,5 +1,6 @@
 import { application } from "../controllers/application.js"
 import { configureRuntimeFetch } from "./runtime_fetch.js"
+import { configureRuntimeMediaPersistence, type EnsureMediaPersisted } from "./runtime_media_persistence.js"
 import { installEditorRuntimeErrorHook } from "./editor_runtime_errors.js"
 import appearanceController from "../controllers/appearance_controller.js"
 import artLayoutController from "../controllers/art_layout_controller.js"
@@ -24,8 +25,12 @@ let editorRuntimeRegistered = false
 // (editor_runtime.ts); never import them here, or the Stable bundle and its
 // exclusion proof silently regain them. Same synchronous contract as the Dev
 // registration (see editor_runtime.ts).
-export function registerEditorRuntime(options: { fetchImpl?: typeof fetch } = {}): void {
+export function registerEditorRuntime(options: {
+  fetchImpl?: typeof fetch;
+  ensureMediaPersisted?: EnsureMediaPersisted;
+} = {}): void {
   if (options.fetchImpl) configureRuntimeFetch(application, options.fetchImpl)
+  if (options.ensureMediaPersisted) configureRuntimeMediaPersistence(application, options.ensureMediaPersisted)
   if (editorRuntimeRegistered) return
   editorRuntimeRegistered = true
   register("editor", editorController)

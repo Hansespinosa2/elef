@@ -44,6 +44,7 @@ pin "@elef/client/editor", to: "client/dist/editor.js" # CodeMirror editing engi
 pin "@elef/client/python-worker", to: "client/dist/python-worker.js", preload: false # dedicated Web Worker spawned only when executable python blocks exist
 pin "host/rails-http-host", to: "host/rails-http-host.js", preload: false # client-shell pages only; fetch on mount
 pin "host/rails-authoring-settings-transport", to: "host/rails-authoring-settings-transport.js", preload: false # client-shell pages only; fetch on mount
+pin "host/rails-media-persistence", to: "host/rails-media-persistence.js", preload: false # editor shell supplies unsaved-media persistence
 pin "bug_report_response", to: "bug_report_response.js"
 pin "@elef/work-model", to: "work-model/dist/elef-work-model.js", preload: false # map barrel; open path uses style-vocab only, barrel fetches on demand
 pin "@elef/work-model/document-map", to: "work-model/dist/document-map.js", preload: false # export/library paths only; open path uses style-vocab
