@@ -860,6 +860,10 @@ export function mountPythonRunButton(container: HTMLElement, code: string): HTML
   button.textContent = "Run Python"
   button.setAttribute("aria-label", "Run this Python block")
   button.title = "Run Python code in an isolated worker"
+  button.addEventListener("mousedown", (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+  })
   const hint = doc.createElement("span")
   hint.className = "elef-python-run-hint"
   hint.textContent = "Run imported code only if you trust its source."

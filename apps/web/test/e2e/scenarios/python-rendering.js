@@ -33,8 +33,8 @@ export async function pythonRenderingWorkflow(ui) {
   try {
     await ui.replaceSource(PYTHON_PARITY_SOURCE)
     await ui.waitForSaved(PYTHON_PARITY_SOURCE)
-    await ui.refreshPreview()
     await ui.showVisualMode()
+    await ui.refreshPreview()
     await ui.waitForPythonBlocks(2)
     await ui.runPythonBlock(0)
     await ui.runPythonBlock(1)

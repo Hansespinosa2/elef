@@ -799,8 +799,20 @@ class WebEditorUi {
 
   async runPythonBlock(index) {
     const block = this.page.locator(".editor-projection .elef-python-block").nth(index)
-    await block.locator("button.elef-python-viewer-run-button").click()
-    await expect.poll(() => block.locator(".elef-python-frame").count(), { timeout: 15_000 }).toBeGreaterThan(0)
+    const button = block.locator("button.elef-python-viewer-run-button")
+    await button.click({ timeout: 5_000 })
+    await expect.poll(() => button.textContent(), { timeout: 5_000 }).toMatch(/Running…|Run again|Try again/)
+    const state = async () => block.evaluate(element => ({
+      hasFrame: Boolean(element.querySelector(".elef-python-frame")),
+      processed: element.dataset.processed,
+      button: element.querySelector("button.elef-python-viewer-run-button")?.textContent || "",
+      error: element.querySelector(".elef-python-traceback")?.textContent || ""
+    }))
+    await expect.poll(state, { timeout: 15_000 }).toMatchObject({ processed: "true" })
+    const result = await state()
+    if (!result.hasFrame) {
+      throw new Error(`Python block ${index} failed to execute: ${result.error || `button=${result.button || "missing"}`}`)
+    }
   }
 
   async readPythonBlockSemantics() {
