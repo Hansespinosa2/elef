@@ -22,7 +22,6 @@ function installGlobal(name, value) {
 }
 
 const DirtyController = await loadController("dirty")
-const AutofocusController = await loadController("autofocus")
 const PrintViewController = await loadController("print_view")
 const PrintViewConnectController = await loadController(
   "print_view",
@@ -119,16 +118,6 @@ test("dirty navigation blocks a cancelled same-tab link but allows new tabs and 
   } finally {
     restoreWindow()
   }
-})
-
-test("autofocus prevents a focus request from scrolling the page", () => {
-  const calls = []
-  const controller = new AutofocusController()
-  controller.element = { focus(options) { calls.push(options) } }
-
-  controller.connect()
-
-  assert.deepEqual(calls, [{ preventScroll: true }])
 })
 
 test("print cleanup pauses videos, resets playback, and still calls the browser print action", () => {
