@@ -7,7 +7,7 @@ import { parseHTML } from "linkedom"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../..")
 const read = relative => readFile(path.join(root, relative), "utf8")
-const [hostTemplate, shellStyles, applicationStylesheetIndex, application, bootstrap, editorRuntime, build, editorView, clientLibrary, fileLibraryTransport, authoringRegistryLoader] = await Promise.all([
+const [hostTemplate, shellStyles, applicationStylesheetIndex, application, bootstrap, editorRuntime, build, editorView, clientLibrary, fileLibraryTransport, authoringRegistryLoader, tauriAdapters] = await Promise.all([
   read("apps/web/app/views/desktop_host.html"),
   read("apps/web/app/assets/stylesheets/file_library_host.css"),
   read("apps/web/app/assets/stylesheets/application.css"),
@@ -18,7 +18,8 @@ const [hostTemplate, shellStyles, applicationStylesheetIndex, application, boots
   read("packages/editor-runtime/src/lib/editor_view.ts"),
   read("packages/client/src/features/library/LibraryApp.tsx"),
   read("apps/desktop/frontend/src/file-library-transport.js"),
-  read("apps/desktop/frontend/src/authoring-registry-loader.js")
+  read("apps/desktop/frontend/src/authoring-registry-loader.js"),
+  read("apps/desktop/frontend/src/tauri-adapters.js")
 ])
 const fileLibraryTransportBase = await read("apps/desktop/frontend/src/file-library-transport-base.js")
 const stableFileLibraryTransport = await read("apps/desktop/frontend/src/file-library-transport-stable.js")
@@ -110,11 +111,11 @@ test("desktop uses the Rails app shell and shared editor width instead of a seco
 
 test("the native entry point only wires Tauri APIs into the shared application", () => {
   assert.match(bootstrap, /startFileLibraryApplication\(/)
-  assert.match(bootstrap, /const command = createTauriCommandClient\(invoke\)/)
-  assert.match(bootstrap, /createFileLibraryTransport\(\{ invoke: command \}\)/)
+  assert.match(tauriAdapters, /createTauriCommandClient\(invoke\)/)
+  assert.match(tauriAdapters, /createFileLibraryTransport\(\{ invoke: command \}\)/)
   assert.doesNotMatch(bootstrap, /document\.querySelector|innerHTML|\.textContent|\.classList/)
   assert.doesNotMatch(bootstrap, /desktop-shell\.css|desktop-rendered-content\.css/)
-  assert.match(bootstrap, /createFileLibraryTransport\(\{ invoke: command \}\)/)
+  assert.match(bootstrap, /createDesktopTauriAdapters\(invoke\)/)
   assert.match(application, /fileLibrary\.listWorkFolders\(\)/)
   assert.doesNotMatch(application, /\binvoke\s*\(/)
   assert.doesNotMatch(application, /["'](?:get_library_status|list_work_folders|create_work_folder|save_source|install_update)["']/)
