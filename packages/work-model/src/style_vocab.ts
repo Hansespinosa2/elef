@@ -354,10 +354,12 @@ interface YamlBlockScalarInfo {
   explicitIndent: number | null;
 }
 
-function yamlBlockScalarInfo(line: string): YamlBlockScalarInfo | null {
-  const mapping = /^([ \t]*)(?:[A-Za-z_0-9][\w-]*|"[^\"]+"|'[^']+')\s*:\s*(.*)$/.exec(line)
-  if (!mapping) return null
-  const value = mapping[2] ?? ""
+interface YamlBlockScalarSpan {
+  end: number;
+  skipStart: number;
+}
+
+function yamlBlockScalarHeaderInfo(value: string, parentIndent: number): YamlBlockScalarInfo | null {
   let cursor = 0
   while (cursor < value.length) {
     while (/\s/.test(value[cursor] ?? "")) cursor += 1
@@ -369,33 +371,74 @@ function yamlBlockScalarInfo(line: string): YamlBlockScalarInfo | null {
   if (!indicator) return null
   const explicitIndent = indicator[2]?.match(/[1-9]/)?.[0]
   return {
-    parentIndent: mapping[1]?.length ?? 0,
+    parentIndent,
     explicitIndent: explicitIndent ? Number(explicitIndent) : null
   }
 }
 
-function yamlBlockScalarNodeEnd(
+function yamlBlockScalarInfo(line: string): YamlBlockScalarInfo | null {
+  const mapping = /^([ \t]*)(?:"(?:[^"\\]|\\.)+"|'(?:[^']|'')+'|[^ \t#].*?)\s*:(?=\s|$)\s*(.*)$/.exec(line)
+  if (!mapping) return null
+  return yamlBlockScalarHeaderInfo(mapping[2] ?? "", mapping[1]?.length ?? 0)
+}
+
+function frontMatterLineWithoutMarkdownComments(
   source: string,
   line: SourceLine,
-  metadataEnd: number,
   markdownComments: readonly { start: number; end: number }[]
-): number {
-  const visibleLine = source.slice(line.start, line.end).replace(/(?:\r\n|\r|\n)$/, "")
-  let infoLine = visibleLine
+): string {
+  const contentEnd = line.end - (/(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0].length ?? 0)
+  let visibleLine = source.slice(line.start, contentEnd)
   for (const comment of markdownComments) {
     if (comment.end <= line.start) continue
-    if (comment.start >= line.end) break
+    if (comment.start >= contentEnd) break
     const start = Math.max(line.start, comment.start) - line.start
-    const end = Math.min(line.end, comment.end) - line.start
-    infoLine = infoLine.slice(0, start) + " ".repeat(end - start) + infoLine.slice(end)
+    const end = Math.min(contentEnd, comment.end) - line.start
+    visibleLine = visibleLine.slice(0, start) + " ".repeat(end - start) + visibleLine.slice(end)
   }
-  const info = yamlBlockScalarInfo(infoLine)
-  if (!info) return line.end
+  return visibleLine
+}
 
-  let nodeEnd = line.end
+function yamlBlockScalarSpanForLine(
+  source: string,
+  line: SourceLine,
+  lines: readonly SourceLine[],
+  lineIndex: number,
+  metadataEnd: number,
+  markdownComments: readonly { start: number; end: number }[]
+): YamlBlockScalarSpan | null {
+  const visibleLine = frontMatterLineWithoutMarkdownComments(source, line, markdownComments)
+  let info = yamlBlockScalarInfo(visibleLine)
+  let scanStart = line.end
+  let spanEnd = line.end
+  let skipStart = line.end
+
+  if (!info) {
+    const emptyMapping = /^([ \t]*)(?:"(?:[^"\\]|\\.)+"|'(?:[^']|'')+'|[^ \t#].*?)\s*:(?=\s|$)\s*(?:#.*)?$/.exec(visibleLine)
+    if (!emptyMapping) return null
+    const mappingIndent = emptyMapping[1]?.length ?? 0
+    for (let index = lineIndex + 1; index < lines.length; index += 1) {
+      const candidate = lines[index]
+      if (!candidate) continue
+      const candidateText = frontMatterLineWithoutMarkdownComments(source, candidate, markdownComments)
+      if (!candidateText.trim()) continue
+      if (/^[ \t]*#/.test(candidateText)) continue
+      const headerIndent = /^[ \t]*/.exec(candidateText)?.[0].length ?? 0
+      if (headerIndent <= mappingIndent) return null
+      info = yamlBlockScalarHeaderInfo(candidateText.slice(headerIndent), headerIndent)
+      if (!info) return null
+      scanStart = candidate.end
+      spanEnd = candidate.end
+      skipStart = candidate.end
+      break
+    }
+    if (!info) return null
+  }
+
   let contentIndent = info.explicitIndent === null ? null : info.parentIndent + info.explicitIndent
-  for (const continuation of sourceLines(source, line.end, metadataEnd)) {
-    const content = continuation.text
+  for (const continuation of lines) {
+    if (continuation.start < scanStart || continuation.start >= metadataEnd) continue
+    const content = frontMatterLineWithoutMarkdownComments(source, continuation, markdownComments)
     if (!content.trim()) continue
     const indent = /^[ \t]*/.exec(content)?.[0].length ?? 0
     if (contentIndent === null) {
@@ -404,13 +447,25 @@ function yamlBlockScalarNodeEnd(
     } else if (indent < contentIndent) {
       break
     }
-    nodeEnd = continuation.end
+    spanEnd = continuation.end
   }
-  return nodeEnd
+  return { end: spanEnd, skipStart }
+}
+
+function yamlBlockScalarNodeEnd(
+  source: string,
+  line: SourceLine,
+  metadataEnd: number,
+  markdownComments: readonly { start: number; end: number }[]
+): number {
+  const lines = sourceLines(source, line.start, metadataEnd)
+  const span = yamlBlockScalarSpanForLine(source, line, lines, 0, metadataEnd, markdownComments)
+  return span?.end ?? line.end
 }
 
 function hiddenYamlComment(text: string): string {
-  return `<!-- ${text.replace(/-->/g, "--&gt;")} -->`
+  const safeText = text.replace(/<!--/g, "&lt;!--").replace(/--!>/g, "--!&gt;").replace(/-->/g, "--&gt;")
+  return `<!-- ${safeText} -->`
 }
 
 function yamlCommentsInLines(
@@ -419,30 +474,14 @@ function yamlCommentsInLines(
   markdownComments: readonly { start: number; end: number }[]
 ): Array<{ start: number; text: string }> {
   const notes: Array<{ start: number; text: string }> = []
-  let blockScalar: YamlBlockScalarInfo | null = null
-  let blockScalarContentIndent: number | null = null
-  for (const line of lines) {
+  let blockScalarSkipStart = -1
+  let blockScalarSkipEnd = -1
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex]!
+    if (line.start >= blockScalarSkipStart && line.start < blockScalarSkipEnd) continue
     const lineEnding = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
     const contentEnd = line.end - lineEnding.length
-    let visibleLine = source.slice(line.start, contentEnd)
-    for (const comment of markdownComments) {
-      if (comment.end <= line.start) continue
-      if (comment.start >= contentEnd) break
-      const start = Math.max(line.start, comment.start) - line.start
-      const end = Math.min(contentEnd, comment.end) - line.start
-      visibleLine = visibleLine.slice(0, start) + " ".repeat(end - start) + visibleLine.slice(end)
-    }
-    if (blockScalar) {
-      const indent = /^[ \t]*/.exec(visibleLine)?.[0].length ?? 0
-      if (!visibleLine.trim() || (blockScalarContentIndent === null
-        ? indent > blockScalar.parentIndent
-        : indent >= blockScalarContentIndent)) {
-        if (visibleLine.trim() && blockScalarContentIndent === null) blockScalarContentIndent = indent
-        continue
-      }
-      blockScalar = null
-      blockScalarContentIndent = null
-    }
+    const visibleLine = frontMatterLineWithoutMarkdownComments(source, line, markdownComments)
     const commentStart = yamlTrailingCommentStart(visibleLine)
     if (commentStart !== null) {
       const hashOffset = visibleLine.indexOf("#", commentStart)
@@ -451,10 +490,11 @@ function yamlCommentsInLines(
         notes.push({ start, text: source.slice(start, contentEnd).trimEnd() })
       }
     }
-    blockScalar = yamlBlockScalarInfo(visibleLine)
-    blockScalarContentIndent = blockScalar && blockScalar.explicitIndent !== null
-      ? blockScalar.parentIndent + blockScalar.explicitIndent
-      : null
+    const span = yamlBlockScalarSpanForLine(source, line, lines, lineIndex, lines.at(-1)?.end ?? line.end, markdownComments)
+    if (span) {
+      blockScalarSkipStart = span.skipStart
+      blockScalarSkipEnd = span.end
+    }
   }
   return notes
 }
@@ -634,7 +674,17 @@ function updateFrontMatterLine(
     const retainedNotes = retainedMarkdownComments.map(comment => `${indentation}${source.slice(comment.start, comment.end)}`)
     const movedYamlComments = flowValue.comments.map(comment => `${indentation}${comment.text}`).join(eol)
     if (remove) {
-      const trailingCommentStart = yamlTrailingCommentStart(flowValue.suffix)
+      const removedMarkdownComments = comments.filter(comment =>
+        comment.start < flowValue.replaceEnd && line.start < comment.end
+      )
+      if (removedMarkdownComments.some(comment => comment.start < line.start || comment.end > flowValue.replaceEnd)) return source
+      const suffixLine: SourceLine = {
+        start: flowValue.end,
+        end: flowValue.end + flowValue.suffix.length,
+        text: flowValue.suffix
+      }
+      const visibleSuffix = frontMatterLineWithoutMarkdownComments(source, suffixLine, comments)
+      const trailingCommentStart = yamlTrailingCommentStart(visibleSuffix)
       const trailingYamlComment = trailingCommentStart === null
         ? null
         : {
@@ -644,7 +694,7 @@ function updateFrontMatterLine(
       const retainedComments = [
         ...flowValue.comments,
         ...(trailingYamlComment ? [trailingYamlComment] : []),
-        ...retainedMarkdownComments.map(comment => ({
+        ...removedMarkdownComments.map(comment => ({
           start: comment.start,
           text: source.slice(comment.start, comment.end)
         }))
@@ -659,6 +709,12 @@ function updateFrontMatterLine(
       (movedYamlComments ? `${eol}${movedYamlComments}` : "") + flowValue.lineEnding
     return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
   }
+  if (remove && blockScalarEnd > line.end) {
+    const scalarLines = sourceLines(source, line.start, blockScalarEnd)
+    const yamlNotes = yamlCommentsInLines(source, scalarLines, comments)
+      .map(note => ({ ...note, text: hiddenYamlComment(note.text) }))
+    return replaceFrontMatterKeepingComments(source, line.start, blockScalarEnd, "", yamlNotes)
+  }
   if (!lineComments.length) {
     if (remove) return replaceFrontMatterKeepingComments(source, line.start, blockScalarEnd)
     const separator = source.slice(line.start, valueStart).endsWith(":") ? " " : ""
@@ -667,24 +723,6 @@ function updateFrontMatterLine(
   }
 
   if (remove) {
-    if (blockScalarEnd > line.end) {
-      if (lineComments.some(comment => comment.start < line.start || comment.end > line.end)) return source
-      const notes = lineComments.map(comment => ({
-        start: comment.start,
-        text: source.slice(comment.start, comment.end)
-      }))
-      const trailingYamlComment = yamlTrailingComment(source.slice(valueStart, contentEnd)).trim()
-      const trailingCommentStart = yamlTrailingCommentStart(source.slice(valueStart, contentEnd))
-      if (trailingYamlComment && trailingCommentStart !== null) {
-        notes.push({ start: valueStart + trailingCommentStart, text: trailingYamlComment })
-      }
-      const indentation = /^[ \t]*/.exec(line.text)?.[0] ?? ""
-      const retained = notes.sort((left, right) => left.start - right.start)
-        .map(note => `${indentation}${note.text}`)
-        .join(lineEnding || "\n")
-      return source.slice(0, line.start) + (retained ? `${retained}${lineEnding || "\n"}` : "") +
-        source.slice(blockScalarEnd)
-    }
     if (commentsStayOnLine) {
       const firstComment = lineComments[0]!
       const indentation = /^[ \t]*/.exec(source.slice(line.start, firstComment.start))?.[0] ?? ""

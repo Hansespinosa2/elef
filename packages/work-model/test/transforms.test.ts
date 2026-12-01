@@ -126,10 +126,19 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
     withFrontMatterValue('---\nitems: [a] # rationale\n---\n# Body', "items", null),
     '<!-- # rationale -->\n# Body'
   )
+  assert.equal(
+    withFrontMatterValue('---\ntheme: dark # note <!-- opener --> --!> tail\n---\n# Body', "theme", null),
+    '<!-- # note &lt;!-- opener --&gt; --!&gt; tail -->\n# Body'
+  )
   const interleavedFlowNotes = '---\nitems: [a,\n  <!-- first note -->\n  # second note\n  b]\nother: x\n---\n# Body'
   assert.equal(
     withFrontMatterValue(interleavedFlowNotes, "items", null),
     '---\n<!-- first note -->\n# second note\nother: x\n---\n# Body'
+  )
+  const trailingFlowNote = '---\nitems: [a] <!-- keep after value # literal -->\nother: x\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(trailingFlowNote, "items", null),
+    '---\n<!-- keep after value # literal -->\nother: x\n---\n# Body'
   )
 })
 
@@ -153,6 +162,24 @@ test("removing a YAML block scalar drops its data without exposing comment-like 
   assert.equal(
     withFrontMatterValue(explicitScalar, "description", null),
     '<!-- # keep this YAML note -->\n# Body'
+  )
+
+  const nextLineIndicator = '---\ndescription:\n  |2-\n    # literal block-scalar data\ntheme: dark\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(nextLineIndicator, "description", null),
+    '---\ntheme: dark\n---\n# Body'
+  )
+
+  const dottedKey = '---\na.b: |2\n  literal data\n  # literal comment-like data\ntheme: dark\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(dottedKey, "a.b", null),
+    '---\ntheme: dark\n---\n# Body'
+  )
+
+  const colonKey = '---\na:b: |2\n  literal data\n  # literal comment-like data\ntheme: dark\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(colonKey, "a:b", null),
+    '---\ntheme: dark\n---\n# Body'
   )
 })
 
