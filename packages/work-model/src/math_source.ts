@@ -106,6 +106,43 @@ function sameContainerContext(
   return left.length === right.length && left.every((id, index) => id === right[index])
 }
 
+function containerContextKey(ranges: readonly MathContainerRange[], offset: number): string {
+  return containerContextAt(ranges, offset).join(",")
+}
+
+function offsetAtOrAfter(offsets: readonly number[] | undefined, target: number): number {
+  if (!offsets) return -1
+  let left = 0
+  let right = offsets.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (offsets[middle]! < target) left = middle + 1
+    else right = middle
+  }
+  return offsets[left] ?? -1
+}
+
+function withoutCommentRanges(
+  source: string,
+  start: number,
+  end: number,
+  comments: readonly { start: number; end: number }[]
+): string {
+  if (!comments.length) return source.slice(start, end)
+  const parts: string[] = []
+  let cursor = start
+  for (const comment of comments) {
+    if (comment.end <= cursor) continue
+    if (comment.start >= end) break
+    const commentStart = Math.max(cursor, comment.start)
+    if (commentStart > cursor) parts.push(source.slice(cursor, commentStart))
+    cursor = Math.min(end, Math.max(cursor, comment.end))
+    if (cursor >= end) break
+  }
+  if (cursor < end) parts.push(source.slice(cursor, end))
+  return parts.join("")
+}
+
 function sameInlineContext(
   source: string,
   ranges: readonly MathInlineContext[],
@@ -146,6 +183,17 @@ function completeCommentRanges(
   const ranges: Array<{ start: number; end: number }> = []
   if (!source.includes("<!--")) return ranges
   const protectedOpeners = new Set(protectedFrontMatterCommentOpeners(source))
+  const closersByContext = new Map<string, number[]>()
+  let closerCodeIndex = 0
+  for (let close = source.indexOf("-->"); close >= 0; close = source.indexOf("-->", close + 3)) {
+    while (codeRanges[closerCodeIndex] && codeRanges[closerCodeIndex]!.end <= close) closerCodeIndex += 1
+    const codeRange = codeRanges[closerCodeIndex]
+    if (codeRange && codeRange.start <= close && close < codeRange.end) continue
+    const key = containerContextKey(containers, close)
+    const existing = closersByContext.get(key)
+    if (existing) existing.push(close)
+    else closersByContext.set(key, [close])
+  }
   let codeIndex = 0
   let cursor = 0
   while (cursor < source.length) {
@@ -161,14 +209,11 @@ function completeCommentRanges(
       cursor = codeRange.end
       continue
     }
-    let close = source.indexOf("-->", start + 4)
-    let closeCode = codeRanges[codeIndex]
-    while (closeCode && closeCode.start <= close && close < closeCode.end) {
-      close = source.indexOf("-->", closeCode.end)
-      codeIndex += 1
-      closeCode = codeRanges[codeIndex]
+    const close = offsetAtOrAfter(closersByContext.get(containerContextKey(containers, start)), start + 4)
+    if (close < 0) {
+      cursor = start + 4
+      continue
     }
-    if (close < 0) break
     if (!sameContainerContext(containers, start, close)) {
       cursor = start + 4
       continue
@@ -199,6 +244,7 @@ export function mathSourceAt(
   let foundClose = false
   let commentIndex = 0
   let searchCommentClosers = true
+  const skippedComments: Array<{ start: number; end: number }> = []
   if (commentRanges) {
     const absoluteStart = sourceOffset + start
     let left = 0
@@ -224,6 +270,9 @@ export function mathSourceAt(
       if (commentRanges) {
         const comment = commentRanges[commentIndex]
         if (!comment) break
+        const skippedStart = Math.max(0, comment.start - sourceOffset)
+        const skippedEnd = Math.min(source.length, comment.end - sourceOffset)
+        if (skippedEnd > skippedStart) skippedComments.push({ start: skippedStart, end: skippedEnd })
         end = comment.end - sourceOffset
         commentIndex += 1
         commentStart = (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset
@@ -232,6 +281,7 @@ export function mathSourceAt(
       }
       const commentEnd = source.indexOf("-->", commentStart + 4)
       if (commentEnd >= 0) {
+        skippedComments.push({ start: commentStart, end: commentEnd + 3 })
         end = commentEnd + 3
         closeStart = source.indexOf(close, end)
         continue
@@ -250,8 +300,10 @@ export function mathSourceAt(
     closeStart = source.indexOf(close, end)
   }
   if (!foundClose) return null
+  const interiorStart = start + open.length
   const interior = source.slice(start + open.length, end)
-  if (open === "$" && (!interior || /\s$/.test(interior))) return null
+  const visibleInterior = withoutCommentRanges(source, interiorStart, end, skippedComments)
+  if (open === "$" && (!visibleInterior || /\s$/.test(visibleInterior))) return null
   return { start, end: end + close.length, interior, open, close, display }
 }
 

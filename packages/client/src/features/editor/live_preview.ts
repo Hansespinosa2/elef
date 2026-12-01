@@ -230,7 +230,12 @@ class PreviewWidget extends WidgetType {
 
 const replaceDecoration = (widget: WidgetType | null = null) => Decoration.replace({ ...(widget ? { widget } : {}), inclusive: false })
 const markDecoration = (className: string) => Decoration.mark({ class: className })
-const lineDecoration = (className: string) => Decoration.line({ class: className })
+const lineDecorationValues = new WeakSet<object>()
+const lineDecoration = (className: string) => {
+  const decoration = Decoration.line({ class: className })
+  lineDecorationValues.add(decoration)
+  return decoration
+}
 
 type SelectionState = {
   selection: { ranges: readonly { from: number; to: number }[] }
@@ -685,12 +690,19 @@ function invisibleDirectiveLine(line: string): boolean {
   return /^ {0,3}:::[ \t]*$/.test(line)
 }
 
-function addSyntaxTreeHints(decorations: Range<Decoration>[], state: EditorState, activityState: SelectionState = state): void {
+function addSyntaxTreeHints(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  activityState: SelectionState,
+  tree: ReturnType<typeof syntaxTree> | null
+): void {
   // The Markdown parser is the authority for fenced regions and inline node
   // boundaries. Regex projections above are intentionally conservative; this
   // traversal adds the same styling to parser-recognized nodes without
-  // hiding unknown syntax.
-  const tree = syntaxTree(state)
+  // hiding unknown syntax. If the bounded parse timed out, regex projections
+  // still provide the conservative hints and the partial syntax tree is
+  // deliberately ignored.
+  if (!tree) return
   tree.iterate({
     enter(node) {
       if (node.name === "Blockquote") {
@@ -792,17 +804,19 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
         extensions: currentLanguage.extension
       })
       : state
-    if (syntaxState !== state) ensureSyntaxTree(syntaxState, syntaxState.doc.length, 100)
+    const syntaxTreeForHints = syntaxState === state
+      ? syntaxTree(syntaxState)
+      : ensureSyntaxTree(syntaxState, syntaxState.doc.length, 100)
     const decorations: Range<Decoration>[] = []
     const projectedDecorations: Range<Decoration>[] = []
     const widgetReplacementRanges: Array<{ from: number; to: number }> = []
     addBlockMarkup(projectedDecorations, projectedState, source)
     addInlineMarkup(projectedDecorations, projectedState, source, inlineRangesOutsideFences(source))
-    addSyntaxTreeHints(projectedDecorations, syntaxState, projectedState)
+    addSyntaxTreeHints(projectedDecorations, syntaxState, projectedState, syntaxTreeForHints)
     for (const decoration of projectedDecorations) {
       if (decoration.from === decoration.to) {
         const mapped = projection.originalOffset(decoration.from, "start")
-        const position = decoration.value.spec.attributes ? state.doc.lineAt(mapped).from : mapped
+        const position = lineDecorationValues.has(decoration.value) ? state.doc.lineAt(mapped).from : mapped
         decorations.push(decoration.value.range(position))
         continue
       }

@@ -45,6 +45,56 @@ function firstCommentFrom(
   return comments[left] ?? null
 }
 
+// Text-only collapsed inserts after a word character cannot create or remove
+// a comment delimiter or change a Markdown block boundary. This local check
+// keeps ordinary typing out of the full-document comment parser.
+export function canSkipCommentProjectionForPlainTextEdit(source: string, edit: ProjectionRangeEdit): boolean {
+  if (edit.from !== edit.to || edit.from < 0 || edit.from > source.length || !edit.insert) return false
+  if (!/^[\p{L}\p{N}\p{M} ]+$/u.test(edit.insert)) return false
+  const isWordCharacter = (character: string | undefined): boolean => Boolean(character && /[\p{L}\p{N}\p{M}]/u.test(character))
+  if (!isWordCharacter(source[edit.from - 1])) return false
+  const context = source.slice(Math.max(0, edit.from - 4), edit.from) + source.slice(edit.from, edit.from + 4)
+  return /^[\p{L}\p{N}\p{M} ]*$/u.test(context)
+}
+
+// An opener can be formed from the unchanged left edge plus the inserted
+// text. When a hidden note is retained to the right, escape that newly formed
+// opener and include its left-edge characters in the source edit.
+function protectBoundaryCommentOpener(
+  source: string,
+  from: number,
+  to: number,
+  insert: string,
+  retainsComment: boolean,
+  retainedCommentStart?: number
+): ProjectionRangeEdit | null {
+  if (!retainsComment || !insert || from <= 0) return null
+  const leading = source.slice(0, from)
+  for (let leftLength = 1; leftLength < "<!--".length; leftLength += 1) {
+    const leftPart = "<!--".slice(0, leftLength)
+    const rightPart = "<!--".slice(leftLength)
+    if (!leading.endsWith(leftPart) || !insert.startsWith(rightPart)) continue
+    const openerStart = from - leftLength
+    if (retainedCommentStart !== undefined && retainedCommentStart >= to) {
+      const candidate = source.slice(0, from) + insert + source.slice(to)
+      const retainedStartAfterEdit = retainedCommentStart + insert.length - (to - from)
+      const closesBeforeRetainedComment = projectMarkdownComments(candidate).sourceCommentRanges.some(range =>
+        range.from === openerStart && range.to <= retainedStartAfterEdit
+      )
+      if (closesBeforeRetainedComment) return null
+    }
+    const protectedPrefix = protectUnclosedMarkdownCommentOpeners(`${leading}${insert}`)
+    if (protectedPrefix.slice(openerStart, openerStart + 5) !== "\\<!--") continue
+    return {
+      from: openerStart,
+      to,
+      insert: protectedPrefix.slice(openerStart),
+      insertedLength: protectedPrefix.length - openerStart
+    }
+  }
+  return null
+}
+
 export function projectionRangeCrossesHiddenComment(source: string, from: number, to: number): boolean {
   if (from >= to || !source.includes("<!--")) return false
   return projectMarkdownComments(source).sourceCommentRanges.some(range => range.from < to && range.to > from)
@@ -67,22 +117,41 @@ function expandRangeToComments(from: number, to: number, comments: readonly { fr
 }
 
 export function preserveProjectionComments(source: string, edit: ProjectionRangeEdit): ProjectionRangeEdit {
+  if (canSkipCommentProjectionForPlainTextEdit(source, edit)) return edit
   if (!source.includes("<!--")) return edit
   const comments = projectMarkdownComments(source).sourceCommentRanges
   if (edit.from === edit.to) {
     const adjacent = comments.find(range => range.from === edit.from)
     if (!adjacent) {
       const laterComment = firstCommentFrom(comments, edit.from, false)
-      if (!/[`~]/.test(edit.insert) || !laterComment) return edit
+      if (!laterComment) return edit
+      const boundary = protectBoundaryCommentOpener(source, edit.from, edit.to, edit.insert, true, laterComment.from)
+      if (!boundary && !/[`~<>!-]/.test(edit.insert)) return edit
       const insert = prepareMarkdownCommentInsertion(
-        edit.insert,
+        boundary?.insert ?? edit.insert,
         "",
-        source.slice(edit.from),
-        source.slice(0, edit.from),
+        source.slice(edit.to),
+        source.slice(0, boundary?.from ?? edit.from),
         { start: laterComment.from - edit.from, end: laterComment.to - edit.from },
         source
       )
-      return insert === edit.insert ? edit : { ...edit, insert, insertedLength: insert.length }
+      return insert === edit.insert && !boundary
+        ? edit
+        : { ...edit, from: boundary?.from ?? edit.from, insert, insertedLength: insert.length }
+    }
+
+    let insert = hasOddTrailingBackslashes(source, edit.from, edit.insert) ? `${edit.insert}\\` : edit.insert
+    const boundary = protectBoundaryCommentOpener(source, edit.from, edit.to, insert, true, adjacent.from)
+    if (boundary) {
+      insert = prepareMarkdownCommentInsertion(
+        boundary.insert,
+        source.slice(adjacent.from, adjacent.to),
+        source.slice(adjacent.to),
+        source.slice(0, boundary.from),
+        undefined,
+        source
+      )
+      return { ...edit, from: boundary.from, insert, insertedLength: insert.length }
     }
     const prefix = source.slice(0, edit.from) + edit.insert
     if (prefix.endsWith("<!--")) {
@@ -99,27 +168,15 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
         }
       }
     }
-    if (!edit.insert.includes("<!--")) {
-      const insert = hasOddTrailingBackslashes(source, edit.from, edit.insert) ? `${edit.insert}\\` : edit.insert
-      const safeInsert = prepareMarkdownCommentInsertion(
-        insert,
-        source.slice(adjacent.from, adjacent.to),
-        source.slice(adjacent.to),
-        source.slice(0, edit.from),
-        undefined,
-        source
-      )
-      return { ...edit, insert: safeInsert, insertedLength: safeInsert.length }
-    }
-    const insert = prepareMarkdownCommentInsertion(
-      edit.insert,
+    const safeInsert = prepareMarkdownCommentInsertion(
+      insert,
       source.slice(adjacent.from, adjacent.to),
       source.slice(adjacent.to),
       source.slice(0, edit.from),
       undefined,
       source
     )
-    return { ...edit, insert, insertedLength: insert.length }
+    return { ...edit, insert: safeInsert, insertedLength: safeInsert.length }
   }
   if (edit.from > edit.to) return edit
   let expanded = expandRangeToComments(edit.from, edit.to, comments)
@@ -130,32 +187,46 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
   const crossed = comments.filter(range => range.from < expanded.to && range.to > expanded.from)
   if (!crossed.length) {
     const adjacent = comments.find(range => range.from === expanded.to)
+    const laterComment = adjacent ? null : firstCommentFrom(comments, expanded.to, true)
+    let safeFrom = expanded.from
     let insert = adjacent && hasOddTrailingBackslashes(source, expanded.from, edit.insert)
       ? `${edit.insert}\\`
       : edit.insert
+    const retainedComment = adjacent ?? laterComment
+    const boundary = protectBoundaryCommentOpener(
+      source,
+      safeFrom,
+      expanded.to,
+      insert,
+      Boolean(retainedComment),
+      retainedComment?.from
+    )
+    if (boundary) {
+      safeFrom = boundary.from
+      insert = boundary.insert
+    }
     if (adjacent) {
       insert = prepareMarkdownCommentInsertion(
         insert,
         source.slice(adjacent.from, adjacent.to),
         source.slice(adjacent.to),
-        source.slice(0, expanded.from),
+        source.slice(0, safeFrom),
         undefined,
         source
       )
-    } else {
-      const laterComment = firstCommentFrom(comments, expanded.to, true)
-      if (laterComment) {
-        insert = prepareMarkdownCommentInsertion(
-          insert,
-          "",
-          source.slice(expanded.to),
-          source.slice(0, expanded.from),
-          { start: laterComment.from - expanded.to, end: laterComment.to - expanded.to },
-          source
-        )
-      }
+    } else if (laterComment && (boundary || /[`~<>!-]/.test(insert))) {
+      insert = prepareMarkdownCommentInsertion(
+        insert,
+        "",
+        source.slice(expanded.to),
+        source.slice(0, safeFrom),
+        { start: laterComment.from - expanded.to, end: laterComment.to - expanded.to },
+        source
+      )
     }
-    return insert === edit.insert ? { ...edit, ...expanded } : { ...edit, ...expanded, insert, insertedLength: insert.length }
+    return insert === edit.insert && safeFrom === expanded.from
+      ? { ...edit, ...expanded }
+      : { ...edit, from: safeFrom, to: expanded.to, insert, insertedLength: insert.length }
   }
   let insert = edit.insert
   let retainedComments = ""
@@ -171,15 +242,21 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     }
     retainedComments += preserved
   }
+  let safeFrom = expanded.from
+  const boundary = protectBoundaryCommentOpener(source, safeFrom, expanded.to, insert, retainedComments.includes("<!--"))
+  if (boundary) {
+    safeFrom = boundary.from
+    insert = boundary.insert
+  }
   insert = prepareMarkdownCommentInsertion(
     insert,
     retainedComments,
     source.slice(expanded.to),
-    source.slice(0, expanded.from),
+    source.slice(0, safeFrom),
     undefined,
     source
   )
-  return { from: expanded.from, to: expanded.to, insert: `${insert}${retainedComments}`, insertedLength: insert.length }
+  return { from: safeFrom, to: expanded.to, insert: `${insert}${retainedComments}`, insertedLength: insert.length }
 }
 
 function sourceLineEnding(source: string): string {

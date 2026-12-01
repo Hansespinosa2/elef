@@ -203,6 +203,34 @@ test("a recovered comment ignores closers inside code spans", () => {
   assert.match(projected, /before\s+after/);
 });
 
+test("multiline recovery skips another container's closer for a later matching closer", () => {
+  const source = [
+    "before <!-- note",
+    "",
+    "> decoy -->",
+    "",
+    "continued --> after"
+  ].join("\n")
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /note|decoy|continued/)
+  assert.match(projected, /after/)
+})
+
+test("multiline recovery leaves a note visible without a closer in its container", () => {
+  const source = ["before <!-- note", "", "> decoy -->", "", "continued after"].join("\n")
+  assert.equal(omitMarkdownComments(source), source)
+})
+
+test("multiline recovery skips indexed code-owned closers across many openers", () => {
+  const count = 400
+  const openers = Array.from({ length: count }, (_unused, index) => `paragraph ${index} <!-- note ${index}`).join("\n\n")
+  const codeClosers = Array.from({ length: count }, (_unused, index) => `literal \`--> ${index}\``).join("\n\n")
+  const source = `${openers}\n\n${codeClosers}\n\n> decoy -->`
+
+  assert.equal(omitMarkdownComments(source), source)
+})
+
 test("a multiline note on the front-matter delimiter keeps the body on its own line", () => {
   const source = "---\ntheme: dark\n--- <!-- close\n--> # Public\n";
   const projected = omitMarkdownComments(source);
@@ -301,6 +329,19 @@ test("comment markers inside quoted front matter values stay literal", () => {
   assert.match(projected, /<!-- flow map -->/)
   assert.match(projected, /<!-- flow key -->/)
   assert.doesNotMatch(projected, /<!-- hidden -->/)
+})
+
+test("source notes after flow-map openers are omitted from front matter", () => {
+  const source = [
+    "---",
+    "meta: {<!-- SecretMarker --> key: value}",
+    "theme: dark",
+    "---",
+    "# Visible"
+  ].join("\n")
+
+  assert.doesNotMatch(omitMarkdownComments(source), /SecretMarker/)
+  assert.equal(extractFirstMarkdownHeading(source), "Visible")
 })
 
 test("comment markers inside multiline quoted front matter values stay literal", () => {

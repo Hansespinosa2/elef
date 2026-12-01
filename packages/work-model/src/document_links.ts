@@ -147,7 +147,7 @@ export function rewriteDocumentLinkTitle(source: string, oldTitle: string, newTi
       if (token.start <= comment.from && comment.to <= token.end) retained.push(source.slice(comment.from, comment.to))
     }
     result += source.slice(cursor, token.start)
-    result += `[[${newTitle}${retained.join("")}]]`
+    result += `[[${retained.join("")}${newTitle}]]`
     cursor = token.end
   }
   return `${result}${source.slice(cursor)}`

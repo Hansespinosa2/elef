@@ -108,6 +108,46 @@ test("comments at the end of inline math keep atom counts and later edits aligne
   }
 })
 
+test("commented math before an empty active math keeps atom recovery aligned", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div><span data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">x</span> <span data-editor-math-active="true" data-editor-math-open="$$" data-editor-math-close="$$">$$$$</span> tail!</div>'
+  )
+  const source = "$x<!-- note $phantom$ -->$ $$$$ tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "x $$$$ tail!", "paragraph", block, { documentMode: true }),
+      "$x<!-- note $phantom$ -->$ $$$$ tail!"
+    )
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test("math atom counting descends through formats using original commented source", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div><strong><span data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">x</span></strong> tail!</div>'
+  )
+  const source = "**$x<!-- note -->$** tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "x tail!", "paragraph", block, { documentMode: true }),
+      "**$x<!-- note -->$** tail!"
+    )
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
 test("segmented edits keep a leading source note before a protected math atom", async () => {
   const { parseHTML } = await import("linkedom")
   const { document } = parseHTML(

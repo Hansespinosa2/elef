@@ -46,12 +46,16 @@ test("document link tokens preserve UTF-16 source ranges and share title validat
 test("document link title rewrites preserve only comments recognized by shared projection", () => {
   assert.equal(
     rewriteDocumentLinkTitle("[[Ta<!-- draft -->rget]] [[Target \\<!-- literal -->]]", "Target", "Renamed"),
-    "[[Renamed<!-- draft -->]] [[Target \\<!-- literal -->]]"
+    "[[<!-- draft -->Renamed]] [[Target \\<!-- literal -->]]"
   )
   assert.equal(
     rewriteDocumentLinkTitle("[<!-- note -->[Target]]", "Target", "Renamed"),
-    "[[Renamed<!-- note -->]]"
+    "[[<!-- note -->Renamed]]"
   )
+
+  const escapedSuffix = rewriteDocumentLinkTitle("[[Old<!-- keep -->]]", "Old", "New\\")
+  assert.equal(escapedSuffix, "[[<!-- keep -->New\\]]")
+  assert.deepEqual(extractDocumentLinkTitles(escapedSuffix), ["New\\"])
 
   const escaped = "[[Target \\<!-- literal -->]]"
   const escapedTitle = extractDocumentLinkTokens(escaped)[0]?.title
@@ -169,6 +173,12 @@ test("portable metadata closes after a same-line leading note", () => {
   assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
   assert.equal(buildDocumentGraph([{ id: "record", title: "Body", source }]).nodes[0]?.documentKey, "portable")
   assert.equal(parsePortableDocumentLinks("---\ntheme: dark\n  ---\n# Body").documentKey, null)
+})
+
+test("portable metadata recognizes a note after an opening flow sequence token", () => {
+  const source = ["---", 'elef_aliases: [<!-- draft --> "Old"]', "---"].join("\n")
+  assert.deepEqual(parsePortableDocumentLinks(source).aliases, ["Old"])
+  assert.deepEqual(parsePortableDocumentLinks(["---", 'elef_aliases: ["<!-- literal -->"]', "---"].join("\n")).aliases, ["<!-- literal -->"])
 })
 
 test("portable metadata updates replace complete values around retained comments", () => {

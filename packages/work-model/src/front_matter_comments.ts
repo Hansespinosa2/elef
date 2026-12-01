@@ -235,8 +235,9 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       if (line.startsWith(commentOpen, index)) {
         const absoluteStart = start + index
         const followsComment = absoluteStart === lastCommentEnd
-        const followsFlowSeparator = flowClosers.length > 0 && scalarExpected && line[index - 1] === ","
-        if (index > 0 && !/\s/.test(line[index - 1] ?? "") && !followsComment && !followsFlowSeparator) {
+        const followsFlowValueBoundary = flowClosers.length > 0 && scalarExpected &&
+          (line[index - 1] === "," || line[index - 1] === "[" || line[index - 1] === "{")
+        if (index > 0 && !/\s/.test(line[index - 1] ?? "") && !followsComment && !followsFlowValueBoundary) {
           protectedOpeners.push(absoluteStart)
           index += commentOpen.length
           continue

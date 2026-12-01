@@ -1,6 +1,7 @@
 class WorkSearch
   DEFAULT_LIMIT = 12
   MAX_LIMIT = 30
+  MAX_COMMENT_PROJECTION_BYTES_PER_REQUEST = 8 * 1024 * 1024
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -17,6 +18,7 @@ class WorkSearch
     @workspace = workspace
     @limit = [[limit.to_i, 1].max, MAX_LIMIT].min
     @work_type = WORK_TYPES[type.to_s.downcase]
+    @comment_projection_bytes_remaining = MAX_COMMENT_PROJECTION_BYTES_PER_REQUEST
   end
 
   def call
@@ -72,9 +74,22 @@ class WorkSearch
   def searchable_markdown(values, max_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES)
     markdown_values = Array(values).map(&:to_s)
     markdown_values.map! do |value|
-      value.include?("<!--") && value.bytesize > max_bytes ? "" : value
+      next value unless value.include?("<!--")
+
+      bytes = value.bytesize
+      if bytes > max_bytes || bytes > @comment_projection_bytes_remaining
+        ""
+      else
+        @comment_projection_bytes_remaining -= bytes
+        value
+      end
     end
     Source::JavascriptRenderer.omit_markdown_comments_many(markdown_values)
+  rescue StandardError => error
+    # Search is best-effort: if the bounded JS projection fails, do not expose
+    # note text or fail the whole workspace query. Unaffected fields stay usable.
+    Rails.logger.warn("Skipping comment-bearing Markdown fields during work search after projection failure (#{error.class})")
+    markdown_values.map { |value| value.include?("<!--") ? "" : value }
   end
 
   def score_work(work, clauses, title, aliases, source)

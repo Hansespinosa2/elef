@@ -237,14 +237,16 @@ export function buildEditorStructure(
     const empty = emptyEditorBlocks(source, index, blocks)
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
+    const rawDelimiterStart = range.delimiterStart === null ? null : originalOffset(range.delimiterStart, "after")
+    const leadingCommentStart = rawDelimiterStart === null
+      ? null
+      : leadingSameLineCommentStart(source, rawDelimiterStart, sourceComments ??= markdownCommentRanges(source))
     const delimiterRange = range.delimiterStart === null || range.delimiterEnd === null
       ? null
       : {
-          start: leadingSameLineCommentStart(
-            source,
-            originalOffset(range.delimiterStart, "after"),
-            sourceComments ??= markdownCommentRanges(source)
-          ),
+          start: index === 0 && frontMatter && leadingCommentStart !== null && leadingCommentStart < originalBodyStart
+            ? rawDelimiterStart ?? originalOffset(range.delimiterStart, "after")
+            : leadingCommentStart ?? originalOffset(range.delimiterStart, "after"),
           end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd))
         }
     const projectedRangeEnd = range.delimiterStart === null ? source.length : originalOffset(range.end, "start")

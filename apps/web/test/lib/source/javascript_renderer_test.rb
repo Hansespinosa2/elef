@@ -24,6 +24,15 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
     assert_equal ["Visible", sources.last], Source::JavascriptRenderer.omit_markdown_comments_many(sources)
   end
 
+  test "comment projection failures do not discard valid fields in the same batch" do
+    projected = Source::JavascriptRenderer.context.call(
+      "ElefRenderer.omitMarkdownCommentsMany",
+      ["<!-- hidden -->Visible", nil, "plain"]
+    )
+
+    assert_equal ["Visible", "", "plain"], projected
+  end
+
   test "comment projection batches keep each combined input under its byte budget" do
     sources = ["unchanged", "<!--a-->", "<!--b-->", "also unchanged", "<!--c-->"]
     batches = []

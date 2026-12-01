@@ -4,7 +4,7 @@ import { parseHTML } from "linkedom";
 import { EditorState } from "@codemirror/state";
 import { history, undo } from "@codemirror/commands";
 import { projectMarkdownComments } from "@elef/work-model/document-map";
-import { expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
+import { canSkipCommentProjectionForPlainTextEdit, expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
 
 function fixture(reversed = false, sameBlock = false) {
   const { document } = parseHTML(`<main><div data-editor-block-id="a" contenteditable="true">First</div><div data-editor-block-id="${sameBlock ? "a" : "b"}" contenteditable="true">Last</div></main>`);
@@ -54,6 +54,22 @@ test("cross-block visual edits can detect hidden comment source in their mapped 
   assert.equal(projectionRangeCrossesHiddenComment("```md\n<!-- literal -->\n```", 0, 30), false);
 });
 
+test("ordinary collapsed text edits use the bounded comment-projection fast path", () => {
+  const source = `${"ordinary editable words ".repeat(200)}<!-- hidden note -->`;
+  const edit = { from: 2402, to: 2402, insert: " more text" };
+  assert.equal(canSkipCommentProjectionForPlainTextEdit(source, edit), true);
+  assert.strictEqual(preserveProjectionComments(source, edit), edit);
+  const wordEndEdit = { from: source.indexOf("words") + "words".length, to: source.indexOf("words") + "words".length, insert: " more" };
+  assert.equal(canSkipCommentProjectionForPlainTextEdit(source, wordEndEdit), true);
+  assert.strictEqual(preserveProjectionComments(source, wordEndEdit), wordEndEdit);
+
+  const note = "before<!-- hidden -->after";
+  assert.equal(canSkipCommentProjectionForPlainTextEdit(note, { from: 6, to: 6, insert: "word" }), false);
+  assert.equal(canSkipCommentProjectionForPlainTextEdit("one\ntwo", { from: 4, to: 4, insert: "word" }), false);
+  assert.equal(canSkipCommentProjectionForPlainTextEdit(note, { from: 6, to: 6, insert: "--" }), false);
+  assert.equal(canSkipCommentProjectionForPlainTextEdit("    <!-- literal code -->", { from: 1, to: 1, insert: "word" }), false);
+});
+
 test("cross-block edits keep comments and replace the selected visible text", () => {
   const source = "Before <!-- draft --> after";
   const edit = preserveProjectionComments(source, { from: 0, to: source.length, insert: "rewritten" });
@@ -82,6 +98,58 @@ test("collapsed backslash insertions keep an adjacent hidden comment unescaped",
   const evenResult = source.slice(0, evenEdit.from) + evenEdit.insert + source.slice(evenEdit.to);
   assert.equal(evenResult, "before\\\\<!-- note -->after");
   assert.equal(projectMarkdownComments(evenResult).text, "before\\\\after");
+});
+
+test("comment-containing adjacent pastes preserve odd and even trailing backslash parity", () => {
+  const source = "before <!-- note --> after";
+  const at = source.indexOf("<!--");
+  const oddPaste = "paste <!-- authored -->\\";
+  const oddEdit = preserveProjectionComments(source, { from: at, to: at, insert: oddPaste });
+  const oddResult = source.slice(0, oddEdit.from) + oddEdit.insert + source.slice(oddEdit.to);
+  const oddProjection = projectMarkdownComments(oddResult);
+  assert.equal(oddResult, "before paste <!-- authored -->\\\\<!-- note --> after");
+  assert.equal(oddProjection.sourceCommentRanges.length, 2);
+  assert.doesNotMatch(oddProjection.text, /note|authored/);
+
+  const evenPaste = "paste <!-- authored -->\\\\";
+  const evenEdit = preserveProjectionComments(source, { from: at, to: at, insert: evenPaste });
+  const evenResult = source.slice(0, evenEdit.from) + evenEdit.insert + source.slice(evenEdit.to);
+  const evenProjection = projectMarkdownComments(evenResult);
+  assert.equal(evenResult, "before paste <!-- authored -->\\\\<!-- note --> after");
+  assert.equal(evenProjection.sourceCommentRanges.length, 2);
+  assert.doesNotMatch(evenProjection.text, /note|authored/);
+});
+
+test("edits that form a comment opener across the left boundary keep the later note separate", () => {
+  const replacementSource = "a<!x<!-- note -->";
+  const x = replacementSource.indexOf("x");
+  const replacement = preserveProjectionComments(replacementSource, { from: x, to: x + 1, insert: "--" });
+  const replacementResult = replacementSource.slice(0, replacement.from) + replacement.insert + replacementSource.slice(replacement.to);
+  const replacementProjection = projectMarkdownComments(replacementResult);
+  assert.equal(replacementResult, "a\\<!--<!-- note -->");
+  assert.equal(replacementProjection.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(replacementProjection.text, /note/);
+
+  const insertionSource = "a<!x<!-- note -->";
+  const insertion = preserveProjectionComments(insertionSource, { from: insertionSource.indexOf("x"), to: insertionSource.indexOf("x"), insert: "--" });
+  const insertionResult = insertionSource.slice(0, insertion.from) + insertion.insert + insertionSource.slice(insertion.to);
+  const insertionProjection = projectMarkdownComments(insertionResult);
+  assert.equal(insertionResult, "a\\<!--x<!-- note -->");
+  assert.equal(insertionProjection.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(insertionProjection.text, /note/);
+});
+
+test("a formed comment that closes before a retained note remains a comment", () => {
+  const source = "a<!x content --> visible <!-- note -->";
+  const x = source.indexOf("x");
+  const edit = preserveProjectionComments(source, { from: x, to: x + 1, insert: "--" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projection = projectMarkdownComments(result);
+
+  assert.equal(result, "a<!-- content --> visible <!-- note -->");
+  assert.equal(projection.sourceCommentRanges.length, 2);
+  assert.match(projection.text, /visible/);
+  assert.doesNotMatch(projection.text, /content|note/);
 });
 
 test("pasting text with an incomplete comment opener preserves the whole insertion", () => {

@@ -516,11 +516,11 @@ test("presentation cross-block beforeinput retains hidden notes in the selected 
   let prevented = false;
   mount.editor.projectionBeforeinput({ target: block, inputType: "insertText", data: "X", preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
-  assert.match(editor.value, /^FirX[\s\S]*<!-- note -->[\s\S]*st$/);
+  assert.equal(editor.value, "FirX<!-- note -->st");
   assert.equal(changes.length, 1);
   assert.equal((changes[0] as { from: number }).from, 3);
   assert.equal((changes[0] as { to: number }).to, lastStart + 2);
-  assert.match((changes[0] as { insert: string }).insert, /<!-- note -->/);
+  assert.equal((changes[0] as { insert: string }).insert, "X<!-- note -->");
   assert.deepEqual(mount.editor.pendingCaretRestore, { sourceOffset: 4, preferredBlockId: null });
   mount.destroy();
 });

@@ -135,6 +135,43 @@ test("comment ranges do not cross a blockquote boundary when scanning math", () 
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"]);
 });
 
+test("math comment recovery skips another container's closer for a later matching closer", () => {
+  const source = [
+    "before <!-- note",
+    "",
+    "> decoy -->",
+    "",
+    "$hidden$ -->",
+    "",
+    "$shown$"
+  ].join("\n")
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"])
+})
+
+test("math comment recovery leaves later math visible without a matching closer", () => {
+  const source = ["before <!-- note", "", "> decoy -->", "", "$shown$"].join("\n")
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"])
+})
+
+test("math comment recovery handles many openers and code-owned closers", () => {
+  const count = 400
+  const openers = Array.from({ length: count }, (_unused, index) => `> paragraph ${index} <!-- note ${index}`).join("\n> \n")
+  const codeClosers = Array.from({ length: count }, (_unused, index) => `literal \`--> ${index}\``).join("\n\n")
+  const source = `${openers}\n> \n\n${codeClosers}\n\n# decoy -->\n\n$shown$`
+
+  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown"])
+})
+
+test("single-dollar trailing whitespace is validated after removing comments", () => {
+  const source = "$x <!-- note -->$"
+  const comment = { start: source.indexOf("<!--"), end: source.indexOf("-->") + 3 }
+
+  assert.equal(mathSourceAt(source), null)
+  assert.equal(mathSourceAt(source, 0, [comment]), null)
+  assert.deepEqual(scanMathSource(source), [])
+  assert.equal(mathSourceAt("$x <!-- note -->y$", 0, [{ start: 3, end: 16 }])?.interior, "x <!-- note -->y")
+})
+
 test("comment ranges do not cross sibling list-item boundaries when scanning math", () => {
   const source = ["- <!-- note", "- $x$ -->", "- $y$"].join("\n");
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x", "y"]);

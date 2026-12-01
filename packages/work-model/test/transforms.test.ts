@@ -223,6 +223,13 @@ test("appearance updates preserve standalone and multiline source notes in front
   assert.deepEqual(sourceAnchorLines("A <!-- note\nsecret\n--> B\n\nC"), [1, 5])
 })
 
+test("front matter insertion stays before a comment crossing the closing delimiter", () => {
+  const source = "---\ntheme: dark\n<!-- keep\n--> ---\n# Body"
+  const updated = withFrontMatterValue(source, "typography", "modern")
+  assert.equal(updated, "---\ntheme: dark\ntypography: modern\n<!-- keep\n--> ---\n# Body")
+  assert.equal(readStyleOverrides(updated).typography, "modern")
+})
+
 test("slide operations keep source notes on separators and preserve contiguous ranges", () => {
   const source = "A\n<!-- preface -->\n--- <!-- keep -->\nB"
   const map = buildEditorMap(source)
@@ -324,4 +331,10 @@ test("a body separator note does not move the first slide boundary", () => {
   assert.ok(moved)
   assert.equal((moved.match(/<!-- note -->/g) ?? []).length, 1)
   assert.equal(buildEditorMap(moved).slides.length, 2)
+})
+
+test("a front matter closing note is not assigned to a body slide delimiter", () => {
+  const source = "---\ntheme: dark\n--- <!-- closing\n-->---\nB"
+  const map = buildEditorMap(source)
+  assert.ok(map.slides.every(slide => slide.range.start <= slide.range.end))
 })

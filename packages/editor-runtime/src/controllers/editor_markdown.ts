@@ -404,16 +404,18 @@ function markdownForImage(source: string, element: Element | null, fallback: str
   const originalAltStart = sourceProjection.originalOffset(altStart, "before")
   const originalAltEnd = sourceProjection.originalOffset(altStart + projectedAlt.length, "after")
   const originalAlt = source.slice(originalAltStart, originalAltEnd)
-  const projection = projectMarkdownComments(originalAlt)
-  if (alt === projection.text) return source
-  const bounds = commonEditBounds(projection.text, alt)
-  const visibleEnd = projection.text.length - bounds.suffix
-  const from = projection.originalOffset(bounds.prefix, "after")
+  const altCommentRanges = sourceProjection.sourceCommentRanges
+    .filter(range => range.from >= originalAltStart && range.to <= originalAltEnd)
+    .map(range => ({ from: range.from - originalAltStart, to: range.to - originalAltStart }))
+  if (alt === projectedAlt) return source
+  const bounds = commonEditBounds(projectedAlt, alt)
+  const visibleEnd = projectedAlt.length - bounds.suffix
+  const from = sourceProjection.originalOffset(altStart + bounds.prefix, "after") - originalAltStart
   const to = bounds.prefix === visibleEnd
     ? from
-    : projection.originalOffset(visibleEnd, "before")
+    : sourceProjection.originalOffset(altStart + visibleEnd, "before") - originalAltStart
   const inserted = alt.slice(bounds.prefix, alt.length - bounds.suffix)
-  const editedAlt = replaceSourceRangeKeepingComments(originalAlt, from, to, inserted, projection.sourceCommentRanges)
+  const editedAlt = replaceSourceRangeKeepingComments(originalAlt, from, to, inserted, altCommentRanges)
   return `${source.slice(0, originalAltStart)}${editedAlt}${source.slice(originalAltEnd)}`
 }
 
@@ -629,7 +631,8 @@ function commentRangeAt(ranges: readonly HiddenCommentRange[], offset: number): 
   let right = ranges.length
   while (left < right) {
     const middle = (left + right) >>> 1
-    if (ranges[middle]!.to <= offset) left = middle + 1
+    const range = ranges[middle]
+    if (!range || range.to <= offset) left = middle + 1
     else right = middle
   }
   const range = ranges[left]
@@ -641,7 +644,8 @@ function nextCommentRangeAt(ranges: readonly HiddenCommentRange[], offset: numbe
   let right = ranges.length
   while (left < right) {
     const middle = (left + right) >>> 1
-    if (ranges[middle]!.to <= offset) left = middle + 1
+    const range = ranges[middle]
+    if (!range || range.to <= offset) left = middle + 1
     else right = middle
   }
   return ranges[left] ?? null
@@ -890,7 +894,7 @@ function inlineProjection(
       index += skipTo - absoluteOffset
       continue
     }
-    const token = inlineTokenAt(tokenSource.slice(index), formatBudget, source[index - 1]) ||
+    const token = inlineTokenAt(tokenSource.slice(index), formatBudget, source[index - 1] ?? "", false) ||
       commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource) ||
       activeEmptyMathTokenAt(source, index, allMathElements[mathIndex])
     if (!token) {
@@ -949,9 +953,11 @@ function inlineProjection(
         index += token.length
         continue
       }
+      const contentOffset = token.contentOffset ?? 0
+      const contentSource = source.slice(index + contentOffset, index + contentOffset + token.content.length)
       const content = inlineProjection(
-        token.content,
-        sourceOffset + index + (token.contentOffset ?? 0),
+        contentSource,
+        sourceOffset + index + contentOffset,
         protectedElements.slice(protectedIndex),
         protectedStartIndex + protectedIndex,
         formatBudget,
@@ -1051,7 +1057,8 @@ function maskCommentRanges(source: string, sourceOffset: number, ranges: readonl
   let right = ranges.length
   while (left < right) {
     const middle = (left + right) >>> 1
-    if (ranges[middle]!.to <= sourceOffset) left = middle + 1
+    const range = ranges[middle]
+    if (!range || range.to <= sourceOffset) left = middle + 1
     else right = middle
   }
   let cursor = 0
@@ -1059,7 +1066,8 @@ function maskCommentRanges(source: string, sourceOffset: number, ranges: readonl
   const parts: string[] = []
   let masked = false
   for (let index = left; index < ranges.length; index += 1) {
-    const range = ranges[index]!
+    const range = ranges[index]
+    if (!range) continue
     if (range.from >= sourceEnd) break
     const from = Math.max(0, range.from - sourceOffset)
     const to = Math.min(source.length, range.to - sourceOffset)
@@ -1074,7 +1082,7 @@ function maskCommentRanges(source: string, sourceOffset: number, ranges: readonl
   return parts.join("")
 }
 
-function inlineTokenAt(source: string, formatBudget: FormatBudget | null = null, previousCharacter = ""): InlineToken | null {
+function inlineTokenAt(source: string, formatBudget: FormatBudget | null = null, previousCharacter = "", recognizeMath = true): InlineToken | null {
   let match = source.match(/^\\\$/)
   if (match) return { length: (match[0] ?? "").length, content: "$", contentOffset: 1, kind: "escape" }
 
@@ -1126,9 +1134,11 @@ function inlineTokenAt(source: string, formatBudget: FormatBudget | null = null,
     if (match) return { length: (match[0] ?? "").length, content: match[2] ?? "", contentOffset: 1, kind: "format", formatType: "emphasis" }
   }
 
-  const math = mathSourceAt(source)
-  if (math && math.interior !== "" && (math.open !== "$" || previousCharacter !== "$")) {
-    return { length: math.end, content: math.interior, kind: "math" }
+  if (recognizeMath) {
+    const math = mathSourceAt(source)
+    if (math && math.interior !== "" && (math.open !== "$" || previousCharacter !== "$")) {
+      return { length: math.end, content: math.interior, kind: "math" }
+    }
   }
 
   return null
@@ -1155,9 +1165,11 @@ function revealTokensAgree(source: string, actives: RevealActives, budget: Forma
   const seen = new Map<number, { length: number; kind: string; formatType: string | undefined }>()
   const walk = budget ? { ...budget } : null
   const tokenSource = maskCommentRanges(source, 0, commentRanges)
+  const sourceMathCommentRanges = mathCommentRanges(commentRanges)
   let index = 0
   while (index < source.length) {
-    const token = inlineTokenAt(tokenSource.slice(index), walk, source[index - 1] ?? "")
+    const token = inlineTokenAt(tokenSource.slice(index), walk, source[index - 1] ?? "", false) ||
+      commentAwareMathTokenAt(source, index, 0, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (!token) {
       index += 1
       continue
@@ -1206,17 +1218,21 @@ function matchingEmptyActiveMathCount(
   sourceCommentRanges: readonly HiddenCommentRange[] = commentRanges
 ): number {
   const tokenSource = maskCommentRanges(source, sourceOffset, sourceCommentRanges)
+  const sourceMathCommentRanges = mathCommentRanges(sourceCommentRanges)
   for (let index = 0; index < source.length;) {
     const comment = commentRangeAt(commentRanges, sourceOffset + index)
     if (comment) {
       index += Math.min(source.length, comment.to - sourceOffset) - index
       continue
     }
-    const token = inlineTokenAt(tokenSource.slice(index), null, source[index - 1])
+    const token = inlineTokenAt(tokenSource.slice(index), null, source[index - 1] ?? "", false) ||
+      commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (token) {
       if (token.kind === "math") state.mathIndex += 1
       else if (token.kind === "link" || token.kind === "format") {
-        matchingEmptyActiveMathCount(token.content, allMathElements, commentRanges, sourceOffset + index + (token.contentOffset ?? 0), state, sourceCommentRanges)
+        const contentOffset = token.contentOffset ?? 0
+        const contentSource = source.slice(index + contentOffset, index + contentOffset + token.content.length)
+        matchingEmptyActiveMathCount(contentSource, allMathElements, commentRanges, sourceOffset + index + contentOffset, state, sourceCommentRanges)
       }
       index += token.length
       continue
@@ -1315,7 +1331,7 @@ function sourceAtomCounts(
       index += Math.min(comment.to, sourceOffset + source.length) - (sourceOffset + index)
       continue
     }
-    const token = inlineTokenAt(tokenSource.slice(index), null, source[index - 1]) ||
+    const token = inlineTokenAt(tokenSource.slice(index), null, source[index - 1] ?? "", false) ||
       commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (!token) {
       const codePoint = source.codePointAt(index) ?? 0
@@ -1325,7 +1341,9 @@ function sourceAtomCounts(
     if (token.kind === "math") counts.math += 1
     else if (token.kind === "image") counts.image += 1
     else if (token.kind === "link" || token.kind === "format") {
-      const nested = sourceAtomCounts(token.content, commentRanges, sourceOffset + index + (token.contentOffset ?? 0), sourceCommentRanges, sourceMathCommentRanges)
+      const contentOffset = token.contentOffset ?? 0
+      const contentSource = source.slice(index + contentOffset, index + contentOffset + token.content.length)
+      const nested = sourceAtomCounts(contentSource, commentRanges, sourceOffset + index + contentOffset, sourceCommentRanges, sourceMathCommentRanges)
       counts.math += nested.math
       counts.image += nested.image
     }

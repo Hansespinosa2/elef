@@ -331,7 +331,13 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   if (remove) return source
   const closing = front.lines[front.closingLine]
   if (!closing) return source
-  return source.slice(0, closing.start) + `${key}: ${value}${eol}` + source.slice(closing.start)
+  const crossingComment = comments.find(comment => comment.start < closing.start && comment.end > closing.start)
+  let insertionStart = closing.start
+  if (crossingComment) {
+    const previousLineEnding = Math.max(source.lastIndexOf("\n", crossingComment.start - 1), source.lastIndexOf("\r", crossingComment.start - 1))
+    insertionStart = previousLineEnding + 1
+  }
+  return source.slice(0, insertionStart) + `${key}: ${value}${eol}` + source.slice(insertionStart)
 }
 
 export function frontMatterHasKey(source: unknown, key: string): boolean | null {

@@ -484,6 +484,22 @@ test("nested list continuation indentation before a quoted Python fence is recog
   assert.match(renderMarkdownBlock(source), /elef-python-block/);
 });
 
+test("an unquoted nested-list continuation Python run fence remains executable", () => {
+  const fence = "`".repeat(3)
+  const source = ["- outer", "  - inner", `    ${fence}python run`, "    print(1)", `    ${fence}`].join("\n")
+  assert.match(renderMarkdownBlock(source), /elef-python-block/)
+})
+
+test("a comment-spliced unquoted nested-list Python fence stays static", () => {
+  const fence = "`".repeat(3)
+  const source = ["- outer", "  - inner", `    <!-- draft -->${fence}python run`, "    print(1)", `    ${fence}`].join("\n")
+  const html = renderMarkdownBlock(source)
+
+  assert.doesNotMatch(html, /elef-python-block/)
+  assert.doesNotMatch(html, /draft/)
+  assert.match(html, /<pre><code class="highlight python">/)
+})
+
 test("an existing Python run fence inside a blockquote keeps its execution behavior", () => {
   const html = renderMarkdownBlock("> ```python run\n> print(1)\n> ```")
   assert.match(html, /elef-python-block/)

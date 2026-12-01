@@ -42,7 +42,15 @@ import {
 } from "@elef/work-model"
 import { slidePositionLayout } from "@elef/work-model/slide-position-layout"
 
-const omitMarkdownCommentsMany = (sources: string[]) => sources.map(source => omitMarkdownComments(source))
+const omitMarkdownCommentsMany = (sources: string[]) => sources.map(source => {
+  try {
+    return omitMarkdownComments(source)
+  } catch (_error) {
+    // Workspace search projects independent stored fields in one call. Fail
+    // closed for a malformed field without discarding its batch siblings.
+    return ""
+  }
+})
 
 declare global {
   // Bundle seam for MiniRacer, workers and importmap consumers: untyped by

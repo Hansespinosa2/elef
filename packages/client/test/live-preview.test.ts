@@ -227,6 +227,27 @@ test("syntax tree hints use projected offsets after comment removal", () => {
   assert.ok(specsAt(decorations, quoteStart, quoteStart).includes("mark:cm-live-quote"));
 })
 
+test("comment-projected long documents use the ensured syntax tree for late hints", () => {
+  const directive = ":::unknown";
+  const doc = `<!-- note -->\n${"ordinary text\n\n".repeat(300)}${directive}\n`;
+  const start = doc.indexOf(directive);
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
+
+  assert.ok(specsAt(decorations, start, start + directive.length).includes("mark:cm-live-syntax-marker"));
+});
+
+test("parser line decorations map to the source line start while widgets keep their offsets", () => {
+  const doc = "  <!-- note --> > Quote";
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
+  assert.ok(specsAt(decorations, 0, 0).includes("mark:cm-live-quote"));
+
+  const pythonDoc = "```python run\nprint(1)\n```\n";
+  const fenceEnd = pythonDoc.indexOf("```", pythonDoc.indexOf("print(1)")) + 3;
+  const sourceMode = previewState(pythonDoc, EditorSelection.cursor(pythonDoc.indexOf("print(1)")))
+    .update({ effects: livePreviewMode.of(false) }).state;
+  assert.ok(specsAt(decorationsOf(sourceMode), fenceEnd, fenceEnd).includes("widget:python-controls:print(1)"));
+});
+
 test("syntax tree directive activity follows a source selection inside a comment", () => {
   const doc = "Intro\n\n:::align{<!-- note -->center}\n\nBody\n";
   const comment = doc.indexOf("note") + 2;

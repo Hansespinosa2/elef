@@ -156,6 +156,15 @@ test("image caption reconciliation retains comments in alt text", () => {
   assert.equal(markdownComments.projectMarkdownComments(trailingChanged).text, "![abcX](images/photo.png)")
 })
 
+test("image alt comments survive edits when the original alt has four leading spaces", () => {
+  const source = "![    alt<!-- note -->](images/photo.png)"
+  const { document } = parseHTML('<figure><figcaption class="editor-media-caption">changed alt</figcaption></figure>')
+  const changed = editorMarkdown.markdownForVisibleText(source, "changed alt", "image", document.querySelector("figure"))
+
+  assert.equal((changed.match(/<!-- note -->/g) ?? []).length, 1)
+  assert.equal(markdownComments.projectMarkdownComments(changed).text, "![changed alt](images/photo.png)")
+})
+
 test("image caption edits parse closing brackets inside hidden alt comments", () => {
   const source = "![alt<!-- note ] --> text](images/photo.png)"
   const { document } = parseHTML('<figure><figcaption class="editor-media-caption">changed text</figcaption></figure>')

@@ -404,7 +404,10 @@ function openingFence(line: string): { marker: string; length: number; info: str
     }
     break
   }
-  const match = /^(\s{0,3})(`{3,}|~{3,})(.*)$/.exec(remaining)
+  // This guard only receives lines that Markdown parsed as fences. Allow
+  // container continuation indentation here (which can exceed three spaces
+  // in nested lists) so the original source line can still be checked.
+  const match = /^([ \t]*)(`{3,}|~{3,})(.*)$/.exec(remaining)
   if (!match) return null
   return {
     marker: match[2] ?? "",

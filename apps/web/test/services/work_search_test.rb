@@ -89,6 +89,22 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal ["", "visible"], search.send(:searchable_markdown, ["<!-- #{"x" * 20}", "visible"], max_bytes: 10)
   end
 
+  test "comment projection has a request-wide byte budget" do
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    first = "<!--x-->visible"
+    search.instance_variable_set(:@comment_projection_bytes_remaining, first.bytesize)
+
+    assert_equal ["visible", "", "plain"], search.send(:searchable_markdown, [first, "<!--y-->hidden", "plain"])
+  end
+
+  test "a comment projection failure skips only comment-bearing fields" do
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    Source::JavascriptRenderer.stub(:omit_markdown_comments_many, ->(_sources) { raise "projection failed" }) do
+      assert_equal ["", "visible"], search.send(:searchable_markdown, ["<!-- private -->", "visible"])
+    end
+  end
+
   test "ignores diacritics and case when matching" do
     doc = Document.create!(workspace: @workspace, title: "Café au Lait Report", source: "# Résumé\n\nNotes from Zürich")
 

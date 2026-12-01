@@ -96,11 +96,11 @@ test("document cross-block beforeinput replaces visible text while retaining hid
       target: first, inputType: "deleteContentBackward", preventDefault() { prevented = true; },
     }));
     assert.equal(prevented, true);
-    assert.match(value, /^O[\s\S]*<!-- note -->[\s\S]*o$/);
+    assert.equal(value, "O<!-- note -->o");
     assert.equal(changes.length, 1);
     assert.equal((changes[0] as { from: number }).from, 1);
     assert.equal((changes[0] as { to: number }).to, secondStart + 2);
-    assert.match((changes[0] as { insert: string }).insert, /<!-- note -->/);
+    assert.equal((changes[0] as { insert: string }).insert, "<!-- note -->");
     assert.deepEqual(editor.pendingCaretRestore, { sourceOffset: 1, preferredBlockId: null });
     assert.equal(blurred, 1);
   } finally {

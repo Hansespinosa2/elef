@@ -728,9 +728,30 @@ export function markdownCommentRanges(source: string): CommentRange[] {
     const block = sortedClosingBlocks[left]
     return block && block.start <= offset ? block : undefined
   }
-  const commentCloserOffsets: number[] = []
+  const contextKey = (block: MarkdownCommentBlockContext): string =>
+    JSON.stringify([block.blockquotes, block.listItems, block.listItemEnd ?? null])
+  const eligibleCommentCloserOffsets: number[] = []
+  const commentClosersByContext = new Map<string, number[]>()
   for (let close = source.indexOf(commentClose); close >= 0; close = source.indexOf(commentClose, close + commentClose.length)) {
-    commentCloserOffsets.push(close)
+    if (rangeAt(close)) continue
+    eligibleCommentCloserOffsets.push(close)
+    const block = closingBlockAt(close)
+    if (!block || close + commentClose.length > block.end) continue
+    const key = contextKey(block)
+    const existing = commentClosersByContext.get(key)
+    if (existing) existing.push(close)
+    else commentClosersByContext.set(key, [close])
+  }
+  const closerAtOrAfter = (offsets: readonly number[] | undefined, target: number): number => {
+    if (!offsets) return -1
+    let left = 0
+    let right = offsets.length
+    while (left < right) {
+      const middle = (left + right) >>> 1
+      if (offsets[middle]! < target) left = middle + 1
+      else right = middle
+    }
+    return offsets[left] ?? -1
   }
   const commentOpenerOffsets: number[] = []
   for (let opener = source.indexOf(commentOpen); opener >= 0; opener = source.indexOf(commentOpen, opener + commentOpen.length)) {
@@ -745,16 +766,6 @@ export function markdownCommentRanges(source: string): CommentRange[] {
       else right = middle
     }
     return commentOpenerOffsets[left] ?? -1
-  }
-  const nextCommentCloser = (offset: number): number => {
-    let left = 0
-    let right = commentCloserOffsets.length
-    while (left < right) {
-      const middle = (left + right) >>> 1
-      if (commentCloserOffsets[middle]! < offset) left = middle + 1
-      else right = middle
-    }
-    return commentCloserOffsets[left] ?? -1
   }
   const hasExistingCommentAt = (offset: number): boolean => {
     let left = 0
@@ -785,14 +796,17 @@ export function markdownCommentRanges(source: string): CommentRange[] {
           opener = nextCommentOpener(opener + commentOpen.length)
           continue
         }
-        let close = nextCommentCloser(opener + commentOpen.length)
-        while (close >= 0) {
-          const closerCode = rangeAt(close)
-          if (!closerCode) break
-          close = nextCommentCloser(closerCode.end)
+        const firstClose = closerAtOrAfter(eligibleCommentCloserOffsets, opener + commentOpen.length)
+        if (firstClose < 0) break
+        if (firstClose < paragraph.end) {
+          opener = nextCommentOpener(opener + commentOpen.length)
+          continue
         }
-        if (close < 0) break
-        if (close < paragraph.end) {
+        const close = closerAtOrAfter(
+          commentClosersByContext.get(contextKey(paragraph)),
+          Math.max(opener + commentOpen.length, paragraph.end)
+        )
+        if (close < 0) {
           opener = nextCommentOpener(opener + commentOpen.length)
           continue
         }
