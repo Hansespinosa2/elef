@@ -3,6 +3,7 @@ class WorkSearch
   MAX_LIMIT = 30
   MAX_SOURCE_PROJECTION_BATCH_COUNT = 64
   MAX_SOURCE_SCAN_CHARACTERS = 4 * 1024 * 1024
+  MAX_SOURCE_SCAN_LINE_CHARACTERS = 256 * 1024
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -296,7 +297,13 @@ class WorkSearch
 
       bytes = byte_count.to_i
       if has_comment_opener && bytes > max_render_bytes
-        add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "")
+        source_matches = stream_fenced_code_matches(
+          id,
+          source_characters.to_i,
+          clauses,
+          chunk_characters: max_source_scan_characters
+        )
+        add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "", source_matches)
         next
       end
       if !has_comment_opener && bytes > max_batch_bytes
@@ -346,6 +353,73 @@ class WorkSearch
     end
     contexts = clauses.each_index.map { |index| headings[:contexts][index] || content[:contexts][index] }
     { field_matches: field_matches, contexts: contexts }
+  end
+
+  def stream_fenced_code_matches(work_id, source_characters, clauses, chunk_characters: MAX_SOURCE_SCAN_CHARACTERS)
+    tail_characters = clauses.map(&:length).max.to_i + 256
+    state = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
+    line_buffer = ""
+    fence = nil
+    inside_comment = false
+    stopped = false
+    process_line = lambda do |raw_line|
+      line = raw_line.delete_suffix("\r")
+      if fence
+        marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(line)
+        if marker && marker[1][0] == fence[:character] && marker[1].length >= fence[:length] && marker[2].strip.empty?
+          fence = nil
+        else
+          feed_clause_matches(state, "#{line}\n", clauses, tail_characters)
+        end
+      else
+        visible_line = +""
+        cursor = 0
+        while cursor < line.length
+          if inside_comment
+            closer = line.index("-->", cursor)
+            break unless closer
+
+            inside_comment = false
+            cursor = closer + 3
+            next
+          end
+          opener = line.index("<!--", cursor)
+          unless opener
+            visible_line << line.slice(cursor..).to_s
+            break
+          end
+          visible_line << line.slice(cursor...opener).to_s
+          inside_comment = true
+          cursor = opener + 4
+        end
+        marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(visible_line)
+        if marker && !(marker[1].start_with?("`") && marker[2].include?("`"))
+          fence = { character: marker[1][0], length: marker[1].length }
+        end
+      end
+    end
+
+    position = 1
+    while position <= source_characters && !stopped
+      chunk = Work.where(id: work_id).pick(Arel.sql("substring(source from #{position} for #{chunk_characters})")).to_s
+      break if chunk.empty?
+
+      lines = (line_buffer + chunk).split("\n", -1)
+      line_buffer = lines.pop.to_s
+      lines.each do |line|
+        process_line.call(line)
+        break if stopped
+      end
+      stopped = true if line_buffer.length > MAX_SOURCE_SCAN_LINE_CHARACTERS
+      position += chunk.length
+    end
+    process_line.call(line_buffer) if !stopped && !line_buffer.empty?
+
+    contexts = state[:contexts]
+    {
+      field_matches: contexts.map { |context| context ? :content : nil },
+      contexts: contexts
+    }
   end
 
   def feed_clause_matches(state, text, clauses, tail_characters)
@@ -448,7 +522,9 @@ class WorkSearch
     matched_field = field_matches.tally.max_by { |field, count| [count, weights.fetch(field)] }.first
     matched_in = { aliases: "alias", headings: "heading", content: "content" }.fetch(matched_field, "title")
     context_index = clauses.each_index.find do |index|
-      if matched_field == :aliases
+      if matched_field == :title
+        normalized_fields[:title].include?(clauses[index])
+      elsif matched_field == :aliases
         !!alias_contexts[index]
       elsif source_matches
         source_matches[:field_matches][index] == matched_field
@@ -461,7 +537,7 @@ class WorkSearch
     context = if matched_field == :aliases && context_index
       alias_contexts[context_index]
     elsif source_matches && context_index
-      source_matches[:contexts][context_index]
+      source_matches[:field_matches][context_index] == matched_field ? source_matches[:contexts][context_index] : context_for(fields[matched_field], context_clause)
     else
       context_for(fields[matched_field], context_clause)
     end

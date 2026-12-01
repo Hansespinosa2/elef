@@ -305,6 +305,76 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_match(/Needle/, entry[:alias_contexts].first)
   end
 
+  test "multi-clause streaming search uses title context when another clause matches source" do
+    work = Document.create!(workspace: @workspace, title: "Needle title", source: "Visible source")
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    source_matches = {
+      field_matches: [:content, nil],
+      contexts: ["Visible source", nil]
+    }
+
+    score, matched_in, context = search.send(
+      :score_work,
+      work,
+      ["visible", "needle"],
+      work.title,
+      [nil, nil],
+      "",
+      source_matches
+    )
+
+    assert_equal 160, score
+    assert_equal "title", matched_in
+    assert_match(/Needle/, context)
+  end
+
+  test "oversized comment-bearing sources still search visible fenced code" do
+    source = "<!-- visible note -->\n```text\n<!-- SearchableCodeToken -->\n```\n"
+    work = Document.create!(workspace: @workspace, title: "Large fenced source", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    entry = { work: work, title: work.title, alias_contexts: [nil] }
+    matches = []
+
+    search.send(:project_sources, [entry], ["SearchableCodeToken"], lambda do |_work, _title, _aliases, _source, source_matches|
+      matches << source_matches
+    end, max_render_bytes: 10, max_batch_bytes: 8, max_source_scan_characters: 7)
+
+    score, matched_in, context = search.send(
+      :score_work,
+      work,
+      ["SearchableCodeToken"],
+      work.title,
+      [nil],
+      "",
+      matches.first
+    )
+    assert_equal 40, score
+    assert_equal "content", matched_in
+    assert_match(/SearchableCodeToken/, context)
+  end
+
+  test "fenced code inside a source comment is not searchable by oversized-source scanning" do
+    source = "<!-- hidden note\n```text\nHiddenCodeToken\n```\n-->\n"
+    work = Document.create!(workspace: @workspace, title: "Large commented source", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    entry = { work: work, title: work.title, alias_contexts: [nil] }
+    matches = []
+
+    search.send(:project_sources, [entry], ["HiddenCodeToken"], lambda do |_work, _title, _aliases, _source, source_matches|
+      matches << source_matches
+    end, max_render_bytes: 10, max_batch_bytes: 8, max_source_scan_characters: 7)
+
+    assert_equal [0, nil, nil], search.send(
+      :score_work,
+      work,
+      ["HiddenCodeToken"],
+      work.title,
+      [nil],
+      "",
+      matches.first
+    )
+  end
+
   test "oversized commented source is screened before its text is selected" do
     work = Document.create!(workspace: @workspace, title: "Bounded source", source: "<!-- concealed --> needle")
     search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
