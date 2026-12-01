@@ -12,6 +12,7 @@ export interface MathSource {
   open: string
   close: string
   display: boolean
+  contentStart?: number
 }
 
 export function sourceIsEscaped(source: string, index: number): boolean {
@@ -143,6 +144,160 @@ function withoutCommentRanges(
   return parts.join("")
 }
 
+function commentContainingOffset(
+  ranges: readonly { start: number; end: number }[],
+  offset: number
+): { start: number; end: number } | undefined {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (ranges[middle]!.end <= offset) left = middle + 1
+    else right = middle
+  }
+  const range = ranges[left]
+  return range && range.start <= offset ? range : undefined
+}
+
+function skipImmediateComments(
+  source: string,
+  offset: number,
+  commentRanges: readonly { start: number; end: number }[] | undefined,
+  sourceOffset: number,
+  commentIndex: number
+): { offset: number; commentIndex: number; skipped: Array<{ start: number; end: number }> } {
+  const skipped: Array<{ start: number; end: number }> = []
+  let cursor = offset
+  let index = commentIndex
+  while (cursor < source.length) {
+    if (commentRanges) {
+      const comment = commentRanges[index]
+      const absolute = sourceOffset + cursor
+      if (!comment || comment.start !== absolute) break
+      const end = Math.min(source.length, comment.end - sourceOffset)
+      if (end <= cursor) break
+      skipped.push({ start: cursor, end })
+      cursor = end
+      index += 1
+      continue
+    }
+    if (!source.startsWith("<!--", cursor) || sourceIsEscaped(source, cursor)) break
+    const close = source.indexOf("-->", cursor + 4)
+    if (close < 0) break
+    const end = close + 3
+    skipped.push({ start: cursor, end })
+    cursor = end
+  }
+  return { offset: cursor, commentIndex: index, skipped }
+}
+
+function visibleCharacterBefore(
+  source: string,
+  offset: number,
+  commentRanges: readonly { start: number; end: number }[] | undefined,
+  sourceOffset: number,
+  skippedComments: readonly { start: number; end: number }[]
+): string | undefined {
+  let cursor = offset - 1
+  while (cursor >= 0) {
+    const skipped = commentContainingOffset(skippedComments, cursor)
+    if (skipped) {
+      cursor = skipped.start - 1
+      continue
+    }
+    if (commentRanges) {
+      const absolute = sourceOffset + cursor
+      const comment = commentContainingOffset(commentRanges, absolute)
+      if (comment) {
+        cursor = comment.start - sourceOffset - 1
+        continue
+      }
+    }
+    return source[cursor]
+  }
+  return undefined
+}
+
+function visibleCharacterAfter(
+  source: string,
+  offset: number,
+  commentRanges: readonly { start: number; end: number }[] | undefined,
+  sourceOffset: number
+): string | undefined {
+  let cursor = offset
+  while (cursor < source.length) {
+    const absolute = sourceOffset + cursor
+    const comment = commentRanges ? commentContainingOffset(commentRanges, absolute) : undefined
+    if (comment) {
+      cursor = comment.end - sourceOffset
+      continue
+    }
+    if (!commentRanges && source.startsWith("<!--", cursor) && !sourceIsEscaped(source, cursor)) {
+      const close = source.indexOf("-->", cursor + 4)
+      if (close >= 0) {
+        cursor = close + 3
+        continue
+      }
+    }
+    return source[cursor]
+  }
+  return undefined
+}
+
+function commentSplicedDoubleDollarCloser(
+  source: string,
+  from: number,
+  commentRanges: readonly { start: number; end: number }[] | undefined,
+  sourceOffset: number,
+  commentIndex: number
+): { start: number; end: number } | null {
+  let cursor = from
+  let nextCommentIndex = commentIndex
+  while (cursor < source.length) {
+    const firstDollar = source.indexOf("$", cursor)
+    if (firstDollar < 0) return null
+
+    if (commentRanges) {
+      while (commentRanges[nextCommentIndex] && commentRanges[nextCommentIndex]!.start - sourceOffset <= firstDollar) {
+        const comment = commentRanges[nextCommentIndex]!
+        const commentStart = comment.start - sourceOffset
+        const commentEnd = comment.end - sourceOffset
+        if (commentEnd <= firstDollar) {
+          nextCommentIndex += 1
+          continue
+        }
+        if (commentStart <= firstDollar) {
+          cursor = Math.max(firstDollar + 1, commentEnd)
+          nextCommentIndex += 1
+          continue
+        }
+        break
+      }
+      if (cursor > firstDollar) continue
+    } else {
+      const commentStart = nextUnescapedCommentStart(source, cursor, firstDollar + 1)
+      if (commentStart >= 0) {
+        const commentEnd = source.indexOf("-->", commentStart + 4)
+        if (commentEnd >= 0) {
+          cursor = commentEnd + 3
+          continue
+        }
+      }
+    }
+
+    if (sourceIsEscaped(source, firstDollar)) {
+      cursor = firstDollar + 1
+      continue
+    }
+    const lookahead = skipImmediateComments(source, firstDollar + 1, commentRanges, sourceOffset, nextCommentIndex)
+    if (source[lookahead.offset] === "$" && !sourceIsEscaped(source, lookahead.offset)) {
+      return { start: firstDollar, end: lookahead.offset + 1 }
+    }
+    cursor = firstDollar + 1
+  }
+  return null
+}
+
 function sameInlineContext(
   source: string,
   ranges: readonly MathInlineContext[],
@@ -236,15 +391,7 @@ export function mathSourceAt(
   if (sourceIsEscaped(source, start)) return null
   const bracket = source[start] === "\\" && (source[start + 1] === "(" || source[start + 1] === "[")
   if (!bracket && source[start] !== "$") return null
-  const open = bracket ? source.slice(start, start + 2) : source[start + 1] === "$" ? "$$" : "$"
-  const close = open === "\\(" ? "\\)" : open === "\\[" ? "\\]" : open
-  const display = open === "$$" || open === "\\["
-  if (open === "$" && /\s/.test(source[start + 1] || "")) return null
-  let end = start + open.length
-  let foundClose = false
   let commentIndex = 0
-  let searchCommentClosers = true
-  const skippedComments: Array<{ start: number; end: number }> = []
   if (commentRanges) {
     const absoluteStart = sourceOffset + start
     let left = 0
@@ -258,7 +405,42 @@ export function mathSourceAt(
     const containingComment = commentRanges[commentIndex]
     if (containingComment && containingComment.start <= absoluteStart && absoluteStart < containingComment.end) return null
   }
-  let closeStart = source.indexOf(close, end)
+  let open = bracket ? source.slice(start, start + 2) : source[start + 1] === "$" ? "$$" : "$"
+  let openingEnd = start + open.length
+  const openingComments: Array<{ start: number; end: number }> = []
+  if (!bracket && open === "$") {
+    const lookahead = skipImmediateComments(source, start + 1, commentRanges, sourceOffset, commentIndex)
+    if (source[lookahead.offset] === "$") {
+      open = "$$"
+      openingEnd = lookahead.offset + 1
+      commentIndex = lookahead.commentIndex
+      openingComments.push(...lookahead.skipped)
+    } else if (/\s/.test(source[lookahead.offset] || "")) {
+      return null
+    }
+  }
+  const close = open === "\\(" ? "\\)" : open === "\\[" ? "\\]" : open
+  const display = open === "$$" || open === "\\["
+  let end = openingEnd
+  let foundClose = false
+  let searchCommentClosers = true
+  const skippedComments: Array<{ start: number; end: number }> = openingComments
+  const findCloser = (offset: number): { start: number; end: number } | null => {
+    const rawStart = source.indexOf(close, offset)
+    if (close !== "$$") return rawStart < 0 ? null : { start: rawStart, end: rawStart + close.length }
+
+    const commentBeforeRawCloser = rawStart >= 0 && (commentRanges
+      ? (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset < rawStart
+      : nextUnescapedCommentStart(source, offset, rawStart) >= 0)
+    if (rawStart >= 0 && !commentBeforeRawCloser) return { start: rawStart, end: rawStart + close.length }
+
+    const spliced = commentSplicedDoubleDollarCloser(source, offset, commentRanges, sourceOffset, commentIndex)
+    if (rawStart < 0) return spliced
+    return spliced && spliced.start < rawStart ? spliced : { start: rawStart, end: rawStart + close.length }
+  }
+  let closer = findCloser(end)
+  let closeStart = closer?.start ?? -1
+  let closeEnd = closer?.end ?? -1
   let commentStart = commentRanges
     ? (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset
     : -1
@@ -276,14 +458,18 @@ export function mathSourceAt(
         end = comment.end - sourceOffset
         commentIndex += 1
         commentStart = (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset
-        closeStart = source.indexOf(close, end)
+        closer = findCloser(end)
+        closeStart = closer?.start ?? -1
+        closeEnd = closer?.end ?? -1
         continue
       }
       const commentEnd = source.indexOf("-->", commentStart + 4)
       if (commentEnd >= 0) {
         skippedComments.push({ start: commentStart, end: commentEnd + 3 })
         end = commentEnd + 3
-        closeStart = source.indexOf(close, end)
+        closer = findCloser(end)
+        closeStart = closer?.start ?? -1
+        closeEnd = closer?.end ?? -1
         continue
       }
       // An incomplete opener has no closer to search for again. It remains
@@ -292,19 +478,35 @@ export function mathSourceAt(
       searchCommentClosers = false
     }
     end = closeStart
-    if (!sourceIsEscaped(source, end) && (close !== "$" || source[end + 1] !== "$" && source[end - 1] !== "$")) {
+    const previousVisible = close === "$"
+      ? visibleCharacterBefore(source, end, commentRanges, sourceOffset, skippedComments)
+      : undefined
+    const nextVisible = close === "$"
+      ? visibleCharacterAfter(source, closeEnd, commentRanges, sourceOffset)
+      : undefined
+    if (!sourceIsEscaped(source, end) && (close !== "$" || previousVisible !== "$" && nextVisible !== "$")) {
       foundClose = true
       break
     }
     end += close.length
-    closeStart = source.indexOf(close, end)
+    closer = findCloser(end)
+    closeStart = closer?.start ?? -1
+    closeEnd = closer?.end ?? -1
   }
   if (!foundClose) return null
-  const interiorStart = start + open.length
-  const interior = source.slice(start + open.length, end)
+  const interiorStart = openingEnd
+  const interior = source.slice(openingEnd, end)
   const visibleInterior = withoutCommentRanges(source, interiorStart, end, skippedComments)
-  if (open === "$" && (!visibleInterior || /\s$/.test(visibleInterior))) return null
-  return { start, end: end + close.length, interior, open, close, display }
+  if (open === "$" && (!visibleInterior || /^\s|\s$/.test(visibleInterior))) return null
+  return {
+    start,
+    end: closeEnd,
+    interior,
+    open,
+    close,
+    display,
+    ...(openingEnd !== start + open.length ? { contentStart: openingEnd } : {})
+  }
 }
 
 function matchingInlineCodeEnd(

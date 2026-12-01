@@ -27,6 +27,12 @@ const commentOpen = "<!--"
 const commentClose = "-->"
 const EMPTY_COMMENT_FAST_PATH_MIN_LENGTH = 64_000
 
+function markdownParserSource(source: string): string {
+  // Lezer consumes LF endings. Replacing lone CR with LF keeps UTF-16 offsets
+  // unchanged while allowing Markdown block parsing to follow the source lines.
+  return source.replace(/\r(?!\n)/g, "\n")
+}
+
 function leadingContainerPrefixLength(prefix: string): number {
   let remaining = prefix
   let consumed = 0
@@ -134,7 +140,7 @@ function mathCommentChildren(
 function fencedCodeRanges(source: string): Array<{ start: number; end: number; inContainer: boolean }> {
   const ranges: Array<{ start: number; end: number; inContainer: boolean }> = []
   let containerDepth = 0
-  parser.configure([GFM]).parse(source).iterate({
+  parser.configure([GFM]).parse(markdownParserSource(source)).iterate({
     enter(node) {
       if (node.name === "Blockquote" || node.name === "ListItem") containerDepth += 1
       if (node.name === "FencedCode") ranges.push({ start: node.from, end: node.to, inContainer: containerDepth > 0 })
@@ -146,9 +152,9 @@ function fencedCodeRanges(source: string): Array<{ start: number; end: number; i
   return ranges
 }
 
-function markdownCodeRanges(source: string): Array<{ start: number; end: number }> {
+export function markdownCodeRanges(source: string): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = []
-  parser.configure([GFM]).parse(source).iterate({
+  parser.configure([GFM]).parse(markdownParserSource(source)).iterate({
     enter(node) {
       if (node.name === "InlineCode" || node.name === "FencedCode" || node.name === "CodeBlock") {
         ranges.push({ start: node.from, end: node.to })
@@ -156,6 +162,24 @@ function markdownCodeRanges(source: string): Array<{ start: number; end: number 
     }
   })
   return ranges.sort((left, right) => left.start - right.start)
+}
+
+export function isMarkdownCodeOffset(source: string, offset: number): boolean {
+  return markdownCodeRanges(source).some(range => range.start <= offset && offset < range.end)
+}
+
+export function markdownCodeFenceMarkerAt(source: string, offset: number): { from: number; to: number } | null {
+  let marker: { from: number; to: number } | null = null
+  parser.configure([GFM]).parse(markdownParserSource(source)).iterate({
+    enter(node) {
+      if (marker || node.name !== "FencedCode" || node.from > offset || offset >= node.to) return
+      const lineEnd = source.slice(node.from).search(/[\r\n]/)
+      const openerLine = source.slice(node.from, lineEnd < 0 ? source.length : node.from + lineEnd)
+      const opener = /^(`{3,}|~{3,})/.exec(openerLine)?.[0]
+      if (opener) marker = { from: node.from, to: node.from + opener.length }
+    }
+  })
+  return marker
 }
 
 function maskCodeCommentDelimiters(source: string, ranges: readonly { start: number; end: number }[]): string {
@@ -694,11 +718,13 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   if (frontMatter.closingDelimiterStart !== null) {
     let lineBreak = frontMatter.closingDelimiterStart
     while (lineBreak < source.length && source[lineBreak] !== "\r" && source[lineBreak] !== "\n") lineBreak += 1
-    if (lineBreak < source.length) {
-      frontMatterBodyStart = lineBreak + (source[lineBreak] === "\r" && source[lineBreak + 1] === "\n" ? 2 : 1)
-    } else {
-      frontMatterBodyStart = source.length
-    }
+    const closingNote = frontMatter.comments.find(comment =>
+      comment.start >= frontMatter.closingDelimiterStart! && comment.start < lineBreak && comment.end > lineBreak
+    )
+    if (closingNote) lineBreak = closingNote.end
+    frontMatterBodyStart = lineBreak
+    if (source.startsWith("\r\n", lineBreak)) frontMatterBodyStart += 2
+    else if (source[lineBreak] === "\r" || source[lineBreak] === "\n") frontMatterBodyStart += 1
   }
   const sortedInlineCode = inlineCodeRanges.sort((left, right) => left.start - right.start)
   const existingComments = [...comments].sort((left, right) => left.start - right.start)
@@ -875,6 +901,34 @@ export function markdownCommentRanges(source: string): CommentRange[] {
 // visible text from pairing with the retained note's closer.
 export function protectUnclosedMarkdownCommentOpeners(source: string): string {
   if (!source.includes(commentOpen)) return source
+  const firstOpener = source.indexOf(commentOpen)
+  const tail = source.slice(firstOpener)
+  const canBatchUnclosedOpeners = !source.includes(commentClose) &&
+    !/[`~]/.test(tail) && !/(?:^|\r?\n)(?: {4}|\t)/.test(tail)
+  if (canBatchUnclosedOpeners) {
+    const codeRanges = markdownCodeRanges(source)
+    const insertions: number[] = []
+    let cursor = 0
+    while (cursor < source.length) {
+      const opener = source.indexOf(commentOpen, cursor)
+      if (opener < 0) break
+      const codeRange = codeRangeAt(codeRanges, opener)
+      if (codeRange) cursor = codeRange.end
+      else {
+        if (!sourceIsEscaped(source, opener)) insertions.push(opener)
+        cursor = opener + commentOpen.length
+      }
+    }
+    if (!insertions.length) return source
+    const parts: string[] = []
+    cursor = 0
+    for (const opener of insertions) {
+      parts.push(source.slice(cursor, opener), "\\")
+      cursor = opener
+    }
+    parts.push(source.slice(cursor))
+    return parts.join("")
+  }
   let protectedSource = source
   let codeRanges = markdownCodeRanges(protectedSource)
   let cursor = 0
@@ -943,7 +997,7 @@ export function expandDeletionAcrossEmptyInlineCode(
   }
   if (possibleClosingDelimiter < 0 || possibleClosingDelimiter > to) return null
   let codeEnd = -1
-  parser.configure([GFM]).parse(source).iterate({
+  parser.configure([GFM]).parse(markdownParserSource(source)).iterate({
     enter(node) {
       if (node.name === "InlineCode" && node.from === codeStart && node.to > contentStart) codeEnd = node.to
     }
@@ -985,7 +1039,7 @@ export function prepareMarkdownCommentInsertion(
       : -1
     if (retainedOpener < 0 && trailingOpener < 0) return false
     let contains = false
-    parser.configure([GFM]).parse(combined).iterate({
+    parser.configure([GFM]).parse(markdownParserSource(combined)).iterate({
       enter(node) {
         if (!contains && node.name === nodeName && node.from < boundary && node.to > boundary &&
             (retainedOpener >= node.from && retainedOpener < node.to ||
@@ -1014,7 +1068,7 @@ export function prepareMarkdownCommentInsertion(
     const boundary = leadingSource.length + protectedSource.length
     const combined = `${leadingSource}${protectedSource}${retainedComments}${trailingSource}`
     let crossing: { from: number; marker: string } | null = null
-    parser.configure([GFM]).parse(combined).iterate({
+    parser.configure([GFM]).parse(markdownParserSource(combined)).iterate({
       enter(node) {
         if (!crossing && node.name === nodeName && node.from < boundary && node.to > boundary) {
           if ((node.name === "InlineCode" || node.name === "CodeBlock") &&
@@ -1057,7 +1111,7 @@ function codeRangeAt(ranges: readonly { start: number; end: number }[], offset: 
 }
 
 function unclosedFenceAtEnd(source: string): { prefix: string; marker: string } | null {
-  const tree = parser.configure([GFM]).parse(source)
+  const tree = parser.configure([GFM]).parse(markdownParserSource(source))
   let unclosed: { prefix: string; marker: string } | null = null
   const pending = [tree.topNode]
   while (pending.length) {

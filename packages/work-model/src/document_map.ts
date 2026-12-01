@@ -122,6 +122,7 @@ export interface ParsedBlock {
   position: SourcePosition | null;
   art?: { directive_id: string } & Partial<ArtListAnalysis>;
   reveal_event?: number;
+  static_python_fence_lines?: number[];
 }
 
 export interface SlideMetadata {
@@ -436,7 +437,10 @@ export function sourceAnchorLines(source: unknown): number[] {
   }
   if (bodyStart) {
     const boundaryLine = rawLines.findIndex(line => line.end >= bodyStart)
-    bodyLine = (boundaryLine < 0 ? rawLines.length : boundaryLine) + 2
+    const line = rawLines[boundaryLine]
+    bodyLine = boundaryLine < 0
+      ? rawLines.length + 2
+      : boundaryLine + (line && bodyStart < line.end ? 1 : 2)
   }
   return anchors.length ? anchors : [bodyLine]
 }

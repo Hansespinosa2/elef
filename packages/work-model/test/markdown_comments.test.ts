@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { extractFirstMarkdownHeading } from "../src/heading.js"
-import { omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments } from "../src/markdown_comments.js"
+import { markdownCommentRanges, omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments, protectUnclosedMarkdownCommentOpeners, replaceSourceKeepingComments } from "../src/markdown_comments.js"
 
 test("large whitespace and empty-comment sources project without Markdown content", () => {
   const source = `${"<!---->".repeat(10_000)}\n`
@@ -89,6 +89,64 @@ test("inline comments can close inside a later heading", () => {
   assert.doesNotMatch(projected, /hidden|Secret|<!--|-->/)
   assert.match(projected, /# Visible/)
   assert.equal(extractFirstMarkdownHeading(source), "Visible")
+})
+
+test("front matter closing notes cannot overlap recovered body comments", () => {
+  const source = [
+    "---",
+    "theme: dark",
+    "--- <!-- closing note",
+    "continued <!-- nested opener",
+    "",
+    "A --> visible",
+    "",
+    "<!-- body note",
+    "",
+    "continued --> tail"
+  ].join("\n")
+  const comments = markdownCommentRanges(source)
+
+  assert.deepEqual(comments.map(comment => source.slice(comment.start, comment.end)), [
+    "<!-- closing note\ncontinued <!-- nested opener\n\nA -->",
+    "<!-- body note\n\ncontinued -->"
+  ])
+  assert.ok(comments.every((comment, index) => index === 0 || comments[index - 1]!.end <= comment.start))
+
+  const bodyNote = comments[1]!
+  const rewritten = replaceSourceKeepingComments(source, bodyNote.start, bodyNote.end, "replacement")
+  assert.equal(rewritten.split("continued <!-- nested opener").length - 1, 1)
+  assert.equal(rewritten.split("<!-- body note").length - 1, 1)
+})
+
+test("front matter sequence mapping values keep notes as comments", () => {
+  const source = "---\nmetadata:\n  - -\"x\": <!-- draft note --> \"value\"\n---\n# Body"
+  const projection = projectMarkdownComments(source)
+
+  assert.equal(projection.sourceCommentRanges.length, 1)
+  assert.doesNotMatch(projection.text, /draft note/)
+  assert.match(projection.text, /\"value\"/)
+})
+
+test("body comment recovery starts immediately after a same-line front matter note", () => {
+  const source = "---\ntheme: dark\n--- <!-- closing\n--><!-- body\n\ncontinued -->\n"
+  const comments = markdownCommentRanges(source)
+
+  assert.deepEqual(comments.map(comment => source.slice(comment.start, comment.end)), [
+    "<!-- closing\n-->",
+    "<!-- body\n\ncontinued -->"
+  ])
+  assert.doesNotMatch(omitMarkdownComments(source), /body|continued/)
+})
+
+test("many unmatched comment openers are protected in one source pass", () => {
+  const count = 3_000
+  const source = "<!-- unmatched ".repeat(count)
+  const protectedSource = protectUnclosedMarkdownCommentOpeners(source)
+
+  assert.equal(protectedSource.split("\\<!--").length - 1, count)
+
+  const fencedSource = "<!-- unmatched\n```md\n<!-- literal\n```"
+  assert.equal(protectUnclosedMarkdownCommentOpeners(fencedSource), "\\<!-- unmatched\n```md\n<!-- literal\n```")
 })
 
 test("multiline comments that start in headings remain hidden", () => {

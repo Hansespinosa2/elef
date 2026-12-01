@@ -89,12 +89,119 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal ["", "visible"], search.send(:searchable_markdown, ["<!-- #{"x" * 20}", "visible"], max_bytes: 10)
   end
 
-  test "comment projection has a request-wide byte budget" do
+  test "comment projection keeps later supported fields after a large earlier source" do
     search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-    first = "<!--x-->visible"
-    search.instance_variable_set(:@comment_projection_bytes_remaining, first.bytesize)
+    first = "<!-- #{'x' * (9 * 1024 * 1024)} -->"
+    later = "<!-- hidden -->later-visible"
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    projected_inputs = nil
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |sources|
+      projected_inputs = sources
+      ["", "later-visible"]
+    end
+    begin
+      assert_equal ["", "later-visible"], search.send(:searchable_markdown, [first, later])
+      assert_equal [first, later], projected_inputs
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
+    end
+  end
 
-    assert_equal ["visible", "", "plain"], search.send(:searchable_markdown, [first, "<!--y-->hidden", "plain"])
+  test "search projects comment-bearing sources before matching visible content" do
+    title_match = Document.create!(workspace: @workspace, title: "ProjectionNeedle", source: "<!-- ProjectionNeedle hidden -->")
+    hidden_source_match = Document.create!(workspace: @workspace, title: "Unrelated title", source: "<!-- ProjectionNeedle hidden -->")
+    visible_source_match = Document.create!(workspace: @workspace, title: "Another title", source: "Visible ProjectionNeedle")
+    comment_spliced_match = Document.create!(workspace: @workspace, title: "Spliced title", source: "Visible<!-- draft -->Needle")
+    impossible_source = Document.create!(workspace: @workspace, title: "No match", source: "<!-- OtherHiddenText -->")
+
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    projection_inputs = []
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |sources|
+      projection_inputs.concat(sources)
+      renderer_method.call(sources)
+    end
+    begin
+      results = WorkSearch.call("ProjectionNeedle", workspace: @workspace)
+      spliced_results = WorkSearch.call("VisibleNeedle", workspace: @workspace)
+
+      assert_equal [title_match.id, visible_source_match.id].sort, results.map { |result| result[:id] }.sort
+      assert_equal [comment_spliced_match.id], spliced_results.map { |result| result[:id] }
+      assert_includes projection_inputs, "<!-- ProjectionNeedle hidden -->"
+      assert_includes projection_inputs, "Visible<!-- draft -->Needle"
+      assert_includes projection_inputs, "<!-- OtherHiddenText -->"
+      assert_operator projection_inputs.count("<!-- ProjectionNeedle hidden -->"), :<=, 1
+      refute_includes results.map { |result| result[:id] }, hidden_source_match.id
+      refute_includes results.map { |result| result[:id] }, impossible_source.id
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
+    end
+  end
+
+  test "search projection joins text across removed comment-only list items" do
+    doc = Document.create!(workspace: @workspace, title: "Separated Notes", source: "Alpha\n- <!-- note -->\nBeta")
+
+    results = WorkSearch.call('"Alpha Beta"', workspace: @workspace)
+
+    assert_equal [doc.id], results.map { |result| result[:id] }
+  end
+
+  test "search projection joins text across spaced comment-only quote lines" do
+    doc = Document.create!(workspace: @workspace, title: "Quoted Notes", source: "Alpha\n>  <!-- note -->\nBeta")
+
+    results = WorkSearch.call('"Alpha Beta"', workspace: @workspace)
+
+    assert_equal [doc.id], results.map { |result| result[:id] }
+  end
+
+  test "search projection joins text across comment-only quote lines with lone CR endings" do
+    doc = Document.create!(workspace: @workspace, title: "Quoted Notes", source: "Alpha\r>  <!-- note -->\rBeta")
+
+    results = WorkSearch.call('"Alpha Beta"', workspace: @workspace)
+
+    assert_equal [doc.id], results.map { |result| result[:id] }
+  end
+
+  test "search finds text around an escaped opener before a real hidden span" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Escaped Note",
+      source: "\\<!-- literal --> and<!-- hidden -->secret"
+    )
+
+    results = WorkSearch.call('"literal --> andsecret"', workspace: @workspace)
+
+    assert_equal [doc.id], results.map { |result| result[:id] }
+  end
+
+  test "search finds visible inline-code text before a real hidden span" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "TitleNeedle",
+      source: "`<!-- literal --> and`<!-- hidden -->secret"
+    )
+
+    results = WorkSearch.call('TitleNeedle "literal --> and`secret"', workspace: @workspace)
+
+    assert_equal [doc.id], results.map { |result| result[:id] }
+  end
+
+  test "a failed later projection batch does not discard an earlier projected match" do
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |sources|
+      raise "projection failed" if sources.any? { |source| source.include?("fail") }
+
+      sources.map { |source| source.include?("keep") ? "kept result" : "" }
+    end
+    begin
+      assert_equal ["kept result", "", "visible"], search.send(
+        :searchable_markdown,
+        ["<!-- keep -->", "<!-- fail -->", "visible"],
+        max_batch_bytes: 10
+      )
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
+    end
   end
 
   test "a comment projection failure skips only comment-bearing fields" do

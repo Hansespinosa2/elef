@@ -19,9 +19,11 @@ export function startsWithFrontMatter(source: string): boolean {
   return firstLine.replace(/^\uFEFF/, "").trimEnd() === "---"
 }
 
-function metadataColonSeparator(line: string, index: number, inFlow: boolean): boolean {
+function metadataColonSeparator(line: string, index: number, inFlow: boolean, hasMappingKeyPrefix: boolean): boolean {
   const next = line[index + 1] ?? ""
-  return !next || /\s/.test(next) || (inFlow && /[\[\]{},:'"]/.test(next))
+  return !next || /\s/.test(next) ||
+    (line.startsWith(commentOpen, index + 1) && hasMappingKeyPrefix) ||
+    (inFlow && /[\[\]{},:'"]/.test(next))
 }
 
 function metadataBlockScalarIndent(line: string, index: number): number | null | false {
@@ -45,12 +47,16 @@ function metadataBlockMappingKeyPrefix(line: string, maskedRanges: readonly { st
   let rangeIndex = 0
   let state: "leading" | "key" | "trailing" | "invalid" = "leading"
   let hasKey = false
+  let hasIndicator = false
   const advanceCharacter = (character: string, next: string): void => {
     if (state === "invalid") return
     if (state === "leading") {
       if (/[ \t]/.test(character)) return
-      if ((character === "-" || character === "?") && /[ \t]/.test(next)) return
-      if (/[A-Za-z_]/.test(character)) {
+      if ((character === "-" || character === "?") && /[ \t]/.test(next)) {
+        hasIndicator = true
+        return
+      }
+      if (/[A-Za-z_]/.test(character) || (character === "-" && hasIndicator && !/[ \t]/.test(next))) {
         state = "key"
         hasKey = true
         return
@@ -59,6 +65,7 @@ function metadataBlockMappingKeyPrefix(line: string, maskedRanges: readonly { st
       return
     }
     if (state === "key" && /[A-Za-z0-9_-]/.test(character)) return
+    if (state === "key" && /['"]/.test(character)) return
     if (/[ \t]/.test(character)) {
       state = "trailing"
       return
@@ -126,8 +133,7 @@ function isCommentPrefixedDelimiter(line: string, ranges: readonly { start: numb
       if (line.slice(cursor, nextComment.start) !== " ") return false
       cursor = nextComment.start
     } else {
-      if (line[cursor] !== " ") return false
-      cursor += 1
+      if (line[cursor] === " ") cursor += 1
     }
   }
   return line.slice(cursor).replace(/[\t\s]+$/, "") === "---"
@@ -195,6 +201,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
     }
 
     let linePrefixOnlyIndicators = true
+    let protectCommentDelimitersInPlainScalar = false
+    let mappingColonCommentAt = -1
     for (let index = 0; index < line.length;) {
       if (insideComment) {
         const close = line.indexOf(commentClose, index)
@@ -234,10 +242,17 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
       if (line.startsWith(commentOpen, index)) {
         const absoluteStart = start + index
+        if (protectCommentDelimitersInPlainScalar) {
+          protectedOpeners.push(absoluteStart)
+          index += commentOpen.length
+          continue
+        }
         const followsComment = absoluteStart === lastCommentEnd
+        const followsMappingColon = mappingColonCommentAt === index
         const followsFlowValueBoundary = flowClosers.length > 0 && scalarExpected &&
           (line[index - 1] === "," || line[index - 1] === "[" || line[index - 1] === "{")
-        if (index > 0 && !/\s/.test(line[index - 1] ?? "") && !followsComment && !followsFlowValueBoundary) {
+        if (index > 0 && !/\s/.test(line[index - 1] ?? "") && !followsComment &&
+            !followsMappingColon && !followsFlowValueBoundary) {
           protectedOpeners.push(absoluteStart)
           index += commentOpen.length
           continue
@@ -297,12 +312,18 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
           index += 1
           continue
         }
-        if (linePrefixOnlyIndicators && (character === "-" || character === "?") && /\s|$/.test(line[index + 1] ?? "")) {
+        if (linePrefixOnlyIndicators && (character === "-" || character === "?") &&
+            (index + 1 === line.length || /\s/.test(line[index + 1] ?? ""))) {
           blockScalarBaseIndent = character === "-" ? index : lineIndent
           index += 1
           continue
         }
-        if (flowClosers.length > 0 && character === "?" && /\s|$/.test(line[index + 1] ?? "")) {
+        if (linePrefixOnlyIndicators && (character === "-" || character === "?") &&
+            (line[index + 1] === "'" || line[index + 1] === '"')) {
+          protectCommentDelimitersInPlainScalar = true
+        }
+        if (flowClosers.length > 0 && character === "?" &&
+            (index + 1 === line.length || /\s/.test(line[index + 1] ?? ""))) {
           linePrefixOnlyIndicators = false
           index += 1
           continue
@@ -332,9 +353,14 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
         line,
         index,
         flowClosers.length > 0 || scalarExpected ||
-          (/^[\[\]{},:'"]$/.test(line[index + 1] ?? "") && hasBlockMappingKeyPrefix(index))
+          (/^[\[\]{},:'"]$/.test(line[index + 1] ?? "") && hasBlockMappingKeyPrefix(index)),
+        hasBlockMappingKeyPrefix(index)
       )) {
+        mappingColonCommentAt = line.startsWith(commentOpen, index + 1) && hasBlockMappingKeyPrefix(index)
+          ? index + 1
+          : -1
         scalarExpected = true
+        protectCommentDelimitersInPlainScalar = false
         blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
         plainScalarIndent = null
         linePrefixOnlyIndicators = false

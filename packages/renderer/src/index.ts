@@ -1,4 +1,5 @@
 export {
+  commentSplicedPythonFenceOffsets,
   collectMediaReferences,
   renderArtBlock,
   renderMarkdownBlock,

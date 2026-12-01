@@ -27,6 +27,24 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     assert_nil unmapped["data-action"]
   end
 
+  test "comment-spliced Python fences stay static through the Rails document model" do
+    source = "<!-- draft note -->```python run\nprint(1)\n```\n\n```python run\nprint(2)\n```"
+    parsed = Source::Document.parse(source, source_name: "Commented Python", mode: :document)
+    first, second = parsed.slides.first.blocks
+
+    assert_equal [0], first.static_python_fence_lines
+    assert_empty second.static_python_fence_lines
+
+    html = Source::BlockRenderer.render(
+      source,
+      parsed: parsed,
+      documents: [],
+      workspace: Object.new
+    )
+
+    assert_equal 1, Nokogiri::HTML.fragment(html).css(".elef-python-block").length
+  end
+
   test "keeps an empty first heading editable and maps a trailing blank paragraph" do
     empty_title_source = "# "
     empty_title_map = Source::Document.editor_map(empty_title_source, mode: :document)

@@ -267,6 +267,40 @@ test("retained notes stay hidden beside unmatched inline code and indented code 
   assert.doesNotMatch(projectMarkdownComments(indentedResult).text, /secret/);
 });
 
+test("comment openers typed or pasted inside fenced code remain literal", () => {
+  const source = "```md\ntext\n```\n<!-- retained note -->";
+  const insertionPoint = source.indexOf("text") + "text".length;
+  const paste = preserveProjectionComments(source, { from: insertionPoint, to: insertionPoint, insert: "<!--" });
+  const pastedSource = source.slice(0, paste.from) + paste.insert + source.slice(paste.to);
+  assert.equal(pastedSource, "```md\ntext<!--\n```\n<!-- retained note -->");
+  assert.equal(projectMarkdownComments(pastedSource).sourceCommentRanges.length, 1);
+  assert.match(projectMarkdownComments(pastedSource).text, /text<!--/);
+
+  let typedSource = source;
+  for (const [index, character] of Array.from("<!--").entries()) {
+    const at = insertionPoint + index;
+    const edit = preserveProjectionComments(typedSource, { from: at, to: at, insert: character });
+    typedSource = typedSource.slice(0, edit.from) + edit.insert + typedSource.slice(edit.to);
+  }
+  assert.equal(typedSource, pastedSource);
+  assert.equal(projectMarkdownComments(typedSource).sourceCommentRanges.length, 1);
+});
+
+test("an inserted character cannot complete a comment opener into a retained note", () => {
+  const source = "a<-- visible <!-- note -->b";
+  const edit = preserveProjectionComments(source, { from: 2, to: 2, insert: "!" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  assert.equal(result, "a\\<!-- visible <!-- note -->b");
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.match(projectMarkdownComments(result).text, /visible/);
+
+  const authored = "a<-- visible --> suffix <!-- note -->b";
+  const authoredEdit = preserveProjectionComments(authored, { from: 2, to: 2, insert: "!" });
+  const authoredResult = authored.slice(0, authoredEdit.from) + authoredEdit.insert + authored.slice(authoredEdit.to);
+  assert.equal(authoredResult, "a<!-- visible --> suffix <!-- note -->b");
+  assert.equal(projectMarkdownComments(authoredResult).sourceCommentRanges.length, 2);
+});
+
 test("noncancelable compositions and selections outside the projection never commit", () => {
   const { root, selection, offset } = fixture();
   assert.equal(projectionRangeEdit({ inputType: "insertCompositionText", data: "字", cancelable: false, preventDefault() {} }, root, selection, offset), null);
@@ -490,6 +524,81 @@ test("deleting text before a note keeps its opener unescaped", () => {
   const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
   assert.equal(result, "a\\\\<!-- note -->");
   assert.equal(projectMarkdownComments(result).text, "a\\\\");
+});
+
+test("deleting Markdown punctuation cannot expose a later note", () => {
+  const source = "`a`\n\ncd <!-- note ` --> tail";
+  const edit = preserveProjectionComments(source, { from: 2, to: 7, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /note/);
+});
+
+test("an edit that creates a code fence cannot turn a retained note into code text", () => {
+  const source = "`a` cd <!-- secret --> tail";
+  const edit = preserveProjectionComments(source, { from: 1, to: 2, insert: "`" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /secret/);
+});
+
+test("inserting a newline before a retained fence marker keeps its note hidden", () => {
+  const source = "before```html\n<!-- secret -->";
+  const edit = preserveProjectionComments(source, { from: "before".length, to: "before".length, insert: "\n" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /secret/);
+});
+
+test("deleting a character cannot turn two backticks into a fence around a retained note", () => {
+  const source = "``X`\n<!-- retained note -->\nvisible";
+  const edit = preserveProjectionComments(source, { from: 2, to: 3, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /retained note/);
+});
+
+test("deleting a character cannot form a comment opener that consumes a retained note", () => {
+  const source = "visible <!X-- tail text\n\nmore <!-- retained --> end";
+  const edit = preserveProjectionComments(source, { from: 10, to: 11, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.match(projectMarkdownComments(result).text, /tail text/);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /retained/);
+});
+
+test("deleting text immediately before a retained comment does not expose it", () => {
+  const source = "visibleX<!-- retained note -->";
+  const edit = preserveProjectionComments(source, { from: 7, to: 8, insert: "" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(result, "visible<!-- retained note -->");
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /retained note/);
+});
+
+test("inserting an unmatched fence with lone-CR endings keeps a following note hidden", () => {
+  const source = "before\r<!-- secret -->";
+  const edit = preserveProjectionComments(source, { from: 7, to: 7, insert: "```\r" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /secret/);
+});
+
+test("lone-CR fences are protected when an edit completes the opener", () => {
+  const source = "before\r  ``\r<!-- secret -->";
+  const insertionPoint = source.indexOf("``") + 1;
+  const edit = preserveProjectionComments(source, { from: insertionPoint, to: insertionPoint, insert: "`" });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+
+  assert.equal(projectMarkdownComments(result).sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /secret/);
 });
 
 test("retained notes stay hidden when an unchanged suffix contains code delimiters", () => {

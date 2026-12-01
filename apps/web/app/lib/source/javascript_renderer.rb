@@ -75,7 +75,7 @@ module Source
       context.call("ElefRenderer.linkableDocumentTitles", Array(titles).map(&:to_s))
     end
 
-    def render(markdown, media_resolver: nil, document_nodes: [], allow_remote_media: true, bare: false)
+    def render(markdown, media_resolver: nil, document_nodes: [], allow_remote_media: true, bare: false, static_python_fence_lines: [])
       source = markdown.to_s
       raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
 
@@ -87,12 +87,13 @@ module Source
         {
           mediaMap: media_map,
           allowRemoteMedia: allow_remote_media,
-          documentNodes: document_nodes
+          documentNodes: document_nodes,
+          staticPythonFenceLines: Array(static_python_fence_lines).map(&:to_i)
         }
       )
     end
 
-    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true)
+    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true, static_python_fence_lines: [])
       source = markdown.to_s
       raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
 
@@ -104,7 +105,8 @@ module Source
         {
           mediaMap: media_map,
           allowRemoteMedia: allow_remote_media,
-          documentNodes: document_nodes
+          documentNodes: document_nodes,
+          staticPythonFenceLines: Array(static_python_fence_lines).map(&:to_i)
         },
         host_mode.to_s
       )

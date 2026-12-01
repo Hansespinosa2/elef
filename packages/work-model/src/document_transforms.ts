@@ -156,9 +156,12 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
   sections.splice(target, 0, moved)
   const body = sections.map((section, sectionIndex) => {
     const separator = separators[sectionIndex] || ""
+    const following = sections[sectionIndex + 1]
     const needsLineBreak = section.body.length > 0 && separator.length > 0 &&
       !/[\r\n]$/.test(section.body) && !/^[ \t]*(?:\r\n|\r|\n)/.test(separator)
-    return `${section.body}${needsLineBreak ? lineEnding : ""}${separator}`
+    const needsFollowingLineBreak = Boolean(following?.body.length && separator.length > 0 &&
+      !/[\r\n]$/.test(separator) && !/^[ \t]*(?:\r\n|\r|\n)/.test(following.body))
+    return `${section.body}${needsLineBreak ? lineEnding : ""}${separator}${needsFollowingLineBreak ? lineEnding : ""}`
   }).join("")
   return `${source.slice(0, bodyStart)}${body}${finalTrailing}`
 }

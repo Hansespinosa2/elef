@@ -2,6 +2,8 @@ import { projectMarkdownComments } from "./markdown_comments.js"
 import { projectFrontMatterComments } from "./front_matter_comments.js"
 import { initialFrontMatter, topLevelFrontMatterField } from "./style_vocab.js"
 
+const DOCUMENT_LINK_COMMENT_ESCAPE = "<![elef-comment-open]!--"
+
 export interface DocumentLinkToken {
   title: string;
   start: number;
@@ -55,7 +57,11 @@ export function parseDocumentLinkAt(source: string, start = 0): DocumentLinkToke
       (start > 0 && source[start - 1] === "[")) return null
   const close = source.indexOf("]]", start + 2)
   if (close < 0 || source.slice(start + 2, close).includes("\n")) return null
-  return { title: source.slice(start + 2, close), start, end: close + 2 }
+  return {
+    title: source.slice(start + 2, close).replaceAll(DOCUMENT_LINK_COMMENT_ESCAPE, "<!--"),
+    start,
+    end: close + 2
+  }
 }
 
 export function isLinkableDocumentTitle(title: unknown): boolean {
@@ -147,7 +153,8 @@ export function rewriteDocumentLinkTitle(source: string, oldTitle: string, newTi
       if (token.start <= comment.from && comment.to <= token.end) retained.push(source.slice(comment.from, comment.to))
     }
     result += source.slice(cursor, token.start)
-    result += `[[${retained.join("")}${newTitle}]]`
+    const encodedTitle = newTitle.replaceAll("<!--", DOCUMENT_LINK_COMMENT_ESCAPE)
+    result += `[[${retained.join("")}${encodedTitle}]]`
     cursor = token.end
   }
   return `${result}${source.slice(cursor)}`

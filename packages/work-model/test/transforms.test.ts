@@ -196,6 +196,7 @@ test("source anchors follow the first visible character after comments", () => {
   assert.deepEqual(sourceAnchorLines("  <!-- one --> <!-- two -->\n  # Title"), [2])
   assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing note\ncontinued -->\n:::align{center}\n"), [5])
   assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing note\n--> Tail\n"), [4])
+  assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing\n--> :::align{center}"), [4])
 })
 
 test("heading renames keep retained note delimiters outside a newly typed code span", () => {
@@ -370,4 +371,15 @@ test("moving a slide keeps a body-note separator on its own line", () => {
     assert.equal(buildEditorMap(moved).slides.length, 3)
     assert.ok(moved.includes(`B${lineEnding}<!-- body -->---${lineEnding}`))
   }
+})
+
+test("moving an empty last slide keeps an EOF separator before following content", () => {
+  const source = "A\n---\nB\n--- <!-- note -->"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 3)
+
+  const moved = moveSlide(source, map, 2, 0)
+  assert.ok(moved)
+  assert.equal(buildEditorMap(moved).slides.length, 3)
+  assert.match(moved, /<!-- note -->\nB/)
 })

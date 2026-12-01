@@ -172,6 +172,61 @@ test("single-dollar trailing whitespace is validated after removing comments", (
   assert.equal(mathSourceAt("$x <!-- note -->y$", 0, [{ start: 3, end: 16 }])?.interior, "x <!-- note -->y")
 })
 
+test("single-dollar neighbors and whitespace use the visible comment projection", () => {
+  const adjacentClosers = "$x$<!-- note -->$"
+  const adjacentComment = { start: adjacentClosers.indexOf("<!--"), end: adjacentClosers.indexOf("-->") + 3 }
+  assert.equal(mathSourceAt(adjacentClosers), null)
+  assert.equal(mathSourceAt(adjacentClosers, 0, [adjacentComment]), null)
+  assert.deepEqual(scanMathSource(adjacentClosers), [])
+
+  const leadingWhitespace = "$<!-- note --> x$"
+  const comment = { start: leadingWhitespace.indexOf("<!--"), end: leadingWhitespace.indexOf("-->") + 3 }
+  assert.equal(mathSourceAt(leadingWhitespace, 0, [comment]), null)
+  assert.deepEqual(scanMathSource(leadingWhitespace), [])
+  const noWhitespace = "$<!-- note -->x$"
+  assert.equal(mathSourceAt(noWhitespace, 0, [{ start: 1, end: noWhitespace.indexOf("-->") + 3 }])?.interior, "<!-- note -->x")
+})
+
+test("double-dollar math opens across a comment omitted from the visible source", () => {
+  const source = "$<!-- note -->$x$$"
+  const note = { start: source.indexOf("<!--"), end: source.indexOf("-->") + 3 }
+  const math = mathSourceAt(source, 0, [note])
+
+  assert.deepEqual(math, {
+    start: 0,
+    end: source.length,
+    interior: "x",
+    open: "$$",
+    close: "$$",
+    display: true,
+    contentStart: note.end + 1
+  })
+  assert.deepEqual(scanMathSource(source).map(match => match.interior), ["x"])
+  assert.equal(mathSourceAt(source)?.interior, "x")
+})
+
+test("double-dollar math closes across a comment omitted from the visible source", () => {
+  const source = "$$x$<!-- note -->$"
+  const note = { start: source.indexOf("<!--"), end: source.indexOf("-->") + 3 }
+
+  for (const ranges of [undefined, [note]]) {
+    const math = mathSourceAt(source, 0, ranges)
+    assert.equal(math?.interior, "x")
+    assert.equal(math?.end, source.length)
+    assert.deepEqual(scanMathSource(source).map(match => match.interior), ["x"])
+  }
+})
+
+test("the earliest comment-spliced display closer wins over a later raw pair", () => {
+  const source = "$$x$<!-- note -->$$"
+  const closerEnd = source.indexOf("-->") + 4
+  const math = mathSourceAt(source)
+
+  assert.equal(math?.interior, "x")
+  assert.equal(math?.end, closerEnd)
+  assert.equal(source.slice(math?.end ?? 0), "$")
+})
+
 test("comment ranges do not cross sibling list-item boundaries when scanning math", () => {
   const source = ["- <!-- note", "- $x$ -->", "- $y$"].join("\n");
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x", "y"]);

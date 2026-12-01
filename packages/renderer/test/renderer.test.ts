@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { collectMediaReferences, renderArtBlock, renderMarkdownBlock, renderPreviewCore } from "../src/index.js"
+import { collectMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock, renderPreviewCore } from "../src/index.js"
 import type { RendererChrome } from "../src/index.js"
 import { renderMarkdownBlock as renderProjectionBlock } from "../src/projection.js"
 import { buildEditorMap, buildEditorStructure } from "@elef/work-model"
@@ -443,6 +443,14 @@ test("removing a same-line comment does not activate a Python run fence", () => 
   assert.match(html, /<pre><code class="highlight python">/)
 })
 
+test("comment-spliced Python fence provenance survives structure projection", () => {
+  const source = "<!-- draft note -->```python run\nprint(1)\n```"
+  const markerOffset = source.indexOf("```python")
+  assert.deepEqual(commentSplicedPythonFenceOffsets(source), [markerOffset])
+  assert.doesNotMatch(renderMarkdownBlock("```python run\nprint(1)\n```", { staticPythonFenceLines: [0] }), /elef-python-block/)
+  assert.match(renderMarkdownBlock("```python run\nprint(2)\n```", { staticPythonFenceLines: [] }), /elef-python-block/)
+})
+
 test("full previews keep Python fences static when comments splice their source line", () => {
   for (const kind of ["document", "presentation"]) {
     for (const source of [
@@ -496,6 +504,25 @@ test("an unquoted nested-list continuation Python run fence remains executable",
   const fence = "`".repeat(3)
   const source = ["- outer", "  - inner", `    ${fence}python run`, "    print(1)", `    ${fence}`].join("\n")
   assert.match(renderMarkdownBlock(source), /elef-python-block/)
+})
+
+test("Python run fences after nested list markers remain executable", () => {
+  const fence = "`".repeat(3)
+  const source = ["- outer", "  - inner", `    - ${fence}python run`, "      print(1)", `      ${fence}`].join("\n")
+
+  assert.match(renderMarkdownBlock(source), /elef-python-block/)
+})
+
+test("document links can resolve a renamed title containing comment syntax", () => {
+  const title = "New <!-- literal --> title"
+  const html = renderPreviewCore({
+    kind: "document",
+    source: "[[New <![elef-comment-open]!-- literal --> title]]",
+    documentNodes: [{ id: "target", title }]
+  }).html
+
+  assert.match(html, /class="document-link"/)
+  assert.match(html, /New &lt;!-- literal --&gt; title/)
 })
 
 test("a comment-spliced unquoted nested-list Python fence stays static", () => {

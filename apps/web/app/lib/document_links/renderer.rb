@@ -2,10 +2,10 @@ module DocumentLinks
   module Renderer
     module_function
 
-    def render(markdown, documents: nil, workspace: nil, media_resolver: nil)
+    def render(markdown, documents: nil, workspace: nil, media_resolver: nil, static_python_fence_lines: [])
       source = markdown.to_s
       unless source.include?("[[")
-        return Source::Renderer.render(markdown, media_resolver: media_resolver)
+        return Source::Renderer.render(markdown, media_resolver: media_resolver, static_python_fence_lines: static_python_fence_lines)
       end
 
       workspace ||= documents&.first&.workspace || Workspace.default
@@ -13,7 +13,8 @@ module DocumentLinks
       Source::JavascriptRenderer.render(
         source,
         media_resolver: media_resolver,
-        document_nodes: javascript_document_nodes(documents)
+        document_nodes: javascript_document_nodes(documents),
+        static_python_fence_lines: static_python_fence_lines
       ).html_safe
     end
 

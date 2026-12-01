@@ -4,6 +4,8 @@
 // the editing engine would replace in source mode.
 import {
   expandDeletionAcrossEmptyInlineCode,
+  markdownCodeFenceMarkerAt,
+  markdownCodeRanges,
   prepareMarkdownCommentInsertion,
   projectMarkdownComments,
   protectUnclosedMarkdownCommentOpeners
@@ -25,6 +27,18 @@ export interface ProjectionRangeEdit {
   to: number
   insert: string
   insertedLength?: number
+}
+
+function markdownCodeRangeAt(ranges: readonly { start: number; end: number }[], offset: number): { start: number; end: number } | null {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (ranges[middle]!.end <= offset) left = middle + 1
+    else right = middle
+  }
+  const range = ranges[left]
+  return range && range.start <= offset && offset < range.end ? range : null
 }
 
 function firstCommentFrom(
@@ -57,9 +71,8 @@ export function canSkipCommentProjectionForPlainTextEdit(source: string, edit: P
   return /^[\p{L}\p{N}\p{M} ]*$/u.test(context)
 }
 
-// An opener can be formed from the unchanged left edge plus the inserted
-// text. When a hidden note is retained to the right, escape that newly formed
-// opener and include its left-edge characters in the source edit.
+// An opener can be formed across the edit's left or right edge. When a hidden
+// note is retained to the right, escape a new opener that would consume it.
 function protectBoundaryCommentOpener(
   source: string,
   from: number,
@@ -68,29 +81,51 @@ function protectBoundaryCommentOpener(
   retainsComment: boolean,
   retainedCommentStart?: number
 ): ProjectionRangeEdit | null {
-  if (!retainsComment || !insert || from <= 0) return null
-  const leading = source.slice(0, from)
-  for (let leftLength = 1; leftLength < "<!--".length; leftLength += 1) {
-    const leftPart = "<!--".slice(0, leftLength)
-    const rightPart = "<!--".slice(leftLength)
-    if (!leading.endsWith(leftPart) || !insert.startsWith(rightPart)) continue
-    const openerStart = from - leftLength
-    if (retainedCommentStart !== undefined && retainedCommentStart >= to) {
-      const candidate = source.slice(0, from) + insert + source.slice(to)
-      const retainedStartAfterEdit = retainedCommentStart + insert.length - (to - from)
-      const closesBeforeRetainedComment = projectMarkdownComments(candidate).sourceCommentRanges.some(range =>
-        range.from === openerStart && range.to <= retainedStartAfterEdit
-      )
-      if (closesBeforeRetainedComment) return null
+  if (!retainsComment) return null
+  const candidate = source.slice(0, from) + insert + source.slice(to)
+  const insertedEnd = from + insert.length
+  const retainedStartAfterEdit = retainedCommentStart !== undefined && retainedCommentStart >= to
+    ? retainedCommentStart + insert.length - (to - from)
+    : retainedCommentStart
+  if (retainedStartAfterEdit !== undefined) {
+    const fence = markdownCodeFenceMarkerAt(candidate, retainedStartAfterEdit)
+    const markerCrossesEditBoundary = fence && (fence.from < from || fence.to > insertedEnd)
+    if (fence && markerCrossesEditBoundary && fence.from <= insertedEnd && fence.to >= from) {
+      const safeFrom = Math.min(fence.from, from)
+      const markerOffset = fence.from - safeFrom
+      const segment = candidate.slice(safeFrom, insertedEnd)
+      const safeInsert = `${segment.slice(0, markerOffset)}\\${segment.slice(markerOffset)}`
+      return { from: safeFrom, to, insert: safeInsert, insertedLength: safeInsert.length }
     }
-    const protectedPrefix = protectUnclosedMarkdownCommentOpeners(`${leading}${insert}`)
-    if (protectedPrefix.slice(openerStart, openerStart + 5) !== "\\<!--") continue
-    return {
-      from: openerStart,
-      to,
-      insert: protectedPrefix.slice(openerStart),
-      insertedLength: protectedPrefix.length - openerStart
-    }
+  }
+  const formedOpeners: number[] = []
+  const openerSearchEnd = Math.min(candidate.length, insertedEnd + (insert ? 0 : 1))
+  for (let cursor = Math.max(0, from - "<!--".length + 1); cursor <= openerSearchEnd;) {
+    const openerStart = candidate.indexOf("<!--", cursor)
+    if (openerStart < 0 || openerStart > openerSearchEnd) break
+    cursor = openerStart + 1
+    const openerEnd = openerStart + "<!--".length
+    const touchesEdit = insert
+      ? openerStart < insertedEnd && openerEnd > from
+      : openerStart < from && openerEnd > from
+    if (touchesEdit) formedOpeners.push(openerStart)
+  }
+  if (!formedOpeners.length) return null
+
+  const codeRanges = markdownCodeRanges(candidate)
+  const comments = projectMarkdownComments(candidate).sourceCommentRanges
+  const commentsByStart = new Map(comments.map(comment => [comment.from, comment]))
+  for (const openerStart of formedOpeners) {
+    if (markdownCodeRangeAt(codeRanges, openerStart)) continue
+    const comment = commentsByStart.get(openerStart)
+    if (!comment) continue
+    if (retainedStartAfterEdit !== undefined && comment.to <= retainedStartAfterEdit) continue
+
+    const safeFrom = Math.min(openerStart, from)
+    const relativeOpener = openerStart - safeFrom
+    const segment = candidate.slice(safeFrom, insertedEnd)
+    const safeInsert = `${segment.slice(0, relativeOpener)}\\${segment.slice(relativeOpener)}`
+    return { from: safeFrom, to, insert: safeInsert, insertedLength: safeInsert.length }
   }
   return null
 }
@@ -119,6 +154,7 @@ function expandRangeToComments(from: number, to: number, comments: readonly { fr
 export function preserveProjectionComments(source: string, edit: ProjectionRangeEdit): ProjectionRangeEdit {
   if (canSkipCommentProjectionForPlainTextEdit(source, edit)) return edit
   if (!source.includes("<!--")) return edit
+  if (edit.from === edit.to && isCommentOpenerFormedInCode(source, edit)) return edit
   const comments = projectMarkdownComments(source).sourceCommentRanges
   if (edit.from === edit.to) {
     const adjacent = comments.find(range => range.from === edit.from)
@@ -214,7 +250,7 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
         undefined,
         source
       )
-    } else if (laterComment && (boundary || /[`~<>!-]/.test(insert))) {
+    } else if (laterComment && (boundary || /[`~<>!-]/.test(insert) || /[`~<>!-]/.test(source.slice(expanded.from, expanded.to)))) {
       insert = prepareMarkdownCommentInsertion(
         insert,
         "",
@@ -257,6 +293,32 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     source
   )
   return { from: safeFrom, to: expanded.to, insert: `${insert}${retainedComments}`, insertedLength: insert.length }
+}
+
+function isCommentOpenerFormedInCode(source: string, edit: ProjectionRangeEdit): boolean {
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`
+  const openerStart = Math.max(0, edit.from - 3)
+  const insertedEnd = edit.from + edit.insert.length
+  let cursor = openerStart
+  let found = false
+  while (cursor < insertedEnd) {
+    const opener = result.indexOf("<!--", cursor)
+    if (opener < 0 || opener >= insertedEnd) break
+    if (opener + "<!--".length > edit.from) {
+      found = true
+    }
+    cursor = opener + "<!--".length
+  }
+  if (!found) return false
+  const codeRanges = markdownCodeRanges(result)
+  cursor = openerStart
+  while (cursor < insertedEnd) {
+    const opener = result.indexOf("<!--", cursor)
+    if (opener < 0 || opener >= insertedEnd) break
+    if (opener + "<!--".length > edit.from && !markdownCodeRangeAt(codeRanges, opener)) return false
+    cursor = opener + "<!--".length
+  }
+  return true
 }
 
 function sourceLineEnding(source: string): string {

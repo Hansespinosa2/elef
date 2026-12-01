@@ -1,7 +1,6 @@
 class WorkSearch
   DEFAULT_LIMIT = 12
   MAX_LIMIT = 30
-  MAX_COMMENT_PROJECTION_BYTES_PER_REQUEST = 8 * 1024 * 1024
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -18,7 +17,6 @@ class WorkSearch
     @workspace = workspace
     @limit = [[limit.to_i, 1].max, MAX_LIMIT].min
     @work_type = WORK_TYPES[type.to_s.downcase]
-    @comment_projection_bytes_remaining = MAX_COMMENT_PROJECTION_BYTES_PER_REQUEST
   end
 
   def call
@@ -41,7 +39,15 @@ class WorkSearch
       alias_cursor += aliases.length
       values.join(" ")
     end
-    searchable_sources = searchable_markdown(candidates.map(&:source))
+    searchable_sources = candidates.each_with_index.map do |work, index|
+      source = work.source.to_s
+      if source_needed_for_query?(clauses, searchable_titles[index], searchable_aliases[index])
+        source
+      else
+        ""
+      end
+    end
+    searchable_sources = searchable_markdown(searchable_sources)
 
     candidates.zip(searchable_titles, searchable_aliases, searchable_sources).filter_map do |work, title, aliases, source|
       score, matched_in, context = score_work(work, clauses, title, aliases, source)
@@ -71,25 +77,57 @@ class WorkSearch
     end
   end
 
-  def searchable_markdown(values, max_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES)
+  def searchable_markdown(values,
+    max_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES,
+    max_batch_bytes: Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES)
     markdown_values = Array(values).map(&:to_s)
-    markdown_values.map! do |value|
-      next value unless value.include?("<!--")
+    projection_indexes = []
+    markdown_values.each_with_index do |value, index|
+      next unless value.include?("<!--")
 
-      bytes = value.bytesize
-      if bytes > max_bytes || bytes > @comment_projection_bytes_remaining
-        ""
+      if value.bytesize > max_bytes
+        markdown_values[index] = ""
       else
-        @comment_projection_bytes_remaining -= bytes
-        value
+        projection_indexes << index
       end
     end
-    Source::JavascriptRenderer.omit_markdown_comments_many(markdown_values)
-  rescue StandardError => error
-    # Search is best-effort: if the bounded JS projection fails, do not expose
-    # note text or fail the whole workspace query. Unaffected fields stay usable.
-    Rails.logger.warn("Skipping comment-bearing Markdown fields during work search after projection failure (#{error.class})")
-    markdown_values.map { |value| value.include?("<!--") ? "" : value }
+
+    batch = []
+    batch_bytes = 0
+    flush_batch = lambda do
+      unless batch.empty?
+        begin
+          projected = Source::JavascriptRenderer.omit_markdown_comments_many(batch.map { |index| markdown_values[index] })
+          raise "unexpected comment projection result" unless projected.is_a?(Array) && projected.length == batch.length
+
+          batch.each_with_index { |index, position| markdown_values[index] = projected[position].to_s }
+        rescue StandardError => error
+          # Fail closed for this batch while retaining results from successful
+          # batches and unaffected fields.
+          Rails.logger.warn("Skipping a comment-bearing Markdown search batch after projection failure (#{error.class})")
+          batch.each { |index| markdown_values[index] = "" }
+        end
+      end
+      batch = []
+      batch_bytes = 0
+    end
+
+    projection_indexes.each do |index|
+      source_bytes = markdown_values[index].bytesize
+      flush_batch.call if !batch.empty? && batch_bytes + source_bytes > max_batch_bytes
+      batch << index
+      batch_bytes += source_bytes
+      flush_batch.call if source_bytes > max_batch_bytes
+    end
+    flush_batch.call
+    markdown_values
+  end
+
+  def source_needed_for_query?(clauses, title, aliases)
+    normalized_metadata = [title, aliases].map { |value| normalize(value) }
+    clauses.any? do |clause|
+      normalized_metadata.none? { |field| field.include?(clause) }
+    end
   end
 
   def score_work(work, clauses, title, aliases, source)

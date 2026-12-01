@@ -12,6 +12,7 @@ import {
   parsePortableDocumentLinks,
   rewriteDocumentLinkTitle
 } from "../src/document_links.js"
+import { omitMarkdownComments } from "../src/markdown_comments.js"
 import { withFrontMatterValue } from "../src/style_vocab.js"
 
 test("document link extraction ignores escaped, inline, fenced, and indented code", () => {
@@ -61,6 +62,30 @@ test("document link title rewrites preserve only comments recognized by shared p
   const escapedTitle = extractDocumentLinkTokens(escaped)[0]?.title
   assert.equal(escapedTitle, "Target \\<!-- literal -->")
   assert.equal(rewriteDocumentLinkTitle(escaped, escapedTitle ?? "", "Renamed"), "[[Renamed]]")
+})
+
+test("renamed document titles with comment syntax remain resolvable", () => {
+  const title = "New <!-- literal --> title"
+  const rewritten = rewriteDocumentLinkTitle("[[Old]]", "Old", title)
+
+  assert.equal(rewritten, "[[New <![elef-comment-open]!-- literal --> title]]")
+  assert.deepEqual(extractDocumentLinkTitles(rewritten), [title])
+  assert.equal(isLinkableDocumentTitle(title), true)
+  assert.equal(createDocumentLinkResolver([{ id: "target", title }])(title)?.id, "target")
+})
+
+test("document link encoding round trips a literal backslash after an angle bracket", () => {
+  const title = String.raw`New <\!-- literal --> title`
+  const rewritten = rewriteDocumentLinkTitle("[[Old]]", "Old", title)
+
+  assert.equal(rewritten, `[[${title}]]`)
+  assert.deepEqual(extractDocumentLinkTitles(rewritten), [title])
+})
+
+test("document links preserve the legacy literal single backslash after an angle bracket", () => {
+  const source = String.raw`[[Doc <\!-- literal -->]]`
+
+  assert.deepEqual(extractDocumentLinkTitles(source), [String.raw`Doc <\!-- literal -->`])
 })
 
 test("web and desktop graph inputs use one resolver for titles, aliases, and stable keys", () => {
@@ -179,6 +204,54 @@ test("portable metadata recognizes a note after an opening flow sequence token",
   const source = ["---", 'elef_aliases: [<!-- draft --> "Old"]', "---"].join("\n")
   assert.deepEqual(parsePortableDocumentLinks(source).aliases, ["Old"])
   assert.deepEqual(parsePortableDocumentLinks(["---", 'elef_aliases: ["<!-- literal -->"]', "---"].join("\n")).aliases, ["<!-- literal -->"])
+})
+
+test("portable metadata accepts a note immediately after a mapping colon", () => {
+  const source = `---\nelef_document_key:<!-- draft --> "portable"\n---\n# Body`
+  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
+})
+
+test("portable metadata closes when the delimiter follows a note without padding", () => {
+  const source = `---\nelef_document_key: "portable"\n<!-- note -->---\n# Body`
+  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
+  assert.equal(extractFirstMarkdownHeading(source), "Body")
+})
+
+test("a non-indicator dash keeps comment-like text inside a YAML plain scalar", () => {
+  const source = `---\n- -"x <!-- draft -->"\n---\n# Body`
+  assert.match(omitMarkdownComments(source), /<!-- draft -->/)
+})
+
+test("a sequence mapping comment after its key colon remains a comment", () => {
+  const source = `---\n- -"x": <!-- draft --> "value"\n---\n# Body`
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /draft/)
+  assert.match(projected, /- -"x":\s+"value"/)
+})
+
+test("a sequence mapping comment without colon padding remains a comment", () => {
+  const source = `---\ntitle: A\nmetadata:\n  - -"x":<!-- draft --> "value"\n---\n# Body`
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /draft/)
+  assert.match(projected, /- -"x":\s+"value"/)
+})
+
+test("a comment-like string after a colon in a plain YAML scalar remains literal", () => {
+  const source = `---\ntitle: https:<!-- literal -->\n---\n# Body`
+
+  assert.match(omitMarkdownComments(source), /https:<!-- literal -->/)
+})
+
+test("explicit document links can encode literal comment openers in portable keys", () => {
+  const source = "[[document:a<![elef-comment-open]!--literal-->b]]"
+  assert.equal(extractDocumentLinkTokens(source)[0]?.title, "document:a<!--literal-->b")
+  const graph = buildDocumentGraph([
+    { id: "target", title: "Target", source: `---\nelef_document_key: "a<!--literal-->b"\n---\n# Target` },
+    { id: "source", title: "Source", source }
+  ])
+  assert.deepEqual(graph.edges, [{ source: "source", target: "target" }])
 })
 
 test("portable metadata updates replace complete values around retained comments", () => {

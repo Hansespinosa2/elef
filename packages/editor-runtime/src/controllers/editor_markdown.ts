@@ -1310,7 +1310,7 @@ function commentAwareMathTokenAt(
   if (!math || math.interior === "" || (math.open === "$" && previousCharacter === "$")) return null
   return {
     length: math.end - index,
-    content: projectedSource.slice(index + math.open.length, math.end - math.close.length),
+    content: projectedSource.slice(math.contentStart ?? index + math.open.length, math.end - math.close.length),
     contentOffset: math.open.length,
     kind: "math"
   }

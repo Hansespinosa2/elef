@@ -47,9 +47,15 @@ module Source
           rendered = if region&.dig(:empty_heading)
             "<h1><br></h1>"
           elsif block.art
-            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing")
+            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing", static_python_fence_lines: block.static_python_fence_lines)
           else
-            DocumentLinks::Renderer.render(render_source, documents: documents, workspace: workspace, media_resolver: media_resolver)
+            DocumentLinks::Renderer.render(
+              render_source,
+              documents: documents,
+              workspace: workspace,
+              media_resolver: media_resolver,
+              static_python_fence_lines: block.static_python_fence_lines
+            )
           end
           rendered = editable_media(rendered, block.markdown) if valid_mapping && mapped[:kind] == "image"
           if valid_mapping && !mapped[:art] && %w[list quote].include?(mapped[:kind])
@@ -72,15 +78,27 @@ module Source
           classes = position_classes(block.position)
           line = lines_by_content[block.markdown.to_s.lines.first.to_s.strip] || anchor_lines[index] || 1
           content = if block.art
-            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing")
+            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing", static_python_fence_lines: block.static_python_fence_lines)
           else
-            DocumentLinks::Renderer.render(block.markdown, documents: documents, workspace: workspace, media_resolver: media_resolver)
+            DocumentLinks::Renderer.render(
+              block.markdown,
+              documents: documents,
+              workspace: workspace,
+              media_resolver: media_resolver,
+              static_python_fence_lines: block.static_python_fence_lines
+            )
           end
           %(<div class="document-block #{classes}" data-source-anchor="line-#{line}" data-source-line="#{line}">#{content}</div>)
         end.join.html_safe
       else
         annotate_source_anchors(
-          DocumentLinks::Renderer.render(slide.markdown, documents: documents, workspace: workspace, media_resolver: media_resolver),
+          DocumentLinks::Renderer.render(
+            slide.markdown,
+            documents: documents,
+            workspace: workspace,
+            media_resolver: media_resolver,
+            static_python_fence_lines: slide.static_python_fence_lines
+          ),
           source
         )
       end
@@ -127,12 +145,13 @@ module Source
       classes.join(" ")
     end
 
-    def render_art(markdown, documents:, media_resolver:, host_mode:)
+    def render_art(markdown, documents:, media_resolver:, host_mode:, static_python_fence_lines: [])
       Source::Renderer.render_art_block(
         markdown,
         host_mode: host_mode,
         media_resolver: media_resolver,
-        document_nodes: DocumentLinks::Renderer.javascript_document_nodes(Array(documents))
+        document_nodes: DocumentLinks::Renderer.javascript_document_nodes(Array(documents)),
+        static_python_fence_lines: static_python_fence_lines
       )
     end
 

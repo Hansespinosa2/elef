@@ -3,7 +3,7 @@
 import MarkdownIt from "markdown-it"
 import hljs from "highlight.js/lib/common"
 import katex from "katex"
-import { buildEditorStructure, createDocumentLinkResolver, omitMarkdownComments, parseDocumentLinkAt, parsePythonFenceInfo } from "@elef/work-model"
+import { buildEditorStructure, createDocumentLinkResolver, isLinkableDocumentTitle, omitMarkdownComments, parseDocumentLinkAt, parsePythonFenceInfo } from "@elef/work-model"
 import { projectMarkdownComments } from "@elef/work-model/document-map"
 import { mathSourceAt, sourceIsEscaped } from "@elef/work-model/math-source"
 import { analyzeArtList, ART_DIAGNOSTICS } from "@elef/work-model/art-source"
@@ -83,6 +83,7 @@ export interface MarkdownBlockOptions {
   readonly resolveDocumentLink?: DocumentLinkResolver
   readonly chrome?: RendererChrome
   readonly isCommentSplicedPythonFenceLine?: (line: number) => boolean
+  readonly staticPythonFenceLines?: readonly number[]
 }
 
 export interface PreviewStyleOverrides {
@@ -301,7 +302,7 @@ markdown.inline.ruler.after("backticks", "elef_wiki_link", (state, silent) => {
   const raw = token.title.trim()
   const [targetText, displayText] = raw.split("|", 2)
   const target = (targetText || "").trim()
-  if (!target || target.length > 200 || /[<>\u0000-\u001f]/.test(target)) return false
+  if (!target || target.length > 200 || /[\u0000-\u001f]/.test(target) || !isLinkableDocumentTitle(target)) return false
   if (silent) return true
 
   // collectMediaReferences parses with an empty env: link resolution is
@@ -396,7 +397,7 @@ function openingFence(line: string): { marker: string; length: number; info: str
       inContainer = true
       continue
     }
-    const listItem = /^[ \t]{0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.exec(remaining)
+    const listItem = /^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.exec(remaining)
     if (listItem) {
       remaining = remaining.slice(listItem[0].length)
       inContainer = true
@@ -506,10 +507,27 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
   return renderProjectedMarkdown(projection.text, options, commentSplicedPythonFenceGuard(projection, options))
 }
 
+export function commentSplicedPythonFenceOffsets(
+  source: string,
+  existingProjection?: ReturnType<typeof projectMarkdownComments>
+): number[] {
+  const projection = existingProjection ?? projectMarkdownComments(source)
+  const context = projectedSourceContext(projection)
+  const isStatic = commentSplicedPythonFenceGuard(projection, {})
+  const offsets: number[] = []
+  for (const [line, text] of context.lines.entries()) {
+    const fence = openingFence(text)
+    if (!fence || !parsePythonFenceInfo(fence.info).executable || !isStatic(line)) continue
+    offsets.push(projection.originalOffset(context.lineStarts[line]! + fence.indent, "after"))
+  }
+  return offsets
+}
+
 function commentSplicedPythonFenceGuard(
   projection: ReturnType<typeof projectMarkdownComments>,
   options: MarkdownBlockOptions
 ): (line: number) => boolean {
+  const explicitlyStaticLines = new Set(options.staticPythonFenceLines ?? [])
   const lines = projection.text.split(/\r\n|\r|\n/)
   const lineOffsets = [0]
   for (let offset = 0; offset < projection.text.length; offset += 1) {
@@ -526,7 +544,8 @@ function commentSplicedPythonFenceGuard(
     const lineStart = lineOffsets[line] ?? 0
     const offset = lineStart + fence.indent
     const lineEnd = lineStart + (lines[line]?.length ?? 0)
-    return options.isCommentSplicedPythonFenceLine?.(line) === true ||
+    return explicitlyStaticLines.has(line) ||
+      options.isCommentSplicedPythonFenceLine?.(line) === true ||
       followsCommentOnSourceLine(projection, offset) ||
       projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
       (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(offset))
@@ -534,7 +553,10 @@ function commentSplicedPythonFenceGuard(
 }
 
 function renderAlreadyProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
-  return renderProjectedMarkdown(source, options, line => options.isCommentSplicedPythonFenceLine?.(line) ?? true)
+  const explicitlyStaticLines = new Set(options.staticPythonFenceLines ?? [])
+  return renderProjectedMarkdown(source, options, line =>
+    explicitlyStaticLines.has(line) || (options.isCommentSplicedPythonFenceLine?.(line) ?? true)
+  )
 }
 
 export function renderProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
