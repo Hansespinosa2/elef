@@ -40,6 +40,9 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     # Shared KaTeX and image nodes can carry contenteditable="false" so they
     # stay read-only inside the live editor. Reject editable nodes and the
     # retired projection chrome while preserving those semantic markers.
-    assert_empty fragment.css('[contenteditable]:not([contenteditable="false"]), [data-editor-block-id], [data-presentation-editor-align], .document-editor-block')
+    assert_empty fragment.css(
+      '[contenteditable]:not([contenteditable="false"]), [data-editor-block-id], [data-editor-region-id], ' \
+      '[data-editor-source-editable], [data-editor-empty-block], [data-presentation-editor-align], [data-action], .document-editor-block'
+    )
   end
 end
