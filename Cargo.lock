@@ -821,7 +821,6 @@ dependencies = [
  "tauri-plugin-wdio",
  "tauri-plugin-wdio-webdriver",
  "tempfile",
- "tracing",
  "url",
  "windows-sys 0.60.2",
  "zbus",

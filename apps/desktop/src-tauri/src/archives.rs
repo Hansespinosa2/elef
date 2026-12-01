@@ -9,9 +9,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use crate::diagnostics::{record_bool_command_result, record_command_result};
 use crate::dialogs::confirm_native_action;
 use crate::error::CommandError;
-use crate::state::{
-    DesktopState, PendingImport, store_pending_import, take_pending_import,
-};
+use crate::state::{DesktopState, PendingImport, store_pending_import, take_pending_import};
 
 async fn export_elef_impl(
     app: AppHandle,

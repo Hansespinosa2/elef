@@ -32,9 +32,8 @@ pub fn init<R: Runtime>(cb: Box<SingleInstanceCallback<R>>) -> TauriPlugin<R> {
                             listen_for_other_instances(&socket, app.clone(), cb);
                         }
                         _ => {
-                            tracing::debug!(
-                                "single_instance failed to notify - launching normally: {}",
-                                e
+                            eprintln!(
+                                "single-instance notification failed; launching a new window: {e}"
                             );
                         }
                     }
@@ -103,12 +102,14 @@ fn listen_for_other_instances<A: Runtime>(
                                     cb(app.app_handle(), args, cwd.to_string());
                                 }
                                 Err(e) => {
-                                    tracing::debug!("single_instance failed to be notified: {e}")
+                                    eprintln!("single-instance notification could not be read: {e}")
                                 }
                             }
                         }
                         Err(err) => {
-                            tracing::debug!("single_instance failed to be notified: {}", err);
+                            eprintln!(
+                                "single-instance listener failed to accept a connection: {err}"
+                            );
                             continue;
                         }
                     }
@@ -116,10 +117,7 @@ fn listen_for_other_instances<A: Runtime>(
             });
         }
         Err(err) => {
-            tracing::error!(
-                "single_instance failed to listen to other processes - launching normally: {}",
-                err
-            );
+            eprintln!("single-instance listener could not start; launching normally: {err}");
         }
     }
 }
