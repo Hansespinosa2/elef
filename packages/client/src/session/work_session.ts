@@ -180,8 +180,13 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   let snapshotTimer: ReturnType<typeof setTimeout> | null = null
   let snapshotBusy = false
   let lastSnapshotErrorKey: unknown = null
-  let flushInFlight: Promise<SessionFlushResult> | null = null
-  let flushInFlightForced = false
+  type FlushOperation = {
+    promise: Promise<SessionFlushResult>
+    revision: number
+    snapshot: string | null
+    forced: boolean
+  }
+  let flushInFlight: FlushOperation | null = null
   const externalHandlers = new Set<(snapshot: SessionSnapshotNotification) => void>()
   const statusHandlers = new Set<(status: SessionStatus) => void>()
 
@@ -502,35 +507,64 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     return { kind: baseline === before ? "clean" : "saved", baseline: { revision: baseline } }
   }
 
+  function currentFlushSnapshot(): string | null {
+    try {
+      return typeof getSnapshot === "function" ? getSnapshot() : getText()
+    } catch {
+      // Let runFlush() preserve the typed failure path for a bad editor
+      // adapter instead of throwing synchronously from flush().
+      return null
+    }
+  }
+
+  function trackFlushOperation(operation: FlushOperation): void {
+    flushInFlight = operation
+    void operation.promise.then(
+      () => {
+        if (flushInFlight === operation) flushInFlight = null
+      },
+      () => {
+        if (flushInFlight === operation) flushInFlight = null
+      }
+    )
+  }
+
+  function queueFlushAfter(
+    previous: FlushOperation,
+    options: { force?: boolean } | undefined,
+    revision: number,
+    snapshot: string | null,
+    forced: boolean
+  ): Promise<SessionFlushResult> {
+    const promise = previous.promise.then(
+      () => runFlush(options),
+      () => runFlush(options)
+    )
+    trackFlushOperation({ promise, revision, snapshot, forced })
+    return promise
+  }
+
   function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
     const force = options?.force === true
+    const requestedRevision = flow.revision
+    const requestedSnapshot = currentFlushSnapshot()
     if (flushInFlight) {
-      if (!force || flushInFlightForced) return flushInFlight
       const current = flushInFlight
-      const forced = current.then(
-        () => runFlush({ force: true }),
-        () => runFlush({ force: true })
-      )
-      flushInFlight = forced
-      flushInFlightForced = true
-      void forced.finally(() => {
-        if (flushInFlight === forced) {
-          flushInFlight = null
-          flushInFlightForced = false
-        }
-      })
-      return forced
+      const sameSnapshot = requestedSnapshot !== null && requestedSnapshot === current.snapshot
+      const sameUnknownSnapshot = requestedSnapshot === null && current.snapshot === null && requestedRevision === current.revision
+      if ((sameSnapshot || sameUnknownSnapshot) && (!force || current.forced)) return current.promise
+      return queueFlushAfter(current, options, requestedRevision, requestedSnapshot, force)
     }
-    const active = runFlush(options)
-    flushInFlight = active
-    flushInFlightForced = force
-    void active.finally(() => {
-      if (flushInFlight === active) {
-        flushInFlight = null
-        flushInFlightForced = false
-      }
+    let resolveActive!: (result: SessionFlushResult) => void
+    let rejectActive!: (error: unknown) => void
+    const promise = new Promise<SessionFlushResult>((resolve, reject) => {
+      resolveActive = resolve
+      rejectActive = reject
     })
-    return active
+    const active = { promise, revision: requestedRevision, snapshot: requestedSnapshot, forced: force }
+    trackFlushOperation(active)
+    void runFlush(options).then(resolveActive, rejectActive)
+    return promise
   }
 
   function dispose(): void {

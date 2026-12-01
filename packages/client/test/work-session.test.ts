@@ -47,3 +47,43 @@ test("forced flush runs after an early in-flight flush blocked by retry or failu
     }
   }
 })
+
+test("a non-forced flush after an edit queues behind an in-flight clean result", async () => {
+  let source = "original"
+  const saves: string[] = []
+  const work = { id: "work-1", content_hash: "hash-1", source }
+  const session = createWorkSession({
+    transport: {
+      async saveSource(_id, next) {
+        saves.push(next)
+        return { content_hash: `hash-${saves.length + 1}` }
+      },
+      acceptDiskVersion() {},
+    },
+    policy: {
+      workId: work.id,
+      work,
+      getText: () => source,
+      setText(next) {
+        source = next
+        return true
+      },
+    },
+  })
+
+  try {
+    const first = session.flush()
+    source = "edited after the clean check"
+    session.noteChange()
+    const second = session.flush()
+
+    assert.notEqual(first, second)
+    const [firstResult, secondResult] = await Promise.all([first, second])
+    assert.equal(firstResult.kind, "clean")
+    assert.equal(secondResult.kind, "saved")
+    assert.deepEqual(saves, ["edited after the clean check"])
+    assert.equal(session.dirty, false)
+  } finally {
+    session.dispose()
+  }
+})
