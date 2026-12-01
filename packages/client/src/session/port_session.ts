@@ -71,40 +71,46 @@ export async function createPortSession(
   }
 
   async function runFlush(): Promise<FlushResult> {
-    if (disposed) {
-      return {
-        kind: "failed",
-        error: { category: "cancelled", message: "Session disposed.", retryable: false }
+    while (true) {
+      if (disposed) {
+        return {
+          kind: "failed",
+          error: { category: "cancelled", message: "Session disposed.", retryable: false }
+        }
       }
-    }
-    let capturedText = text
-    let capturedGeneration = generation
-    try {
-      const live = await ports.getWork(workId)
-      if (disposed) return { kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } }
-      if (generation !== capturedGeneration) {
-        capturedText = text
-        capturedGeneration = generation
-      }
-      if (live.text === capturedText && live.baseline.revision === revision) {
-        if (generation === capturedGeneration) emitStatus({ kind: "clean" })
-        return { kind: "clean", baseline: live.baseline }
-      }
-      emitStatus({ kind: "saving" })
-      const result = await ports.saveWork(workId, capturedText, { revision })
-      if (disposed) return { kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } }
-      if (result.kind === "saved") {
-        revision = result.baseline.revision
-        emitStatus(generation === capturedGeneration ? { kind: "clean" } : { kind: "dirty" })
+      let capturedText = text
+      let capturedGeneration = generation
+      try {
+        const live = await ports.getWork(workId)
+        if (disposed) return { kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } }
+        if (generation !== capturedGeneration) {
+          capturedText = text
+          capturedGeneration = generation
+        }
+        if (live.text === capturedText && live.baseline.revision === revision) {
+          if (generation === capturedGeneration) emitStatus({ kind: "clean" })
+          return { kind: "clean", baseline: live.baseline }
+        }
+        emitStatus({ kind: "saving" })
+        const result = await ports.saveWork(workId, capturedText, { revision })
+        if (disposed) return { kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } }
+        if (result.kind === "saved") {
+          revision = result.baseline.revision
+          if (generation !== capturedGeneration) {
+            emitStatus({ kind: "dirty" })
+            continue
+          }
+          emitStatus({ kind: "clean" })
+          return result
+        }
+        notifyExternal(result.current)
+        emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
         return result
+      } catch (error) {
+        const failure = toError(error)
+        if (!disposed) emitStatus({ kind: "error", error: failure })
+        return { kind: "failed", error: failure }
       }
-      notifyExternal(result.current)
-      emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
-      return result
-    } catch (error) {
-      const failure = toError(error)
-      if (!disposed) emitStatus({ kind: "error", error: failure })
-      return { kind: "failed", error: failure }
     }
   }
 

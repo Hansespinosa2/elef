@@ -107,6 +107,39 @@ test("concurrent port-session flushes share one save", async () => {
   session.dispose();
 });
 
+test("a single-flight flush also saves edits made during its in-flight write", async () => {
+  const ports = memoryPorts();
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  let releaseFirstSave!: () => void;
+  let firstSaveStarted!: () => void;
+  const firstSaveGate = new Promise<void>((resolve) => { releaseFirstSave = resolve; });
+  const firstStarted = new Promise<void>((resolve) => { firstSaveStarted = resolve; });
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    if (saveCount === 1) {
+      firstSaveStarted();
+      await firstSaveGate;
+    }
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("work-1"));
+  session.replaceText("first edit\n");
+
+  const first = session.flush();
+  await firstStarted;
+  session.replaceText("latest edit\n");
+  const second = session.flush();
+  assert.equal(first, second);
+  releaseFirstSave();
+
+  const result = await first;
+  assert.equal(result.kind, "saved");
+  assert.equal(saveCount, 2);
+  assert.equal(ports.text.current, "latest edit\n");
+  session.dispose();
+});
+
 test("port-session persistence failures resolve as typed error results", async () => {
   const ports = memoryPorts();
   ports.saveWork = async () => {
