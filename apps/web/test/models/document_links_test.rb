@@ -71,6 +71,14 @@ class DocumentLinksTest < ActiveSupport::TestCase
     assert_includes html, "<code>[[Target]]</code>"
   end
 
+  test "renders projected Markdown and document links without projecting twice" do
+    target = Document.create!(title: "Target", source: "# Target")
+    html = DocumentLinks::Renderer.render("<!--visible--> [[Target]]", documents: [target], projected: true)
+
+    assert_includes html, "&lt;!--visible--&gt;"
+    assert_includes html, %(href="/documents/#{target.id}")
+  end
+
   test "renders links within the source work's workspace" do
     default_target = Document.create!(title: "Shared target", source: "# Default")
     other_workspace = Workspace.create!(name: "Other workspace", slug: "other-links-#{SecureRandom.hex(6)}")
