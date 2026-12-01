@@ -27,4 +27,4 @@ The original decision also placed desktop file-library orchestration in `package
 ## Consequences
 
 - Two UI frameworks are an explicit, owned, permanent property; the seam is the narrowed boot API plus mount tokens, enforced by the boundary checkers.
-- TypeScript is used in shared packages and the desktop application seam; Rails-host JavaScript remains JavaScript.
+- TypeScript is used in shared packages and the desktop application seam; Rails-host JavaScript remains JavaScript (see the [architecture dependency rules](../../architecture.md#dependency-rules)).

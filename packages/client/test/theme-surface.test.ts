@@ -14,7 +14,7 @@ test("surface theme resolution retains explicit theme and image foreground polic
     <html><body>
       <div class="work-theme-dark"><div id="themed"></div></div>
       <div id="image-surface"></div>
-      <div id="unknown-surface"></div>
+      <div id="white-parent"><div id="unknown-surface"></div></div>
     </body></html>
   `)
   const scope = globalThis as Record<string, unknown>
@@ -24,7 +24,9 @@ test("surface theme resolution retains explicit theme and image foreground polic
   scope["window"] = {
     getComputedStyle: (node: Element) => {
       const style = {
-        backgroundColor: node === document.body ? "rgb(255, 255, 255)" : node.id === "unknown-surface" ? "lab(0 none none)" : "rgba(0, 0, 0, 0)",
+        backgroundColor: node === document.body || node.id === "white-parent"
+          ? "rgb(255, 255, 255)"
+          : node.id === "unknown-surface" ? "lab(0 none none)" : "rgba(0, 0, 0, 0)",
         backgroundImage: node.id === "image-surface" ? "url(surface.png)" : "none",
         color: "rgb(255, 255, 255)",
         getPropertyValue: () => ""

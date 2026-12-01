@@ -42,7 +42,8 @@ def classify_desktop_dom_sources(sources):
     return {
         name
         for name, source in sources.items()
-        if DESKTOP_DOM_ACCESS.search("\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//")))
+        if Path(name).suffix in FRONTEND_MODULE_EXTENSIONS
+        and DESKTOP_DOM_ACCESS.search("\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//")))
     }
 
 
@@ -51,12 +52,13 @@ def desktop_dom_violations(sources, allowed):
 
 
 dom_fixture_sources = {
-    "fixture-adapter.ts": 'document.getElementById("editor")',
+    "fixture-adapter.tsx": 'document.getElementById("editor")',
+    "fixture-common.cjs": 'document.getElementById("toolbar")',
     "file-library/application.ts": 'document.getElementById("host")',
 }
 check(
-    desktop_dom_violations(dom_fixture_sources, {"file-library/application.ts"}) == {"fixture-adapter.ts"},
-    lambda: 'desktop DOM ownership matcher must catch getElementById while accepting allowlisted host-shell modules',
+    desktop_dom_violations(dom_fixture_sources, {"file-library/application.ts"}) == {"fixture-adapter.tsx", "fixture-common.cjs"},
+    lambda: 'desktop DOM ownership matcher must discover supported module extensions, catch getElementById, and accept allowlisted host-shell modules',
 )
 
 violations = []
@@ -905,11 +907,7 @@ desktop_dom_host_sources = {
     "file-library/print.ts": "coordinates native print lifecycle against the shared preview DOM",
     "export-transport.js": "prepares shared PPTX media in a detached DOM stage for native export delivery",
 }
-desktop_frontend_sources = [
-    path
-    for path in desktop_sources.rglob("*")
-    if path.is_file() and path.suffix in {".js", ".mjs", ".ts", ".mts"}
-]
+desktop_frontend_sources = frontend_modules(desktop_sources)
 desktop_dom_source_texts = {
     path.relative_to(desktop_sources).as_posix(): path.read_text()
     for path in desktop_frontend_sources
