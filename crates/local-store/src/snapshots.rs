@@ -217,7 +217,8 @@ impl Library {
     }
 
     pub(crate) fn snapshot_dir(&self, id: &str) -> PathBuf {
-        self.root.join(SNAPSHOT_DIR).join(id)
+        let dir_name = id.replace(':', "_");
+        self.root.join(SNAPSHOT_DIR).join(dir_name)
     }
 
     pub(crate) fn prune_snapshots(&self, id: &str) -> Result<(), CoreError> {
@@ -551,5 +552,17 @@ mod tests {
             .take_snapshot(&work_folder.id, "interval", Some(&huge))
             .unwrap_err();
         assert!(matches!(error, CoreError::TooLarge));
+    }
+
+    #[test]
+    fn snapshot_dir_avoids_colons_for_path_ids() {
+        let (_temp, library) = library();
+        let dir = library.snapshot_dir("path:0123456789abcdef");
+        let leaf = dir.file_name().unwrap().to_str().unwrap();
+        assert!(
+            !leaf.contains(':'),
+            "snapshot dir leaf must not contain ':'"
+        );
+        assert_eq!(leaf, "path_0123456789abcdef");
     }
 }

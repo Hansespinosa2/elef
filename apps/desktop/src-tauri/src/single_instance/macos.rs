@@ -3,9 +3,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+    fs::{self, Permissions},
     io::{BufWriter, Error, ErrorKind, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use super::SingleInstanceCallback;
@@ -14,10 +18,39 @@ use tauri::{
     plugin::{self, TauriPlugin},
 };
 
+const MAX_SINGLE_INSTANCE_BYTES: usize = 64 * 1024;
+const SINGLE_INSTANCE_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_SUN_PATH_BYTES: usize = 96;
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+    fn getpeereid(s: std::os::raw::c_int, euid: *mut u32, egid: *mut u32) -> std::os::raw::c_int;
+}
+
+fn current_uid() -> u32 {
+    unsafe { geteuid() }
+}
+
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut euid: u32 = 0;
+    let mut egid: u32 = 0;
+    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    (rc == 0).then_some(euid)
+}
+
 pub fn init<R: Runtime>(cb: Box<SingleInstanceCallback<R>>) -> TauriPlugin<R> {
     plugin::Builder::new("single-instance")
         .setup(|app, _api| {
             let socket = socket_path(app.config(), app.package_info());
+            if let Some(parent) = socket.parent()
+                && let Err(e) = ensure_private_socket_dir(parent)
+            {
+                tracing::error!(
+                    "single_instance failed to prepare private socket dir - launching normally: {}",
+                    e
+                );
+                return Ok(());
+            }
 
             // Notify the singleton which may or may not exist.
             match notify_singleton(&socket) {
@@ -57,13 +90,47 @@ pub fn destroy<R: Runtime, M: Manager<R>>(manager: &M) {
 
 fn socket_path(config: &Config, _package_info: &tauri::PackageInfo) -> PathBuf {
     let identifier = config.identifier.replace(['.', '-'].as_ref(), "_");
+    let uid = current_uid();
+    let dir_name = format!("elef-si-{uid}");
+    let sock_name = format!("{identifier}_si.sock");
+    let candidate = std::env::temp_dir().join(&dir_name).join(&sock_name);
+    if candidate.to_string_lossy().len() <= MAX_SUN_PATH_BYTES {
+        candidate
+    } else {
+        PathBuf::from("/tmp").join(dir_name).join(sock_name)
+    }
+}
 
-    // Use /tmp as socket path must be shorter than 100 chars.
-    PathBuf::from(format!("/tmp/{}_si.sock", identifier))
+fn ensure_private_socket_dir(dir: &Path) -> Result<(), Error> {
+    let uid = current_uid();
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "single-instance socket directory has untrusted ownership or type",
+                ));
+            }
+            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "single-instance socket directory verification failed",
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
 }
 
 fn socket_cleanup(socket: &Path) {
-    let _ = std::fs::remove_file(socket);
+    let _ = fs::remove_file(socket);
 }
 
 fn notify_singleton(socket: &Path) -> Result<(), Error> {
@@ -83,6 +150,21 @@ fn notify_singleton(socket: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn read_bounded_payload(stream: &mut UnixStream) -> Result<String, Error> {
+    let _ = stream.set_read_timeout(Some(SINGLE_INSTANCE_READ_TIMEOUT));
+    let mut buf = Vec::new();
+    stream
+        .take((MAX_SINGLE_INSTANCE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_SINGLE_INSTANCE_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "single-instance payload exceeded limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| Error::new(ErrorKind::InvalidData, err))
+}
+
 fn listen_for_other_instances<A: Runtime>(
     socket: &Path,
     app: AppHandle<A>,
@@ -90,30 +172,44 @@ fn listen_for_other_instances<A: Runtime>(
 ) {
     match UnixListener::bind(socket) {
         Ok(listener) => {
-            tauri::async_runtime::spawn(async move {
-                for stream in listener.incoming() {
-                    match stream {
-                        Ok(mut stream) => {
-                            let mut s = String::new();
-                            match stream.read_to_string(&mut s) {
-                                Ok(_) => {
-                                    let (cwd, args) = s.split_once("\0\0").unwrap_or_default();
-                                    let args: Vec<String> =
-                                        args.split('\0').map(String::from).collect();
-                                    cb(app.app_handle(), args, cwd.to_string());
+            let _ = fs::set_permissions(socket, Permissions::from_mode(0o600));
+            let expected_uid = current_uid();
+            if let Err(err) = std::thread::Builder::new()
+                .name("single-instance".into())
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        match stream {
+                            Ok(mut stream) => {
+                                if peer_uid(&stream) != Some(expected_uid) {
+                                    tracing::warn!(
+                                        "single_instance rejected connection from unexpected uid"
+                                    );
+                                    continue;
                                 }
-                                Err(e) => {
-                                    tracing::debug!("single_instance failed to be notified: {e}")
+                                match read_bounded_payload(&mut stream) {
+                                    Ok(s) => {
+                                        let (cwd, args) = s.split_once("\0\0").unwrap_or_default();
+                                        let args: Vec<String> =
+                                            args.split('\0').map(String::from).collect();
+                                        cb(app.app_handle(), args, cwd.to_string());
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            "single_instance failed to be notified: {e}"
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        Err(err) => {
-                            tracing::debug!("single_instance failed to be notified: {}", err);
-                            continue;
+                            Err(err) => {
+                                tracing::debug!("single_instance failed to be notified: {}", err);
+                                continue;
+                            }
                         }
                     }
-                }
-            });
+                })
+            {
+                tracing::error!("single_instance failed to spawn listener thread: {}", err);
+            }
         }
         Err(err) => {
             tracing::error!(

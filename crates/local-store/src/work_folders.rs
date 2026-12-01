@@ -261,9 +261,23 @@ impl Library {
 
         let target = self.root.join(new_name);
         if target.exists() && target != record.path {
-            return Err(CoreError::InvalidInput);
+            let same_dir = fs::canonicalize(&target)
+                .map(|resolved| resolved == record.path)
+                .unwrap_or(false);
+            if !same_dir {
+                return Err(CoreError::InvalidInput);
+            }
+            // Case-insensitive filesystems (e.g. macOS APFS) report target.exists()
+            // for case-only renames; stage through a sibling temp name first.
+            let temp = self.root.join(format!(".elef-rename-{}", Uuid::new_v4()));
+            fs::rename(&record.path, &temp)?;
+            if let Err(error) = fs::rename(&temp, &target) {
+                let _ = fs::rename(&temp, &record.path);
+                return Err(error.into());
+            }
+        } else {
+            fs::rename(&record.path, &target)?;
         }
-        fs::rename(&record.path, &target)?;
         let canonical_path = fs::canonicalize(&target)?;
         let source_path = canonical_path.join(&record.source_file);
         let renamed = WorkFolderRecord {
@@ -588,5 +602,15 @@ mod tests {
         assert_eq!(name_warnings("My:Work").len(), 1);
         assert_eq!(name_warnings("CON").len(), 1);
         assert!(name_warnings("My Work").is_empty());
+    }
+
+    #[test]
+    fn rename_work_folder_allows_case_only_rename() {
+        let (_temp, library) = library();
+        let created = library.create_work_folder("Alpha", "document").unwrap();
+        let renamed = library.rename_work_folder(&created.id, "alpha").unwrap();
+        assert_eq!(renamed.name, "alpha");
+        let reopened = library.open_work_folder(&created.id).unwrap();
+        assert_eq!(reopened.name, "alpha");
     }
 }

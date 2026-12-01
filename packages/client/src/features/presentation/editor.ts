@@ -1157,6 +1157,10 @@ export class PresentationEditor {
       this.operationPending = false
       this.setControlsDisabled(false)
       this.setStatus("Updating visual preview…")
+    }, () => {
+      this.updatingSource = false
+      this.operationPending = false
+      this.setControlsDisabled(false)
     })
   }
 

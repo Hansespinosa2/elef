@@ -1282,6 +1282,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       focusOpenedEditor(editorFor(elements.editorField), elements.editorForm.dataset.editorMode || "source")
       return true
     } catch (error) {
+      restoreLibrary()
       showError(error)
       return false
     }

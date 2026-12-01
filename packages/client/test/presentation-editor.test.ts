@@ -1402,3 +1402,22 @@ test("presentation visual wrapping declines code blocks and active display math 
   assert.equal(mount.editor.pendingCaretRestore, undefined);
   mount.destroy();
 });
+
+test("client presentation editor clears updatingSource and re-enables controls if commitSource rejects", async () => {
+  const { form } = mountForm(
+    `<select data-presentation-editor-align data-slide-index="0" data-block-index="0"><option value="center" selected>Center</option></select>`,
+  );
+  const editorState = {
+    ...fakeEditor(),
+    commitSource: () => Promise.reject(new Error("save failed")),
+  };
+  const mount = mountEditor(form, testMap(), editorState);
+  const select = form.querySelector("[data-presentation-editor-align]") as unknown as HTMLSelectElement;
+  mount.editor.alignmentChanged({ target: select, preventDefault: () => {} });
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal((mount.editor as unknown as { updatingSource: boolean }).updatingSource, false);
+  assert.equal((mount.editor as unknown as { operationPending: boolean }).operationPending, false);
+  assert.equal(select.disabled, false);
+  mount.destroy();
+});

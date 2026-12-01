@@ -49,3 +49,10 @@ test("unclosed code fences consume the remaining source, unmatched inline backti
   assert.deepEqual(scanMathSource("```\n$x$"), []);
   assert.deepEqual(scanMathSource("`plain $x$").map((math) => math.interior), ["x"]);
 });
+
+test("math scanner handles consecutive backslashes in unclosed image syntax without backtracking", () => {
+  const start = performance.now();
+  assert.deepEqual(scanMathSource(`![${"\\".repeat(5000)} $x$`), [{ start: 5003, end: 5006, interior: "x", open: "$", close: "$", display: false }]);
+  assert.deepEqual(scanMathSource(`![a](${"\\".repeat(5000)} $x$`), []);
+  assert.ok(performance.now() - start < 200, "scanMathSource should complete in linear time");
+});
