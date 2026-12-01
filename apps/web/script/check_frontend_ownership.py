@@ -871,8 +871,7 @@ desktop_source_reasons = {
 }
 actual_desktop_sources = {
     path.relative_to(desktop_sources).as_posix()
-    for path in desktop_sources.rglob("*")
-    if path.is_file() and path.suffix in {".js", ".mjs", ".ts", ".mts"}
+    for path in frontend_modules(desktop_sources)
 }
 check(
     actual_desktop_sources == set(desktop_source_reasons),
