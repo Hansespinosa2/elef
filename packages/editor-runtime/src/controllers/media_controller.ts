@@ -34,8 +34,8 @@ const IMAGE_TYPES_BY_EXTENSION: Record<string, string> = {
 }
 
 const SAFE_IMAGE_CONTENT_TYPES = new Set(Object.values(IMAGE_TYPES_BY_EXTENSION))
-const MAX_DATA_IMAGE_BYTES = 50 * 1024 * 1024
-const MAX_BASE64_DATA_IMAGE_CHARS = Math.ceil(MAX_DATA_IMAGE_BYTES / 3) * 4
+const MAX_IMAGE_TRANSFER_BYTES = 50 * 1024 * 1024
+const MAX_BASE64_DATA_IMAGE_CHARS = Math.ceil(MAX_IMAGE_TRANSFER_BYTES / 3) * 4
 
 export function imageTypeForFilename(filename = ""): string | null {
   const extension = filename.match(/\.([^.]+)$/)?.[1]?.toLowerCase()
@@ -66,13 +66,13 @@ export function safeImageBlobFromDataUrl(url: string): Blob | null {
     } catch {
       return null
     }
-    if (binary.length > MAX_DATA_IMAGE_BYTES) return null
+    if (binary.length > MAX_IMAGE_TRANSFER_BYTES) return null
     bytes = new Uint8Array(binary.length)
     for (let index = 0; index < binary.length; index += 1) {
       bytes[index] = binary.charCodeAt(index)
     }
   } else {
-    if (payload.length > MAX_DATA_IMAGE_BYTES * 3) return null
+    if (payload.length > MAX_IMAGE_TRANSFER_BYTES * 3) return null
     let byteLength = 0
     for (let index = 0; index < payload.length; index += 1) {
       if (payload[index] === "%") {
@@ -82,7 +82,7 @@ export function safeImageBlobFromDataUrl(url: string): Blob | null {
         return null
       }
       byteLength += 1
-      if (byteLength > MAX_DATA_IMAGE_BYTES) return null
+      if (byteLength > MAX_IMAGE_TRANSFER_BYTES) return null
     }
     if (!byteLength) return null
 
@@ -103,6 +103,34 @@ export function safeImageBlobFromDataUrl(url: string): Blob | null {
   const blobBytes = new ArrayBuffer(bytes.byteLength)
   new Uint8Array(blobBytes).set(bytes)
   return new Blob([blobBytes], { type: contentType })
+}
+
+export async function readBoundedResponseBlob(response: Response, maxBytes = MAX_IMAGE_TRANSFER_BYTES): Promise<Blob | null> {
+  const contentLength = response.headers.get("content-length")
+  if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) return null
+  if (!response.body) return null
+
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel()
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  const parts: BlobPart[] = chunks.map((chunk) => chunk as unknown as BlobPart)
+  return new Blob(parts, { type: response.headers.get("content-type") || "" })
 }
 
 export async function imageTypeFromContents(file: Blob): Promise<string | null> {
@@ -350,7 +378,8 @@ export default class extends Controller<HTMLElement> {
         : undefined
       const response = await fetch(url, signal ? { signal } : {})
       if (!response.ok) return null
-      const blob = await response.blob()
+      const blob = await readBoundedResponseBlob(response)
+      if (!blob) return null
 
       let type: string | null = blob.type || ""
       if (!SAFE_IMAGE_CONTENT_TYPES.has(type)) {

@@ -194,6 +194,42 @@ test("data image drops decode locally under a strict connect-src policy", async 
   }
 })
 
+test("remote image URL drops enforce a byte limit with and without Content-Length", async () => {
+  const smallResponse = new Response(new Uint8Array([1, 2, 3]), {
+    headers: { "content-length": "3", "content-type": "image/png" }
+  })
+  const smallBlob = await mediaModule.readBoundedResponseBlob(smallResponse, 4)
+  assert.equal(smallBlob?.type, "image/png")
+  assert.equal(smallBlob?.size, 3)
+
+  let declaredLengthReads = 0
+  const declaredLengthResponse = {
+    headers: new Headers({ "content-length": "5", "content-type": "image/png" }),
+    body: {
+      getReader() {
+        declaredLengthReads += 1
+        throw new Error("oversized declared body should not be read")
+      }
+    }
+  }
+  assert.equal(await mediaModule.readBoundedResponseBlob(declaredLengthResponse, 4), null)
+  assert.equal(declaredLengthReads, 0, "an oversized declared body should be rejected before reading")
+
+  let cancelled = false
+  const streamedResponse = new Response(new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3]))
+    },
+    cancel() {
+      cancelled = true
+    }
+  }), {
+    headers: { "content-type": "image/png" }
+  })
+  assert.equal(await mediaModule.readBoundedResponseBlob(streamedResponse, 4), null)
+  assert.equal(cancelled, true, "an oversized streamed body should be cancelled when it crosses the limit")
+})
+
 test("urlFromTransfer ignores non-URL plain text", () => {
   const transfer = {
     getData: (type) => (type === "text/plain" ? "Just ordinary notes." : "")
