@@ -3,6 +3,7 @@ import { appendPageFragment } from "@elef/client"
 import { pointAtVisibleOffset, visibleOffsetAtPoint } from "./editor_caret.js"
 import { markStage } from "../lib/stage_marks.js"
 import { preserveSurfaceScroll } from "../lib/scroll_preservation.js"
+import { PrintFreezeListeners, type PrintFreezeOptions } from "../lib/print_freeze.js"
 
 interface DocumentPage {
   content: HTMLElement;
@@ -79,8 +80,11 @@ export default class extends Controller<HTMLElement> {
 
   frozenForPrint = false
   pendingReflowWhileFrozen = false
-  private printUnfreezeCleanup: (() => void) | null = null
-  private printInteractionRecoveryCleanup: (() => void) | null = null
+  private readonly printFreezeListeners = new PrintFreezeListeners(
+    () => this.unfreezeForPrint(),
+    () => this.active,
+    () => this.frozenForPrint
+  )
 
   connect() {
     markStage("pages-connect")
@@ -456,34 +460,15 @@ export default class extends Controller<HTMLElement> {
     }
   }
 
-  freezeForPrint(options: { armInteractionRecovery?: boolean } = {}): void {
+  freezeForPrint(options: PrintFreezeOptions = {}): void {
     this.unfreezeForPrint()
     if (!this.active) return
     this.frozenForPrint = true
-    if (typeof window === "undefined") return
-    const unfreeze = () => this.unfreezeForPrint()
-    window.addEventListener("afterprint", unfreeze, { once: true })
-    this.printUnfreezeCleanup = () => {
-      window.removeEventListener("afterprint", unfreeze)
-    }
-    if (options.armInteractionRecovery !== false) {
-      this.armPrintInteractionRecovery()
-    }
+    this.printFreezeListeners.arm(options)
   }
 
   armPrintInteractionRecovery(): void {
-    if (!this.active || !this.frozenForPrint || typeof window === "undefined") return
-    this.printInteractionRecoveryCleanup?.()
-    const unfreeze = () => this.unfreezeForPrint()
-    const interactionEvents = ["pointerdown", "keydown", "input", "focusin"] as const
-    interactionEvents.forEach((eventName) => {
-      window.addEventListener(eventName, unfreeze, { capture: true, once: true, passive: true })
-    })
-    this.printInteractionRecoveryCleanup = () => {
-      interactionEvents.forEach((eventName) => {
-        window.removeEventListener(eventName, unfreeze, { capture: true })
-      })
-    }
+    this.printFreezeListeners.armInteractionRecovery()
   }
 
   unfreezeForPrint(): void {
@@ -491,10 +476,7 @@ export default class extends Controller<HTMLElement> {
     const needsReflow = this.pendingReflowWhileFrozen
     this.frozenForPrint = false
     this.pendingReflowWhileFrozen = false
-    this.printInteractionRecoveryCleanup?.()
-    this.printInteractionRecoveryCleanup = null
-    this.printUnfreezeCleanup?.()
-    this.printUnfreezeCleanup = null
+    this.printFreezeListeners.dispose()
     if (wasFrozen && this.active) {
       this.resizeFrames()
       if (needsReflow) this.schedulePagination()

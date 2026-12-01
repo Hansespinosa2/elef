@@ -72,7 +72,10 @@ const MathShortcutPaletteController = await loadController("math_shortcut_palett
 })
 const DocumentPagesController = await loadController("document_pages", {
   base: sharedControllerPath,
-  overrides: { "../lib/stage_marks.js": "const markStage = () => {}\n" }
+  overrides: {
+    "../lib/stage_marks.js": "const markStage = () => {}\n",
+    "../lib/print_freeze.js": await loadPackageSource("packages/editor-runtime/src/lib/print_freeze.ts")
+  }
 })
 const LineageGraphController = await loadController("lineage_graph")
 const MermaidDiagramsController = await loadController("mermaid_diagrams", {

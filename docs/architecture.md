@@ -130,6 +130,9 @@ Each mutable state has exactly one owner; anything else reads it through that ow
 `removed` notification means the backing source disappeared while the current
 editor text remains available for recovery. Session implementations share
 single-flight flushes, typed failures, and disposed-subscriber behavior.
+The editor runtime's `PrintFreezeListeners` owns browser print and interaction
+recovery listeners; preview and pagination controllers retain their separate
+post-unfreeze refresh policies.
 
 ## Change routing
 

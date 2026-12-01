@@ -14,11 +14,14 @@ const editorViewSource = (await loadPackageSource("packages/editor-runtime/src/l
   .replace('import { markStage } from "./stage_marks.js"', () => stageMarksSource)
 const previewRequestBodySource = await loadPackageSource("packages/editor-runtime/src/lib/preview_request_body.ts")
 const previewAutoscrollSource = await loadPackageSource("packages/editor-runtime/src/lib/preview_autoscroll.ts")
+const printFreezeSource = await loadPackageSource("packages/editor-runtime/src/lib/print_freeze.ts")
+const printFreeze = await import(`data:text/javascript;base64,${Buffer.from(printFreezeSource).toString("base64")}`)
 const source = (await loadPackageSource("packages/editor-runtime/src/controllers/preview_controller.ts"))
   .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
   .replace('import { installPreviewHtml } from "../lib/editor_view.js"', () => editorViewSource)
   .replace('import { buildPreviewRequestBody } from "../lib/preview_request_body.js"', () => previewRequestBodySource)
   .replace('import { scrollPreviewToSourceOffset } from "../lib/preview_autoscroll.js"', () => previewAutoscrollSource)
+  .replace('import { PrintFreezeListeners } from "../lib/print_freeze.js";', () => printFreezeSource)
   .replace(
     'import { attachCanvasScaling } from "@elef/client"',
     `import { attachCanvasScaling } from "${import.meta.resolve("@elef/client")}"`
@@ -85,6 +88,54 @@ test("preview timeout also bounds reading the JSON response body", async () => {
     globalThis.document = originalDocument
     globalThis.CustomEvent = originalCustomEvent
   }
+})
+
+test("shared print-freeze listeners release on recovery and remove all registrations", () => {
+  const registrations = []
+  const listeners = new Map()
+  const target = {
+    addEventListener(type, handler, options) {
+      registrations.push(["add", type, options])
+      const current = listeners.get(type) ?? []
+      current.push({ handler, options })
+      listeners.set(type, current)
+    },
+    removeEventListener(type, handler, options) {
+      registrations.push(["remove", type, options])
+      listeners.set(type, (listeners.get(type) ?? []).filter(entry => entry.handler !== handler))
+    },
+    emit(type) {
+      for (const entry of [...(listeners.get(type) ?? [])]) {
+        if (entry.options?.once) listeners.set(type, (listeners.get(type) ?? []).filter(candidate => candidate !== entry))
+        entry.handler()
+      }
+    }
+  }
+  let active = true
+  let frozen = true
+  let unfreezeCount = 0
+  let freezeListeners
+  freezeListeners = new printFreeze.PrintFreezeListeners(
+    () => { unfreezeCount += 1; frozen = false; freezeListeners.dispose() },
+    () => active,
+    () => frozen,
+    () => target
+  )
+
+  freezeListeners.arm()
+  assert.deepEqual(registrations.filter(entry => entry[0] === "add").map(entry => entry[1]), [
+    "afterprint", "pointerdown", "keydown", "input", "focusin"
+  ])
+  assert.equal(registrations.find(entry => entry[1] === "pointerdown")[2].capture, true)
+  target.emit("keydown")
+
+  assert.equal(unfreezeCount, 1)
+  assert.equal(frozen, false)
+  assert.deepEqual([...listeners.values()].flat(), [])
+  assert.equal(registrations.filter(entry => entry[0] === "remove").length, 5)
+  active = false
+  freezeListeners.arm()
+  assert.equal(registrations.filter(entry => entry[0] === "add").length, 5)
 })
 
 test("finishEditing blurs a focused visual projection block", () => {

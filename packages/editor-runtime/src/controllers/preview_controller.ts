@@ -4,6 +4,7 @@ import { buildPreviewRequestBody } from "../lib/preview_request_body.js"
 import { scrollPreviewToSourceOffset } from "../lib/preview_autoscroll.js"
 import { markStage } from "../lib/stage_marks.js"
 import { attachCanvasScaling } from "@elef/client"
+import { PrintFreezeListeners, type PrintFreezeOptions } from "../lib/print_freeze.js"
 
 const ART_WARNING_MESSAGES: Record<string, string> = Object.freeze({
   ART_NO_FIT: "Art does not fit the fixed slide. All authored content remains available.",
@@ -18,8 +19,11 @@ export default class extends Controller<HTMLElement> {
   frozenForPrint = false
   pendingRefreshWhileFrozen = false
   pendingSourceEditScroll: { offset: number; source: string; cancelled: boolean } | null = null
-  private printUnfreezeCleanup: (() => void) | null = null
-  private printInteractionRecoveryCleanup: (() => void) | null = null
+  private readonly printFreezeListeners = new PrintFreezeListeners(
+    () => this.unfreezeForPrint(),
+    () => this.active,
+    () => this.frozenForPrint
+  )
 
   connect() {
     this.element.previewController = this
@@ -135,35 +139,16 @@ export default class extends Controller<HTMLElement> {
     if (this.element.previewController === this) delete this.element.previewController
   }
 
-  freezeForPrint(options: { armInteractionRecovery?: boolean } = {}): void {
+  freezeForPrint(options: PrintFreezeOptions = {}): void {
     this.unfreezeForPrint()
     if (!this.active) return
     this.frozenForPrint = true
     this.pendingRefreshWhileFrozen = false
-    if (typeof window === "undefined") return
-    const unfreeze = () => this.unfreezeForPrint()
-    window.addEventListener("afterprint", unfreeze, { once: true })
-    this.printUnfreezeCleanup = () => {
-      window.removeEventListener("afterprint", unfreeze)
-    }
-    if (options.armInteractionRecovery !== false) {
-      this.armPrintInteractionRecovery()
-    }
+    this.printFreezeListeners.arm(options)
   }
 
   armPrintInteractionRecovery(): void {
-    if (!this.active || !this.frozenForPrint || typeof window === "undefined") return
-    this.printInteractionRecoveryCleanup?.()
-    const unfreeze = () => this.unfreezeForPrint()
-    const interactionEvents = ["pointerdown", "keydown", "input", "focusin"] as const
-    interactionEvents.forEach((eventName) => {
-      window.addEventListener(eventName, unfreeze, { capture: true, once: true, passive: true })
-    })
-    this.printInteractionRecoveryCleanup = () => {
-      interactionEvents.forEach((eventName) => {
-        window.removeEventListener(eventName, unfreeze, { capture: true })
-      })
-    }
+    this.printFreezeListeners.armInteractionRecovery()
   }
 
   unfreezeForPrint(options: { replayPending?: boolean } = {}): void {
@@ -171,10 +156,7 @@ export default class extends Controller<HTMLElement> {
     const needsRefresh = this.pendingRefreshWhileFrozen
     this.frozenForPrint = false
     this.pendingRefreshWhileFrozen = false
-    this.printInteractionRecoveryCleanup?.()
-    this.printInteractionRecoveryCleanup = null
-    this.printUnfreezeCleanup?.()
-    this.printUnfreezeCleanup = null
+    this.printFreezeListeners.dispose()
     if (!wasFrozen || !this.active || options.replayPending === false) return
     if (needsRefresh) {
       this.schedule()
