@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import type { WorkId, WorkSnapshot, WorksPort } from "@elef/contracts";
+import type { FlushResult, WorkId, WorkSnapshot, WorksPort } from "@elef/contracts";
 import { createPortSession } from "../src/session/port_session.js";
 
 function ws(id: string): WorkId {
@@ -319,6 +319,40 @@ test("a clean read retries when a clean-status subscriber edits during notificat
 
   assert.equal(result.kind, "saved");
   assert.equal(saveCount, 1);
+  assert.equal(ports.text.current, "second edit\n");
+  session.dispose();
+});
+
+test("a deferred clean-status edit starts a fresh flush after the prior save completes", async () => {
+  const ports = memoryPorts();
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("work-1"));
+  let armed = false;
+  let scheduled = false;
+  let deferredFlush: Promise<FlushResult> | undefined;
+  session.onStatus((status) => {
+    if (armed && status.kind === "clean" && !scheduled) {
+      scheduled = true;
+      void Promise.resolve().then(() => {
+        session.replaceText("second edit\n");
+        deferredFlush = session.flush();
+      });
+    }
+  });
+  session.replaceText("first edit\n");
+  armed = true;
+
+  const firstResult = await session.flush();
+  const secondResult = await deferredFlush;
+
+  assert.equal(firstResult.kind, "saved");
+  assert.equal(secondResult?.kind, "saved");
+  assert.equal(saveCount, 2);
   assert.equal(ports.text.current, "second edit\n");
   session.dispose();
 });
