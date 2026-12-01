@@ -240,8 +240,8 @@ function completeMarkdownCommentRanges(
   source: string,
   codeRanges: readonly { start: number; end: number }[],
   bodyStart: number
-): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = []
+): Array<{ start: number; end: number; unclosed?: true }> {
+  const ranges: Array<{ start: number; end: number; unclosed?: true }> = []
   let codeIndex = 0
   let cursor = bodyStart
   while (cursor < source.length) {
@@ -265,7 +265,7 @@ function completeMarkdownCommentRanges(
       close = source.indexOf(commentClose, closerCode.end)
     }
     if (close < 0) {
-      ranges.push({ start, end: source.length })
+      ranges.push({ start, end: source.length, unclosed: true })
       break
     }
     ranges.push({ start, end: close + commentClose.length })
@@ -906,17 +906,22 @@ export function markdownCommentRanges(source: string): CommentRange[] {
   }
   comments.length = retainedCommentCount
   for (const comment of sortedCrossParagraphComments) comments.push(comment)
-  const unclosedComment = completeComments.find(comment =>
-    comment.end === source.length && !source.slice(comment.start, comment.end).endsWith(commentClose) && !rangeAt(comment.start)
-  )
+  const unclosedComment = completeComments.find(comment => comment.unclosed === true && !rangeAt(comment.start))
   if (unclosedComment) {
     const lineStart = Math.max(source.lastIndexOf("\n", unclosedComment.start - 1), source.lastIndexOf("\r", unclosedComment.start - 1)) + 1
     const prefix = source.slice(lineStart, unclosedComment.start)
     const containerPrefixLength = leadingContainerPrefixLength(prefix)
     const preserveContainerPrefix = containerPrefixLength > 0 && !prefix.slice(containerPrefixLength).trim()
+    const enclosingContainer = sourceRanges.containers
+      .filter(container => container.start <= unclosedComment.start && unclosedComment.start < container.end)
+      .reduce<(typeof sourceRanges.containers)[number] | undefined>(
+        (innermost, container) => !innermost || container.end < innermost.end ? container : innermost,
+        undefined
+      )
     comments.push({
-      ...unclosedComment,
-      inContainer: containerPrefixLength > 0,
+      start: unclosedComment.start,
+      end: enclosingContainer?.end ?? source.length,
+      inContainer: enclosingContainer !== undefined,
       ...(preserveContainerPrefix ? { preserveStart: lineStart } : {})
     })
   }

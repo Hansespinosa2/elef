@@ -41,6 +41,20 @@ test("an unclosed comment hides everything through the end of the document", () 
   assert.equal(omitMarkdownComments(source), "Visible ")
 })
 
+test("an unclosed comment does not hide content outside its quote or list container", () => {
+  for (const source of ["> <!-- draft\n\n# Public", "- <!-- draft\n\n# Public"]) {
+    const projected = omitMarkdownComments(source)
+    assert.doesNotMatch(projected, /draft/)
+    assert.match(projected, /# Public/)
+    assert.equal(extractFirstMarkdownHeading(source), "Public")
+  }
+})
+
+test("a closer inside fenced code does not make an unfinished comment visible", () => {
+  const source = "Visible <!-- draft\n\n```text\n-->"
+  assert.equal(omitMarkdownComments(source), "Visible ")
+})
+
 test("front matter remains opaque to Markdown comment projection", () => {
   const source = "---\ntitle: Public\n<!-- metadata note -->\n---\n# Body <!-- body note -->\n"
   const comments = markdownCommentRanges(source)

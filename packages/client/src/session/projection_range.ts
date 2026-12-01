@@ -344,22 +344,43 @@ function preventEditFromExposingHiddenComment(source: string, edit: ProjectionRa
   if (!source.includes("<!--") || !/[`~]/.test(edit.insert)) return edit
   const sourceComments = projectMarkdownComments(source).sourceCommentRanges
   if (!sourceComments.length) return edit
-  const candidate = source.slice(0, edit.from) + edit.insert + source.slice(edit.to)
-  const projectedComments = projectMarkdownComments(candidate).sourceCommentRanges
-  const projectedStarts = new Set(projectedComments.map(comment => comment.from))
-  const codeRanges = markdownCodeRanges(candidate)
-  const insertedEnd = edit.from + edit.insert.length
-
-  for (const comment of sourceComments) {
-    if (comment.from < edit.to && comment.to > edit.from) continue
-    const mappedStart = comment.from < edit.from
+  const retainedStarts = sourceComments
+    .filter(comment => !(comment.from < edit.to && comment.to > edit.from))
+    .map(comment => comment.from < edit.from
       ? comment.from
-      : comment.from + edit.insert.length - (edit.to - edit.from)
-    if (!candidate.startsWith("<!--", mappedStart) || projectedStarts.has(mappedStart)) continue
-    const code = markdownCodeRangeAt(codeRanges, mappedStart)
-    if (!code) continue
+      : comment.from + edit.insert.length - (edit.to - edit.from))
+  if (!retainedStarts.length) return edit
 
-    const fence = markdownCodeFenceMarkerAt(candidate, mappedStart)
+  const originalCandidate = source.slice(0, edit.from) + edit.insert + source.slice(edit.to)
+  let candidate = originalCandidate
+  let caretOffset = edit.from + (edit.insertedLength ?? edit.insert.length)
+  const cancelUnsafeEdit = (): ProjectionRangeEdit => ({ from: edit.from, to: edit.from, insert: "", insertedLength: 0 })
+  const editForCandidate = (): ProjectionRangeEdit => {
+    let from = 0
+    while (from < source.length && from < candidate.length && source[from] === candidate[from]) from += 1
+    let to = source.length
+    let candidateEnd = candidate.length
+    while (to > from && candidateEnd > from && source[to - 1] === candidate[candidateEnd - 1]) {
+      to -= 1
+      candidateEnd -= 1
+    }
+    const insert = candidate.slice(from, candidateEnd)
+    return { from, to, insert, insertedLength: Math.max(0, Math.min(insert.length, caretOffset - from)) }
+  }
+
+  while (true) {
+    const projectedStarts = new Set(
+      projectMarkdownComments(candidate).sourceCommentRanges.map(comment => comment.from)
+    )
+    const exposedStart = retainedStarts.find(start => !projectedStarts.has(start))
+    if (exposedStart === undefined) return candidate === originalCandidate ? edit : editForCandidate()
+    if (!candidate.startsWith("<!--", exposedStart)) return cancelUnsafeEdit()
+
+    const codeRanges = markdownCodeRanges(candidate)
+    const code = markdownCodeRangeAt(codeRanges, exposedStart)
+    if (!code) return cancelUnsafeEdit()
+
+    const fence = markdownCodeFenceMarkerAt(candidate, exposedStart)
     let inlineCodeMarker = false
     let markerStart: number | null = null
     let markerEnd: number | null = null
@@ -369,42 +390,30 @@ function preventEditFromExposingHiddenComment(source: string, edit: ProjectionRa
     } else {
       inlineCodeMarker = true
       const marker = /^`+/.exec(candidate.slice(code.start))?.[0]
-      if (!marker) continue
+      if (!marker) return cancelUnsafeEdit()
       const openingEnd = code.start + marker.length
-      if (code.start <= mappedStart && mappedStart < code.end) {
+      if (code.start <= exposedStart && exposedStart < code.end) {
         markerStart = code.start
         markerEnd = openingEnd
       }
     }
-    if (markerStart === null || markerEnd === null) continue
+    if (markerStart === null || markerEnd === null) return cancelUnsafeEdit()
 
     let precedingBackslashes = 0
     for (let cursor = markerStart - 1; cursor >= 0 && candidate[cursor] === "\\"; cursor -= 1) precedingBackslashes += 1
-    if (precedingBackslashes % 2 === 1) continue
+    if (precedingBackslashes % 2 === 1) return cancelUnsafeEdit()
     const marker = candidate.slice(markerStart, markerEnd)
     const escapedMarker = inlineCodeMarker
       ? marker.replace(/`/g, "\\`")
       : `\\${marker}`
-    const from = Math.min(edit.from, markerStart)
-    const to = markerEnd > insertedEnd
-      ? Math.max(edit.to, edit.to + markerEnd - insertedEnd)
-      : edit.to
-    const insert = candidate.slice(from, markerStart) + escapedMarker + candidate.slice(markerEnd, insertedEnd)
-    const repaired: ProjectionRangeEdit = { ...edit, from, to, insert, insertedLength: insert.length }
-    const repairedSource = source.slice(0, repaired.from) + repaired.insert + source.slice(repaired.to)
-    const repairedCandidate = candidate.slice(0, markerStart) + escapedMarker + candidate.slice(markerEnd)
-    const repairedCommentStart = mappedStart < markerStart
-      ? mappedStart
-      : mappedStart + escapedMarker.length - marker.length
-    const repairedCommentStarts = new Set(
-      projectMarkdownComments(repairedSource).sourceCommentRanges.map(retained => retained.from)
-    )
-    if (repairedSource === repairedCandidate && repairedSource.startsWith("<!--", repairedCommentStart) &&
-        repairedCommentStarts.has(repairedCommentStart)) {
-      return repaired
+    const delta = escapedMarker.length - marker.length
+    candidate = candidate.slice(0, markerStart) + escapedMarker + candidate.slice(markerEnd)
+    for (let index = 0; index < retainedStarts.length; index += 1) {
+      const start = retainedStarts[index]
+      if (start !== undefined && start >= markerEnd) retainedStarts[index] = start + delta
     }
+    if (markerEnd <= caretOffset) caretOffset += delta
   }
-  return edit
 }
 
 function isCommentOpenerFormedInCode(source: string, edit: ProjectionRangeEdit): boolean {

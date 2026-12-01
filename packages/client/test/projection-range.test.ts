@@ -253,6 +253,22 @@ test("retained notes stay outside newly opened fences while code comments stay l
   assert.equal(projectMarkdownComments(quotedResult).text, "> ```html\n> ```\n");
 })
 
+test("repairing one exposed note keeps every other retained note hidden", () => {
+  const source = "a`b<!-- first -->c\n\nD<!-- second ` -->z";
+  assert.equal(projectMarkdownComments(source).sourceCommentRanges.length, 2);
+
+  const edit = preserveProjectionComments(source, {
+    from: source.indexOf("\n\n"),
+    to: source.indexOf("D") + 1,
+    insert: "` ",
+  });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(projected.sourceCommentRanges.length, 2);
+  assert.doesNotMatch(projected.text, /first|second/);
+});
+
 test("an unclosed pasted fence is closed before a retained note even when it contains literal comments", () => {
   const source = "After<!-- draft -->tail";
   const insertion = "```html\n<!-- literal -->\n";
