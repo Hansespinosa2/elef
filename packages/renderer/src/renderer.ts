@@ -634,8 +634,9 @@ export function renderPreviewCore({
   if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to preview.")
   const mode = kind === "document" ? "document" : "presentation"
   const sourceName = String(title || "Untitled")
-  const sourceContext = projectedSourceContext(projectMarkdownComments(source))
-  const structure = buildEditorStructure(source, { sourceName, mode })
+  const projection = projectMarkdownComments(source)
+  const sourceContext = projectedSourceContext(projection)
+  const structure = buildEditorStructure(source, { sourceName, mode }, projection)
   const map = structure.editorMap
   const slides: RenderSlide[] = structure.slides.map(({ map: slideMap, art_diagnostics: structureDiagnostics, ...metadata }) => {
     // Rendered slides carry the map diagnostics (absolute ranges); the

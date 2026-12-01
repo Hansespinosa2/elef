@@ -188,12 +188,14 @@ export function buildEditorMap(
 
 export function buildEditorStructure(
   source: unknown,
-  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {}
+  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {},
+  // Internal renderer reuse; a supplied projection must come from this source.
+  existingProjection?: ReturnType<typeof projectMarkdownComments>
 ): EditorStructure {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   if (mode !== "presentation" && mode !== "document") throw new TypeError("Unsupported document mode")
 
-  const projection = projectMarkdownComments(source)
+  const projection = existingProjection ?? projectMarkdownComments(source)
   const projectedSource = projection.text
   const originalOffset = projection.originalOffset
   let sourceComments: ReturnType<typeof markdownCommentRanges> | null = null

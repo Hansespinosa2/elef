@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { extractFirstMarkdownHeading } from "../src/heading.js"
-import { omitMarkdownComments, prepareMarkdownCommentInsertion } from "../src/markdown_comments.js"
+import { omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments } from "../src/markdown_comments.js"
 
 test("large whitespace and empty-comment sources project without Markdown content", () => {
   const source = `${"<!---->".repeat(10_000)}\n`
@@ -15,6 +15,22 @@ test("large whitespace and empty-comment sources project without Markdown conten
   assert.equal(omitMarkdownComments(`${"<!---->".repeat(10_000)}visible<!-- later -->`), "visible")
   const indentedCode = `    ${"<!---->".repeat(10_000)}`
   assert.equal(omitMarkdownComments(indentedCode), indentedCode)
+})
+
+test("projection bounds allocations for a dense run of empty comments", () => {
+  const source = "<!---->".repeat(100_000)
+  const projection = projectMarkdownComments(source)
+
+  assert.equal(projection.text, "")
+  assert.deepEqual(projection.removedRanges, [{ from: 0, to: source.length }])
+  assert.equal(projection.originalOffset(0), 0)
+  assert.equal(projection.originalOffset(0, "after"), source.length)
+  assert.equal(projection.projectedOffset(source.length), 0)
+  assert.equal(projection.isRemovedOffset(source.length - 1), true)
+  const comments = projection.sourceCommentRanges
+  assert.equal(comments.length, 100_000)
+  assert.deepEqual(comments[0], { from: 0, to: 7 })
+  assert.deepEqual(comments.at(-1), { from: source.length - 7, to: source.length })
 })
 
 test("a dense empty-comment prefix keeps a following thematic break out of front matter parsing", () => {

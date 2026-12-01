@@ -79,6 +79,14 @@ test("document preview renders basic Markdown with safe content-addressed local 
   assert.match(preview.html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
 })
 
+test("preview handles dense empty comments without retaining per-comment parser state", () => {
+  const source = "<!---->".repeat(100_000)
+  const preview = renderPreviewCore({ kind: "document", source })
+
+  assert.equal(preview.editor_map.source_length, source.length)
+  assert.doesNotMatch(preview.html, /<!--|-->/)
+})
+
 test("document preview joins blocks without inserting punctuation between them", () => {
   const html = renderPreviewCore({
     kind: "document",

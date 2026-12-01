@@ -1095,6 +1095,9 @@ export function projectMarkdownComments(source: string): {
   hasOnlyWhitespaceBeforeOnSourceLine(offset: number): boolean
   isRemovedOffset(offset: number): boolean
 } {
+  const denseEmptyProjection = projectDenseEmptyCommentSequence(source)
+  if (denseEmptyProjection) return denseEmptyProjection
+
   const frontMatter = projectFrontMatterComments(source)
   const comments = markdownCommentRanges(source)
   let mapOriginalOffset = (offset: number, _affinity?: SourceOffsetAffinity): number => offset
@@ -1427,6 +1430,78 @@ export function projectMarkdownComments(source: string): {
       const cut = cuts[left - 1]
       return Boolean(cut && cut.start <= offset && offset < cut.end)
     }
+  }
+}
+
+function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof projectMarkdownComments> | null {
+  if (source.length < EMPTY_COMMENT_FAST_PATH_MIN_LENGTH) return null
+
+  let cursor = 0
+  let comments = 0
+  let lineIndent = 0
+  let atLineStart = true
+  while (cursor < source.length) {
+    if (source.startsWith(commentOpen, cursor)) {
+      if (atLineStart && lineIndent >= 4) return null
+      if (!source.startsWith(commentClose, cursor + commentOpen.length)) return null
+      cursor += commentOpen.length + commentClose.length
+      comments += 1
+      atLineStart = false
+      continue
+    }
+    const character = source.charCodeAt(cursor)
+    if (character === 0x20) {
+      if (atLineStart) {
+        lineIndent += 1
+        if (lineIndent >= 4) return null
+      }
+      cursor += 1
+      continue
+    }
+    if (character === 0x09 && !atLineStart) {
+      cursor += 1
+      continue
+    }
+    return null
+  }
+  if (comments === 0) return null
+
+  let commentRanges: Array<{ from: number; to: number }> | null = null
+  const originalOffset = (offset: number, affinity: SourceOffsetAffinity = "before"): number => {
+    if (offset < 0) return offset
+    if (offset === 0) return affinity === "before" ? 0 : source.length
+    return offset + source.length
+  }
+  const materializeCommentRanges = (): Array<{ from: number; to: number }> => {
+    if (commentRanges) return commentRanges
+    commentRanges = []
+    for (let cursor = 0; cursor < source.length;) {
+      const start = source.indexOf(commentOpen, cursor)
+      if (start < 0) break
+      const end = start + commentOpen.length + commentClose.length
+      commentRanges.push({ from: start, to: end })
+      cursor = end
+    }
+    return commentRanges
+  }
+
+  return {
+    text: "",
+    originalOffset,
+    projectedOffset(offset) {
+      if (offset < 0) return offset
+      return offset <= source.length ? 0 : offset - source.length
+    },
+    originalRanges: () => [],
+    removedRanges: [{ from: 0, to: source.length }],
+    get sourceCommentRanges() {
+      return materializeCommentRanges()
+    },
+    hasCommentEndingOnSourceLineBefore(offset) {
+      return offset === 0 && source.length > 0
+    },
+    hasOnlyWhitespaceBeforeOnSourceLine: () => false,
+    isRemovedOffset: offset => offset >= 0 && offset < source.length
   }
 }
 
