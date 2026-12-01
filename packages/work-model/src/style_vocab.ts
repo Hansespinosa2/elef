@@ -349,12 +349,78 @@ function yamlTrailingComment(value: string): string {
   return start === 0 && comment.startsWith("#") ? ` ${comment}` : comment
 }
 
+interface YamlBlockScalarInfo {
+  parentIndent: number;
+  explicitIndent: number | null;
+}
+
+function yamlBlockScalarInfo(line: string): YamlBlockScalarInfo | null {
+  const mapping = /^([ \t]*)(?:[A-Za-z_0-9][\w-]*|"[^\"]+"|'[^']+')\s*:\s*(.*)$/.exec(line)
+  if (!mapping) return null
+  const value = mapping[2] ?? ""
+  let cursor = 0
+  while (cursor < value.length) {
+    while (/\s/.test(value[cursor] ?? "")) cursor += 1
+    const propertyEnd = yamlPropertyEnd(value, cursor)
+    if (propertyEnd === null) break
+    cursor = propertyEnd
+  }
+  const indicator = /^([|>])((?:[+-]?[1-9]?)|(?:[1-9]?[+-]))?(?:[ \t]+(?:#.*)?)?$/.exec(value.slice(cursor))
+  if (!indicator) return null
+  const explicitIndent = indicator[2]?.match(/[1-9]/)?.[0]
+  return {
+    parentIndent: mapping[1]?.length ?? 0,
+    explicitIndent: explicitIndent ? Number(explicitIndent) : null
+  }
+}
+
+function yamlBlockScalarNodeEnd(
+  source: string,
+  line: SourceLine,
+  metadataEnd: number,
+  markdownComments: readonly { start: number; end: number }[]
+): number {
+  const visibleLine = source.slice(line.start, line.end).replace(/(?:\r\n|\r|\n)$/, "")
+  let infoLine = visibleLine
+  for (const comment of markdownComments) {
+    if (comment.end <= line.start) continue
+    if (comment.start >= line.end) break
+    const start = Math.max(line.start, comment.start) - line.start
+    const end = Math.min(line.end, comment.end) - line.start
+    infoLine = infoLine.slice(0, start) + " ".repeat(end - start) + infoLine.slice(end)
+  }
+  const info = yamlBlockScalarInfo(infoLine)
+  if (!info) return line.end
+
+  let nodeEnd = line.end
+  let contentIndent = info.explicitIndent === null ? null : info.parentIndent + info.explicitIndent
+  for (const continuation of sourceLines(source, line.end, metadataEnd)) {
+    const content = continuation.text
+    if (!content.trim()) continue
+    const indent = /^[ \t]*/.exec(content)?.[0].length ?? 0
+    if (contentIndent === null) {
+      if (indent <= info.parentIndent) break
+      contentIndent = indent
+    } else if (indent < contentIndent) {
+      break
+    }
+    nodeEnd = continuation.end
+  }
+  return nodeEnd
+}
+
+function hiddenYamlComment(text: string): string {
+  return `<!-- ${text.replace(/-->/g, "--&gt;")} -->`
+}
+
 function yamlCommentsInLines(
   source: string,
   lines: readonly SourceLine[],
   markdownComments: readonly { start: number; end: number }[]
 ): Array<{ start: number; text: string }> {
   const notes: Array<{ start: number; text: string }> = []
+  let blockScalar: YamlBlockScalarInfo | null = null
+  let blockScalarContentIndent: number | null = null
   for (const line of lines) {
     const lineEnding = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
     const contentEnd = line.end - lineEnding.length
@@ -366,12 +432,29 @@ function yamlCommentsInLines(
       const end = Math.min(contentEnd, comment.end) - line.start
       visibleLine = visibleLine.slice(0, start) + " ".repeat(end - start) + visibleLine.slice(end)
     }
+    if (blockScalar) {
+      const indent = /^[ \t]*/.exec(visibleLine)?.[0].length ?? 0
+      if (!visibleLine.trim() || (blockScalarContentIndent === null
+        ? indent > blockScalar.parentIndent
+        : indent >= blockScalarContentIndent)) {
+        if (visibleLine.trim() && blockScalarContentIndent === null) blockScalarContentIndent = indent
+        continue
+      }
+      blockScalar = null
+      blockScalarContentIndent = null
+    }
     const commentStart = yamlTrailingCommentStart(visibleLine)
-    if (commentStart === null) continue
-    const hashOffset = visibleLine.indexOf("#", commentStart)
-    if (hashOffset < 0) continue
-    const start = line.start + hashOffset
-    notes.push({ start, text: source.slice(start, contentEnd).trimEnd() })
+    if (commentStart !== null) {
+      const hashOffset = visibleLine.indexOf("#", commentStart)
+      if (hashOffset >= 0) {
+        const start = line.start + hashOffset
+        notes.push({ start, text: source.slice(start, contentEnd).trimEnd() })
+      }
+    }
+    blockScalar = yamlBlockScalarInfo(visibleLine)
+    blockScalarContentIndent = blockScalar && blockScalar.explicitIndent !== null
+      ? blockScalar.parentIndent + blockScalar.explicitIndent
+      : null
   }
   return notes
 }
@@ -382,7 +465,7 @@ interface YamlFlowValueSpan {
   replaceEnd: number;
   suffix: string;
   lineEnding: string;
-  comments: string[];
+  comments: Array<{ start: number; text: string }>;
 }
 
 function yamlFlowValueSpan(
@@ -416,7 +499,7 @@ function yamlFlowValueSpan(
   const first = source[collectionStart]
   if (first !== "[" && first !== "{") return null
   const closers = [first === "[" ? "]" : "}"]
-  const comments: string[] = []
+  const comments: Array<{ start: number; text: string }> = []
   let quote: "'" | '"' | null = null
   let scalarExpected = true
 
@@ -444,7 +527,7 @@ function yamlFlowValueSpan(
     if (character === "#" && (index === valueStart + 1 || /\s/.test(source[index - 1] ?? ""))) {
       let commentEnd = index
       while (commentEnd < metadataEnd && source[commentEnd] !== "\r" && source[commentEnd] !== "\n") commentEnd += 1
-      comments.push(source.slice(index, commentEnd))
+      comments.push({ start: index, text: source.slice(index, commentEnd) })
       index = commentEnd - 1
       continue
     }
@@ -540,6 +623,7 @@ function updateFrontMatterLine(
   const lineEnding = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
   const contentEnd = line.end - lineEnding.length
   const remove = value === null || value === undefined
+  const blockScalarEnd = remove ? yamlBlockScalarNodeEnd(source, line, metadataEnd, comments) : line.end
   const commentsStayOnLine = lineComments.every(comment => comment.start >= line.start && comment.end <= contentEnd)
   const flowValue = yamlFlowValueSpanForLine(source, line, key, metadataEnd, comments)
   if (flowValue) {
@@ -548,11 +632,25 @@ function updateFrontMatterLine(
     const retainedMarkdownComments = comments.filter(comment => comment.start < flowValue.end && flowValue.start < comment.end)
     if (retainedMarkdownComments.some(comment => comment.start < flowValue.start || comment.end > flowValue.end)) return source
     const retainedNotes = retainedMarkdownComments.map(comment => `${indentation}${source.slice(comment.start, comment.end)}`)
-    const movedYamlComments = flowValue.comments.map(comment => `${indentation}${comment}`).join(eol)
+    const movedYamlComments = flowValue.comments.map(comment => `${indentation}${comment.text}`).join(eol)
     if (remove) {
-      const trailingYamlComment = yamlTrailingComment(flowValue.suffix).trim()
-      const yamlComments = [...flowValue.comments, ...(trailingYamlComment ? [trailingYamlComment] : [])]
-      const retainedComments = [...yamlComments.map(comment => `${indentation}${comment}`), ...retainedNotes].join(eol)
+      const trailingCommentStart = yamlTrailingCommentStart(flowValue.suffix)
+      const trailingYamlComment = trailingCommentStart === null
+        ? null
+        : {
+          start: flowValue.end + trailingCommentStart,
+          text: flowValue.suffix.slice(trailingCommentStart).trimEnd()
+        }
+      const retainedComments = [
+        ...flowValue.comments,
+        ...(trailingYamlComment ? [trailingYamlComment] : []),
+        ...retainedMarkdownComments.map(comment => ({
+          start: comment.start,
+          text: source.slice(comment.start, comment.end)
+        }))
+      ].sort((left, right) => left.start - right.start)
+        .map(comment => `${indentation}${comment.text}`)
+        .join(eol)
       const replacement = retainedComments ? `${retainedComments}${eol}` : ""
       return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
     }
@@ -562,23 +660,41 @@ function updateFrontMatterLine(
     return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
   }
   if (!lineComments.length) {
-    if (remove) return replaceFrontMatterKeepingComments(source, line.start, line.end)
+    if (remove) return replaceFrontMatterKeepingComments(source, line.start, blockScalarEnd)
     const separator = source.slice(line.start, valueStart).endsWith(":") ? " " : ""
     const yamlComment = yamlTrailingComment(source.slice(valueStart, contentEnd))
     return source.slice(0, valueStart) + separator + value + yamlComment + lineEnding + source.slice(line.end)
   }
 
   if (remove) {
+    if (blockScalarEnd > line.end) {
+      if (lineComments.some(comment => comment.start < line.start || comment.end > line.end)) return source
+      const notes = lineComments.map(comment => ({
+        start: comment.start,
+        text: source.slice(comment.start, comment.end)
+      }))
+      const trailingYamlComment = yamlTrailingComment(source.slice(valueStart, contentEnd)).trim()
+      const trailingCommentStart = yamlTrailingCommentStart(source.slice(valueStart, contentEnd))
+      if (trailingYamlComment && trailingCommentStart !== null) {
+        notes.push({ start: valueStart + trailingCommentStart, text: trailingYamlComment })
+      }
+      const indentation = /^[ \t]*/.exec(line.text)?.[0] ?? ""
+      const retained = notes.sort((left, right) => left.start - right.start)
+        .map(note => `${indentation}${note.text}`)
+        .join(lineEnding || "\n")
+      return source.slice(0, line.start) + (retained ? `${retained}${lineEnding || "\n"}` : "") +
+        source.slice(blockScalarEnd)
+    }
     if (commentsStayOnLine) {
       const firstComment = lineComments[0]!
       const indentation = /^[ \t]*/.exec(source.slice(line.start, firstComment.start))?.[0] ?? ""
       const retained = lineComments.map(comment => source.slice(comment.start, comment.end)).join(" ")
-      return source.slice(0, line.start) + indentation + retained + lineEnding + source.slice(line.end)
+      return source.slice(0, line.start) + indentation + retained + lineEnding + source.slice(blockScalarEnd)
     }
     const commentAfterKey = lineComments.find(comment => comment.start >= keyStart && comment.start < line.end)
     const commentBeforeKey = lineComments.some(comment => comment.start < keyStart && comment.end > line.start)
     const removeStart = commentBeforeKey ? keyStart : line.start
-    const removeEnd = commentAfterKey?.start ?? (commentBeforeKey ? contentEnd : line.end)
+    const removeEnd = commentAfterKey?.start ?? (commentBeforeKey ? contentEnd : blockScalarEnd)
     return source.slice(0, removeStart) + source.slice(removeEnd)
   }
 
@@ -634,16 +750,19 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
     const closing = front.lines[front.closingLine]
     const metadataEnd = closing?.start ?? source.length
     const flowValue = yamlFlowValueSpanForLine(source, matching, key, metadataEnd, comments)
+    const blockScalarEnd = remove ? yamlBlockScalarNodeEnd(source, matching, metadataEnd, comments) : matching.end
     const onlyRemovedMetadataRemains = remove && front.lines
       .slice(1, front.closingLine)
       .every(line => line === matching ||
         (flowValue !== null && line.start < flowValue.replaceEnd && line.end > matching.start) ||
+        (blockScalarEnd > matching.end && line.start < blockScalarEnd && line.end > matching.start) ||
         !line.text.trim() || lineContainsOnlyCommentsAndWhitespace(source, line, comments))
     if (onlyRemovedMetadataRemains) {
       const delimiterNote = frontMatterComments.find(comment => comment.start < front.bodyStart && comment.end > front.bodyStart)
       const cleanupEnd = delimiterNote?.end ?? front.bodyStart
       const blank = /^(?:\r\n|\r|\n)/.exec(source.slice(cleanupEnd))?.[0].length ?? 0
       const yamlNotes = yamlCommentsInLines(source, front.lines.slice(1, front.closingLine), comments)
+        .map(note => ({ ...note, text: hiddenYamlComment(note.text) }))
       return replaceFrontMatterKeepingComments(source, 0, cleanupEnd + blank, "", yamlNotes)
     }
     return updateFrontMatterLine(source, matching, key, value, frontMatterComments, metadataEnd)

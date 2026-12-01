@@ -88,7 +88,7 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
   )
   assert.equal(
     withFrontMatterValue(flow, "items", null),
-    "# keep this note\n# Body"
+    "<!-- # keep this note -->\n# Body"
   )
   const anchoredFlow = "---\nitems: &items [a, # keep this note\n  b]\n---\n# Body"
   assert.equal(
@@ -120,11 +120,39 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
   const lastFieldFlowNote = '---\nitems: [a,\n  # keep this note\n  b]\n---\n# Body'
   assert.equal(
     withFrontMatterValue(lastFieldFlowNote, "items", null),
-    '# keep this note\n# Body'
+    '<!-- # keep this note -->\n# Body'
   )
   assert.equal(
     withFrontMatterValue('---\nitems: [a] # rationale\n---\n# Body', "items", null),
-    '# rationale\n# Body'
+    '<!-- # rationale -->\n# Body'
+  )
+  const interleavedFlowNotes = '---\nitems: [a,\n  <!-- first note -->\n  # second note\n  b]\nother: x\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(interleavedFlowNotes, "items", null),
+    '---\n<!-- first note -->\n# second note\nother: x\n---\n# Body'
+  )
+})
+
+test("removing a YAML block scalar drops its data without exposing comment-like content", () => {
+  const finalField = '---\ndescription: |\n  # literal block-scalar data\n---\n# Body'
+  assert.equal(withFrontMatterValue(finalField, "description", null), "# Body")
+
+  const retainedField = '---\ndescription: |\n  # literal block-scalar data\ntheme: dark\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(retainedField, "description", null),
+    '---\ntheme: dark\n---\n# Body'
+  )
+
+  const retainedNote = '---\ndescription: |\n  # literal block-scalar data\n# keep this YAML note\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(retainedNote, "description", null),
+    '<!-- # keep this YAML note -->\n# Body'
+  )
+
+  const explicitScalar = '---\ndescription: |2\n    literal block-scalar text\n  # literal comment-like data\n# keep this YAML note\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(explicitScalar, "description", null),
+    '<!-- # keep this YAML note -->\n# Body'
   )
 })
 
