@@ -52,6 +52,12 @@ export interface WorkSession {
   replaceText(text: string): void;
   onExternalChange(h: (snapshot: WorkSnapshot) => void): () => void;
   onStatus(h: (status: SessionStatus) => void): () => void;
+  /**
+   * Persist the current text. The result describes the persistence attempt(s)
+   * joined by this call; edits made after their snapshot is selected may leave
+   * the session dirty. Destructive transitions must block further edits or
+   * recheck the session status before disposal.
+   */
   flush(): Promise<FlushResult>;
   dispose(): void;
 }

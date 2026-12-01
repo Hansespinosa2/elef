@@ -107,40 +107,64 @@ test("concurrent port-session flushes share one save", async () => {
   session.dispose();
 });
 
-test("a single-flight flush also saves edits made during its in-flight write", async () => {
+test("flush requests made during a write serialize later text generations", async () => {
   const ports = memoryPorts();
   const originalSave = ports.saveWork.bind(ports);
   let saveCount = 0;
   let releaseFirstSave!: () => void;
+  let releaseSecondSave!: () => void;
   let firstSaveStarted!: () => void;
+  let secondSaveStarted!: () => void;
   const firstSaveGate = new Promise<void>((resolve) => { releaseFirstSave = resolve; });
+  const secondSaveGate = new Promise<void>((resolve) => { releaseSecondSave = resolve; });
   const firstStarted = new Promise<void>((resolve) => { firstSaveStarted = resolve; });
+  const secondStarted = new Promise<void>((resolve) => { secondSaveStarted = resolve; });
   ports.saveWork = async (...args) => {
     saveCount += 1;
     if (saveCount === 1) {
       firstSaveStarted();
       await firstSaveGate;
+    } else if (saveCount === 2) {
+      secondSaveStarted();
+      await secondSaveGate;
     }
     return originalSave(...args);
   };
   const session = await createPortSession(ports, ws("work-1"));
-  session.replaceText("first edit\n");
+  session.replaceText("first generation\n");
 
   const first = session.flush();
   await firstStarted;
-  session.replaceText("latest edit\n");
+  session.replaceText("second generation\n");
   const second = session.flush();
-  assert.equal(first, second);
+  session.replaceText("latest generation\n");
+  const third = session.flush();
+  assert.notEqual(first, second);
+  assert.notEqual(second, third);
   releaseFirstSave();
 
-  const result = await first;
-  assert.equal(result.kind, "saved");
+  await secondStarted;
+  let secondSaveReleased = false;
+  const safetyRelease = setTimeout(() => {
+    secondSaveReleased = true;
+    releaseSecondSave();
+  }, 100);
+  const firstResult = await first;
+  clearTimeout(safetyRelease);
+  assert.equal(secondSaveReleased, false, "the first flush must settle before a later generation's write");
+  assert.equal(firstResult.kind, "saved");
+  assert.equal(ports.text.current, "first generation\n");
+  releaseSecondSave();
+
+  const [secondResult, thirdResult] = await Promise.all([second, third]);
+  assert.equal(secondResult.kind, "saved");
+  assert.equal(thirdResult.kind, "saved");
   assert.equal(saveCount, 2);
-  assert.equal(ports.text.current, "latest edit\n");
+  assert.equal(ports.text.current, "latest generation\n");
   session.dispose();
 });
 
-test("a port-session flush makes one catch-up write when edits continue", async () => {
+test("a port-session flush reports its captured generation when newer edits remain dirty", async () => {
   const ports = memoryPorts();
   const originalSave = ports.saveWork.bind(ports);
   let saveCount = 0;
@@ -159,9 +183,9 @@ test("a port-session flush makes one catch-up write when edits continue", async 
   const result = await session.flush();
 
   assert.equal(result.kind, "saved");
-  assert.equal(saveCount, 2);
-  assert.equal(ports.text.current, "edit 1\n");
-  assert.equal(session.getText(), "edit 2\n");
+  assert.equal(saveCount, 1);
+  assert.equal(ports.text.current, "initial edit\n");
+  assert.equal(session.getText(), "edit 1\n");
   assert.equal(statuses.at(-1), "dirty");
   session.dispose();
 });
@@ -233,7 +257,7 @@ test("disposed port sessions suppress callbacks from an in-flight flush", async 
   assert.equal(callbackCount, countAtDispose);
 });
 
-test("disposing during a host save preserves its committed result without callbacks", async () => {
+test("disposing during a host save preserves its result and cancels queued generations", async () => {
   const ports = memoryPorts();
   const originalSave = ports.saveWork.bind(ports);
   let releaseSave!: () => void;
@@ -251,8 +275,14 @@ test("disposing during a host save preserves its committed result without callba
   session.replaceText("committed edit\n");
   const pending = session.flush();
   await started;
+  session.replaceText("queued edit\n");
+  const queued = session.flush();
   session.dispose();
   const statusCountAtDispose = statuses.length;
+  assert.deepEqual(await queued, {
+    kind: "failed",
+    error: { category: "cancelled", message: "Session disposed.", retryable: false }
+  });
   releaseSave();
 
   const result = await pending;
@@ -287,7 +317,7 @@ test("disposing from the clean notification preserves the completed host save re
   assert.equal(statuses.length, statusCountAtDispose);
 });
 
-test("a clean-status subscriber can edit and flush before the single-flight settles", async () => {
+test("a clean-status subscriber starts a new flush for its edit", async () => {
   const ports = memoryPorts();
   const originalSave = ports.saveWork.bind(ports);
   let saveCount = 0;
@@ -298,25 +328,28 @@ test("a clean-status subscriber can edit and flush before the single-flight sett
   const session = await createPortSession(ports, ws("work-1"));
   let armed = false;
   let editedFromCleanStatus = false;
+  let subscriberFlush: Promise<FlushResult> | undefined;
   session.onStatus((status) => {
     if (armed && status.kind === "clean" && !editedFromCleanStatus) {
       editedFromCleanStatus = true;
       session.replaceText("second edit\n");
-      void session.flush();
+      subscriberFlush = session.flush();
     }
   });
   session.replaceText("first edit\n");
   armed = true;
 
-  const result = await session.flush();
+  const firstResult = await session.flush();
+  const secondResult = await subscriberFlush;
 
-  assert.equal(result.kind, "saved");
+  assert.equal(firstResult.kind, "saved");
+  assert.equal(secondResult?.kind, "saved");
   assert.equal(saveCount, 2);
   assert.equal(ports.text.current, "second edit\n");
   session.dispose();
 });
 
-test("a clean read retries when a clean-status subscriber edits during notification", async () => {
+test("a clean read subscriber can start a flush for its newer edit", async () => {
   const ports = memoryPorts();
   const originalGet = ports.getWork.bind(ports);
   ports.getWork = async (...args) => {
@@ -331,19 +364,22 @@ test("a clean read retries when a clean-status subscriber edits during notificat
   };
   const session = await createPortSession(ports, ws("work-1"));
   let armed = false;
+  let subscriberFlush: Promise<FlushResult> | undefined;
   session.onStatus((status) => {
     if (armed && status.kind === "clean") {
       armed = false;
       session.replaceText("second edit\n");
-      void session.flush();
+      subscriberFlush = session.flush();
     }
   });
   session.replaceText("first edit\n");
   armed = true;
 
-  const result = await session.flush();
+  const firstResult = await session.flush();
+  const secondResult = await subscriberFlush;
 
-  assert.equal(result.kind, "saved");
+  assert.equal(firstResult.kind, "clean");
+  assert.equal(secondResult?.kind, "saved");
   assert.equal(saveCount, 1);
   assert.equal(ports.text.current, "second edit\n");
   session.dispose();

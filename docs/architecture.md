@@ -132,8 +132,12 @@ Each mutable state has exactly one owner; anything else reads it through that ow
 `@elef/contracts` owns the host-neutral `WorkSession` lifecycle and its
 `WorkSnapshot` notifications. File-backed hosts may set `sourceFile`; a
 `removed` notification means the backing source disappeared while the current
-editor text remains available for recovery. Session implementations share
-single-flight flushes, typed failures, and disposed-subscriber behavior.
+editor text remains available for recovery. Session implementations serialize
+flush writes, coalesce requests covered by the same text snapshot, and report
+typed failures while isolating disposed subscribers. A flush result describes
+the snapshot handled by its persistence attempt; newer edits can leave the
+session dirty. Destructive transitions block further edits while flushing or
+verify the latest status before disposing the session.
 The editor runtime's `PrintFreezeListeners` owns browser print and interaction
 recovery listeners; preview and pagination controllers retain their separate
 post-unfreeze refresh policies.

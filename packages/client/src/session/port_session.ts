@@ -28,7 +28,15 @@ export async function createPortSession(
   let revision = snapshot.baseline.revision
   let disposed = false
   let generation = 0
-  let inFlight: { promise: Promise<FlushResult>; completed: boolean } | null = null
+  type FlushRequest = {
+    generation: number
+    text: string
+    promise: Promise<FlushResult>
+    resolve: (result: FlushResult) => void
+  }
+  type ActiveFlush = FlushRequest & { completed: boolean; waiters: FlushRequest[] }
+  const pendingFlushes: FlushRequest[] = []
+  let inFlight: ActiveFlush | null = null
   let latestStatus: SessionStatus = { kind: "clean" }
   const statusHandlers = new Set<(status: SessionStatus) => void>()
   const externalHandlers = new Set<(snapshot: WorkSnapshot) => void>()
@@ -72,101 +80,119 @@ export async function createPortSession(
     }
   }
 
-  async function runFlush(markCompleted: () => void): Promise<FlushResult> {
-    function finish(result: FlushResult): FlushResult {
-      markCompleted()
-      return result
-    }
-
-    // Catch edits made while the first host operation is in flight, but keep
-    // this caller bounded if edits continue during the catch-up write.
-    let retried = false
-    while (true) {
-      if (disposed) {
-        return finish({
-          kind: "failed",
-          error: { category: "cancelled", message: "Session disposed.", retryable: false }
-        })
-      }
-      let capturedText = text
-      let capturedGeneration = generation
-      try {
-        const live = await ports.getWork(workId)
-        if (disposed) return finish({ kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } })
-        if (generation !== capturedGeneration) {
-          capturedText = text
-          capturedGeneration = generation
-        }
-        if (live.text === capturedText && live.baseline.revision === revision) {
-          if (generation === capturedGeneration) {
-            if (retried) markCompleted()
-            emitStatus({ kind: "clean" })
-          }
-          if (disposed) return finish({ kind: "clean", baseline: live.baseline })
-          if (generation !== capturedGeneration && !retried) {
-            retried = true
-            continue
-          }
-          return finish({ kind: "clean", baseline: live.baseline })
-        }
-        emitStatus({ kind: "saving" })
-        const result = await ports.saveWork(workId, capturedText, { revision })
-        // The host operation cannot be cancelled by dispose(). Preserve its
-        // committed result for the in-flight caller, while the cleared status
-        // and external handlers still suppress post-dispose notifications.
-        if (disposed) return finish(result)
-        if (result.kind === "saved") {
-          revision = result.baseline.revision
-          if (generation !== capturedGeneration) {
-            if (retried) markCompleted()
-            emitStatus({ kind: "dirty" })
-            if (disposed) return finish(result)
-            if (!retried) {
-              retried = true
-              continue
-            }
-            return result
-          }
-          if (retried) markCompleted()
-          emitStatus({ kind: "clean" })
-          if (disposed) return finish(result)
-          if (generation !== capturedGeneration && !retried) {
-            retried = true
-            continue
-          }
-          return finish(result)
-        }
-        markCompleted()
-        notifyExternal(result.current)
-        emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
-        return result
-      } catch (error) {
-        const failure = toError(error)
-        markCompleted()
-        if (!disposed) emitStatus({ kind: "error", error: failure })
-        return { kind: "failed", error: failure }
-      }
+  function cancelledFlushResult(): FlushResult {
+    return {
+      kind: "failed",
+      error: { category: "cancelled", message: "Session disposed.", retryable: false }
     }
   }
 
-  function flush(): Promise<FlushResult> {
-    if (inFlight && !inFlight.completed) return inFlight.promise
-    let resolveActive!: (result: FlushResult) => void
-    let rejectActive!: (error: unknown) => void
-    const active = {
-      promise: new Promise<FlushResult>((resolve, reject) => {
-        resolveActive = resolve
-        rejectActive = reject
-      }),
-      completed: false
+  function cancelPendingFlushes(): void {
+    const pending = pendingFlushes.splice(0)
+    for (const request of pending) request.resolve(cancelledFlushResult())
+  }
+
+  async function runFlush(active: ActiveFlush): Promise<FlushResult> {
+    function finish(result: FlushResult): FlushResult {
+      active.completed = true
+      return result
+    }
+
+    if (disposed) return finish(cancelledFlushResult())
+    const capturedText = active.text
+    const capturedGeneration = active.generation
+    try {
+      const live = await ports.getWork(workId)
+      if (disposed) return finish(cancelledFlushResult())
+      if (live.text === capturedText && live.baseline.revision === revision) {
+        const result: FlushResult = { kind: "clean", baseline: live.baseline }
+        finish(result)
+        emitStatus({ kind: "clean" })
+        return result
+      }
+      emitStatus({ kind: "saving" })
+      const result = await ports.saveWork(workId, capturedText, { revision })
+      // The host operation cannot be cancelled by dispose(). Preserve its
+      // committed result for this snapshot's callers, while the cleared
+      // status and external handlers suppress post-dispose notifications.
+      if (disposed) return finish(result)
+      if (result.kind === "saved") {
+        revision = result.baseline.revision
+        finish(result)
+        emitStatus(generation === capturedGeneration ? { kind: "clean" } : { kind: "dirty" })
+        return result
+      }
+      finish(result)
+      notifyExternal(result.current)
+      emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
+      return result
+    } catch (error) {
+      const failure = toError(error)
+      finish({ kind: "failed", error: failure })
+      if (!disposed) emitStatus({ kind: "error", error: failure })
+      return { kind: "failed", error: failure }
+    }
+  }
+
+  function startNextFlush(): void {
+    if (disposed) {
+      cancelPendingFlushes()
+      return
+    }
+    if (inFlight && !inFlight.completed) return
+    if (pendingFlushes.length === 0) {
+      if (inFlight?.completed) inFlight = null
+      return
+    }
+
+    const waiters = pendingFlushes.splice(0)
+    const latest = waiters.reduce((newest, request) =>
+      request.generation > newest.generation ? request : newest
+    )
+    const active: ActiveFlush = {
+      ...latest,
+      completed: false,
+      waiters
     }
     inFlight = active
-    void runFlush(() => { active.completed = true }).then(resolveActive, rejectActive)
-    void active.promise.then(
-      () => { if (inFlight === active) inFlight = null },
-      () => { if (inFlight === active) inFlight = null }
+
+    void runFlush(active).then(
+      (result) => {
+        for (const waiter of waiters) waiter.resolve(result)
+        if (inFlight === active) inFlight = null
+        startNextFlush()
+      },
+      (error: unknown) => {
+        const failure = toError(error)
+        const result: FlushResult = { kind: "failed", error: failure }
+        active.completed = true
+        if (!disposed) emitStatus({ kind: "error", error: failure })
+        for (const waiter of waiters) waiter.resolve(result)
+        if (inFlight === active) inFlight = null
+        startNextFlush()
+      }
     )
-    return active.promise
+  }
+
+  function flush(): Promise<FlushResult> {
+    if (disposed) return Promise.resolve(cancelledFlushResult())
+    const requestedGeneration = generation
+    if (inFlight && !inFlight.completed && requestedGeneration <= inFlight.generation) {
+      return inFlight.promise
+    }
+    const existing = pendingFlushes.find((request) => request.generation === requestedGeneration)
+    if (existing) return existing.promise
+
+    let resolveRequest!: (result: FlushResult) => void
+    const request: FlushRequest = {
+      generation: requestedGeneration,
+      text,
+      promise: new Promise<FlushResult>((resolve) => { resolveRequest = resolve }),
+      resolve: (result) => resolveRequest(result)
+    }
+    pendingFlushes.push(request)
+    startNextFlush()
+    return request.promise
   }
 
   const session: WorkSession = {
@@ -212,6 +238,7 @@ export async function createPortSession(
       disposed = true
       statusHandlers.clear()
       externalHandlers.clear()
+      cancelPendingFlushes()
     }
   }
   return session
