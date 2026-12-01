@@ -563,8 +563,8 @@ assert 'from "@elef/editor-runtime/worker"' in (ROOT / "apps/desktop/frontend/sr
 assert 'path.join(frontendRoot, "src/renderer-worker.js")' in build, (
     "desktop must bundle its worker bootstrap with the shared app-owned worker behavior"
 )
-assert (ROOT / "apps/web/test/javascript/shared/renderer_worker.test.js").is_file(), (
-    "shared renderer worker behavior must be tested under apps/web/test/javascript"
+assert (ROOT / "packages/editor-runtime/test/renderer_worker.test.js").is_file(), (
+    "shared renderer worker behavior must be tested by the editor-runtime package runner"
 )
 assert "mountPresentation" in desktop_application, (
     "desktop presentation mode must mount slide behavior from the shared client"
