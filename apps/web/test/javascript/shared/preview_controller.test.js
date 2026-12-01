@@ -18,6 +18,7 @@ const printFreezeSource = await loadPackageSource("packages/editor-runtime/src/l
 const printFreeze = await import(`data:text/javascript;base64,${Buffer.from(printFreezeSource).toString("base64")}`)
 const source = (await loadPackageSource("packages/editor-runtime/src/controllers/preview_controller.ts"))
   .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
+  .replace('import { runtimeFetch } from "../lib/runtime_fetch.js"', "const runtimeFetch = (_application, ...args) => globalThis.fetch(...args)")
   .replace('import { installPreviewHtml } from "../lib/editor_view.js"', () => editorViewSource)
   .replace('import { buildPreviewRequestBody } from "../lib/preview_request_body.js"', () => previewRequestBodySource)
   .replace('import { scrollPreviewToSourceOffset } from "../lib/preview_autoscroll.js"', () => previewAutoscrollSource)
