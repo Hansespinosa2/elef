@@ -34,17 +34,24 @@ test("projection bounds allocations for a dense run of empty comments", () => {
 })
 
 test("projection bounds allocations and preserves line context for dense empty comments", () => {
-  for (const lineEnding of ["", "\n", "\r", "\r\n"]) {
-    const source = "<!---->".repeat(100_000) + lineEnding
+  const commentPrefix = "<!---->".repeat(100_000)
+  for (const suffix of ["", "   ", "\n", "\r", "\r\n", "\n ", "\n   ", "\n    ", "\r\n    ", "\n\n   "]) {
+    const source = commentPrefix + suffix
     const projection = projectMarkdownComments(source)
-    const reference = projectMarkdownComments("<!---->".repeat(9_000) + lineEnding)
+    const reference = projectMarkdownComments("<!---->".repeat(9_000) + suffix)
+    const suffixLineEnding = /\r\n|\r|\n/.exec(suffix)?.[0]
+    const removedEnd = suffixLineEnding
+      ? commentPrefix.length + suffix.indexOf(suffixLineEnding) + suffixLineEnding.length
+      : source.length
 
-    assert.equal(projection.text, "")
-    assert.deepEqual(projection.removedRanges, [{ from: 0, to: source.length }])
+    assert.equal(projection.text, reference.text)
+    assert.deepEqual(projection.removedRanges, [{ from: 0, to: removedEnd }])
     assert.equal(projection.originalOffset(0), 0)
-    assert.equal(projection.originalOffset(0, "after"), source.length)
-    assert.equal(projection.projectedOffset(source.length), 0)
-    assert.equal(projection.isRemovedOffset(source.length - 1), true)
+    assert.equal(projection.originalOffset(0, "after"), removedEnd)
+    assert.equal(projection.projectedOffset(source.length), projection.text.length)
+    assert.equal(projection.isRemovedOffset(removedEnd - 1), true)
+    assert.equal(projection.isRemovedOffset(source.length - 1), projection.text.length === 0)
+    assert.deepEqual(projection.originalRanges(0, projection.text.length), projection.text.length ? [{ from: removedEnd, to: source.length }] : [])
     assert.equal(projection.hasOnlyWhitespaceBeforeOnSourceLine(0), reference.hasOnlyWhitespaceBeforeOnSourceLine(0))
     assert.equal(projection.hasCommentEndingOnSourceLineBefore(0), reference.hasCommentEndingOnSourceLineBefore(0))
   }

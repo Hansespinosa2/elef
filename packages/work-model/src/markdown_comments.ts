@@ -1440,8 +1440,10 @@ function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof pro
   let comments = 0
   let lineIndent = 0
   let atLineStart = true
+  let firstLineEndingEnd: number | null = null
   while (cursor < source.length) {
     if (source.startsWith(commentOpen, cursor)) {
+      if (firstLineEndingEnd !== null) return null
       if (atLineStart && lineIndent >= 4) return null
       if (!source.startsWith(commentClose, cursor + commentOpen.length)) return null
       cursor += commentOpen.length + commentClose.length
@@ -1451,21 +1453,20 @@ function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof pro
     }
     const character = source.charCodeAt(cursor)
     if (character === 0x20) {
-      if (atLineStart) {
-        lineIndent += 1
-        if (lineIndent >= 4) return null
-      }
+      if (atLineStart && firstLineEndingEnd === null) lineIndent += 1
       cursor += 1
       continue
     }
     if (character === 0x0a || character === 0x0d) {
       if (character === 0x0d && source.charCodeAt(cursor + 1) === 0x0a) cursor += 1
       cursor += 1
+      if (firstLineEndingEnd === null) firstLineEndingEnd = cursor
       lineIndent = 0
       atLineStart = true
       continue
     }
-    if (character === 0x09 && !atLineStart) {
+    if (character === 0x09) {
+      if (atLineStart && firstLineEndingEnd === null) lineIndent += 4
       cursor += 1
       continue
     }
@@ -1473,11 +1474,13 @@ function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof pro
   }
   if (comments === 0) return null
 
+  const removedEnd = firstLineEndingEnd ?? source.length
+  const text = source.slice(removedEnd)
   let commentRanges: Array<{ from: number; to: number }> | null = null
   const originalOffset = (offset: number, affinity: SourceOffsetAffinity = "before"): number => {
     if (offset < 0) return offset
-    if (offset === 0) return affinity === "before" ? 0 : source.length
-    return offset + source.length
+    if (offset === 0) return affinity === "before" ? 0 : removedEnd
+    return offset + removedEnd
   }
   const materializeCommentRanges = (): Array<{ from: number; to: number }> => {
     if (commentRanges) return commentRanges
@@ -1493,14 +1496,19 @@ function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof pro
   }
 
   return {
-    text: "",
+    text,
     originalOffset,
     projectedOffset(offset) {
       if (offset < 0) return offset
-      return offset <= source.length ? 0 : offset - source.length
+      return offset <= removedEnd ? 0 : offset - removedEnd
     },
-    originalRanges: () => [],
-    removedRanges: [{ from: 0, to: source.length }],
+    originalRanges(from, to) {
+      if (from >= to) return []
+      const sourceStart = originalOffset(from, "start")
+      const sourceEnd = originalOffset(to, "before")
+      return sourceEnd > sourceStart ? [{ from: sourceStart, to: sourceEnd }] : []
+    },
+    removedRanges: [{ from: 0, to: removedEnd }],
     get sourceCommentRanges() {
       return materializeCommentRanges()
     },
@@ -1510,7 +1518,7 @@ function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof pro
     hasOnlyWhitespaceBeforeOnSourceLine(offset) {
       return offset < 0 ? !source.slice(0, offset).trim() : atLineStart
     },
-    isRemovedOffset: offset => offset >= 0 && offset < source.length
+    isRemovedOffset: offset => offset >= 0 && offset < removedEnd
   }
 }
 
