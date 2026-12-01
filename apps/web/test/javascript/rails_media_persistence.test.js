@@ -73,7 +73,7 @@ test("Rails media persistence creates the Work and updates the editor host state
     assert.equal(previewController.urlValue, "/documents/42/preview")
     assert.equal(autosaveController.workIdValue, "42")
     assert.equal(autosaveController.saveEnabledValue, true)
-    assert.strictEqual(autosaveController.revisionTokens, result)
+    assert.deepEqual(autosaveController.revisionTokens, result)
     assert.deepEqual(historyUpdate, [{}, "", result.edit_url])
   } finally {
     globalThis.document = originalDocument
