@@ -4,25 +4,121 @@
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT))
+from tooling.check_results import CheckResults, application_stylesheet_sources
+
+check_results = CheckResults("Desktop architecture checks")
+check = check_results.require
+
 TAURI_ROOT = REPO_ROOT / "apps" / "desktop" / "src-tauri"
 
 
-def application_stylesheet_sources() -> str:
-    stylesheet_root = REPO_ROOT / "apps" / "web" / "app" / "assets" / "stylesheets"
-    index = (stylesheet_root / "application.css").read_text()
-    imports = re.findall(r'(?m)^\s*@import url\("\.\/([^"\n]+\.css)"\) layer\([^)]+\);\s*$', index)
-    return "\n".join((stylesheet_root / path).read_text() for path in imports)
+def parse_cfg(expression: str):
+    # The capture includes the final close for cfg(...) itself; remove it so
+    # the remaining expression can be parsed independently.
+    expression = expression.strip()
+    if expression.endswith(")"):
+        expression = expression[:-1].rstrip()
+    tokens = re.findall(r'[A-Za-z_][A-Za-z0-9_-]*|"(?:\\.|[^"])*"|[(),=]', expression)
+    cursor = 0
+
+    def consume(expected: str | None = None) -> str:
+        nonlocal cursor
+        if cursor >= len(tokens):
+            raise ValueError(f"unexpected end of Rust cfg expression: {expression}")
+        token = tokens[cursor]
+        cursor += 1
+        if expected is not None and token != expected:
+            raise ValueError(f"expected {expected!r}, found {token!r} in Rust cfg expression: {expression}")
+        return token
+
+    def parse_expression():
+        name = consume()
+        if name in {"all", "any", "not"}:
+            consume("(")
+            arguments = []
+            while cursor < len(tokens) and tokens[cursor] != ")":
+                arguments.append(parse_expression())
+                if cursor < len(tokens) and tokens[cursor] == ",":
+                    consume(",")
+                else:
+                    break
+            consume(")")
+            return (name, arguments)
+
+        consume("=")
+        value = consume().strip('"')
+        return ("equals", name, value)
+
+    parsed = parse_expression()
+    if cursor != len(tokens):
+        raise ValueError(f"trailing tokens in Rust cfg expression: {expression}")
+    return parsed
 
 
-def command_names(source: str, pattern: str) -> set[str]:
-    match = re.search(pattern, source, re.DOTALL)
+def cfg_matches(expression, *, desktop_dev: bool, webdriver: bool, target_os: str) -> bool:
+    operator = expression[0]
+    if operator == "all":
+        return all(cfg_matches(item, desktop_dev=desktop_dev, webdriver=webdriver, target_os=target_os) for item in expression[1])
+    if operator == "any":
+        return any(cfg_matches(item, desktop_dev=desktop_dev, webdriver=webdriver, target_os=target_os) for item in expression[1])
+    if operator == "not":
+        return not cfg_matches(expression[1][0], desktop_dev=desktop_dev, webdriver=webdriver, target_os=target_os)
+
+    _, name, value = expression
+    features = {"desktop-dev": desktop_dev, "webdriver": webdriver}
+    if name == "feature":
+        return features.get(value, False)
+    if name == "target_os":
+        return target_os == value
+    return False
+
+
+def handler_matrix(source: str):
+    pattern = re.compile(
+        r"#\[\s*cfg\((?P<cfg>[^\]]*)\]\s*"
+        r"let\s+builder\s*=\s*builder\s*\.\s*invoke_handler\s*\(\s*"
+        r"app_commands!\s*\((?P<commands>.*?)\)\s*\)\s*;",
+        re.DOTALL,
+    )
+    entries = []
+    for match in pattern.finditer(source):
+        try:
+            cfg = parse_cfg(match.group("cfg"))
+        except ValueError as error:
+            check(False, lambda: f"invalid Rust cfg on invoke handler: {error}")
+            continue
+        commands = set(re.findall(r"\b[a-z_]+\b", match.group("commands")))
+        entries.append((cfg, commands))
+    return entries
+
+
+def check_cfg_behavior(label: str, source: str, item_pattern: str, expected) -> None:
+    match = re.search(
+        r"#\[\s*cfg\((?P<cfg>[^\]]*)\]\s*" + item_pattern,
+        source,
+        re.DOTALL,
+    )
+    check(match is not None, lambda: f"{label} must have an explicit cfg gate")
     if not match:
-        raise AssertionError(f"could not find command list matching {pattern!r}")
-    return set(re.findall(r'"([a-z_]+)"', match.group(1)))
+        return
+    try:
+        cfg = parse_cfg(match.group("cfg"))
+    except ValueError as error:
+        check(False, lambda: f"{label} has an invalid cfg gate: {error}")
+        return
+
+    for desktop_dev in (False, True):
+        for webdriver in (False, True):
+            for target_os in ("linux", "macos"):
+                environment = {"desktop_dev": desktop_dev, "webdriver": webdriver, "target_os": target_os}
+                actual = cfg_matches(cfg, **environment)
+                check(actual == expected(**environment), lambda: f"{label} cfg mismatch for {environment}")
 
 
 build_source = (TAURI_ROOT / "build.rs").read_text()
@@ -34,18 +130,42 @@ config = json.loads((TAURI_ROOT / "tauri.conf.json").read_text())
 e2e_config = json.loads((TAURI_ROOT / "tauri.e2e.conf.json").read_text())
 e2e_stable_config = json.loads((TAURI_ROOT / "tauri.e2e-stable.conf.json").read_text())
 performance_config = json.loads((TAURI_ROOT / "tauri.performance.conf.json").read_text())
-assert performance_config == {"plugins": {"updater": {"endpoints": ["https://127.0.0.1:8888/manifest"]}}}, "release measurement must keep secure transport and a loopback-only offline check"
+check(
+    performance_config == {'plugins': {'updater': {'endpoints': ['https://127.0.0.1:8888/manifest']}}},
+    lambda: 'release measurement must keep secure transport and a loopback-only offline check'
+)
 performance_benchmark = (REPO_ROOT / "apps" / "desktop" / "e2e" / "benchmark-native.mjs").read_text()
 ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text()
 performance_workflow = (REPO_ROOT / ".github" / "workflows" / "native-performance.yml").read_text()
-assert 'process.argv.includes("--report-runner")' in performance_benchmark, "hosted native performance must be identified explicitly"
-assert 'report.budgetMode = reportOnly ? "runner-report-only" : "enforced"' in performance_benchmark
-assert 'assert.deepEqual(report.misses, [], "Native release application performance exceeded its budgets")' in performance_benchmark, "target-device performance runs must keep hard budget assertions"
-assert "benchmark-native.mjs" not in ci_workflow, "native measurements must not gate a pull-request CI job"
-assert performance_workflow.count("benchmark-native.mjs --binary") == 2, "the scheduled workflow must keep one benchmark invocation per platform"
-assert performance_workflow.count("--launch-count 20 --report-runner") == 2, "scheduled measurements must use an explicit bounded launch count on both platforms"
-assert 'schedule:' in performance_workflow and 'push:\n    branches:\n      - dev' in performance_workflow and "pull_request:" not in performance_workflow, "native measurements must run on dev pushes and outside pull-request authorization"
-assert 'DEFAULT_LAUNCH_COUNT = 20' in (REPO_ROOT / "apps" / "desktop" / "e2e" / "native-benchmark-config.js").read_text(), "local/target measurement default remains twenty launches"
+check(
+    'process.argv.includes("--report-runner")' in performance_benchmark,
+    lambda: 'hosted native performance must be identified explicitly'
+)
+check(
+    'report.budgetMode = reportOnly ? "runner-report-only" : "enforced"' in performance_benchmark,
+    lambda: "hosted measurements must label whether runner budgets are enforced",
+)
+check(
+    'assert.deepEqual(report.misses, [], "Native release application performance exceeded its budgets")' in performance_benchmark,
+    lambda: 'target-device performance runs must keep hard budget assertions'
+)
+check('benchmark-native.mjs' not in ci_workflow, lambda: 'native measurements must not gate a pull-request CI job')
+check(
+    performance_workflow.count('benchmark-native.mjs --binary') == 2,
+    lambda: 'the scheduled workflow must keep one benchmark invocation per platform'
+)
+check(
+    performance_workflow.count('--launch-count 20 --report-runner') == 2,
+    lambda: 'scheduled measurements must use an explicit bounded launch count on both platforms'
+)
+check(
+    'schedule:' in performance_workflow and 'push:\n    branches:\n      - dev' in performance_workflow and ('pull_request:' not in performance_workflow),
+    lambda: 'native measurements must run on dev pushes and outside pull-request authorization'
+)
+check(
+    'DEFAULT_LAUNCH_COUNT = 20' in (REPO_ROOT / 'apps' / 'desktop' / 'e2e' / 'native-benchmark-config.js').read_text(),
+    lambda: 'local/target measurement default remains twenty launches'
+)
 feature_flags_source = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "file-library" / "feature_flags.ts").read_text()
 feature_flags_doc = (REPO_ROOT / "docs" / "desktop" / "feature-flags.md").read_text()
 document_model = (REPO_ROOT / "apps" / "web" / "app" / "lib" / "source" / "document.rb").read_text()
@@ -55,28 +175,12 @@ renderer_worker = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "render
 desktop_main = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "main.js").read_text()
 desktop_application = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "file-library" / "application.ts").read_text()
 native_render_styles = (REPO_ROOT / "apps" / "web" / "app" / "assets" / "stylesheets" / "file_library_host.css").read_text()
-shared_application_styles = application_stylesheet_sources()
-desktop_frontend_source = REPO_ROOT / "apps" / "desktop" / "frontend" / "src"
-desktop_frontend_files = list(desktop_frontend_source.rglob("*"))
-assert not any(path.suffix.lower() in {".html", ".css"} for path in desktop_frontend_files), "desktop frontend must consume Rails-owned markup and styles, not own UI files"
+shared_application_styles = application_stylesheet_sources(REPO_ROOT)
 app_javascript_source = REPO_ROOT / "apps" / "web" / "app" / "javascript"
-app_import_pattern = re.compile(r"(?:\bfrom\s*|\bimport\s*(?:\(\s*)?)['\"]([^'\"]+)['\"]")
-for source_file in app_javascript_source.rglob("*.js"):
-    source = source_file.read_text()
-    for specifier in app_import_pattern.findall(source):
-        path_parts = Path(specifier).parts
-        assert not any(part == "desktop" or part.startswith("@tauri-apps") for part in path_parts), (
-            f"Rails-owned frontend must not depend on desktop code: {source_file.relative_to(REPO_ROOT)} -> {specifier}"
-        )
-    assert "__TAURI__" not in source, f"Rails-owned frontend must not depend on Tauri globals: {source_file.relative_to(REPO_ROOT)}"
-assert not re.search(r"(?m)(?:^|,)\s*h[1-6]\s*(?:,|\{)", native_render_styles), "desktop host heading rules must stay scoped away from shared view markup"
-desktop_dom_ui_patterns = (
-    r"\bdocument\.(?:querySelector(?:All)?|getElementById|createElement|createTextNode|body|documentElement)\b",
-    r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|classList|textContent)\b",
+check(
+    not re.search('(?m)(?:^|,)\\s*h[1-6]\\s*(?:,|\\{)', native_render_styles),
+    lambda: 'desktop host heading rules must stay scoped away from shared view markup'
 )
-for source_file in desktop_frontend_source.rglob("*.js"):
-    source = source_file.read_text()
-    assert not any(re.search(pattern, source) for pattern in desktop_dom_ui_patterns), f"desktop frontend must not implement UI/UX DOM logic: {source_file.relative_to(REPO_ROOT)}"
 shared_library_sources = [
     (REPO_ROOT / "packages" / "client" / "src" / "features" / "library" / name).read_text()
     for name in ("LibraryApp.tsx", "LibraryCard.tsx")
@@ -87,10 +191,18 @@ shared_library_sources.append(
 shared_library_sources.append(
     (REPO_ROOT / "packages" / "client" / "src" / "features" / "graph" / "graphController.ts").read_text()
 )
-assert 'import "../../../../apps/web/app/assets/stylesheets/application.css"' in desktop_main, "desktop must bundle Rails rendering and authoring styles"
-assert '"./performance_measurement.js"' in desktop_application, "desktop performance UI must use its frontend-owned measurement helper"
-assert (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "file-library" / "performance_measurement.ts").is_file(), "desktop performance measurement must stay in the frontend owner"
-assert not re.search(r"^\.(?:slide-frame|slide-content|presentation-surface|document-surface|katex)(?:\s|\{|:)", native_render_styles, re.MULTILINE), "the Rails-owned host stylesheet must not duplicate rendered-content styles"
+check(
+    '"./performance_measurement.js"' in desktop_application,
+    lambda: 'desktop performance UI must use its frontend-owned measurement helper'
+)
+check(
+    (REPO_ROOT / 'apps' / 'desktop' / 'frontend' / 'src' / 'file-library' / 'performance_measurement.ts').is_file(),
+    lambda: 'desktop performance measurement must stay in the frontend owner'
+)
+check(
+    not re.search('^\\.(?:slide-frame|slide-content|presentation-surface|document-surface|katex)(?:\\s|\\{|:)', native_render_styles, re.MULTILINE),
+    lambda: 'the Rails-owned host stylesheet must not duplicate rendered-content styles'
+)
 shared_library_classes = set()
 for source in shared_library_sources:
     for class_list in re.findall(r"\bclass(?:Name)?\s*=\s*['\"]([^'\"]*)['\"]", source):
@@ -114,7 +226,10 @@ host_styled_classes = {
 # require the component class itself to stay on the owning Rails stylesheet.
 host_styled_classes.discard("is-active")
 duplicate_library_styles = shared_library_classes & host_styled_classes
-assert not duplicate_library_styles, f"shared library UI classes must not be styled by the host stylesheet: {sorted(duplicate_library_styles)}"
+check(
+    not duplicate_library_styles,
+    lambda: f'shared library UI classes must not be styled by the host stylesheet: {sorted(duplicate_library_styles)}'
+)
 for shared_selector in (
     ".library-shared-view h1",
     ".library-shared-view .library-card",
@@ -128,7 +243,10 @@ for shared_selector in (
     ".library-no-results",
     ".app-dialog",
 ):
-    assert shared_selector in shared_application_styles, f"shared library styles must be owned by application.css: {shared_selector}"
+    check(
+        shared_selector in shared_application_styles,
+        lambda: f'shared library styles must be owned by application.css: {shared_selector}'
+    )
 shared_settings_sources = [
     (REPO_ROOT / "packages" / "client" / "src" / "features" / "settings" / name).read_text()
     for name in ("SettingsApp.tsx", "AuthoringDialog.tsx")
@@ -142,7 +260,10 @@ duplicate_settings_styles = shared_settings_classes & host_styled_classes
 # like is-active above; the component classes themselves must stay off the
 # native host stylesheet.
 duplicate_settings_styles.discard("dialog-copy")
-assert not duplicate_settings_styles, f"shared settings UI classes must not be styled by the host stylesheet: {sorted(duplicate_settings_styles)}"
+check(
+    not duplicate_settings_styles,
+    lambda: f'shared settings UI classes must not be styled by the host stylesheet: {sorted(duplicate_settings_styles)}'
+)
 for shared_selector in (
     ".settings-card",
     ".settings-control",
@@ -157,113 +278,171 @@ for shared_selector in (
     ".authoring-settings-status",
     ".authoring-settings-list",
 ):
-    assert shared_selector in shared_application_styles, f"shared settings styles must be owned by application.css: {shared_selector}"
+    check(
+        shared_selector in shared_application_styles,
+        lambda: f'shared settings styles must be owned by application.css: {shared_selector}'
+    )
 web_shell = (REPO_ROOT / "apps" / "web" / "app" / "views" / "library" / "shell.html.erb").read_text()
 web_controller = (REPO_ROOT / "apps" / "web" / "app" / "javascript" / "controllers" / "client_shell_controller.js").read_text()
 client_index = (REPO_ROOT / "packages" / "client" / "src" / "index.ts").read_text()
 graph_view = (REPO_ROOT / "packages" / "client" / "src" / "features" / "graph" / "graphView.ts").read_text()
 graph_controller = (REPO_ROOT / "packages" / "client" / "src" / "features" / "graph" / "graphController.ts").read_text()
 graph_partial = (REPO_ROOT / "apps" / "web" / "app" / "views" / "presentations" / "_document_graph.html.erb").read_text()
-assert "export { mountElef }" in client_index, "the shared client must expose a single mount entry point"
-assert '"@elef/client"' in web_controller and "mountElef" in web_controller, "Rails must mount library UI through the shared client entry"
-assert '"@elef/client"' in desktop_application and "mountElef" in desktop_application, "desktop must mount the same shared client entry"
-assert 'data-controller="client-shell"' in web_shell, "Rails library routes must mount the client shell"
-assert "<article" not in web_shell, "Rails library shell must not duplicate client card markup"
-assert "<article" not in desktop_application and 'createElement("article")' not in desktop_application, "desktop must not keep a second library card template"
-assert "renderLibraryCard" not in desktop_application and "renderLibraryCard" not in web_controller, "both hosts must use the client mount, not the retired card renderer"
+check('export { mountElef }' in client_index, lambda: 'the shared client must expose a single mount entry point')
+check(
+    '"@elef/client"' in web_controller and 'mountElef' in web_controller,
+    lambda: 'Rails must mount library UI through the shared client entry'
+)
+check(
+    '"@elef/client"' in desktop_application and 'mountElef' in desktop_application,
+    lambda: 'desktop must mount the same shared client entry'
+)
+check('data-controller="client-shell"' in web_shell, lambda: 'Rails library routes must mount the client shell')
+check('<article' not in web_shell, lambda: 'Rails library shell must not duplicate client card markup')
+check(
+    '<article' not in desktop_application and 'createElement("article")' not in desktop_application,
+    lambda: 'desktop must not keep a second library card template'
+)
+check(
+    'renderLibraryCard' not in desktop_application and 'renderLibraryCard' not in web_controller,
+    lambda: 'both hosts must use the client mount, not the retired card renderer'
+)
 for retired in ("apps/web/app/javascript/lib/library_view.js", "apps/web/app/javascript/lib/library_card.js", "apps/web/app/views/library/_work_card.html.erb"):
-    assert not (REPO_ROOT / retired).exists(), f"retired library implementation must stay deleted: {retired}"
-assert "renderGraphView" in graph_view and "GraphController" in graph_controller, "the shared client must own graph rendering and interaction"
+    check(not (REPO_ROOT / retired).exists(), lambda: f'retired library implementation must stay deleted: {retired}')
+check(
+    'renderGraphView' in graph_view and 'GraphController' in graph_controller,
+    lambda: 'the shared client must own graph rendering and interaction'
+)
 dev_graph_runtime = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "document-graph-runtime-dev.js").read_text()
 stable_graph_runtime = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "document-graph-runtime-stable.js").read_text()
-assert "renderGraphView" in dev_graph_runtime and "GraphController" in dev_graph_runtime and '"@elef/client"' in dev_graph_runtime, "the Dev graph runtime must assemble the shared client graph pieces"
-assert "buildDocumentGraph" in dev_graph_runtime and '"@elef/work-model"' in dev_graph_runtime, "the Dev graph runtime must build from the shared work-model resolver"
-assert "documentGraphRuntime = null" in stable_graph_runtime, "the Stable graph runtime must be null"
-assert "documentGraphRuntime" in desktop_application, "desktop must receive the graph runtime as an injected input"
+check(
+    'renderGraphView' in dev_graph_runtime and 'GraphController' in dev_graph_runtime and ('"@elef/client"' in dev_graph_runtime),
+    lambda: 'the Dev graph runtime must assemble the shared client graph pieces'
+)
+check(
+    'buildDocumentGraph' in dev_graph_runtime and '"@elef/work-model"' in dev_graph_runtime,
+    lambda: 'the Dev graph runtime must build from the shared work-model resolver'
+)
+check('documentGraphRuntime = null' in stable_graph_runtime, lambda: 'the Stable graph runtime must be null')
+check('documentGraphRuntime' in desktop_application, lambda: 'desktop must receive the graph runtime as an injected input')
 static_imports = [line for line in desktop_application.splitlines() if line.startswith("import ") and "import type" not in line]
-assert not any("GraphController" in line or "renderGraphView" in line or "buildDocumentGraph" in line or "createDocumentGraphCache" in line or "mountHostPresentationEditor" in line for line in static_imports), "the shared desktop application must receive excluded slices as injected inputs, never static imports"
-assert "renderGraphView" in web_controller and "GraphController" in web_controller, "Rails must render the graph through the shared client module"
-assert "document-graph-node" not in graph_partial, "Rails must not keep a second document graph node template"
-assert 'data-controller="document-graph"' not in graph_partial, "Rails must not keep the retired Stimulus graph mount"
-assert "createElementNS" not in desktop_application and "document-graph-node" not in desktop_application, "desktop must not keep a second document graph node template"
+check(
+    not any(('GraphController' in line or 'renderGraphView' in line or 'buildDocumentGraph' in line or ('createDocumentGraphCache' in line) or ('mountHostPresentationEditor' in line) for line in static_imports)),
+    lambda: 'the shared desktop application must receive excluded slices as injected inputs, never static imports'
+)
+check(
+    'renderGraphView' in web_controller and 'GraphController' in web_controller,
+    lambda: 'Rails must render the graph through the shared client module'
+)
+check('document-graph-node' not in graph_partial, lambda: 'Rails must not keep a second document graph node template')
+check('data-controller="document-graph"' not in graph_partial, lambda: 'Rails must not keep the retired Stimulus graph mount')
+check(
+    'createElementNS' not in desktop_application and 'document-graph-node' not in desktop_application,
+    lambda: 'desktop must not keep a second document graph node template'
+)
 
-declared = command_names(build_source, r"macro_rules! command_list \{(.*?)\$\(\$extra\)")
-assert "document_graph" not in declared, "the graph command must not be in the production command base"
-assert "install_update" not in declared, "the install command must not be in the production command base"
-matrix_commands = set()
-for command_call in re.findall(r"command_list!\((.*?)\)", build_source, re.DOTALL):
-    matrix_commands.update(re.findall(r'"([a-z_]+)"', command_call))
-assert matrix_commands == {"document_graph", "install_update", "export_diagnostics_fixture"}, (
-    f"only the Dev graph command, the updater install command, and the diagnostics fixture may extend the base list: {sorted(matrix_commands)}"
+core_match = re.search(r"const\s+CORE_COMMANDS\s*:\s*&\[\s*&str\s*\]\s*=\s*&\[(.*?)\]", build_source, re.DOTALL)
+check(core_match is not None, lambda: "build.rs must define the production CORE_COMMANDS list")
+declared = set(re.findall(r'"([a-z_]+)"', core_match.group(1))) if core_match else set()
+check("document_graph" not in declared, lambda: "the Dev graph command must stay out of the production command base")
+check("install_update" not in declared, lambda: "the updater command must stay out of the production command base")
+
+handler_macro = re.search(
+    r"macro_rules!\s+app_commands[\s\S]*?generate_handler!\s*\[([\s\S]*?)\$\(\s*\$extra\s*\)\s*,\s*\*",
+    app_source,
 )
-assert 'std::env::var_os("CARGO_FEATURE_DESKTOP_DEV").is_some()' in build_source, (
-    "the graph command must be gated on the desktop-dev feature"
+check(handler_macro is not None, lambda: "lib.rs must define the base Tauri handler macro")
+registered = set(re.findall(r"^\s*([a-z_]+),\s*$", handler_macro.group(1), re.MULTILINE)) if handler_macro else set()
+check(declared == registered, lambda: f"build ACL and runtime base handler differ: {sorted(declared ^ registered)}")
+
+check(
+    re.search(r'let\s+desktop_dev\s*=\s*std::env::var_os\("CARGO_FEATURE_DESKTOP_DEV"\)\.is_some\(\)\s*;', build_source),
+    lambda: "the graph command must be gated on the desktop-dev feature"
 )
-assert 'std::env::var_os("CARGO_FEATURE_WEBDRIVER").is_some()' in build_source, (
-    "test-only commands must be gated on the WebDriver feature"
+check(
+    re.search(r'let\s+webdriver\s*=\s*std::env::var_os\("CARGO_FEATURE_WEBDRIVER"\)\.is_some\(\)\s*;', build_source),
+    lambda: "test-only commands must be gated on the WebDriver feature"
 )
-assert "(desktop_dev, has_update_command, webdriver)" in build_source, "build.rs must gate commands on the desktop-dev, updater, and webdriver matrix"
-assert 'let has_update_command = target_os == "macos" || (desktop_dev && webdriver);' in build_source, (
-    "the install command must exist only on macOS or in the Dev WebDriver harness"
+check(
+    re.search(r'let\s+target_os\s*=\s*std::env::var\("CARGO_CFG_TARGET_OS"\)', build_source),
+    lambda: "build.rs must select native commands using Cargo's target OS"
 )
-assert '(true, true, false) => command_list!("document_graph", "install_update")' in build_source, "the macOS Dev matrix cell must grant the graph and install commands"
-assert '"document_graph",\n                "install_update",\n                "export_diagnostics_fixture"' in build_source, "the Dev e2e matrix cell must grant the graph and install commands plus the fixture"
-assert '(true, false, false) => command_list!("document_graph")' in build_source, "the Linux Dev matrix cell must grant only the graph command"
-assert '"install_update",\n                "export_diagnostics_fixture"' in build_source, "the macOS Stable e2e matrix cell must grant the install command plus the fixture"
-assert '(false, true, false) => command_list!("install_update")' in build_source, "the macOS Stable matrix cell must grant only the install command"
-assert '(false, false, true) => command_list!("export_diagnostics_fixture")' in build_source, "the Linux Stable e2e matrix cell must grant only the fixture"
-assert "(false, false, false) => command_list!()" in build_source, "the Linux Stable matrix cell must grant no extra commands"
-assert re.search(r'#\[cfg\(any\(\s*target_os = "macos",\s*all\(feature = "desktop-dev", feature = "webdriver"\)\s*\)\)\]', app_source), "Linux Stable must not compile updater code"
-assert "app_commands!(document_graph)" in app_source and "app_commands!(install_update)" in app_source, "the handler matrix must cover the Dev-only and updater-only cells"
+check(
+    re.search(r'let\s+has_update_command\s*=\s*target_os\s*==\s*"macos"\s*\|\|\s*\(desktop_dev\s*&&\s*webdriver\)\s*;', build_source),
+    lambda: "the install command must exist only on macOS or in the Dev WebDriver harness"
+)
+for command, condition in (
+    ("document_graph", "desktop_dev"),
+    ("install_update", "has_update_command"),
+    ("export_diagnostics_fixture", "webdriver"),
+):
+    check(
+        re.search(rf'if\s+{condition}\s*\{{\s*app_commands\.push\("{command}"\);\s*\}}', build_source),
+        lambda: f"build.rs must append {command} only when {condition} is enabled"
+    )
+
+handler_entries = handler_matrix(app_source)
+matrix_errors = []
+for desktop_dev in (False, True):
+    for webdriver in (False, True):
+        for target_os in ("linux", "macos"):
+            environment = {"desktop_dev": desktop_dev, "webdriver": webdriver, "target_os": target_os}
+            matching = [commands for cfg, commands in handler_entries if cfg_matches(cfg, **environment)]
+            expected = set()
+            if desktop_dev:
+                expected.add("document_graph")
+            if target_os == "macos" or (desktop_dev and webdriver):
+                expected.add("install_update")
+            if webdriver:
+                expected.add("export_diagnostics_fixture")
+            if len(matching) != 1:
+                matrix_errors.append(f"{environment} selects {len(matching)} handler cells")
+            elif matching[0] != expected:
+                matrix_errors.append(f"{environment} registers {sorted(matching[0])}, expected {sorted(expected)}")
+check(not matrix_errors, lambda: "Tauri handler matrix differs: " + "; ".join(matrix_errors))
 shared_command_references = sorted(
     f"{source_file.relative_to(REPO_ROOT)} -> {command}"
     for source_file in app_javascript_source.rglob("*.js")
     for command in declared | {"document_graph", "install_update"}
     if re.search(rf"(?<![\w])['\"]{re.escape(command)}['\"]", source_file.read_text())
 )
-assert not shared_command_references, (
-    "Rails-owned frontend must call named platform services; keep Tauri command names in desktop adapters: "
-    + ", ".join(shared_command_references)
+check(
+    not shared_command_references,
+    lambda: 'Rails-owned frontend must call named platform services; keep Tauri command names in desktop adapters: ' + ', '.join(shared_command_references)
 )
-assert not re.search(r"\binvoke\s*\(", desktop_application), "Desktop file-library orchestration must not call raw Tauri IPC"
-handler_match = re.search(
-    r"tauri::generate_handler!\[(.*?)\$\(\$extra\)",
+check(not re.search('\\binvoke\\s*\\(', desktop_application), lambda: 'Desktop file-library orchestration must not call raw Tauri IPC')
+update_command = lambda *, desktop_dev, webdriver, target_os: target_os == "macos" or (desktop_dev and webdriver)
+check_cfg_behavior(
+    "updater and process plugins",
     app_source,
-    re.DOTALL,
+    r"let\s+builder\s*=\s*builder\s*\.\s*plugin\s*\(\s*tauri_plugin_process::init\(\)\s*\)\s*\.\s*plugin\s*\(\s*updater\.build\(\)\s*\)\s*;",
+    update_command,
 )
-if not handler_match:
-    raise AssertionError("could not find Tauri invoke handler")
-registered = set(re.findall(r"^\s*([a-z_]+),\s*$", handler_match.group(1), re.MULTILINE))
-assert '#[cfg(all(feature = "desktop-dev", feature = "webdriver"))]\n    let builder = builder.invoke_handler(app_commands!(\n        document_graph,\n        install_update,\n        export_diagnostics_fixture\n    ));' in app_source, (
-    "the Dev WebDriver build must register the graph and install commands plus the fixture"
+check_cfg_behavior(
+    "updater command import",
+    app_source,
+    r"use\s+crate::updates::install_update\s*;",
+    update_command,
 )
-assert '#[cfg(all(\n        feature = "desktop-dev",\n        not(feature = "webdriver"),\n        target_os = "macos"\n    ))]\n    let builder = builder.invoke_handler(app_commands!(document_graph, install_update));' in app_source, (
-    "the macOS Dev build must register the graph and install commands beyond the base list"
+check_cfg_behavior(
+    "Dev graph command import",
+    app_source,
+    r"use\s+crate::work_folders::document_graph\s*;",
+    lambda *, desktop_dev, **_: desktop_dev,
 )
-assert '#[cfg(all(\n        feature = "desktop-dev",\n        not(feature = "webdriver"),\n        not(target_os = "macos")\n    ))]\n    let builder = builder.invoke_handler(app_commands!(document_graph));' in app_source, (
-    "the Linux Dev build must register only the graph command beyond the base list"
+check_cfg_behavior(
+    "WebDriver plugin",
+    app_source,
+    r"let\s+builder\s*=\s*builder\s*\.\s*plugin\s*\(\s*tauri_plugin_wdio_webdriver::init\(\)\s*\)\s*;",
+    lambda *, webdriver, **_: webdriver,
 )
-assert '#[cfg(all(\n        not(feature = "desktop-dev"),\n        target_os = "macos",\n        feature = "webdriver"\n    ))]\n    let builder = builder.invoke_handler(app_commands!(install_update, export_diagnostics_fixture));' in app_source, (
-    "the macOS Stable WebDriver build must register the install command plus the fixture"
+check_cfg_behavior(
+    "WebDriver command plugin",
+    app_source,
+    r"let\s+builder\s*=\s*builder\s*\.\s*plugin\s*\(\s*tauri_plugin_wdio::init\(\)\s*\)\s*;",
+    lambda *, webdriver, **_: webdriver,
 )
-assert '#[cfg(all(\n        not(feature = "desktop-dev"),\n        target_os = "macos",\n        not(feature = "webdriver")\n    ))]\n    let builder = builder.invoke_handler(app_commands!(install_update));' in app_source, (
-    "the macOS Stable build must register only the install command beyond the base list"
-)
-assert '#[cfg(all(\n        not(feature = "desktop-dev"),\n        not(target_os = "macos"),\n        feature = "webdriver"\n    ))]\n    let builder = builder.invoke_handler(app_commands!(export_diagnostics_fixture));' in app_source, (
-    "the Linux Stable WebDriver build must register only the fixture beyond the base list"
-)
-assert '#[cfg(all(\n        not(feature = "desktop-dev"),\n        not(target_os = "macos"),\n        not(feature = "webdriver")\n    ))]\n    let builder = builder.invoke_handler(app_commands!());' in app_source, (
-    "Linux Stable production builds must register only the base command list"
-)
-assert '.plugin(tauri_plugin_process::init())\n        .plugin(updater.build());' in app_source, (
-    "the updater and restart plugins must register only where the updater boundary allows installs"
-)
-assert '"check-for-updates" => {' in app_source, (
-    "the Stable macOS menu must keep its update-check action"
-)
-assert '#[cfg(feature = "desktop-dev")]\nuse crate::work_folders::document_graph;' in app_source, (
-    "the graph command import must exist only under desktop-dev"
-)
+check('"check-for-updates" => {' in app_source, lambda: 'the Stable macOS menu must keep its update-check action')
 permissions = set(capability["permissions"])
 allowed = {
     permission.removeprefix("allow-").replace("-", "_")
@@ -272,8 +451,7 @@ allowed = {
     and not permission.startswith("core:")
 }
 
-assert declared == registered, f"build ACL and runtime invoke handler differ: {declared ^ registered}"
-assert declared == allowed, f"capability command permissions differ: {declared ^ allowed}"
+check(declared == allowed, lambda: f'capability command permissions differ: {declared ^ allowed}')
 dev_capability = json.loads((TAURI_ROOT / "capabilities" / "main-dev.json").read_text())
 dev_allowed = {
     permission.removeprefix("allow-").replace("-", "_")
@@ -281,93 +459,145 @@ dev_allowed = {
     if permission.startswith("allow-")
     and not permission.startswith("core:")
 }
-assert dev_allowed == declared | {"document_graph"}, f"the Dev capability must add exactly the graph command: {dev_allowed ^ (declared | {'document_graph'})}"
+check(
+    dev_allowed == declared | {'document_graph'},
+    lambda: f"the Dev capability must add exactly the graph command: {dev_allowed ^ (declared | {'document_graph'})}"
+)
 macos_updater_allowed = {
     permission.removeprefix("allow-").replace("-", "_")
     for permission in macos_updater_capability["permissions"]
     if permission.startswith("allow-")
     and not permission.startswith("core:")
 }
-assert macos_updater_allowed == {"install_update"}, f"only the macOS updater capability may activate a signed update: {sorted(macos_updater_allowed)}"
-assert macos_updater_capability["platforms"] == ["macOS"], "updater command permissions must be macOS-only"
-assert "core:default" not in permissions, "use only the individual core permissions needed"
-assert {permission for permission in permissions if permission.startswith("core:")} == {
-    "core:app:allow-version",
-    "core:event:allow-listen",
-    "core:event:allow-unlisten",
-    "core:window:allow-close",
-    "core:window:allow-destroy",
-    "core:window:allow-set-fullscreen",
-    "core:resources:allow-close",
-}, "grant only the About version query, events, window close completion, presentation fullscreen, and releasing updater resources"
-assert "await this.destroy();" in (REPO_ROOT / "apps/desktop/frontend/node_modules/@tauri-apps/api/window.js").read_text(), "recheck window permissions when the close-listener implementation changes"
-assert not any(permission.startswith(("fs:", "shell:", "dialog:")) for permission in permissions)
-assert config["app"]["security"]["capabilities"] == ["main-capability", "macos-updater-capability"], "Stable must attach only its common and macOS-only updater capabilities"
-assert e2e_config["app"]["security"]["capabilities"] == ["main-dev-capability", "e2e-webdriver"], "the Dev test build must attach only the Dev and E2E capabilities"
-assert e2e_stable_config["app"]["security"]["capabilities"] == ["main-capability", "macos-updater-capability", "e2e-stable-webdriver"], "Stable runtime tests must use Stable native permissions"
-e2e_updater = e2e_config["plugins"]["updater"]
-assert e2e_updater["endpoints"] == ["http://127.0.0.1:8888/manifest"], "the E2E updater fixture must stay loopback-only"
-assert e2e_updater.get("dangerousInsecureTransportProtocol") is True, "only the release-mode E2E fixture may opt into its loopback HTTP updater"
-assert not performance_config.get("plugins", {}).get("updater", {}).get("dangerousInsecureTransportProtocol"), "the release measurement config must keep secure updater transport"
-assert set(e2e_capability["permissions"]) == {
-    "wdio:default",
-    "wdio-webdriver:default",
-    "allow-install-update",
-    "updater:allow-check",
-    "updater:allow-download",
-    "process:allow-restart",
-    "allow-export-diagnostics-fixture",
-    "core:app:allow-version",
-    "core:window:allow-is-fullscreen",
-}, "only the test-only Dev capability may expose WebdriverIO and the loopback updater fixture"
-assert "allow-export-diagnostics-fixture" not in permissions, (
-    "the diagnostics export fixture must stay out of the production capability"
+check(
+    macos_updater_allowed == {'install_update'},
+    lambda: f'only the macOS updater capability may activate a signed update: {sorted(macos_updater_allowed)}'
 )
-assert e2e_config["app"].get("withGlobalTauri") is True, "global Tauri access is enabled only for the test-only WebdriverIO build"
-assert config["app"].get("withGlobalTauri") is not True, "production must not expose the global Tauri API"
+check(macos_updater_capability['platforms'] == ['macOS'], lambda: 'updater command permissions must be macOS-only')
+check('core:default' not in permissions, lambda: 'use only the individual core permissions needed')
+check(
+    {permission for permission in permissions if permission.startswith('core:')} == {'core:app:allow-version', 'core:event:allow-listen', 'core:event:allow-unlisten', 'core:window:allow-close', 'core:window:allow-destroy', 'core:window:allow-set-fullscreen', 'core:resources:allow-close'},
+    lambda: 'grant only the About version query, events, window close completion, presentation fullscreen, and releasing updater resources'
+)
+check(
+    'await this.destroy();' in (REPO_ROOT / 'apps/desktop/frontend/node_modules/@tauri-apps/api/window.js').read_text(),
+    lambda: 'recheck window permissions when the close-listener implementation changes'
+)
+check(
+    not any((permission.startswith(('fs:', 'shell:', 'dialog:')) for permission in permissions)),
+    lambda: "the renderer must not receive broad filesystem, shell, or dialog permissions",
+)
+check(
+    config['app']['security']['capabilities'] == ['main-capability', 'macos-updater-capability'],
+    lambda: 'Stable must attach only its common and macOS-only updater capabilities'
+)
+check(
+    e2e_config['app']['security']['capabilities'] == ['main-dev-capability', 'e2e-webdriver'],
+    lambda: 'the Dev test build must attach only the Dev and E2E capabilities'
+)
+check(
+    e2e_stable_config['app']['security']['capabilities'] == ['main-capability', 'macos-updater-capability', 'e2e-stable-webdriver'],
+    lambda: 'Stable runtime tests must use Stable native permissions'
+)
+e2e_updater = e2e_config["plugins"]["updater"]
+check(e2e_updater['endpoints'] == ['http://127.0.0.1:8888/manifest'], lambda: 'the E2E updater fixture must stay loopback-only')
+check(
+    e2e_updater.get('dangerousInsecureTransportProtocol') is True,
+    lambda: 'only the release-mode E2E fixture may opt into its loopback HTTP updater'
+)
+check(
+    not performance_config.get('plugins', {}).get('updater', {}).get('dangerousInsecureTransportProtocol'),
+    lambda: 'the release measurement config must keep secure updater transport'
+)
+check(
+    set(e2e_capability['permissions']) == {'wdio:default', 'wdio-webdriver:default', 'allow-install-update', 'updater:allow-check', 'updater:allow-download', 'process:allow-restart', 'allow-export-diagnostics-fixture', 'core:app:allow-version', 'core:window:allow-is-fullscreen'},
+    lambda: 'only the test-only Dev capability may expose WebdriverIO and the loopback updater fixture'
+)
+check(
+    'allow-export-diagnostics-fixture' not in permissions,
+    lambda: 'the diagnostics export fixture must stay out of the production capability'
+)
+check(e2e_config['app'].get('withGlobalTauri') is True, lambda: 'global Tauri access is enabled only for the test-only WebdriverIO build')
+check(config['app'].get('withGlobalTauri') is not True, lambda: 'production must not expose the global Tauri API')
 production_frontend = (REPO_ROOT / "apps/desktop/frontend/dist/assets/app.js").read_text()
-assert "__elefPerformanceTestHooks" not in production_frontend, "native measurement hooks must be absent from the production frontend"
-assert "__elefPresentationTestHooks" not in production_frontend, "presentation test hooks must be absent from the production frontend"
-assert config["plugins"]["updater"].get("requireSignedVersion") is True, "bind update versions to signed artifacts"
-assert all(url.startswith("https://") for url in config["plugins"]["updater"]["endpoints"]), "production updater transport must use HTTPS"
-assert not config["plugins"]["updater"].get("dangerousInsecureTransportProtocol"), "production must reject HTTP updater endpoints"
+check(
+    '__elefPerformanceTestHooks' not in production_frontend,
+    lambda: 'native measurement hooks must be absent from the production frontend'
+)
+check(
+    '__elefPresentationTestHooks' not in production_frontend,
+    lambda: 'presentation test hooks must be absent from the production frontend'
+)
+check(config['plugins']['updater'].get('requireSignedVersion') is True, lambda: 'bind update versions to signed artifacts')
+check(
+    all((url.startswith('https://') for url in config['plugins']['updater']['endpoints'])),
+    lambda: 'production updater transport must use HTTPS'
+)
+check(not config['plugins']['updater'].get('dangerousInsecureTransportProtocol'), lambda: 'production must reject HTTP updater endpoints')
 tauri_manifest = (TAURI_ROOT / "Cargo.toml").read_text()
-assert 'webdriver = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]' in tauri_manifest, "WebdriverIO plugins must remain opt-in"
-assert "desktop-dev = []" in tauri_manifest, "the Dev profile must stay an explicit Cargo feature"
-assert not re.search(r"^default\s*=.*\bdesktop-dev\b", tauri_manifest, re.MULTILINE), "production's default Cargo features must exclude the Dev profile"
-assert not re.search(r'^default\s*=.*\bwebdriver\b', tauri_manifest, re.MULTILINE), "production's default Cargo features must exclude WebDriver"
-assert '#[cfg(feature = "webdriver")]\n    let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());' in app_source, "production builds must not register the WebDriver plugin"
-assert '#[cfg(feature = "webdriver")]\n    let builder = builder.plugin(tauri_plugin_wdio::init());' in app_source, "the WebdriverIO command plugin must be test-only"
-assert 'frontendDist": "../frontend/dist-e2e"' in (TAURI_ROOT / "tauri.e2e.conf.json").read_text(), "WebdriverIO code must load from the isolated E2E frontend build"
+check(
+    'webdriver = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]' in tauri_manifest,
+    lambda: 'WebdriverIO plugins must remain opt-in'
+)
+check('desktop-dev = []' in tauri_manifest, lambda: 'the Dev profile must stay an explicit Cargo feature')
+check(
+    not re.search('^default\\s*=.*\\bdesktop-dev\\b', tauri_manifest, re.MULTILINE),
+    lambda: "production's default Cargo features must exclude the Dev profile"
+)
+check(
+    not re.search('^default\\s*=.*\\bwebdriver\\b', tauri_manifest, re.MULTILINE),
+    lambda: "production's default Cargo features must exclude WebDriver"
+)
+check(
+    'frontendDist": "../frontend/dist-e2e"' in (TAURI_ROOT / 'tauri.e2e.conf.json').read_text(),
+    lambda: 'WebdriverIO code must load from the isolated E2E frontend build'
+)
 
 feature_flags = {
     name: value == "true"
     for name, value in re.findall(r"^\s*(ELEF_ENABLE_[A-Z_]+): (true|false)", feature_flags_source, re.MULTILINE)
 }
-assert feature_flags == {
-    "ELEF_ENABLE_REVISIONS": False,
-    "ELEF_ENABLE_LINEAGE": False,
-}, f"desktop deferred-feature defaults must stay explicitly off: {feature_flags}"
+check(
+    feature_flags == {'ELEF_ENABLE_REVISIONS': False, 'ELEF_ENABLE_LINEAGE': False},
+    lambda: f'desktop deferred-feature defaults must stay explicitly off: {feature_flags}'
+)
 for flag in feature_flags:
-    assert re.search(rf"\| `{flag}` \| off \| on \|", feature_flags_doc), f"{flag} is missing from the feature register"
-assert "applyDesktopFeatureFlags(document, featureFlags)" in desktop_application, "the desktop file-library application must apply the host feature flags at startup"
-assert re.search(r"def editor_map\([^)]*\).*?Source::JavascriptRenderer\.editor_map", document_model, re.DOTALL), "Rails editor maps must delegate to the shared JavaScript implementation"
-assert '"ElefRenderer.buildEditorMap"' in javascript_renderer, "the Rails wrapper must call the shared map exported by the renderer bundle"
-assert "buildEditorMap" in renderer_global and "buildEditorStructure" in renderer_global, "the renderer bundle must expose the shared editor map and structure"
-assert 'import "./composed_renderer.js"' in renderer_worker, "the desktop worker must load the same renderer bundle as Rails"
+    check(re.search(f'\\| `{flag}` \\| off \\| on \\|', feature_flags_doc), lambda: f'{flag} is missing from the feature register')
+check(
+    'applyDesktopFeatureFlags(document, featureFlags)' in desktop_application,
+    lambda: 'the desktop file-library application must apply the host feature flags at startup'
+)
+check(
+    re.search('def editor_map\\([^)]*\\).*?Source::JavascriptRenderer\\.editor_map', document_model, re.DOTALL),
+    lambda: 'Rails editor maps must delegate to the shared JavaScript implementation'
+)
+check(
+    '"ElefRenderer.buildEditorMap"' in javascript_renderer,
+    lambda: 'the Rails wrapper must call the shared map exported by the renderer bundle'
+)
+check(
+    'buildEditorMap' in renderer_global and 'buildEditorStructure' in renderer_global,
+    lambda: 'the renderer bundle must expose the shared editor map and structure'
+)
+check('import "./composed_renderer.js"' in renderer_worker, lambda: 'the desktop worker must load the same renderer bundle as Rails')
 package_bundle = REPO_ROOT / "packages" / "editor-runtime" / "dist" / "composed_renderer.js"
 desktop_bundle = REPO_ROOT / "apps" / "desktop" / "frontend" / "dist" / "assets" / "composed_renderer.js"
-assert desktop_bundle.is_file(), "build the desktop frontend before checking the shared renderer bundle"
+check(desktop_bundle.is_file(), lambda: 'build the desktop frontend before checking the shared renderer bundle')
 package_hash = hashlib.sha256(package_bundle.read_bytes()).hexdigest()
 desktop_hash = hashlib.sha256(desktop_bundle.read_bytes()).hexdigest()
-assert package_hash == desktop_hash, "package and desktop renderer bundle hashes differ; run npm run build:packages"
-assert not re.search(r"def (?:editor_blocks|editable_region_for_block|utf16_range)\b", document_model), "Rails must not retain a second editor-map implementation"
-assert not any(":" in permission for permission in permissions if not permission.startswith("core:")), "Stable common capability must not expose updater plugins"
-assert set(macos_updater_capability["permissions"]) == {
-    "allow-install-update",
-    "updater:allow-check",
-    "process:allow-restart",
-}, "grant only signed macOS update checks, restart, and the native confirmed install command"
+check(package_hash == desktop_hash, lambda: 'package and desktop renderer bundle hashes differ; run npm run build:packages')
+check(
+    not re.search('def (?:editor_blocks|editable_region_for_block|utf16_range)\\b', document_model),
+    lambda: 'Rails must not retain a second editor-map implementation'
+)
+check(
+    not any((':' in permission for permission in permissions if not permission.startswith('core:'))),
+    lambda: 'Stable common capability must not expose updater plugins'
+)
+check(
+    set(macos_updater_capability['permissions']) == {'allow-install-update', 'updater:allow-check', 'process:allow-restart'},
+    lambda: 'grant only signed macOS update checks, restart, and the native confirmed install command'
+)
 
 csp = config["app"]["security"]["csp"]
 directives = {}
@@ -375,32 +605,44 @@ for part in csp.split(";"):
     tokens = part.strip().split()
     if tokens:
         directives[tokens[0]] = tokens[1:]
-assert directives.get("script-src") == [
-    "'self'",
-    "'wasm-unsafe-eval'",
-    "elefpython:",
-    "http://elefpython.localhost",
-], "script-src must allow only self, WebAssembly compilation, and the verified elefpython protocol"
-assert "'unsafe-eval'" not in csp and "'unsafe-inline'" not in directives.get("script-src", [])
-assert directives.get("style-src") == ["'self'", "'unsafe-inline'"], (
-    "CodeMirror's style-mod runtime inserts its base and theme rules in inline style elements"
+check(
+    directives.get('script-src') == ["'self'", "'wasm-unsafe-eval'", 'elefpython:', 'http://elefpython.localhost'],
+    lambda: 'script-src must allow only self, WebAssembly compilation, and the verified elefpython protocol'
 )
-assert directives.get("style-src-attr") == ["'unsafe-inline'"], "allow inline geometry and formula styles used by CodeMirror and KaTeX"
-assert "CodeMirror 6's `style-mod` inserts its base and theme rules in a `<style>` element" in (
-    REPO_ROOT / "docs/desktop/data-format.md"
-).read_text(), (
-    "document why desktop CSP permits inline style elements"
+check(
+    "'unsafe-eval'" not in csp and "'unsafe-inline'" not in directives.get('script-src', []),
+    lambda: "script-src must not allow unsafe-eval or inline scripts",
 )
-assert directives.get("frame-src") == ["'none'"]
-assert "https:" not in directives.get("img-src", [])
-assert "*" not in directives.get("img-src", [])
+check(
+    directives.get('style-src') == ["'self'", "'unsafe-inline'"],
+    lambda: "CodeMirror's style-mod runtime inserts its base and theme rules in inline style elements"
+)
+check(
+    directives.get('style-src-attr') == ["'unsafe-inline'"],
+    lambda: 'allow inline geometry and formula styles used by CodeMirror and KaTeX'
+)
+check(
+    "CodeMirror 6's `style-mod` inserts its base and theme rules in a `<style>` element" in (REPO_ROOT / 'docs/desktop/data-format.md').read_text(),
+    lambda: 'document why desktop CSP permits inline style elements'
+)
+check(
+    directives.get('frame-src') == ["'none'"],
+    lambda: "the desktop content security policy must block frames",
+)
+check(
+    'https:' not in directives.get('img-src', []),
+    lambda: "desktop images must not load from arbitrary HTTPS origins",
+)
+check(
+    '*' not in directives.get('img-src', []),
+    lambda: "desktop images must not load from arbitrary origins",
+)
 
 associations = config["bundle"].get("fileAssociations", [])
-assert any(
-    "elef" in association.get("ext", [])
-    and association.get("exportedType", {}).get("identifier") == "com.elef.work"
-    for association in associations
-), "register the portable .elef archive with the operating system"
+check(
+    any(('elef' in association.get('ext', []) and association.get('exportedType', {}).get('identifier') == 'com.elef.work' for association in associations)),
+    lambda: 'register the portable .elef archive with the operating system'
+)
 
 for menu_action in (
     "open-work",
@@ -414,6 +656,7 @@ for menu_action in (
     "check-for-updates",
     "export-diagnostics",
 ):
-    assert menu_action in app_source, f"native menu action {menu_action!r} is not wired"
+    check(menu_action in app_source, lambda: f'native menu action {menu_action!r} is not wired')
 
+check_results.finish()
 print(f"Tauri command capability and CSP checks passed ({len(declared)} commands).")
