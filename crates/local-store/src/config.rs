@@ -162,22 +162,32 @@ pub(crate) fn validate_authoring_string_array(
 }
 
 impl Library {
-    pub fn read_config(&self) -> Result<LibraryConfig, CoreError> {
+    fn config_directory(&self, create: bool) -> Result<Option<std::path::PathBuf>, CoreError> {
         let directory = self.root.join(LIBRARY_CONFIG_DIR);
-        let metadata = match fs::symlink_metadata(&directory) {
-            Ok(metadata) => metadata,
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+                return Err(CoreError::PathRejected);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => {
+                return Ok(None);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(LibraryConfig::default());
+                fs::create_dir(&directory)?;
             }
             Err(error) => return Err(CoreError::Io(error)),
-        };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(CoreError::PathRejected);
         }
         let canonical_directory = fs::canonicalize(&directory)?;
         if canonical_directory.parent() != Some(self.root.as_path()) {
             return Err(CoreError::PathRejected);
         }
+        Ok(Some(canonical_directory))
+    }
+
+    pub fn read_config(&self) -> Result<LibraryConfig, CoreError> {
+        let Some(canonical_directory) = self.config_directory(false)? else {
+            return Ok(LibraryConfig::default());
+        };
         let path = canonical_directory.join(LIBRARY_CONFIG_FILE);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -204,21 +214,9 @@ impl Library {
 
     pub fn write_config(&self, config: &LibraryConfig) -> Result<(), CoreError> {
         validate_library_config(config)?;
-        let directory = self.root.join(LIBRARY_CONFIG_DIR);
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
-                return Err(CoreError::PathRejected);
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&directory)?;
-            }
-            Err(error) => return Err(CoreError::Io(error)),
-        }
-        let canonical_directory = fs::canonicalize(&directory)?;
-        if canonical_directory.parent() != Some(self.root.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
+        let canonical_directory = self
+            .config_directory(true)?
+            .ok_or(CoreError::PathRejected)?;
         let path = canonical_directory.join(LIBRARY_CONFIG_FILE);
         write_file_atomic(
             &path,
@@ -262,21 +260,9 @@ impl Library {
         let lock = self.write_lock(&format!("authoring:{registry}"));
         let _guard = lock.lock().expect("authoring registry write lock poisoned");
 
-        let directory = self.root.join(LIBRARY_CONFIG_DIR);
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
-                return Err(CoreError::PathRejected);
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&directory)?;
-            }
-            Err(error) => return Err(CoreError::Io(error)),
-        }
-        let canonical_directory = fs::canonicalize(&directory)?;
-        if canonical_directory.parent() != Some(self.root.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
+        let canonical_directory = self
+            .config_directory(true)?
+            .ok_or(CoreError::PathRejected)?;
         let path = canonical_directory.join(file_name);
         let document = AuthoringRegistryFile {
             schema_version: AUTHORING_REGISTRY_SCHEMA_VERSION,
@@ -295,21 +281,9 @@ impl Library {
         file_name: &str,
         is_math: bool,
     ) -> Result<(Vec<serde_json::Value>, String), CoreError> {
-        let directory = self.root.join(LIBRARY_CONFIG_DIR);
-        let metadata = match fs::symlink_metadata(&directory) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Vec::new(), sha256(&[])));
-            }
-            Err(error) => return Err(CoreError::Io(error)),
+        let Some(canonical_directory) = self.config_directory(false)? else {
+            return Ok((Vec::new(), sha256(&[])));
         };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(CoreError::PathRejected);
-        }
-        let canonical_directory = fs::canonicalize(&directory)?;
-        if canonical_directory.parent() != Some(self.root.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
         let path = canonical_directory.join(file_name);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
