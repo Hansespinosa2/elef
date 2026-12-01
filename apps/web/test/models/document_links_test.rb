@@ -27,14 +27,14 @@ class DocumentLinksTest < ActiveSupport::TestCase
 
     assert_equal "See [[Ta<!-- draft -->rget]] and [[Renamed]].",
       DocumentLinks::Parser.rewrite(source, "Other", "Renamed")
-    assert_equal "See [[Renamed<!-- draft -->]] and [[Other]].",
+    assert_equal "See [[<!-- draft -->Renamed]] and [[Other]].",
       DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
   end
 
   test "link rewriting accepts comments between the opening brackets" do
     source = "[<!-- note -->[Target]]"
 
-    assert_equal "[[Renamed<!-- note -->]]",
+    assert_equal "[[<!-- note -->Renamed]]",
       DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
   end
 
