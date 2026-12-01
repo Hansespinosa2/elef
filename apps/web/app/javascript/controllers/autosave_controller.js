@@ -71,10 +71,11 @@ export default class extends Controller {
       if (this.database === database) this.database = null
       return Promise.resolve(database).then((opened) => opened?.close()).catch(() => {})
     }
-    // Legacy-key adoption can span a read, write, and delete. Keep the handle
-    // available until that sequence settles, then release it for Turbo visits.
-    if (this.restorePromise) {
-      void Promise.resolve(this.restorePromise).catch(() => {}).then(closeDatabase)
+    // Draft adoption and successful new-work submission can each span several
+    // IndexedDB operations. Keep the handle available through both sequences.
+    const pendingWork = [this.restorePromise, this.pendingSubmitEnd].filter(Boolean)
+    if (pendingWork.length > 0) {
+      void Promise.allSettled(pendingWork).then(closeDatabase)
     } else {
       void closeDatabase()
     }
@@ -487,8 +488,8 @@ export default class extends Controller {
   }
 
   clearLocalDraft() {
-    if (!this.localDraftKey) return
-    this.deleteDraft(this.localDraftKey)
+    if (!this.localDraftKey) return Promise.resolve(false)
+    return this.deleteDraft(this.localDraftKey)
   }
 
   newWorkDraftToken() {
@@ -515,8 +516,19 @@ export default class extends Controller {
       this.clearLocalDraft()
       return
     }
+    let finishSubmitEnd
+    const pendingSubmitEnd = new Promise(resolve => { finishSubmitEnd = resolve })
+    this.pendingSubmitEnd = pendingSubmitEnd
     form.addEventListener("turbo:submit-end", (submitEnd) => {
-      if (submitEnd?.detail?.success) this.clearLocalDraft()
+      const finish = () => {
+        if (this.pendingSubmitEnd === pendingSubmitEnd) this.pendingSubmitEnd = null
+        finishSubmitEnd()
+      }
+      if (submitEnd?.detail?.success) {
+        void this.clearLocalDraft().then(finish, finish)
+      } else {
+        finish()
+      }
     }, { once: true })
   }
 

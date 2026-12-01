@@ -142,6 +142,65 @@ test("disconnect keeps IndexedDB open through legacy draft adoption", async () =
   assert.equal(controller.database, null)
 })
 
+test("disconnect keeps IndexedDB open until a successful new-work submission clears its draft", async () => {
+  let closed = 0
+  let releaseDelete
+  let markDeleteStarted
+  const deleteStarted = new Promise(resolve => { markDeleteStarted = resolve })
+  const deleteGate = new Promise(resolve => { releaseDelete = resolve })
+  const database = { close() { closed += 1 } }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { Turbo: {} }
+  })
+  const listeners = new Map()
+  const controller = new autosave.default()
+  const form = {
+    addEventListener(name, handler) { listeners.set(name, handler) },
+    querySelector() { return null }
+  }
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    database: Promise.resolve(database),
+    flow: { dispose() {} },
+    editorReadyCleanup: null,
+    requestTimeout: null,
+    requestController: null,
+    hasConflictTarget: false,
+    localDraftKey: "document:new:/documents/new:tab-1",
+    async deleteDraft() {
+      assert.notEqual(controller.database, null)
+      assert.equal(closed, 0)
+      markDeleteStarted()
+      await deleteGate
+      return true
+    }
+  })
+
+  try {
+    controller.clearDraftAfterSuccessfulSubmit()
+    const submitEnd = controller.pendingSubmitEnd
+    controller.disconnect()
+    assert.equal(closed, 0)
+
+    listeners.get("turbo:submit-end")({ detail: { success: true } })
+    await deleteStarted
+    assert.notEqual(controller.database, null)
+    assert.equal(closed, 0)
+
+    releaseDelete()
+    await submitEnd
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(closed, 1)
+    assert.equal(controller.database, null)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("Rails autosave rebuilds its payload after recovery storage finishes", async () => {
   const sourceField = { name: "presentation[source]", value: "# Before" }
   const titleField = { name: "presentation[title]", value: "Before" }
