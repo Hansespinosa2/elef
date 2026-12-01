@@ -12,7 +12,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const esbuild = require("esbuild");
 
-const files = readdirSync(join(here, "test")).filter((name) => /\.test\.tsx?$/.test(name));
+const files = readdirSync(join(here, "test")).filter((name) => /\.test\.(?:mjs|tsx?)$/.test(name));
 if (files.length === 0) {
   console.log("packages/client: no tests");
   process.exit(0);
@@ -29,7 +29,7 @@ esbuild.buildSync({
   define: { "process.env.NODE_ENV": '"test"' },
   logLevel: "warning",
 });
-const bundled = files.map((name) => join(outdir, name.replace(/\.tsx?$/, ".js")));
+const bundled = files.map((name) => join(outdir, name.replace(/\.(?:mjs|tsx?)$/, ".js")));
 // --test-force-exit: React's scheduler leaves a MessageChannel port open after
 // unmount, which would otherwise keep the runner alive forever. Unfinished
 // tests still run to their own timeouts; this only releases completed runs.

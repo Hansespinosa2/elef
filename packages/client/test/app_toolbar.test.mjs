@@ -1,10 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
-import { loadPackageSource } from "./shared/package_source.mjs"
-
-const source = await loadPackageSource("packages/client/src/application/app_toolbar.ts")
-const { setupAppToolbar } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import { setupAppToolbar } from "../src/application/app_toolbar.ts"
 
 test("toolbar visibility survives navigation and can be restored", () => {
   const values = new Map()
