@@ -300,7 +300,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "layouts and themes sample preserves positions while adding and deleting blocks" do
     Presentations::SampleData.load!
-    sample = Presentation.find_by!(sample_id: "layouts-and-themes")
+    sample = Presentation.with_sample_id("layouts-and-themes").first!
     visit edit_presentation_path(sample, editor_mode: "visual")
     wait_for_fresh_projection
 
@@ -350,7 +350,7 @@ class PresentationsTest < ApplicationSystemTestCase
       accept_confirm { click_on "Delete" }
     end
     assert_text "Parent no longer available"
-    assert_equal "# Keep this source", Presentation.find_by!(parent_id: nil, fork_type: "inspiration").source
+    assert_equal "# Keep this source", Presentation.root_lineage.with_fork_type("inspiration").first!.source
   end
 
   test "library previews preserve geometry and open document and presentation surfaces" do
@@ -413,7 +413,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "visual projection scales slides to fit on initial load" do
     Presentations::SampleData.load!
-    sample = Presentation.find_by!(sample_id: "tables-and-media")
+    sample = Presentation.with_sample_id("tables-and-media").first!
 
     visit edit_presentation_path(sample, editor_mode: "visual")
     wait_for_fresh_projection

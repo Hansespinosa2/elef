@@ -19,51 +19,20 @@ class Presentation < Work
 
   default_scope { where(kind: WORK_TYPE) }
 
-  class << self
-    def find_by(attributes = nil, *args)
-      return super unless attributes.respond_to?(:key?)
+  has_one :lineage_edge,
+    class_name: "PresentationLineageEdge",
+    foreign_key: :child_work_id,
+    dependent: :destroy
 
-      attributes = attributes.to_h.symbolize_keys
-      if attributes.key?(:sample_id)
-        sample_id = attributes.delete(:sample_id)
-        relation = joins(:presentation_detail).where(presentation_details: { sample_id: sample_id })
-        return relation.find_by(attributes, *args)
-      end
-      if attributes.keys.any? { |key| %i[parent_id fork_type].include?(key) }
-        has_parent_filter = attributes.key?(:parent_id)
-        has_fork_filter = attributes.key?(:fork_type)
-        parent_filter = attributes.delete(:parent_id) if has_parent_filter
-        fork_filter = attributes.delete(:fork_type) if has_fork_filter
-        relation = joins("LEFT JOIN presentation_lineage_edges AS lineage_edges ON lineage_edges.child_work_id = works.id")
-        relation = if parent_filter.nil? && has_parent_filter
-          relation.where("lineage_edges.parent_work_id IS NULL")
-        elsif has_parent_filter
-          relation.where(lineage_edges: { parent_work_id: parent_filter })
-        else
-          relation
-        end
-        relation = relation.where(lineage_edges: { fork_type: fork_filter }) if has_fork_filter
-        return relation.find_by(attributes, *args)
-      end
-
-      super
-    end
-
-    def find_by!(attributes = nil, *args)
-      if attributes.respond_to?(:key?) && attributes.to_h.keys.map(&:to_sym).any? { |key| %i[sample_id parent_id fork_type].include?(key) }
-        record = find_by(attributes, *args)
-        return record if record
-
-        raise ActiveRecord::RecordNotFound, "Couldn't find Presentation with #{attributes.inspect}"
-      end
-
-      super
-    end
-  end
+  scope :with_sample_id, ->(sample_id) { joins(:presentation_detail).where(presentation_details: { sample_id: sample_id }) }
+  scope :root_lineage, -> { left_joins(:lineage_edge).where(presentation_lineage_edges: { parent_work_id: nil }) }
+  scope :with_parent_id, ->(parent_id) { joins(:lineage_edge).where(presentation_lineage_edges: { parent_work_id: parent_id }) }
+  scope :with_fork_type, ->(fork_type) { joins(:lineage_edge).where(presentation_lineage_edges: { fork_type: fork_type }) }
 
   validate :cannot_fork_from_itself
   validate :fork_type_is_supported
 
+  after_save :sync_sample_id_to_detail
   after_save :sync_storage_folder
   after_destroy :remove_storage_folder
 
@@ -84,23 +53,20 @@ class Presentation < Work
   end
 
   def sample_id
-    @sample_id || self[:sample_id] || presentation_detail&.sample_id
+    return @sample_id if instance_variable_defined?(:@sample_id)
+
+    self[:sample_id] || presentation_detail&.sample_id
   end
 
   def sample_id=(value)
     @sample_id = value
     self[:sample_id] = value if has_attribute?(:sample_id)
-    if presentation_detail
-      presentation_detail.sample_id = value
-      presentation_detail.save! if presentation_detail.persisted? && presentation_detail.changed?
-    end
   end
 
   def parent
     return @pending_lineage_parent if !persisted? && defined?(@pending_lineage_parent)
 
-    edge = lineage_edge
-    edge && Presentation.find_by(id: edge.parent_work_id)
+    lineage_edge&.parent_work
   end
 
   def parent=(work)
@@ -115,15 +81,8 @@ class Presentation < Work
     Presentation.where(id: PresentationLineageEdge.where(parent_work_id: id).select(:child_work_id))
   end
 
-  def lineage_edge
-    return unless persisted?
-
-    @lineage_edge ||= PresentationLineageEdge.includes(:parent_work, :origin_revision).find_by(child_work_id: id)
-  end
-
   def reload(*)
-    @lineage_edge = nil
-    @sample_id = nil
+    remove_instance_variable(:@sample_id) if instance_variable_defined?(:@sample_id)
     super
   end
 
@@ -203,6 +162,16 @@ class Presentation < Work
   end
 
   private
+
+  def sync_sample_id_to_detail
+    value = sample_id
+    detail = presentation_detail
+    return unless detail
+
+    detail.update!(sample_id: value) if detail.sample_id != value
+  ensure
+    remove_instance_variable(:@sample_id) if instance_variable_defined?(:@sample_id)
+  end
 
   def set_pending_lineage_origin_revision(revision)
     @pending_lineage_origin_revision = revision
