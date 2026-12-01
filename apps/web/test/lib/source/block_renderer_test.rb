@@ -28,7 +28,7 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     assert centered
     assert_includes centered["class"], "position-center"
     assert_match(/line-\d+/, centered["data-source-anchor"])
-    assert_empty fragment.css('[contenteditable="true"], [data-editor-block-id], .document-editor-block')
+    assert_empty fragment.css("[contenteditable], [data-editor-block-id], .document-editor-block")
   end
 
   test "server-rendered Markdown never contains the retired visual-editor chrome" do
@@ -37,6 +37,9 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     fragment = Nokogiri::HTML.fragment(html)
 
     assert_operator fragment.css("h1, h2, p, ul, ol, blockquote, pre").length, :>=, 8
-    assert_empty fragment.css('[contenteditable="true"], [data-editor-block-id], [data-presentation-editor-align], .document-editor-block')
+    # Shared KaTeX and image nodes can carry contenteditable="false" so they
+    # stay read-only inside the live editor. Reject editable nodes and the
+    # retired projection chrome while preserving those semantic markers.
+    assert_empty fragment.css('[contenteditable]:not([contenteditable="false"]), [data-editor-block-id], [data-presentation-editor-align], .document-editor-block')
   end
 end
