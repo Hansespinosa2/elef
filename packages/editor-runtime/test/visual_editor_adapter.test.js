@@ -1,39 +1,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
-import { loadPackageSource } from "./package_source.mjs"
+import VisualEditorController from "../src/controllers/visual_editor_controller.ts"
 
-const clientStubUrl = `data:text/javascript;base64,${Buffer.from(`
-export class DocumentEditor {
-  constructor(options) { this.options = options; this.calls = [] }
-  connect() { this.calls.push("connect") }
-  disconnect() { this.calls.push("disconnect") }
-  blockFocus() { this.calls.push("blockFocus") }
-  blockBlur() { this.calls.push("blockBlur") }
-  projectionInput() { this.calls.push("projectionInput") }
-  projectionKeydown() { this.calls.push("projectionKeydown") }
-  alignmentChanged() { this.calls.push("alignmentChanged") }
-  positionControlOpened() { this.calls.push("positionControlOpened") }
-  positionControlKeydown() { this.calls.push("positionControlKeydown") }
-  flushPendingProjectionEdits() { this.calls.push("flushPendingProjectionEdits") }
-  captureCaret() { this.calls.push("captureCaret"); return "caret" }
-  restoreCaret() { this.calls.push("restoreCaret"); return true }
-}
-`).toString("base64")}`
 globalThis.__editActionsMounts = []
-const source = (await loadPackageSource("packages/editor-runtime/src/controllers/visual_editor_controller.ts"))
-  .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
-  .replace('import { DocumentEditor } from "@elef/client"', `import { DocumentEditor } from "${clientStubUrl}"`)
-  .replace(/^import \{[^}]*\} from "..\/lib\/editor_controller_lookup.js";?$/m, "const editorFor = () => null")
-  .replace(/^import \{[^}]*\} from "..\/lib\/edit_actions_host.js";?$/m, "const mountHostEditActions = (form, getEditor, host) => { const mount = { form, getEditor, host, disposed: 0, dispose() { mount.disposed += 1 } }; globalThis.__editActionsMounts.push(mount); return mount }")
-  .replace(/^import \{[^}]*\} from "..\/lib\/editor_view.js";?$/m, "const enableVisualModeAfterPreview = () => ({}); const enableVisualModeFromInstalledPreview = () => ({})")
-  .replace(/^import \{[^}]*\} from "..\/lib\/presentation_editor_host.js";?$/m, 'const documentEditorDeps = () => ({ marker: "deps" })')
-const adapter = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
 
 test("the visual-editor adapter wires the shared feature with host seams", () => {
   const { document } = parseHTML("<html><body><form><div class=\"projection\"></div></form></body></html>")
   const form = document.querySelector("form")
-  const controller = new adapter.default()
+  const controller = new VisualEditorController()
   Object.assign(controller, {
     element: form,
     hasProjectionTarget: true,

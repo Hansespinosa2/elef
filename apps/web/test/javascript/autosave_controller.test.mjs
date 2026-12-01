@@ -1,19 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { readFile } from "node:fs/promises"
-import { loadPackageSource } from "./shared/package_source.mjs"
+import { importTestModule } from "./shared/test_module_loader.mjs"
 
-const workSessionUrl = import.meta.resolve("@elef/client")
-const conflictDialogSource = await loadPackageSource("packages/editor-runtime/src/lib/conflict_dialog.ts")
-const conflictDialogUrl = `data:text/javascript;base64,${Buffer.from(conflictDialogSource).toString("base64")}`
-const source = (await readFile(new URL("../../app/javascript/controllers/autosave_controller.js", import.meta.url), "utf8"))
-  .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
-  .replace('import { createWorkSession } from "@elef/client"', `import { createWorkSession } from "${workSessionUrl}"`)
-  .replace('import { presentConflictDialog } from "@elef/editor-runtime"', `const { presentConflictDialog } = await import("${conflictDialogUrl}")`)
-  .replace('import { editorFor } from "@elef/editor-runtime"', "const editorFor = () => null")
-  .replace('import { applyEditorSource } from "@elef/editor-runtime"', "const applyEditorSource = async () => true")
-  .replace('import { waitForEditorController } from "@elef/editor-runtime"', "const waitForEditorController = async () => null")
-const autosave = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+const autosave = await importTestModule(
+  new URL("../../app/javascript/controllers/autosave_controller.js", import.meta.url),
+  {
+    aliases: {
+      "@hotwired/stimulus": { path: new URL("./shared/fixtures/stimulus.mjs", import.meta.url) },
+      "@elef/editor-runtime": { path: new URL("./shared/fixtures/autosave_editor_runtime.ts", import.meta.url) },
+    },
+  },
+)
 
 test("the Rails transport saves the live editor source without requesting a source commit", async () => {
   const dispatchedEvents = []

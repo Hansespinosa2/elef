@@ -1,37 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { loadPackageSource } from "./package_source.mjs"
-
-// editor_view's transitive imports are import-free sources, so the suite
-// inlines the real modules. The cross-package sanitize seam stays stubbed;
-// attachCanvasScaling keeps resolving the real client bundle, so this file
-// stays in the dist smoke lane for that entry (see docs/development.md).
-const projectionEditabilitySource = await loadPackageSource("packages/editor-runtime/src/lib/projection_editability.ts")
-const stageMarksSource = await loadPackageSource("packages/editor-runtime/src/lib/stage_marks.ts")
-const editorViewSource = (await loadPackageSource("packages/editor-runtime/src/lib/editor_view.ts"))
-  .replace('import { sanitizePreview as installSanitizedPreview } from "@elef/client/sanitize"', "const installSanitizedPreview = (html) => html")
-  .replace('import { markProjectionBlocksReadOnly } from "./projection_editability.js"', () => projectionEditabilitySource)
-  .replace('import { markStage } from "./stage_marks.js"', () => stageMarksSource)
-const previewRequestBodySource = await loadPackageSource("packages/editor-runtime/src/lib/preview_request_body.ts")
-const previewAutoscrollSource = await loadPackageSource("packages/editor-runtime/src/lib/preview_autoscroll.ts")
-const printFreezeSource = await loadPackageSource("packages/editor-runtime/src/lib/print_freeze.ts")
-const printFreeze = await import(`data:text/javascript;base64,${Buffer.from(printFreezeSource).toString("base64")}`)
-const source = (await loadPackageSource("packages/editor-runtime/src/controllers/preview_controller.ts"))
-  .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
-  .replace('import { runtimeFetch } from "../lib/runtime_fetch.js"', "const runtimeFetch = (_application, ...args) => globalThis.fetch(...args)")
-  .replace('import { installPreviewHtml } from "../lib/editor_view.js"', () => editorViewSource)
-  .replace('import { buildPreviewRequestBody } from "../lib/preview_request_body.js"', () => previewRequestBodySource)
-  .replace('import { scrollPreviewToSourceOffset } from "../lib/preview_autoscroll.js"', () => previewAutoscrollSource)
-  .replace('import { PrintFreezeListeners } from "../lib/print_freeze.js";', () => printFreezeSource)
-  .replace(
-    'import { attachCanvasScaling } from "@elef/client"',
-    `import { attachCanvasScaling } from "${import.meta.resolve("@elef/client")}"`
-  )
-  // stage_marks arrives for real via the editor_view inline above, so the
-  // local import is dropped instead of stubbed: a second declaration would
-  // collide in the flattened module scope.
-  .replace('import { markStage } from "../lib/stage_marks.js"', "")
-const preview = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import PreviewController from "../src/controllers/preview_controller.ts"
+import { PrintFreezeListeners } from "../src/lib/print_freeze.ts"
 
 test("preview timeout also bounds reading the JSON response body", async () => {
   const originalFetch = globalThis.fetch
@@ -43,7 +13,7 @@ test("preview timeout also bounds reading the JSON response body", async () => {
   let installed = false
   const warnings = []
   const sourceField = { name: "document[source]", value: "# Notes" }
-  const controller = new preview.default()
+  const controller = new PreviewController()
   Object.assign(controller, {
     element: {
       dataset: {},
@@ -116,7 +86,7 @@ test("shared print-freeze listeners release on recovery and remove all registrat
   let frozen = true
   let unfreezeCount = 0
   let freezeListeners
-  freezeListeners = new printFreeze.PrintFreezeListeners(
+  freezeListeners = new PrintFreezeListeners(
     () => { unfreezeCount += 1; frozen = false; freezeListeners.dispose() },
     () => active,
     () => frozen,
@@ -141,7 +111,7 @@ test("shared print-freeze listeners release on recovery and remove all registrat
 
 test("finishEditing blurs a focused visual projection block", () => {
   const originalDocument = globalThis.document
-  const controller = new preview.default()
+  const controller = new PreviewController()
   let blurred = false
   const activeEditable = {
     blur: () => { blurred = true },
@@ -161,7 +131,7 @@ test("finishEditing blurs a focused visual projection block", () => {
 
 test("finishEditing leaves focus outside the visual projection alone", () => {
   const originalDocument = globalThis.document
-  const controller = new preview.default()
+  const controller = new PreviewController()
   let blurred = false
   const activeEditable = {
     blur: () => { blurred = true },
@@ -186,7 +156,7 @@ test("a stranded stale preview offers retry when no replacement request remains"
   const statusTarget = { textContent: "Updating preview…" }
   const retryTarget = { hidden: true }
   const warnings = []
-  const controller = new preview.default()
+  const controller = new PreviewController()
   Object.assign(controller, {
     element: { dispatchEvent() {}, querySelector: () => ({ editorController: { sourceValue: "# Notes" } }) },
     containerTarget: { setAttribute() {} },
@@ -234,7 +204,7 @@ test("an aborted latest preview offers retry after its request handle is cleared
   const statusTarget = { textContent: "Updating preview…" }
   const retryTarget = { hidden: true }
   const warnings = []
-  const controller = new preview.default()
+  const controller = new PreviewController()
   Object.assign(controller, {
     element: { dispatchEvent() {}, querySelector: () => ({ editorController: { sourceValue: "# Notes" } }) },
     containerTarget: { setAttribute() {} },
@@ -285,7 +255,7 @@ test("coalesces preview revisions behind the active render", async () => {
   const installedSources = []
   const statusTarget = { textContent: "Updating preview…" }
   const retryTarget = { hidden: true }
-  const controller = new preview.default()
+  const controller = new PreviewController()
   Object.assign(controller, {
     element: {
       dataset: {},
@@ -377,7 +347,7 @@ test("source edit autoscrolls preview on installProjection and preserves scroll 
   container.scrollTop = 0
   container.getBoundingClientRect = () => ({ top: 0, bottom: 500, height: 500, toJSON: () => ({}) })
 
-  const controller = new preview.default()
+  const controller = new PreviewController()
   const originalDocument = globalThis.document
   const originalCustomEvent = globalThis.CustomEvent
   globalThis.document = document

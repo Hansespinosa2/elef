@@ -57,6 +57,26 @@ await esbuild.build({
       build.onResolve({ filter: /^\.\.\/lib\/katex_loader\.js$/ }, () => ({
         path: join(tests, "fixtures/katex_loader.ts"),
       }))
+      build.onResolve({ filter: /.*/ }, (args) => {
+        const importer = args.importer.replaceAll("\\", "/")
+        const aliases = [
+          ["/controllers/visual_editor_controller.ts", "@elef/client", "client_document_editor.ts"],
+          ["/lib/presentation_editor_host.ts", "@elef/client", "client_presentation_editor.ts"],
+          ["/controllers/visual_editor_controller.ts", "../lib/edit_actions_host.js", "host_edit_actions.ts"],
+          ["/lib/presentation_editor_host.ts", "./edit_actions_host.js", "host_edit_actions.ts"],
+          ["/controllers/visual_editor_controller.ts", "../lib/editor_view.js", "visual_editor_view.ts"],
+          ["/controllers/visual_editor_controller.ts", "../lib/presentation_editor_host.js", "visual_presentation_editor_host.ts"],
+          ["/lib/presentation_editor_host.ts", "../controllers/editor_math.js", "presentation_editor_dependencies.ts"],
+          ["/lib/presentation_editor_host.ts", "../controllers/editor_markdown.js", "presentation_editor_dependencies.ts"],
+          ["/lib/presentation_editor_host.ts", "./editor_controller_lookup.js", "presentation_editor_dependencies.ts"],
+          ["/lib/presentation_editor_host.ts", "../controllers/editor_caret.js", "presentation_editor_dependencies.ts"],
+          ["/lib/presentation_editor_host.ts", "../controllers/editor_reveal.js", "presentation_editor_dependencies.ts"],
+          ["/lib/presentation_editor_host.ts", "./projection_editability.js", "presentation_editor_dependencies.ts"],
+          ["/controllers/slide_overview_controller.ts", "../lib/editor_actions.js", "slide_overview_actions.ts"],
+        ]
+        const alias = aliases.find(([source, specifier]) => importer.endsWith(source) && args.path === specifier)
+        return alias ? { path: join(tests, "fixtures", alias[2]) } : undefined
+      })
     },
   }],
   logLevel: "warning",

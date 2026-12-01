@@ -1,17 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { SlideOverview } from "@elef/client"
-import { loadPackageSource } from "./package_source.mjs"
-
-const overviewUrl = import.meta.resolve("@elef/client")
-const source = (await loadPackageSource("packages/editor-runtime/src/controllers/slide_overview_controller.ts"))
-  .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
-  .replace('import { SlideOverview } from "@elef/client"', `import { SlideOverview } from "${overviewUrl}"`)
-  .replace('import { bindEditorAction } from "../lib/editor_actions.js"', "const bindEditorAction = (...args) => { (globalThis.__overviewBinds ||= []).push(args); return () => {} }")
-const adapter = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import SlideOverviewController from "../src/controllers/slide_overview_controller.ts"
 
 test("the slide-overview adapter exposes the shared source math before and after connect", () => {
-  const controller = new adapter.default()
+  const controller = new SlideOverviewController()
   assert.deepEqual(controller.sourceRanges("One\n---\nTwo"), [])
 
   controller.overview = new SlideOverview({})
@@ -23,7 +16,7 @@ test("the slide-overview adapter exposes the shared source math before and after
 test("the slide-overview adapter binds the neutral card contract", () => {
   globalThis.__overviewBinds = []
   const warnings = { hidden: true, querySelector: () => ({ replaceChildren() {}, append() {} }) }
-  const controller = new adapter.default()
+  const controller = new SlideOverviewController()
   Object.assign(controller, {
     element: { dataset: {}, querySelector: () => null },
     hasGridTarget: false,

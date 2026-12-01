@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { readFile } from "node:fs/promises"
+import { importTestModule } from "./shared/test_module_loader.mjs"
 
 // Subpath deployment (RAILS_RELATIVE_URL_ROOT, e.g. /apps/elef/dev): the
 // client shell must prefix the API base plus every URL it builds, and strip
@@ -9,26 +9,16 @@ import { readFile } from "node:fs/promises"
 const controllerPath = new URL("../../app/javascript/controllers/client_shell_controller.js", import.meta.url)
 const railsHostPath = new URL("../../app/javascript/host/rails-http-host.js", import.meta.url)
 
-async function loadModule(url, overrides) {
-  let source = await readFile(url, "utf8")
-  source = source.replace(/^import\s+["'][^"']+["'];?\s*$/gm, "")
-  source = source.replace(/^import\s+[\s\S]*?\s+from\s+["']([^"']+)["'];?\s*/gm, (_statement, specifier) => {
-    if (Object.hasOwn(overrides, specifier)) return overrides[specifier]
-    return specifier === "@hotwired/stimulus" ? "class Controller {}\n" : ""
-  })
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
-  return import(dataUrl)
-}
+const fixture = (name) => ({ path: new URL(`./shared/fixtures/${name}.mjs`, import.meta.url) })
+const loadModule = (url, aliases) => importTestModule(url, { aliases })
 
 async function loadController() {
   const module = await loadModule(controllerPath, {
-    "@elef/client":
-      "const GraphController = class {};\n" +
-      "const renderGraphView = () => {};\n" +
-      "const mountElef = (...args) => globalThis.__mountElef(...args)\n",
-    "host/rails-http-host": "const createRailsHost = (...args) => globalThis.__createRailsHost(...args)\n",
-    "host/rails-authoring-settings-transport":
-      "const createRailsAuthoringSettingsTransport = () => ({})\n"
+    "@hotwired/stimulus": fixture("stimulus"),
+    "elef-renderer": fixture("empty"),
+    "@elef/client": fixture("client_shell_client"),
+    "host/rails-http-host": fixture("rails_http_host"),
+    "host/rails-authoring-settings-transport": fixture("rails_authoring_settings_transport"),
   })
   return module.default
 }
@@ -172,7 +162,7 @@ test("root deployment keeps every URL byte-identical", async () => {
 
 test("rails host joins API paths under the deployment prefix", async () => {
   const module = await loadModule(railsHostPath, {
-    "@elef/client": "const createPortSession = () => ({})\n"
+    "@elef/client": fixture("rails_host_client"),
   })
   const requested = []
   const fetchImpl = async (url, init) => {
@@ -197,7 +187,7 @@ test("rails host joins API paths under the deployment prefix", async () => {
 
 test("rails host rejects multi-work export instead of concatenating ZIP archives", async () => {
   const module = await loadModule(railsHostPath, {
-    "@elef/client": "const createPortSession = () => ({})\n"
+    "@elef/client": fixture("rails_host_client"),
   })
   const requested = []
   const fetchImpl = async url => {
