@@ -37,6 +37,7 @@ export async function createPortSession(
   type ActiveFlush = FlushRequest & { completed: boolean; waiters: FlushRequest[] }
   const pendingFlushes: FlushRequest[] = []
   let inFlight: ActiveFlush | null = null
+  let conflictResult: FlushResult | null = null
   let latestStatus: SessionStatus = { kind: "clean" }
   const statusHandlers = new Set<(status: SessionStatus) => void>()
   const externalHandlers = new Set<(snapshot: WorkSnapshot) => void>()
@@ -122,6 +123,7 @@ export async function createPortSession(
         emitStatus(generation === capturedGeneration ? { kind: "clean" } : { kind: "dirty" })
         return result
       }
+      conflictResult = result
       finish(result)
       notifyExternal(result.current)
       emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
@@ -159,8 +161,12 @@ export async function createPortSession(
     void runFlush(active).then(
       (result) => {
         for (const waiter of waiters) waiter.resolve(result)
+        if (result.kind === "conflict") {
+          const queued = pendingFlushes.splice(0)
+          for (const waiter of queued) waiter.resolve(result)
+        }
         if (inFlight === active) inFlight = null
-        startNextFlush()
+        if (result.kind !== "conflict") startNextFlush()
       },
       (error: unknown) => {
         const failure = toError(error)
@@ -176,8 +182,9 @@ export async function createPortSession(
 
   function flush(): Promise<FlushResult> {
     if (disposed) return Promise.resolve(cancelledFlushResult())
+    if (conflictResult) return Promise.resolve(conflictResult)
     const requestedGeneration = generation
-    if (inFlight && !inFlight.completed && requestedGeneration <= inFlight.generation) {
+    if (inFlight && requestedGeneration <= inFlight.generation) {
       return inFlight.promise
     }
     const existing = pendingFlushes.find((request) => request.generation === requestedGeneration)
