@@ -172,7 +172,7 @@ impl Library {
         let _guard = lock.lock().expect("work folder write lock poisoned");
         let mut record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let dir = self.resolve_snapshot_dir_for_read(&record.id)?;
+        let dir = self.ensure_migrated_snapshot_dir(&record.id)?;
         let bytes = fs::read(dir.join(format!("{snapshot_id}.snap"))).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 CoreError::NotFound
