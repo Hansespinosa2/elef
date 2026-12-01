@@ -88,8 +88,9 @@ export function buildPptxModel(input: PptxModelInput): PptxExportModel {
     },
     margin_settings: { ...structure.marginSettings },
     slides: structure.slides.map((slide, index) => {
+      const mappedBlocks = slide.map.blocks.filter(block => !block.empty_placeholder)
       const sourceRangeStartForBlock = (block: ParsedBlock, blockIndex: number): number | undefined => {
-        const mapped = slide.map.blocks[blockIndex]
+        const mapped = mappedBlocks[blockIndex]
         if (!mapped) return undefined
         const projectedStart = projection.projectedOffset(mapped.range.start)
         const projectedEnd = projection.projectedOffset(mapped.range.end)

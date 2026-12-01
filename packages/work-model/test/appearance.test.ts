@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { initialFrontMatter, omitMarkdownComments, presentationTheme, PRESENTATION_THEMES, readStyle, withAppearanceValue } from "../src/index.js"
+import { buildEditorStructure, initialFrontMatter, omitMarkdownComments, presentationTheme, PRESENTATION_THEMES, readStyle, withAppearanceValue } from "../src/index.js"
 
 test("appearance writes preserve unrelated metadata, body bytes, Unicode, and line endings", () => {
   for (const eol of ["\n", "\r\n", "\r"]) {
@@ -65,17 +65,31 @@ test("new front matter fields are inserted outside overlapping retained notes", 
   assert.ok(updated.indexOf("theme: dark") < updated.indexOf("<!-- first"))
 })
 
-test("appearance writes insert values before multiline notes and preserve YAML comments", () => {
-  const emptyValue = "---\ntheme: <!-- keep\nnote -->\ntypography: modern\n---\n# Body"
+test("appearance writes preserve standalone multiline notes and YAML comments", () => {
+  const emptyValue = "---\n<!-- keep\nnote -->\ntheme:\ntypography: modern\n---\n# Body"
   const filled = withAppearanceValue(emptyValue, "theme", "dark")
-  assert.ok(filled.includes("theme: dark <!-- keep\nnote -->"))
+  assert.ok(filled.includes("<!-- keep\nnote -->\ntheme: dark"))
   assert.deepEqual(readStyle(filled), { theme: "dark", typography: "modern" })
 
-  const rationale = "---\ntheme: light <!-- appearance note --> # keep this rationale\n---\n# Body"
+  const rationale = "---\n<!-- appearance note --> theme: light # keep this rationale\n---\n# Body"
   assert.equal(
     withAppearanceValue(rationale, "theme", "dark"),
-    "---\ntheme: dark <!-- appearance note --> # keep this rationale\n---\n# Body"
+    "---\n<!-- appearance note --> theme: dark # keep this rationale\n---\n# Body"
   )
+})
+
+test("comment-looking text inside a YAML plain scalar remains metadata data", () => {
+  const source = "---\ntheme: dark <!-- literal metadata -->\n---\n# Body"
+  assert.equal(omitMarkdownComments(source), source)
+  assert.deepEqual(readStyle(source), { theme: "match", typography: "book" })
+})
+
+test("comment-only front matter keeps its delimiters out of the document", () => {
+  const source = "---\n<!-- theme: dark -->\n---\n# Body"
+  const structure = buildEditorStructure(source, { mode: "document" })
+
+  assert.ok(structure.editorMap.front_matter)
+  assert.deepEqual(structure.slides[0]?.blocks.map(block => block.markdown), ["# Body"])
 })
 
 test("multiline notes after the closing delimiter keep front matter readable", () => {

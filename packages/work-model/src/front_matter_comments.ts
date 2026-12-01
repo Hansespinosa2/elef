@@ -188,7 +188,11 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
         ? lineIndent > blockScalarParentIndent
         : lineIndent >= blockScalarContentIndent)
     )
-    const commentOnlyLine = quote === null && metadataCommentOnlyLine(line, insideComment) && !blockScalarContentLine
+    const continuesPlainScalar = !insideComment && quote === null && flowClosers.length === 0 &&
+      plainScalarIndent !== null && (!line.trim() || lineIndent > plainScalarIndent)
+    const closingDelimiterLine = /^---(?:[ \t]|$)/.test(line)
+    const commentOnlyLine = quote === null && metadataCommentOnlyLine(line, insideComment) &&
+      !blockScalarContentLine && !continuesPlainScalar
 
     if (blockScalarParentIndent !== null && !commentOnlyLine) {
       if (!line.trim()) {
@@ -207,13 +211,13 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       blockScalarContentIndent = null
     }
     if (quote === null && !insideComment && !commentOnlyLine && flowClosers.length === 0) {
-      const continuesPlainScalar = plainScalarIndent !== null && (!line.trim() || lineIndent > plainScalarIndent)
-      scalarExpected = !continuesPlainScalar
-      if (!continuesPlainScalar) plainScalarIndent = null
+      const preservesScalarAcrossComment = commentOnlyLine && plainScalarIndent !== null
+      scalarExpected = !continuesPlainScalar && !preservesScalarAcrossComment
+      if (!continuesPlainScalar && !preservesScalarAcrossComment) plainScalarIndent = null
     }
 
     let linePrefixOnlyIndicators = true
-    let protectCommentDelimitersInPlainScalar = false
+    let protectCommentDelimitersInPlainScalar = continuesPlainScalar
     let mappingColonCommentAt = -1
     for (let index = 0; index < line.length;) {
       if (insideComment) {
@@ -254,7 +258,9 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
       if (line.startsWith(commentOpen, index)) {
         const absoluteStart = start + index
-        if (protectCommentDelimitersInPlainScalar) {
+        const withinPlainScalar = !commentOnlyLine && !closingDelimiterLine &&
+          !scalarExpected && flowClosers.length === 0 && plainScalarIndent !== null
+        if (protectCommentDelimitersInPlainScalar || withinPlainScalar) {
           protectedOpeners.push(absoluteStart)
           index += commentOpen.length
           continue

@@ -217,7 +217,7 @@ test("rename, source anchors and block removal preserve source notes", () => {
 })
 
 test("appearance updates preserve standalone and multiline source notes in front matter", () => {
-  const source = "---\ntheme: light <!-- Keep\nthis note -->\n<!--\ntheme: ignored\n---\n-->\n---\n# One"
+  const source = "---\n<!-- Keep\nthis note -->\ntheme: light\n<!--\ntheme: ignored\n---\n-->\n---\n# One"
   const updated = withAppearanceValue(source, "theme", "dark")
   assert.equal(readStyleOverrides(updated).theme, "dark")
   assert.ok(updated.includes("<!-- Keep\nthis note -->"))

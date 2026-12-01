@@ -154,14 +154,21 @@ test("many unmatched comment openers are protected in one source pass", () => {
   assert.equal(protectUnclosedMarkdownCommentOpeners(indentedSource), "    <!-- literal -->\n\n\\<!-- unmatched")
   const tabIndentedSource = "\t<!-- literal -->\n\n<!-- unmatched"
   assert.equal(protectUnclosedMarkdownCommentOpeners(tabIndentedSource), "\t<!-- literal -->\n\n\\<!-- unmatched")
+
+  const indentedSuffix = `${"<!-- unmatched ".repeat(count)}\n\tindented prose`
+  const protectedIndentedSuffix = protectUnclosedMarkdownCommentOpeners(indentedSuffix)
+  assert.equal(protectedIndentedSuffix.split("\\<!--").length - 1, count)
+  assert.ok(protectedIndentedSuffix.endsWith("\n\tindented prose"))
 })
 
 test("retained-note insertion batches unmatched openers before trailing horizontal whitespace", () => {
   const count = 3_000
-  const source = `${"<!-- ".repeat(count)}\t`
-  const prepared = prepareMarkdownCommentInsertion(source, "<!-- retained -->")
+  const sources = [`${"<!-- ".repeat(count)}\t`, `${"<!-- ".repeat(count)}\n\t`]
 
-  assert.equal(prepared.split("\\<!--").length - 1, count)
+  for (const source of sources) {
+    const prepared = prepareMarkdownCommentInsertion(source, "<!-- retained -->")
+    assert.equal(prepared.split("\\<!--").length - 1, count)
+  }
 })
 
 test("batching unmatched openers tolerates plain tildes and earlier comments", () => {
@@ -351,6 +358,23 @@ test("multiline recovery skips another container's closer for a later matching c
   assert.match(projected, /after/)
 })
 
+test("multiline recovery can close on a comment block in the same container", () => {
+  const source = [
+    "before <!-- outer",
+    "",
+    "# Secret",
+    "",
+    "<!-- example -->",
+    "",
+    "# Public"
+  ].join("\n")
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /Secret|example/)
+  assert.match(projected, /# Public/)
+  assert.equal(extractFirstMarkdownHeading(source), "Public")
+})
+
 test("multiline recovery leaves a note visible without a closer in its container", () => {
   const source = ["before <!-- note", "", "> decoy -->", "", "continued after"].join("\n")
   assert.equal(omitMarkdownComments(source), source)
@@ -417,7 +441,7 @@ test("a second block comment on the closing line can span lines without hiding l
   assert.equal(extractFirstMarkdownHeading(source), "Public")
 })
 
-test("apostrophes in plain front matter values do not protect later comments", () => {
+test("comment-looking text inside YAML plain scalars stays literal", () => {
   const source = [
     "---",
     "title: owner's doc",
@@ -429,9 +453,9 @@ test("apostrophes in plain front matter values do not protect later comments", (
     "# Visible"
   ].join("\n")
   const projected = omitMarkdownComments(source)
-  assert.doesNotMatch(projected, /<!-- dash in scalar -->/)
-  assert.doesNotMatch(projected, /<!-- comma in scalar -->/)
-  assert.doesNotMatch(projected, /<!-- bracket in scalar -->/)
+  assert.match(projected, /<!-- dash in scalar -->/)
+  assert.match(projected, /<!-- comma in scalar -->/)
+  assert.match(projected, /<!-- bracket in scalar -->/)
   assert.doesNotMatch(projected, /<!-- hidden -->/)
   assert.equal(extractFirstMarkdownHeading(source), "Visible")
 })
@@ -485,10 +509,10 @@ test("comment markers inside multiline quoted front matter values stay literal",
   assert.doesNotMatch(projected, /<!-- hidden -->/)
 })
 
-test("quote punctuation in an indented plain-scalar continuation stays literal", () => {
+test("comment markers in an indented plain-scalar continuation stay literal", () => {
   for (const separator of ["", "\n"]) {
     const source = `---\nnote: plain\n${separator}  \"with <!-- hidden --> text\"\n---\n# Visible`
-    assert.doesNotMatch(omitMarkdownComments(source), /<!-- hidden -->/)
+    assert.match(omitMarkdownComments(source), /<!-- hidden -->/)
   }
 })
 
@@ -496,7 +520,7 @@ test("a standalone Markdown comment preserves plain-scalar continuation context"
   const source = "---\ntitle: plain\n<!-- gap -->\n  \"with <!-- hidden --> text\"\n---\n# Visible"
   const projected = omitMarkdownComments(source)
   assert.doesNotMatch(projected, /<!-- gap -->/)
-  assert.doesNotMatch(projected, /<!-- hidden -->/)
+  assert.match(projected, /<!-- hidden -->/)
 })
 
 test("comment markers inside YAML block scalar data stay literal", () => {

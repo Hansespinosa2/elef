@@ -683,12 +683,19 @@ export function markdownCommentRanges(source: string): CommentRange[] {
         scanSource(node.from)
         const commentIsQuoted = blockquoteDepth > 0 || lineInQuote
         const inContainer = commentIsQuoted || listItemDepth > 0
+        const listItemEnd = listItemEnds.at(-1)
+        closingBlocks.push({
+          start: node.from,
+          end: node.to,
+          blockquotes: [...blockquoteStack],
+          listItems: [...listItemStack],
+          ...(listItemEnd !== undefined ? { listItemEnd } : {})
+        })
         const body = source.slice(node.from, node.to)
         const lineStart = scannedLineStart
         const containerPrefix = !body.endsWith(commentClose) && inContainer
           ? leadingContainerPrefixLength(source.slice(lineStart, node.from))
           : 0
-        const listItemEnd = listItemEnds.at(-1)
         comments.push({
           start: node.from,
           end: node.to,
@@ -920,37 +927,45 @@ export function protectUnclosedMarkdownCommentOpeners(
       }))
   const firstOpener = source.indexOf(commentOpen)
   const tail = source.slice(firstOpener)
-  // Escaping cannot expose code when the source has no code delimiters or
-  // indentation markers. Keep this fast path for plain tilde text and already
-  // completed comments too; otherwise each unfinished opener reparses the
-  // whole source to discover code ranges.
-  const canBatchUnclosedOpeners = !tail.includes("`") && !/~{3,}/.test(tail) && !/(?:^|[\r\n])(?: {4}|\t)/.test(tail)
+  const indentedCodeMarker = /(?:^|[\r\n])(?: {4}|\t)[ \t]*\S/.exec(tail)
+  const indentedCodeHasCommentDelimiter = indentedCodeMarker !== null && (
+    tail.indexOf(commentOpen, indentedCodeMarker.index + indentedCodeMarker[0].length) >= 0 ||
+    tail.indexOf(commentClose, indentedCodeMarker.index + indentedCodeMarker[0].length) >= 0
+  )
+  // Keep the batched scan when code delimiters cannot be exposed. A possible
+  // indented-code line only needs the slower path when it contains comment
+  // delimiters whose code ownership could change after escaping.
+  const canBatchUnclosedOpeners = !tail.includes("`") && !/~{3,}/.test(tail) &&
+    !indentedCodeHasCommentDelimiter
   if (canBatchUnclosedOpeners) {
     const insertions: number[] = []
     let cursor = 0
-    while (cursor < source.length) {
-      let opener = source.indexOf(commentOpen, cursor)
-      let closer = source.indexOf(commentClose, cursor)
+    let opener = source.indexOf(commentOpen, cursor)
+    let closer = source.indexOf(commentClose, cursor)
+    const advanceCursor = (next: number): void => {
+      cursor = next
+      if (opener >= 0 && opener < cursor) opener = source.indexOf(commentOpen, cursor)
+      if (closer >= 0 && closer < cursor) closer = source.indexOf(commentClose, cursor)
+    }
+    while (cursor < source.length && (opener >= 0 || closer >= 0)) {
       let delimiter = -1
       while (opener >= 0 || closer >= 0) {
         delimiter = opener < 0 ? closer : closer < 0 ? opener : Math.min(opener, closer)
         const codeRange = codeRangeAt(codeRanges, delimiter)
         if (codeRange) {
-          cursor = codeRange.end
-          opener = source.indexOf(commentOpen, cursor)
-          closer = source.indexOf(commentClose, cursor)
+          advanceCursor(codeRange.end)
           continue
         }
         break
       }
-      if (opener < 0 && closer < 0) delimiter = -1
       if (delimiter < 0) break
       if (delimiter === opener) {
-        const openerIsEscaped = sourceIsEscaped(source, opener)
-        cursor = opener + commentOpen.length
+        const openerStart = opener
+        const openerIsEscaped = sourceIsEscaped(source, openerStart)
+        advanceCursor(openerStart + commentOpen.length)
         if (openerIsEscaped) continue
       } else {
-        cursor = closer + commentClose.length
+        advanceCursor(closer + commentClose.length)
         continue
       }
 
@@ -964,13 +979,13 @@ export function protectUnclosedMarkdownCommentOpeners(
         nextCloser = source.indexOf(commentClose, codeRange.end)
       }
       if (nextCloser >= 0) {
-        cursor = nextCloser + commentClose.length
+        advanceCursor(nextCloser + commentClose.length)
       } else {
-        insertions.push(opener)
+        insertions.push(delimiter)
         // With no closer, inner openers become candidates once this opener
         // is escaped. Collect them in the same pass, skipping code and
         // already escaped delimiters.
-        let nested = source.indexOf(commentOpen, opener + commentOpen.length)
+        let nested = source.indexOf(commentOpen, delimiter + commentOpen.length)
         while (nested >= 0) {
           const codeRange = codeRangeAt(codeRanges, nested)
           if (codeRange) {

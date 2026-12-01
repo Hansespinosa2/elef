@@ -22,4 +22,4 @@ The development guide covers the current Omarchy server, clean local setup, the 
 
 ### Markdown source comments
 
-Wrap a note or draft in `<!--` and `-->` to keep it in the Markdown source and hide it from the preview and rendered document. For a multi-paragraph draft, put the opening and closing markers on their own lines. The markers are literal in Markdown code spans and code blocks.
+Wrap a note or draft in `<!--` and `-->` to keep it in the Markdown source and hide it from the preview and rendered document. For a multi-paragraph draft, put the opening and closing markers on their own lines. See the [source format notes](docs/desktop/data-format.md#source-assets-and-portable-links) for code and YAML contexts.

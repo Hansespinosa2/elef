@@ -40,7 +40,9 @@ const buildEditorStructure = (
     let right = lineStarts.length
     while (left < right) {
       const middle = (left + right) >>> 1
-      if (lineStarts[middle]! <= offset) left = middle + 1
+      const lineStart = lineStarts[middle]
+      if (lineStart === undefined) break
+      if (lineStart <= offset) left = middle + 1
       else right = middle
     }
     return Math.max(0, left - 1)
@@ -55,13 +57,16 @@ const buildEditorStructure = (
       let right = staticFenceOffsets.length
       while (left < right) {
         const middle = (left + right) >>> 1
-        if (staticFenceOffsets[middle]! < mapped.range.start) left = middle + 1
+        const fenceOffset = staticFenceOffsets[middle]
+        if (fenceOffset === undefined) break
+        if (fenceOffset < mapped.range.start) left = middle + 1
         else right = middle
       }
       const blockStartLine = lineIndexAt(projection.projectedOffset(mapped.range.start))
       const lines: number[] = []
       for (let fenceIndex = left; fenceIndex < staticFenceOffsets.length; fenceIndex += 1) {
-        const offset = staticFenceOffsets[fenceIndex]!
+        const offset = staticFenceOffsets[fenceIndex]
+        if (offset === undefined) continue
         if (offset >= mapped.range.end) break
         lines.push(lineIndexAt(projection.projectedOffset(offset)) - blockStartLine)
       }

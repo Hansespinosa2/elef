@@ -322,6 +322,28 @@ test("pptx projection preserves executable Python fences and keeps comment-splic
   assert.match(staticHtml, /<pre><code class=\"highlight python\">/);
 });
 
+test("pptx Python fence mapping ignores empty editor placeholders", () => {
+  const model = buildPptxModel({
+    source: [
+      "Intro",
+      "",
+      "",
+      "```python run",
+      "print(1 + 1)",
+      "```",
+      "",
+      "<!-- draft -->```python run",
+      "print(2 + 2)",
+      "```"
+    ].join("\n"),
+    title: "Mapped fences"
+  });
+  const html = model.slides[0]?.blocks.map((block) => block.html) ?? [];
+
+  assert.equal(html.filter((block) => block.includes("elef-python-block")).length, 1);
+  assert.ok(html.some((block) => block.includes('<pre><code class=\"highlight python\">') && block.includes("hljs-built_in")));
+});
+
 test("pptx model builder sanitizes filenames like the server", () => {
   assert.equal(normalizeExportFilename("  Quarterly / Forecast?  "), "Quarterly Forecast");
   assert.equal(normalizeExportFilename(""), "Presentation");

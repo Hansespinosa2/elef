@@ -34,7 +34,9 @@ function markdownCodeRangeAt(ranges: readonly { start: number; end: number }[], 
   let right = ranges.length
   while (left < right) {
     const middle = (left + right) >>> 1
-    if (ranges[middle]!.end <= offset) left = middle + 1
+    const candidate = ranges[middle]
+    if (!candidate) break
+    if (candidate.end <= offset) left = middle + 1
     else right = middle
   }
   const range = ranges[left]
@@ -79,8 +81,10 @@ function extendsMaximumOrderedListMarker(source: string, offset: number, inserte
   const line = source.slice(lineStart, lineEnd)
   const marker = /^ {0,3}(\d{9})[.)][ \t]/.exec(line)
   if (!marker) return false
-  const digitStart = lineStart + (marker.index ?? 0) + marker[0].indexOf(marker[1]!)
-  return offset >= digitStart && offset <= digitStart + 9 && insertedDigits > 0
+  const markerDigits = marker[1]
+  if (!markerDigits) return false
+  const digitStart = lineStart + (marker.index ?? 0) + marker[0].indexOf(markerDigits)
+  return offset >= digitStart && offset <= digitStart + markerDigits.length && insertedDigits > 0
 }
 
 // An opener can be formed across the edit's left or right edge. When a hidden

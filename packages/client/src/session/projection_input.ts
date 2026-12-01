@@ -496,7 +496,9 @@ function commentRangeAt(ranges: readonly { from: number; to: number }[], offset:
   let right = ranges.length
   while (left < right) {
     const middle = (left + right) >>> 1
-    if (ranges[middle]!.to <= offset) left = middle + 1
+    const candidate = ranges[middle]
+    if (!candidate) break
+    if (candidate.to <= offset) left = middle + 1
     else right = middle
   }
   const range = ranges[left]

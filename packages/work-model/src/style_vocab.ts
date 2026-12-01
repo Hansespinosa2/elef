@@ -198,9 +198,11 @@ export function initialFrontMatter(source: string): FrontMatter | null {
     const key = /^[ \t]*([A-Za-z_][\w-]*)\s*:/.exec(line.text)?.[1]
     return Boolean(key && topLevelFrontMatterField(source, line, key, projection.comments))
   })
-  if (!hasRootField) return null
   const closing = lines[closingIndex]
   if (!closing) return null
+  const hasOnlySourceNotes = metadataLines.every(line => !line.text.trim()) &&
+    projection.comments.some(comment => comment.start < closing.start && comment.end <= closing.start)
+  if (!hasRootField && !hasOnlySourceNotes) return null
   let bodyStart = closing.end
   const closingNote = projection.comments.find(comment =>
     comment.start >= closing.start && comment.start < closing.end && comment.end > closing.end
@@ -316,7 +318,9 @@ function updateFrontMatterLine(
     const separator = trailingWhitespace || (valueStart === trailingComment.start ? " " : "")
     return source.slice(0, valueStart) + value + separator + source.slice(trailingComment.start)
   }
-  return source.slice(0, valueStart) + value + lineEnding + source.slice(line.end)
+  const suffix = source.slice(valueStart, contentEnd)
+  const yamlComment = /[ \t]+#/.exec(suffix)
+  return source.slice(0, valueStart) + value + (yamlComment ? suffix.slice(yamlComment.index) : "") + lineEnding + source.slice(line.end)
 }
 
 export function withFrontMatterValue(source: unknown, key: string, value: string | null | undefined): string {
