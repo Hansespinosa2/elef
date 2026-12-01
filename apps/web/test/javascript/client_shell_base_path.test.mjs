@@ -194,3 +194,18 @@ test("rails host joins API paths under the deployment prefix", async () => {
     ["/apps/elef/dev/api/host/settings", "GET"]
   ])
 })
+
+test("rails host rejects multi-work export instead of concatenating ZIP archives", async () => {
+  const module = await loadModule(railsHostPath, {
+    "@elef/client": "const createPortSession = () => ({})\n"
+  })
+  const requested = []
+  const fetchImpl = async url => {
+    requested.push(url)
+    throw new Error("multi-work export must fail before making requests")
+  }
+  const host = await module.createRailsHost({ baseUrl: "", fetchImpl, csrfToken: null })
+
+  await assert.rejects(host.transfer.exportElef(["one", "two"]), /one Work per call/)
+  assert.deepEqual(requested, [])
+})

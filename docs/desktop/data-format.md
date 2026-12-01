@@ -45,7 +45,7 @@ Source writes use an adjacent temporary file and atomic replacement with a sourc
 
 ## .elef archive
 
-An .elef file is a ZIP archive containing the work folder's files at its root. Import also accepts a single wrapping directory. Export sorts entries and fixes archive metadata for deterministic output.
+An .elef file represents one Work and is a ZIP archive containing that work folder's files at its root. The shared transfer port exports one Work per call. Import also accepts a single wrapping directory. Export sorts entries and fixes archive metadata for deterministic output.
 
 Import rejects absolute paths, traversal, symlinks, and special files. Current core limits are 10,000 entries, 500 MiB uncompressed, and 600 MiB for the archive itself; extreme compression ratios are rejected. Data is extracted to a staging directory under the library, validated, then moved into place. UUID collisions prompt for replace, keep both, or cancel. Replacing moves the prior work to the operating system's Trash.
 

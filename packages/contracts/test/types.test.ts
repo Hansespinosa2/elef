@@ -105,7 +105,7 @@ async function useHost(host: ElefHost): Promise<void> {
   if (hits.requestId !== requestId) {
     throw new Error("request id echo required");
   }
-  const bytes = await host.transfer.exportElef([workId]);
+  const bytes = await host.transfer.exportElef(workId);
   void bytes;
 }
 void useHost;

@@ -435,12 +435,12 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
   };
 
   const transferPort = {
-    async exportElef(workIds) {
-      if (workIds.length !== 1) throw new Error("tauri export handles one Work per call");
+    async exportElef(workId) {
+      if (Array.isArray(workId)) throw new Error("exportElef accepts one Work per call");
       if (typeof readExportFile !== "function") {
         throw new Error("tauri export bytes require the e2e harness export file");
       }
-      await call("export_elef", { id: workIds[0] });
+      await call("export_elef", { id: workId });
       return readExportFile();
     },
     async importElef(bytes) {

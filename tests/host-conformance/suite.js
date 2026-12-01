@@ -275,7 +275,7 @@ export const CASES = [
         kind: "document",
         text: `# ${title}\n\nTransfer me.\n`,
       });
-      const archive = await host.transfer.exportElef([created.id]);
+      const archive = await host.transfer.exportElef(created.id);
       a.ok(archive instanceof Uint8Array && archive.length > 0, "export returns bytes");
       await host.library.deleteWork(created.id);
       const imported = await host.transfer.importElef(archive, spaces[0].id);
