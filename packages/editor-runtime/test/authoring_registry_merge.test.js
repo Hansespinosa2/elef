@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import test from "node:test"
-import { mergeAuthoringRegistryEntries } from "@elef/editor-runtime/test-internals"
+import { mergeAuthoringRegistryEntries } from "../src/test_internals.js"
 
-const builtIns = JSON.parse(await readFile(new URL("../../../app/javascript/data/default_authoring_registry.json", import.meta.url), "utf8"))
+const builtIns = JSON.parse(await readFile("../../apps/web/app/javascript/data/default_authoring_registry.json", "utf8"))
 
 test("default authoring entries with the same ID in different namespaces both survive", () => {
   const registry = mergeAuthoringRegistryEntries(builtIns)

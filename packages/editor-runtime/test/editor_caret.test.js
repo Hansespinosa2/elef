@@ -6,7 +6,7 @@ import {
   sourceOffsetForVisibleOffset,
   visibleOffsetAtPoint,
   visibleOffsetForSourceOffset,
-} from "@elef/editor-runtime/test-internals"
+} from "../src/test_internals.js"
 
 // The caret walkers run against linkedom DOM with a minimal Node shim.
 const nodeDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Node")

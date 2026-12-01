@@ -1,5 +1,5 @@
-// Test-only entry: internal helpers exercised directly by the committed
-// node:test suites in apps/web/test/javascript/. Production hosts must use
+// Test-only entry: internal helpers exercised by the package-native runner
+// and the explicit web smoke suites. Production hosts must use
 // the barrel (".") or an explicit package subpath; deep imports of src/ or
 // dist/ modules are forbidden (see R12). Every name here is imported by at least
 // one committed suite — remove a name in the same commit that deletes its
@@ -7,9 +7,8 @@
 //
 // The barrel names below are re-exported (not duplicated): the barrel's boot
 // graph — the Stimulus application and DOM mounts —
-// cannot load under node (no DOM, no Stimulus runtime), so suites that
-// exercise these lib helpers import them from here instead. Production must
-// keep importing them from the barrel.
+// cannot load under node (no DOM, no Stimulus runtime), so node suites import
+// these lib helpers from this entry while browser hosts use the boot barrel.
 export { mergeAuthoringRegistryEntries } from "./lib/authoring_registry_merge.js";
 export {
   clientMountController,

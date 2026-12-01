@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
 
-import { waitForEditorController } from "@elef/editor-runtime/test-internals"
+import { waitForEditorController } from "../src/test_internals.js"
 
 test("editor readiness resolves after the controller connects", async () => {
   const { document, CustomEvent } = parseHTML("<html><body><div></div></body></html>")

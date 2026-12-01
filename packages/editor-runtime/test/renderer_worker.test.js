@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { renderWorkerMessage } from "@elef/editor-runtime/test-internals"
+import { renderWorkerMessage } from "../src/test_internals.js"
 
 test("renderer worker returns the renderer result with its request id", () => {
   const input = { source: "# Shared" }

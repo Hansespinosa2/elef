@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { mermaidAssetUrl } from "@elef/editor-runtime/test-internals"
+import { mermaidAssetUrl } from "../src/test_internals.js"
 
 test("Mermaid asset resolution prefers the Rails importmap", () => {
   globalThis.document = {

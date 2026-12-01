@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
 
-import { bindEditorAction, editorActionControl, translateElementMounts, clientMountController, startClientMounts, translateClientMounts } from "@elef/editor-runtime/test-internals"
+import { bindEditorAction, editorActionControl, translateElementMounts, clientMountController, startClientMounts, translateClientMounts } from "../src/test_internals.js"
 
 
 function setup(html) {

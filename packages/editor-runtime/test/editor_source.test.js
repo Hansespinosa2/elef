@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
-import { applyEditorSource } from "@elef/editor-runtime/test-internals"
+import { applyEditorSource } from "../src/test_internals.js"
 
 test("delayed editor readiness preserves a different work or newer local edits", async () => {
   for (const change of ["work", "edit"]) {

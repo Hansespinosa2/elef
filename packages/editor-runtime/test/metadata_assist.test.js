@@ -8,7 +8,7 @@ import {
   metadataQueryAt,
   rankMetadataCandidates,
   renderEditorView
-} from "@elef/editor-runtime/test-internals"
+} from "../src/test_internals.js"
 
 function caret(source, marker = "|") {
   const index = source.indexOf(marker)

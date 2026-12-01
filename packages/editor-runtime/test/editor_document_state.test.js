@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { EditorState } from "@codemirror/state"
 import { history, undo } from "@codemirror/commands"
-import { createDocumentState } from "@elef/editor-runtime/test-internals"
+import { createDocumentState } from "../src/test_internals.js"
 
 test("opening another work creates a fresh undo boundary", () => {
   let state = createDocumentState(EditorState, "work A", [history()]).state

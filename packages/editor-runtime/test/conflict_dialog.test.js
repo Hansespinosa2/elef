@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
-import { presentConflictDialog } from "@elef/editor-runtime/test-internals"
+import { presentConflictDialog } from "../src/test_internals.js"
 
 test("shared conflict presentation fills host markup with text and preserves its native dialog state", () => {
   const { document } = parseHTML(`

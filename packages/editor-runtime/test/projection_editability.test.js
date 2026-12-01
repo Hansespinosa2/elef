@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
 
-import { setProjectionBlockEditable } from "@elef/editor-runtime/test-internals"
+import { setProjectionBlockEditable } from "../src/test_internals.js"
 
 test("projection editability preserves the accessible state without repeating DOM writes", () => {
   const { document } = parseHTML("<div contenteditable=\"true\" role=\"textbox\" aria-label=\"Editable slide block\" aria-multiline=\"true\" spellcheck=\"true\"></div>")
@@ -32,7 +32,7 @@ test("projection editability preserves the accessible state without repeating DO
 })
 
 test("marking a block readonly changes attributes only, never content or structure", async () => {
-  const { markProjectionBlocksReadOnly } = await import("@elef/editor-runtime/test-internals")
+  const { markProjectionBlocksReadOnly } = await import("../src/test_internals.js")
   const { document } = parseHTML(
     `<div class="editor-projection"><div data-editor-block-id="b1" contenteditable="true" role="textbox"><h1>Title</h1><p>Body <strong>bold</strong></p></div></div>`
   )

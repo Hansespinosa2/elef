@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { createSaveFlow } from "@elef/client"
-import { applyEditorSource } from "@elef/editor-runtime/test-internals"
+import { applyEditorSource } from "../src/test_internals.js"
 
 const hash = letter => letter.repeat(64)
 

@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { asEditorSeam, editorFor } from "@elef/editor-runtime/test-internals"
+import { asEditorSeam, editorFor } from "../src/test_internals.js"
 
 test("editor lookup returns only the controller attached to the requested host", () => {
   const editor = { editorReady: true }

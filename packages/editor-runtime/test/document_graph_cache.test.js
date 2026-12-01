@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createDocumentGraphCache } from "@elef/editor-runtime/test-internals"
+import { createDocumentGraphCache } from "../src/test_internals.js"
 
 function deferred() {
   let resolve

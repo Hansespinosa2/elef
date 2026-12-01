@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { readFile } from "node:fs/promises"
 import { EditorState } from "@codemirror/state"
-import { editorTabBinding } from "@elef/editor-runtime/test-internals"
+import { editorTabBinding } from "../src/test_internals.js"
 
 function run(command, doc, selection = { anchor: 0 }) {
   let state = EditorState.create({ doc, selection })
@@ -48,7 +48,7 @@ test("Shift+Tab on an unindented line still captures the key", () => {
 
 test("the shipped client editor wires the Tab keymap", async () => {
   const engine = await readFile(
-    new URL("../../../../../packages/client/src/features/editor/engine.ts", import.meta.url),
+    "../client/src/features/editor/engine.ts",
     "utf8"
   )
   assert.match(engine, /from "\.\/tab_keymap\.js"/)

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { formatLineNumber } from "@elef/editor-runtime/test-internals"
+import { formatLineNumber } from "../src/test_internals.js"
 
 const state = {
   doc: {

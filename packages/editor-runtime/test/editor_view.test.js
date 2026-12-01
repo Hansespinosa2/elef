@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
 
-import { configureEditorKind, enableVisualModeAfterPreview, enableVisualModeFromInstalledPreview, focusOpenedEditor, installPreviewHtml, renderEditorView, mountEditorHosts } from "@elef/editor-runtime/test-internals"
+import { configureEditorKind, enableVisualModeAfterPreview, enableVisualModeFromInstalledPreview, focusOpenedEditor, installPreviewHtml, renderEditorView, mountEditorHosts } from "../src/test_internals.js"
 
 test("opening focuses the active editor presentation after resetting its source caret", () => {
   for (const editingMode of ["source", "visual"]) {
