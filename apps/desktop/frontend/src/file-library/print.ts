@@ -339,4 +339,3 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     throw error
   }
 }
-

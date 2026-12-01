@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -126,6 +125,7 @@ fn save_pptx_bytes_to_path(bytes: &[u8], mut destination: PathBuf) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn suggested_names_stay_bare_pptx_files() {
