@@ -280,7 +280,7 @@ test("both hosts render the graph through the shared client module, never Stimul
 test("the shared application registers shared editor controllers synchronously from the bundle; the graph lives in the client", () => {
   assert.match(application, /registerEditorRuntime\(fetchTransport\.fetchImpl\)/)
   assert.doesNotMatch(application, /loadLibraryRuntime\(\)/)
-  assert.match(bootstrap, /from "@elef\/editor-runtime"/)
+  assert.match(bootstrap, /from "#desktop\/editor-runtime"/)
   assert.match(editorRuntime, /^import editorController from "\.\.\/controllers\/editor_controller\.js"$/m)
   assert.match(editorRuntime, /register\("editor", editorController\)/)
   assert.match(editorRuntime, /export function registerEditorRuntime\(/)
