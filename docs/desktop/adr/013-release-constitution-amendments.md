@@ -23,6 +23,7 @@ The constitution is not ported verbatim. The coordinator, ledger, Pages feed, CA
 
 ## Consequences
 
+- Import replacement locks editor input through import completion; resolving a pending import conflict rechecks and saves the active session before it can be replaced.
 - Release operations live in the [release operations guide](../release-operations.md): tagging, the draft → publish flow, Gate A, the tag-flow emergency block, AUR recovery, and the rehearsal checklist. User install and update behavior lives in [Install and use Elef Desktop](../install-and-use.md).
 - The macOS updater boundary, Arch packaging, diagnostics, fixtures, and gates are enforced by `check_release_profiles.mjs`, `check_release_fixture_manifest.mjs`, `check_release_ci.mjs`, and `check_architecture.py`, not by prose.
 - A future coordinator follow-up must revisit this record: reviving the ledger or Pages feed reopens the dropped-half rationale recorded here.

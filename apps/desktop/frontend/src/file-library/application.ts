@@ -132,6 +132,19 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     presentationExit: document.querySelector("#exit-presentation") as HTMLButtonElement,
     presentationStart: document.querySelector("#start-presentation") as HTMLButtonElement
   }
+  let editorFormBlockDepth = 0
+  let editorFormWasInertBeforeImport = false
+  async function withEditorInputBlocked<T>(operation: () => Promise<T>): Promise<T> {
+    if (editorFormBlockDepth === 0) editorFormWasInertBeforeImport = elements.editorForm.inert
+    editorFormBlockDepth += 1
+    elements.editorForm.inert = true
+    try {
+      return await operation()
+    } finally {
+      editorFormBlockDepth -= 1
+      elements.editorForm.inert = editorFormBlockDepth > 0 || editorFormWasInertBeforeImport
+    }
+  }
 
   let library: FileLibraryStatus | null = null
   let exportMenu: ExportMenuHandle | null = null
@@ -931,15 +944,20 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     try {
       while (openFilesRequested) {
         openFilesRequested = false
-        if (hasUnsavedChanges() && !(await flushSave())) {
-          openFilesWaitingForSave = true
-          break
-        }
         while (true) {
           try {
-            const imported = await fileLibrary.importOpenedElef()
+            const outcome = await withEditorInputBlocked(async () => {
+              if (hasUnsavedChanges() && !(await flushSave())) return { kind: "save-failed" as const }
+              const imported = await fileLibrary.importOpenedElef()
+              if (imported) await completeImport(imported)
+              return { kind: "imported" as const, work: imported }
+            })
+            if (outcome.kind === "save-failed") {
+              openFilesWaitingForSave = true
+              break
+            }
+            const imported = outcome.work
             if (!imported) break
-            await completeImport(imported)
           } catch (error) {
             if ((error as { code?: unknown } | null)?.code === "invalid_library") {
               await chooseLibrary()
@@ -1071,11 +1089,12 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       showNotice("Choose a library before importing a Work.")
       return
     }
-    if (hasUnsavedChanges() && !(await flushSave())) return
     try {
-      const imported = await fileLibrary.importElef()
-      if (!imported) return
-      await completeImport(imported)
+      await withEditorInputBlocked(async () => {
+        if (hasUnsavedChanges() && !(await flushSave())) return
+        const imported = await fileLibrary.importElef()
+        if (imported) await completeImport(imported)
+      })
     } catch (error) {
       if ((error as { code?: unknown } | null)?.code === "import_conflict") {
         showImportConflict(error)
@@ -1086,11 +1105,16 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   }
 
   async function resolveImportConflict(resolution: string): Promise<void> {
-    elements.importConflictDialog.close()
+    let resolved = false
     try {
-      const imported = await fileLibrary.resolveImportConflict(resolution)
-      if (imported) await completeImport(imported)
-      void processOpenedFiles()
+      await withEditorInputBlocked(async () => {
+        if (resolution !== "cancel" && hasUnsavedChanges() && !(await flushSave())) return
+        elements.importConflictDialog.close()
+        const imported = await fileLibrary.resolveImportConflict(resolution)
+        if (imported) await completeImport(imported)
+        resolved = true
+      })
+      if (resolved) void processOpenedFiles()
     } catch (error) {
       showError(error)
     }
