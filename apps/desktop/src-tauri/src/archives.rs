@@ -10,7 +10,7 @@ use crate::diagnostics::{record_bool_command_result, record_command_result};
 use crate::dialogs::confirm_native_action;
 use crate::error::CommandError;
 use crate::state::{
-    DesktopState, PendingImport, discard_pending_import, store_pending_import, take_pending_import,
+    DesktopState, PendingImport, store_pending_import, take_pending_import,
 };
 
 async fn export_elef_impl(
@@ -193,12 +193,10 @@ fn import_archive(
 
 fn complete_pending_import(
     library: &Library,
-    pending: &PendingImport,
+    pending: PendingImport,
     choice: ImportResolution,
 ) -> Result<Option<ImportResult>, CommandError> {
-    let result = library.import_elef(&pending.path, Some(choice))?;
-    discard_pending_import(pending);
-    Ok(Some(result))
+    Ok(Some(library.import_elef(&pending.path, Some(choice))?))
 }
 
 #[tauri::command]
@@ -218,9 +216,7 @@ async fn resolve_import_conflict_inner(
     resolution: String,
 ) -> Result<Option<ImportResult>, CommandError> {
     if resolution == "cancel" {
-        if let Some(pending) = take_pending_import(&state) {
-            discard_pending_import(&pending);
-        }
+        drop(take_pending_import(&state));
         return Ok(None);
     }
     let choice = match resolution.as_str() {
@@ -262,11 +258,10 @@ async fn resolve_import_conflict_inner(
         )
         .await?;
         if !confirmed {
-            discard_pending_import(&pending);
             return Ok(None);
         }
     }
-    complete_pending_import(&library, &pending, choice)
+    complete_pending_import(&library, pending, choice)
 }
 
 fn write_elef_archive(
@@ -387,13 +382,14 @@ mod tests {
         // archive instead of failing on the deleted file, then cleans up.
         // Byte imports carry no work-folder-name metadata, so keep_both mints a
         // fresh identity under the staged file's stem, not a name collision.
-        let resolved = complete_pending_import(&library, &staged, ImportResolution::KeepBoth)
+        let staged_path = staged.path.clone();
+        let resolved = complete_pending_import(&library, staged, ImportResolution::KeepBoth)
             .unwrap()
             .unwrap();
         assert_ne!(resolved.work_folder.id, work_folder.id);
         let reread = library.open_work_folder(&resolved.work_folder.id).unwrap();
         assert!(reread.source.contains("# Transfer"));
-        assert!(!staged.path.exists());
+        assert!(!staged_path.exists());
         assert!(take_pending_import(&state).is_none());
     }
 }

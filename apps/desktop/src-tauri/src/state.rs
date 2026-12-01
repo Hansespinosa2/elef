@@ -35,6 +35,14 @@ pub(crate) struct PendingImport {
     pub(crate) staged: bool,
 }
 
+impl Drop for PendingImport {
+    fn drop(&mut self) {
+        if self.staged {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub(crate) fn store_pending_import(state: &DesktopState, path: PathBuf, staged: bool) {
     *state
         .pending_import
@@ -48,12 +56,6 @@ pub(crate) fn take_pending_import(state: &DesktopState) -> Option<PendingImport>
         .lock()
         .expect("pending import lock poisoned")
         .take()
-}
-
-pub(crate) fn discard_pending_import(pending: &PendingImport) {
-    if pending.staged {
-        let _ = fs::remove_file(&pending.path);
-    }
 }
 
 impl DesktopState {
