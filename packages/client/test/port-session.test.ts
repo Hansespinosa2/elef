@@ -83,3 +83,71 @@ test("disposed port session fails its flush", async () => {
   const flushed = await session.flush();
   assert.equal(flushed.kind, "failed");
 });
+
+test("concurrent port-session flushes share one save", async () => {
+  const ports = memoryPorts();
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  let releaseSave!: () => void;
+  const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    await saveGate;
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("work-1"));
+  session.replaceText("one edit\n");
+
+  const first = session.flush();
+  const second = session.flush();
+  assert.equal(first, second);
+  releaseSave();
+  assert.equal((await first).kind, "saved");
+  assert.equal(saveCount, 1);
+  session.dispose();
+});
+
+test("port-session persistence failures resolve as typed error results", async () => {
+  const ports = memoryPorts();
+  ports.saveWork = async () => {
+    throw { category: "storage_unavailable", message: "disk unavailable", retryable: true };
+  };
+  const session = await createPortSession(ports, ws("work-1"));
+  const statuses: string[] = [];
+  session.onStatus((status) => statuses.push(status.kind));
+  session.replaceText("edited\n");
+
+  const result = await session.flush();
+  assert.deepEqual(result, {
+    kind: "failed",
+    error: { category: "storage_unavailable", message: "disk unavailable", retryable: true }
+  });
+  assert.ok(statuses.includes("error"));
+  session.dispose();
+});
+
+test("disposed port sessions suppress callbacks from an in-flight flush", async () => {
+  const ports = memoryPorts();
+  const originalGet = ports.getWork.bind(ports);
+  const session = await createPortSession(ports, ws("work-1"));
+  let continueRead!: () => void;
+  let readStarted!: () => void;
+  const started = new Promise<void>((resolve) => { readStarted = resolve; });
+  const gate = new Promise<void>((resolve) => { continueRead = resolve; });
+  ports.getWork = async (...args) => {
+    readStarted();
+    await gate;
+    return originalGet(...args);
+  };
+  let callbackCount = 0;
+  session.onStatus(() => { callbackCount += 1; });
+  session.replaceText("edited\n");
+  const pending = session.flush();
+  await started;
+  session.dispose();
+  const countAtDispose = callbackCount;
+  continueRead();
+
+  assert.equal((await pending).kind, "failed");
+  assert.equal(callbackCount, countAtDispose);
+});

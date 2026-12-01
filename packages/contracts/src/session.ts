@@ -23,6 +23,10 @@ export interface WorkSummary {
 export interface WorkSnapshot extends WorkSummary {
   text: string;
   baseline: PersistenceBaseline;
+  // Host sessions may report the disk filename for file-backed work and mark
+  // a snapshot as removed when its source file disappears.
+  sourceFile?: string;
+  removed?: boolean;
 }
 
 export type TextChange = { from: number; to: number; insert: string };

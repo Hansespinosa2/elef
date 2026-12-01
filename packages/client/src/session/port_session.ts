@@ -8,6 +8,8 @@
 // persistence (autosave timing, drafts, recovery) belongs to
 // createWorkSession in work_session.ts, not here.
 import type {
+  ElefError,
+  ElefErrorCategory,
   FlushResult,
   SessionStatus,
   TextChange,
@@ -25,11 +27,95 @@ export async function createPortSession(
   let text = snapshot.text
   let revision = snapshot.baseline.revision
   let disposed = false
+  let generation = 0
+  let inFlight: Promise<FlushResult> | null = null
   const statusHandlers = new Set<(status: SessionStatus) => void>()
   const externalHandlers = new Set<(snapshot: WorkSnapshot) => void>()
 
   function emitStatus(status: SessionStatus): void {
-    for (const handler of statusHandlers) handler(status)
+    if (disposed) return
+    for (const handler of statusHandlers) {
+      try {
+        handler(status)
+      } catch {
+        // A subscriber must not interrupt persistence or other subscribers.
+      }
+    }
+  }
+
+  function toError(error: unknown): ElefError {
+    const failure = error && typeof error === "object" ? error as { category?: unknown; code?: unknown; message?: unknown; retryable?: unknown } : null
+    const categories: readonly ElefErrorCategory[] = [
+      "not_found", "conflict", "permission_denied", "invalid_input", "invalid_document",
+      "invalid_archive", "unsupported_version", "storage_unavailable", "cancelled", "internal",
+      "unauthenticated", "entitlement_required"
+    ]
+    const rawCategory = failure?.category ?? failure?.code
+    const category = categories.find((candidate) => candidate === rawCategory) ?? "internal"
+    return {
+      category,
+      message: typeof failure?.message === "string" ? failure.message : String(error),
+      retryable: failure?.retryable === true
+    }
+  }
+
+  function notifyExternal(current: WorkSnapshot): void {
+    if (disposed) return
+    for (const handler of externalHandlers) {
+      try {
+        handler(current)
+      } catch {
+        // Isolate consumers from the host-owned save result.
+      }
+    }
+  }
+
+  async function runFlush(): Promise<FlushResult> {
+    if (disposed) {
+      return {
+        kind: "failed",
+        error: { category: "cancelled", message: "Session disposed.", retryable: false }
+      }
+    }
+    let capturedText = text
+    let capturedGeneration = generation
+    try {
+      const live = await ports.getWork(workId)
+      if (disposed) return { kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } }
+      if (generation !== capturedGeneration) {
+        capturedText = text
+        capturedGeneration = generation
+      }
+      if (live.text === capturedText && live.baseline.revision === revision) {
+        if (generation === capturedGeneration) emitStatus({ kind: "clean" })
+        return { kind: "clean", baseline: live.baseline }
+      }
+      emitStatus({ kind: "saving" })
+      const result = await ports.saveWork(workId, capturedText, { revision })
+      if (disposed) return { kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } }
+      if (result.kind === "saved") {
+        revision = result.baseline.revision
+        emitStatus(generation === capturedGeneration ? { kind: "clean" } : { kind: "dirty" })
+        return result
+      }
+      notifyExternal(result.current)
+      emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
+      return result
+    } catch (error) {
+      const failure = toError(error)
+      if (!disposed) emitStatus({ kind: "error", error: failure })
+      return { kind: "failed", error: failure }
+    }
+  }
+
+  function flush(): Promise<FlushResult> {
+    if (inFlight) return inFlight
+    const active = runFlush()
+    inFlight = active
+    void active.finally(() => {
+      if (inFlight === active) inFlight = null
+    })
+    return active
   }
 
   const session: WorkSession = {
@@ -39,49 +125,42 @@ export async function createPortSession(
       return text
     },
     applyLocalChange(change: TextChange) {
+      if (disposed) throw new Error("Session is disposed.")
       text = text.slice(0, change.from) + change.insert + text.slice(change.to)
+      generation += 1
       emitStatus({ kind: "dirty" })
     },
     replaceText(next: string) {
+      if (disposed) throw new Error("Session is disposed.")
       text = next
+      generation += 1
       emitStatus({ kind: "dirty" })
     },
     onExternalChange(handler: (snapshot: WorkSnapshot) => void) {
+      if (disposed) return () => {}
       externalHandlers.add(handler)
       return () => {
         externalHandlers.delete(handler)
       }
     },
     onStatus(handler: (status: SessionStatus) => void) {
+      if (disposed) return () => {}
       statusHandlers.add(handler)
+      try {
+        handler({ kind: "clean" })
+      } catch {
+        // Match emitStatus() isolation for initial notifications.
+      }
       return () => {
         statusHandlers.delete(handler)
       }
     },
-    async flush(): Promise<FlushResult> {
-      if (disposed) {
-        return {
-          kind: "failed",
-          error: { category: "invalid_input", message: "session disposed", retryable: false }
-        }
-      }
-      const live = await ports.getWork(workId)
-      if (live.text === text && live.baseline.revision === revision) {
-        return { kind: "clean", baseline: live.baseline }
-      }
-      emitStatus({ kind: "saving" })
-      const result = await ports.saveWork(workId, text, { revision })
-      if (result.kind === "saved") {
-        revision = result.baseline.revision
-        emitStatus({ kind: "clean" })
-        return result
-      }
-      for (const handler of externalHandlers) handler(result.current)
-      emitStatus({ kind: "clean" })
-      return result
-    },
+    flush,
     dispose() {
+      if (disposed) return
       disposed = true
+      statusHandlers.clear()
+      externalHandlers.clear()
     }
   }
   return session

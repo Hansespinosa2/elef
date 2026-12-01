@@ -125,6 +125,26 @@ test("work session carries identity and disposal state", async () => {
   second.session.dispose()
 })
 
+test("concurrent work-session flushes share one save", async () => {
+  const { session, state } = setup()
+  let releaseSave
+  const saveGate = new Promise(resolve => { releaseSave = resolve })
+  state.saveImpl = async () => {
+    await saveGate
+    return { content_hash: hash("b") }
+  }
+  await session.replaceText("local")
+
+  const first = session.flush()
+  const second = session.flush()
+  assert.equal(first, second)
+  await flush()
+  assert.equal(state.saves.length, 1)
+  releaseSave()
+  assert.equal((await first).kind, "saved")
+  session.dispose()
+})
+
 test("same-tick replacements keep the first writer and drop the stale one", async () => {
   let collisionText = "old"
   const { session } = setup({
@@ -438,6 +458,9 @@ test("work session stops polling after dispose", async () => {
     kind: "failed",
     error: { category: "cancelled", message: "Session is disposed.", retryable: false }
   })
+  let lateStatusCount = 0
+  session.onStatus(() => { lateStatusCount += 1 })
+  assert.equal(lateStatusCount, 0)
   await assert.rejects(session.replaceText("late"), /disposed/)
 })
 

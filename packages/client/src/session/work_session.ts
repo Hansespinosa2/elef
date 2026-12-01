@@ -29,10 +29,21 @@ import {
   type SaveSourceResult,
 } from "./save_flow.js"
 import { assertEditorAdapter, type EditorAdapterSetMeta } from "./editor_adapter.js"
+import type {
+  ElefError,
+  ElefErrorCategory,
+  FlushResult,
+  SessionStatus as ContractSessionStatus,
+  WorkId,
+  WorkKind,
+  WorkSession as ContractWorkSession,
+  WorkspaceId,
+  WorkSnapshot
+} from "@elef/contracts"
 
 let sessionEpoch = 0
 
-const ERROR_CATEGORIES: Record<string, string> = {
+const ERROR_CATEGORIES: Record<string, ElefErrorCategory> = {
   conflict: "conflict",
   not_found: "not_found",
   invalid_input: "invalid_input",
@@ -47,28 +58,9 @@ const ERROR_CATEGORIES: Record<string, string> = {
   cancelled: "cancelled"
 }
 
-export interface SessionElefError {
-  category: string
-  message: string
-  retryable: boolean
-}
-
-export type SessionStatus =
-  | { kind: "clean" }
-  | { kind: "dirty" }
-  | { kind: "saving" }
-  | { kind: "error"; error: SessionElefError }
-
-export interface SessionSnapshotNotification {
-  id: string
-  workspaceId: string
-  title: string
-  kind: string
-  text: string
-  sourceFile?: string | undefined
-  baseline: { revision: string }
-  removed?: boolean
-}
+export type SessionElefError = ElefError
+export type SessionStatus = ContractSessionStatus
+export type SessionSnapshotNotification = WorkSnapshot
 
 export interface SessionFileEvent {
   kind: string
@@ -107,11 +99,7 @@ export interface WorkSessionPolicy {
   clearTimer?: typeof clearTimeout
 }
 
-export type SessionFlushResult =
-  | { kind: "clean"; baseline: { revision: string } }
-  | { kind: "saved"; baseline: { revision: string } }
-  | { kind: "conflict"; current: SessionSnapshotNotification }
-  | { kind: "failed"; error: SessionElefError }
+export type SessionFlushResult = FlushResult
 
 function toElefError(error: unknown): SessionElefError {
   if (!error || typeof error !== "object") {
@@ -192,28 +180,41 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   let snapshotTimer: ReturnType<typeof setTimeout> | null = null
   let snapshotBusy = false
   let lastSnapshotErrorKey: unknown = null
+  let flushInFlight: Promise<SessionFlushResult> | null = null
   const externalHandlers = new Set<(snapshot: SessionSnapshotNotification) => void>()
   const statusHandlers = new Set<(status: SessionStatus) => void>()
 
   function currentSnapshot(): SessionSnapshotNotification {
     return {
-      id: workId,
-      workspaceId,
+      id: workId as WorkId,
+      workspaceId: workspaceId as WorkspaceId,
       title,
-      kind,
+      kind: kind as WorkKind,
       text: getText(),
-      sourceFile: work.source_file,
+      ...(work.source_file !== undefined ? { sourceFile: work.source_file } : {}),
       baseline: { revision: baseline }
     }
   }
 
   function reportError(error: unknown): void {
+    if (disposed) return
     lastError = toElefError(error)
-    onError(error)
+    try {
+      onError(error)
+    } catch {
+      // Error reporting belongs to a host subscriber and cannot break saving.
+    }
   }
 
   function notifyExternal(snapshot: SessionSnapshotNotification): void {
-    for (const handler of [...externalHandlers]) handler(snapshot)
+    if (disposed) return
+    for (const handler of [...externalHandlers]) {
+      try {
+        handler(snapshot)
+      } catch {
+        // One consumer must not prevent other subscribers from seeing changes.
+      }
+    }
   }
 
   function mapStatus(state?: string): SessionStatus {
@@ -235,7 +236,13 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   function notifyStatus(state: string): void {
     if (disposed) return
     const status = mapStatus(state)
-    for (const handler of [...statusHandlers]) handler(status)
+    for (const handler of [...statusHandlers]) {
+      try {
+        handler(status)
+      } catch {
+        // A subscriber must not interrupt save-flow state transitions.
+      }
+    }
   }
 
   const flow = createSaveFlow({
@@ -272,9 +279,21 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     materializeEdits,
     onState: (state, details) => {
       notifyStatus(state)
-      if (typeof onState === "function") onState(state, details)
+      if (typeof onState === "function") {
+        try {
+          onState(state, details)
+        } catch (error) {
+          reportError(error)
+        }
+      }
     },
-    onConflict,
+    onConflict: (conflict) => {
+      try {
+        onConflict(conflict)
+      } catch (error) {
+        reportError(error)
+      }
+    },
     onError: reportError,
     setTimer,
     clearTimer: clearTimerOption
@@ -320,12 +339,12 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
 
   async function handleChangedSnapshot(snapshot: ExternalSnapshot): Promise<void> {
     notifyExternal({
-      id: workId,
-      workspaceId,
+      id: workId as WorkId,
+      workspaceId: workspaceId as WorkspaceId,
       title,
-      kind,
+      kind: kind as WorkKind,
       text: snapshot.source,
-      sourceFile: snapshot.source_file,
+      ...(snapshot.source_file !== undefined ? { sourceFile: snapshot.source_file } : {}),
       baseline: { revision: snapshot.content_hash }
     })
     await flow.resolveExternalChange(workId, snapshot)
@@ -401,14 +420,20 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
 
   function onExternalChange(handler: (snapshot: SessionSnapshotNotification) => void): () => void {
     if (typeof handler !== "function") throw new TypeError("onExternalChange requires a handler.")
+    if (disposed) return () => {}
     externalHandlers.add(handler)
     return () => { externalHandlers.delete(handler) }
   }
 
   function onStatus(handler: (status: SessionStatus) => void): () => void {
     if (typeof handler !== "function") throw new TypeError("onStatus requires a handler.")
+    if (disposed) return () => {}
     statusHandlers.add(handler)
-    handler(mapStatus())
+    try {
+      handler(mapStatus())
+    } catch {
+      // Keep registration consistent with later status notifications.
+    }
     return () => { statusHandlers.delete(handler) }
   }
 
@@ -436,9 +461,19 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     return replaceText(current.slice(0, from) + insert + current.slice(to))
   }
 
-  async function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
+  async function runFlush(options?: { force?: boolean }): Promise<SessionFlushResult> {
+    if (disposed) {
+      return { kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } }
+    }
     const before = baseline
-    const ok = await flow.flush(options || {})
+    let ok: boolean
+    try {
+      ok = await flow.flush(options || {})
+    } catch (error) {
+      const failure = toElefError(error)
+      if (!disposed) notifyStatus("Save failed")
+      return { kind: "failed", error: failure }
+    }
     if (disposed) {
       return { kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } }
     }
@@ -447,12 +482,12 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
       return {
         kind: "conflict",
         current: {
-          id: workId,
-          workspaceId,
+          id: workId as WorkId,
+          workspaceId: workspaceId as WorkspaceId,
           title,
-          kind,
+          kind: kind as WorkKind,
           text: conflict.diskSource,
-          sourceFile: conflict.diskSourceFile,
+          ...(conflict.diskSourceFile !== undefined ? { sourceFile: conflict.diskSourceFile } : {}),
           baseline: { revision: conflict.diskHash }
         }
       }
@@ -464,6 +499,16 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
       }
     }
     return { kind: baseline === before ? "clean" : "saved", baseline: { revision: baseline } }
+  }
+
+  function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
+    if (flushInFlight) return flushInFlight
+    const active = runFlush(options)
+    flushInFlight = active
+    void active.finally(() => {
+      if (flushInFlight === active) flushInFlight = null
+    })
+    return active
   }
 
   function dispose(): void {
@@ -478,9 +523,9 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     flow.deactivate()
   }
 
-  return {
-    get workId() { return workId },
-    get kind() { return kind },
+  const session = {
+    get workId() { return workId as WorkId },
+    get kind() { return kind as WorkKind },
     get epoch() { return epoch },
     get disposed() { return disposed },
     get dirty() { return flow.dirty },
@@ -513,6 +558,9 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     // waiting out the five-minute cadence in real time.
     runSnapshotCadence
   }
+  const contractSession: ContractWorkSession = session
+  void contractSession
+  return session
 }
 
-export type WorkSession = ReturnType<typeof createWorkSession>
+export type WorkSession = ReturnType<typeof createWorkSession> & ContractWorkSession

@@ -124,6 +124,12 @@ Each mutable state has exactly one owner; anything else reads it through that ow
 | Local persistence, history, archives | `crates/local-store` + filesystem |
 | Native lifecycle, updater, windows | desktop host (`apps/desktop`) |
 
+`@elef/contracts` owns the host-neutral `WorkSession` lifecycle and its
+`WorkSnapshot` notifications. File-backed hosts may set `sourceFile`; a
+`removed` notification means the backing source disappeared while the current
+editor text remains available for recovery. Session implementations share
+single-flight flushes, typed failures, and disposed-subscriber behavior.
+
 ## Change routing
 
 Ask "which row owns the state or behavior?" and put the change there; add a host adapter only when a concrete platform capability differs.
