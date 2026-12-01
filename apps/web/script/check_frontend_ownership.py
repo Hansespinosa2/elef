@@ -797,6 +797,20 @@ desktop_source_reasons = {
     "editor-runtime-dev.js": "registers the full controller set for the Dev profile",
     "editor-runtime-stable.js": "registers the source-only controller set for the Stable profile",
     "export-transport.js": "drives the shared PPTX engine over IPC-resolved media into the native save dialog",
+    "file-library/application.ts": "wires the desktop-owned shell to shared client features and injected native ports",
+    "file-library/desktop_menu_keys.ts": "routes desktop menu chords to shared palette and presentation actions",
+    "file-library/diagnostics_export.ts": "maps the shared diagnostics export contract to the native save dialog",
+    "file-library/editor_binding.ts": "connects the shared editor surface to the native media transport",
+    "file-library/feature_flags.ts": "projects desktop feature availability onto host-shell controls",
+    "file-library/follow_heading_title.ts": "keeps the desktop document title synchronized after heading saves",
+    "file-library/performance_measurement.ts": "records host-shell timing around desktop work transitions",
+    "file-library/performance_metrics.d.mts": "types desktop performance entries emitted by the host shell",
+    "file-library/performance_metrics.mjs": "emits host-shell startup timing entries for desktop diagnostics",
+    "file-library/print.ts": "coordinates desktop print delivery and shared preview freeze lifecycle",
+    "file-library/renderer_worker_client.ts": "adapts the shared renderer worker protocol to the desktop worker",
+    "file-library/request_identity.ts": "guards desktop work requests against stale asynchronous responses",
+    "file-library/types.ts": "types the injected desktop platform and file-library contracts",
+    "file-library/work_open_flow.ts": "coordinates the desktop work-open workflow through shared session ports",
     "file-library-transport-base.js": "maps the profile-shared operations to the native file-library command surface",
     "file-library-transport-stable.js": "re-exports the graph-free transport for the Stable profile",
     "file-library-transport.js": "extends the shared transport base with the Dev-only graph reader",
@@ -817,7 +831,7 @@ desktop_source_reasons = {
 actual_desktop_sources = {
     path.relative_to(desktop_sources).as_posix()
     for path in desktop_sources.rglob("*")
-    if path.is_file() and path.suffix == ".js"
+    if path.is_file() and path.suffix in {".js", ".mjs", ".ts", ".mts"}
 }
 check(
     actual_desktop_sources == set(desktop_source_reasons),
@@ -846,14 +860,37 @@ check(
     all((path.suffix not in {'.html', '.css'} for path in (ROOT / 'apps/desktop/frontend/src').rglob('*'))),
     lambda: 'HTML and CSS product source must stay in apps/web/app/'
 )
-desktop_frontend_dom_violations = []
-for path in (ROOT / "apps/desktop/frontend/src").rglob("*.js"):
-    source = path.read_text()
-    if re.search(r"document\.(?:querySelector|createElement|body|documentElement)|\.textContent|\.innerHTML|\.classList", source):
-        desktop_frontend_dom_violations.append(path.relative_to(ROOT).as_posix())
+desktop_dom_host_sources = {
+    "file-library/application.ts": "mounts the desktop host shell and delegates product views to shared packages",
+    "file-library/feature_flags.ts": "projects host feature state onto controls from the Rails-owned desktop template",
+    "file-library/print.ts": "coordinates native print lifecycle against the shared preview DOM",
+    "export-transport.js": "prepares shared PPTX media in a detached DOM stage for native export delivery",
+}
+desktop_frontend_sources = [
+    path
+    for path in desktop_sources.rglob("*")
+    if path.is_file() and path.suffix in {".js", ".mjs", ".ts", ".mts"}
+]
+desktop_dom_sources = set()
+for path in desktop_frontend_sources:
+    source = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("//"))
+    if re.search(
+        r"document\.(?:querySelector|createElement|body|documentElement)|\.textContent|\.innerHTML|\.classList|\.querySelector",
+        source,
+    ):
+        desktop_dom_sources.add(path.relative_to(desktop_sources).as_posix())
+desktop_frontend_dom_violations = sorted(desktop_dom_sources - set(desktop_dom_host_sources))
 check(
     not desktop_frontend_dom_violations,
-    lambda: 'Desktop frontend adapters must not implement product DOM or presentation logic: ' + ', '.join(desktop_frontend_dom_violations)
+    lambda: 'Desktop frontend DOM access must stay in the reviewed host-shell modules: ' + ', '.join(desktop_frontend_dom_violations)
+)
+check(
+    desktop_dom_sources == set(desktop_dom_host_sources),
+    lambda: f'Desktop host-shell DOM exceptions need an explicit reason; missing classification: {sorted(desktop_dom_sources - set(desktop_dom_host_sources))}; stale classification: {sorted(set(desktop_dom_host_sources) - desktop_dom_sources)}'
+)
+check(
+    "innerHTML" not in desktop_application and "document.createElement" not in desktop_application,
+    lambda: 'the desktop shell must mount shared product views instead of rendering duplicate product markup'
 )
 for shared_test in ("authoring-settings.test.js", "work-open-flow.test.js", "feature-flags.test.js", "renderer-client.test.js", "renderer.test.js", "renderer-fixtures.test.js"):
     check(
