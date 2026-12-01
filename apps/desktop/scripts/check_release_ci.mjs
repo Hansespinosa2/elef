@@ -38,13 +38,23 @@ function runBodies(workflow) {
   const lines = workflow.split("\n")
   const bodies = []
   for (let index = 0; index < lines.length; index += 1) {
-    const header = /^([ ]*)(-[ ]+)?run:\s*[|>][+-]?\s*$/.exec(lines[index])
+    const header = /^([ ]*)(-[ ]+)?run:\s*[|>]([+-]?[1-9][+-]?|[+-])?\s*$/.exec(lines[index])
     if (!header) continue
-    const indentation = header[1].length + (header[2]?.length ?? 0)
+    const parentIndent = header[2] ? header[1].length : Math.max(0, header[1].length - 2)
+    const explicitIndent = header[3]?.match(/[1-9]/)
+    let bodyIndent = explicitIndent ? parentIndent + Number(explicitIndent[0]) : null
     const body = []
     for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
       const line = lines[cursor]
-      if (line.trim() && line.match(/^\s*/)[0].length <= indentation) break
+      if (line.trim()) {
+        const lineIndent = line.match(/^[ ]*/)[0].length
+        if (bodyIndent === null) {
+          if (lineIndent <= parentIndent) break
+          bodyIndent = lineIndent
+        } else if (lineIndent < bodyIndent) {
+          break
+        }
+      }
       body.push(line)
     }
     bodies.push(body.join("\n"))
@@ -62,10 +72,16 @@ const parserCanary = [
   "    steps:",
   "      - uses: actions/checkout@0123456789012345678901234567890123456789",
   "      - run: >-",
-  "          echo ${{ github.ref_name }}"
+  "        echo ${{ github.ref_name }}",
+  "      - name: Explicit indentation canary",
+  "        run: |2-",
+  "        echo ${{ github.base_ref }}"
 ].join("\n")
 assert.deepEqual(actionReferences(parserCanary), ["actions/checkout@0123456789012345678901234567890123456789"])
-assert.deepEqual(runBodies(parserCanary), ["          echo ${{ github.ref_name }}"])
+assert.deepEqual(runBodies(parserCanary), [
+  "        echo ${{ github.ref_name }}",
+  "        echo ${{ github.base_ref }}"
+])
 assert.match(parserCanary, /^  ([a-z0-9_-]+):$/m, "job parsing must recognize underscore IDs such as scan_ruby")
 
 // Every external Action is pinned to an immutable commit. Dependabot keeps
