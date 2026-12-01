@@ -1458,6 +1458,13 @@ function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof pro
       cursor += 1
       continue
     }
+    if (character === 0x0a || character === 0x0d) {
+      if (character === 0x0d && source.charCodeAt(cursor + 1) === 0x0a) cursor += 1
+      cursor += 1
+      lineIndent = 0
+      atLineStart = true
+      continue
+    }
     if (character === 0x09 && !atLineStart) {
       cursor += 1
       continue

@@ -80,7 +80,7 @@ test("document preview renders basic Markdown with safe content-addressed local 
 })
 
 test("preview handles dense empty comments without retaining per-comment parser state", () => {
-  const source = "<!---->".repeat(100_000)
+  const source = "<!---->".repeat(100_000) + "\n"
   const preview = renderPreviewCore({ kind: "document", source })
 
   assert.equal(preview.editor_map.source_length, source.length)

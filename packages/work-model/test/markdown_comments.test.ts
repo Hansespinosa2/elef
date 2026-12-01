@@ -33,6 +33,20 @@ test("projection bounds allocations for a dense run of empty comments", () => {
   assert.deepEqual(comments.at(-1), { from: source.length - 7, to: source.length })
 })
 
+test("projection bounds allocations for dense empty comments followed by a line ending", () => {
+  for (const lineEnding of ["\n", "\r", "\r\n"]) {
+    const source = "<!---->".repeat(100_000) + lineEnding
+    const projection = projectMarkdownComments(source)
+
+    assert.equal(projection.text, "")
+    assert.deepEqual(projection.removedRanges, [{ from: 0, to: source.length }])
+    assert.equal(projection.originalOffset(0), 0)
+    assert.equal(projection.originalOffset(0, "after"), source.length)
+    assert.equal(projection.projectedOffset(source.length), 0)
+    assert.equal(projection.isRemovedOffset(source.length - 1), true)
+  }
+})
+
 test("a dense empty-comment prefix keeps a following thematic break out of front matter parsing", () => {
   const source = `${"<!---->".repeat(4_500_000)}\n---\ntitle: x\n---\n# visible <!-- draft -->`
   assert.equal(omitMarkdownComments(source), "---\ntitle: x\n---\n# visible ")
