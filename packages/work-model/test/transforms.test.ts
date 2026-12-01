@@ -99,6 +99,15 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
     withFrontMatterValue('---\nitems: [!foo "Paul # literal", b] # rationale\n---\n# Body', "items", "[c]"),
     "---\nitems: [c] # rationale\n---\n# Body"
   )
+  const notedAnchoredFlow = '---\nitems: &items [\n  "A",\n  <!-- keep this note -->\n  "B"]\nother: x\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(notedAnchoredFlow, "items", "[c]"),
+    '---\nitems: &items [c] <!-- keep this note -->\nother: x\n---\n# Body'
+  )
+  assert.equal(
+    withFrontMatterValue(notedAnchoredFlow, "items", null),
+    '---\n<!-- keep this note -->\nother: x\n---\n# Body'
+  )
 })
 
 test("front matter key lookup matches whole keys at line start", () => {

@@ -374,6 +374,7 @@ class WorkSearch
     fence = nil
     inside_comment = false
     stopped = false
+    list_indents_by_quote_depth = Hash.new { |indents, depth| indents[depth] = [] }
     merge_block = lambda do
       if block_state
         block_state[:contexts].each_with_index do |context, index|
@@ -427,7 +428,17 @@ class WorkSearch
           inside_comment = true
           cursor = opener + 4
         end
+        list_line, list_quote_depth = strip_markdown_quote_container(visible_line)
+        update_markdown_list_context(list_line, list_indents_by_quote_depth[list_quote_depth])
         fence_line, quote_depth, list_indent = strip_markdown_fence_prefix(visible_line)
+        if list_indent.zero? && (container_indent = list_indents_by_quote_depth[quote_depth].last)
+          leading_whitespace = /\A[ \t]*/.match(fence_line)&.[](0).to_s
+          leading_columns = markdown_indent_columns(leading_whitespace)
+          if leading_columns >= container_indent && leading_columns <= container_indent + 3
+            fence_line = strip_markdown_fence_indent(fence_line, container_indent).to_s
+            list_indent = container_indent
+          end
+        end
         marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(fence_line)
         if marker && !(marker[1].start_with?("`") && marker[2].include?("`"))
           fence = {
@@ -480,17 +491,18 @@ class WorkSearch
     list_indent = 0
     loop do
       whitespace = /\A[ \t]{0,3}/.match(line.slice(cursor..).to_s)&.[](0).to_s
-      cursor += whitespace.length
-      if line[cursor] == ">"
+      marker_cursor = cursor + whitespace.length
+      if line[marker_cursor] == ">"
+        cursor = marker_cursor
         quote_depth += 1
         cursor += 1
         cursor += 1 if line[cursor] == " " || line[cursor] == "\t"
         next
       end
-      list_marker = /\A(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.match(line.slice(cursor..).to_s)
+      list_marker = /\A(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.match(line.slice(marker_cursor..).to_s)
       if list_marker
         list_indent += markdown_indent_columns(whitespace) + markdown_indent_columns(list_marker[0])
-        cursor += list_marker[0].length
+        cursor = marker_cursor + list_marker[0].length
         next
       end
       break
@@ -522,6 +534,32 @@ class WorkSearch
 
   def markdown_indent_columns(value)
     value.each_char.sum { |character| character == "\t" ? 4 : 1 }
+  end
+
+  def update_markdown_list_context(line, list_indents)
+    return if line.strip.empty?
+
+    whitespace = /\A[ \t]*/.match(line)&.[](0).to_s
+    indentation = markdown_indent_columns(whitespace)
+    list_indents.pop while list_indents.any? && indentation < list_indents.last
+    marker = /\A(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.match(line.slice(whitespace.length..).to_s)
+    list_indents << indentation + markdown_indent_columns(marker[0]) if marker
+  end
+
+  def strip_markdown_quote_container(line)
+    cursor = 0
+    quote_depth = 0
+    loop do
+      whitespace = /\A[ \t]{0,3}/.match(line.slice(cursor..).to_s)&.[](0).to_s
+      marker_cursor = cursor + whitespace.length
+      break unless line[marker_cursor] == ">"
+
+      cursor = marker_cursor + 1
+      cursor += 1 if line[cursor] == " " || line[cursor] == "\t"
+      quote_depth += 1
+    end
+
+    [quote_depth.zero? ? line : line.slice(cursor..).to_s, quote_depth]
   end
 
   def strip_markdown_quote_prefixes(line, quote_depth)

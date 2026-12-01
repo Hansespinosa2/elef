@@ -298,13 +298,16 @@ class WorkSearchTest < ActiveSupport::TestCase
 
   test "large comment-free aliases remain searchable through bounded chunks" do
     work = Document.create!(workspace: @workspace, title: "Large alias owner", source: "No match")
-    work.document_aliases.create!(workspace: @workspace, alias_name: "Needle#{' suffix' * 100}")
+    alias_record = work.document_aliases.create!(workspace: @workspace, alias_name: "Needle#{' suffix' * 100}")
     entry = { work: work, normalized_title: "large alias owner", alias_contexts: [nil] }
     search = WorkSearch.new("Needle", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
     chunk_queries = []
     subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
       sql = payload[:sql].to_s
-      chunk_queries << sql if sql.match?(/substring\(alias_name from \d+ for 5\)/i)
+      alias_id_bound = Array(payload[:binds]).any? do |bind|
+        bind.respond_to?(:value_before_type_cast) && bind.value_before_type_cast.to_i == alias_record.id
+      end
+      chunk_queries << sql if alias_id_bound && sql.match?(/substring\(alias_name from \d+ for 5\)/i)
     end
 
     begin
@@ -347,14 +350,14 @@ class WorkSearchTest < ActiveSupport::TestCase
     entry = { work: work, title: work.title, alias_contexts: [nil] }
     matches = []
 
-    search.send(:project_sources, [entry], ["SearchableCodeToken"], lambda do |_work, _title, _aliases, _source, source_matches|
+    search.send(:project_sources, [entry], ["searchablecodetoken"], lambda do |_work, _title, _aliases, _source, source_matches|
       matches << source_matches
     end, max_render_bytes: 10, max_batch_bytes: 8, max_source_scan_characters: 7)
 
     score, matched_in, context = search.send(
       :score_work,
       work,
-      ["SearchableCodeToken"],
+      ["searchablecodetoken"],
       work.title,
       [nil],
       "",
@@ -372,14 +375,14 @@ class WorkSearchTest < ActiveSupport::TestCase
     entry = { work: work, title: work.title, alias_contexts: [nil] }
     matches = []
 
-    search.send(:project_sources, [entry], ["HiddenCodeToken"], lambda do |_work, _title, _aliases, _source, source_matches|
+    search.send(:project_sources, [entry], ["hiddencodetoken"], lambda do |_work, _title, _aliases, _source, source_matches|
       matches << source_matches
     end, max_render_bytes: 10, max_batch_bytes: 8, max_source_scan_characters: 7)
 
     assert_equal [0, nil, nil], search.send(
       :score_work,
       work,
-      ["HiddenCodeToken"],
+      ["hiddencodetoken"],
       work.title,
       [nil],
       "",
@@ -435,10 +438,35 @@ class WorkSearchTest < ActiveSupport::TestCase
     work = Document.create!(workspace: @workspace, title: "Nested list code", source: source)
     search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
 
-    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["hiddentoken"], chunk_characters: 7)
+    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["codetoken", "hiddentoken"], chunk_characters: 7)
 
-    assert_equal [nil], matches[:field_matches]
-    assert_equal [nil], matches[:contexts]
+    assert_equal [:content, nil], matches[:field_matches]
+    assert_match(/CodeToken/, matches[:contexts][0])
+    assert_nil matches[:contexts][1]
+  end
+
+  test "indented fence-like code does not expose a following hidden comment" do
+    source = "<!-- trigger -->\n- outer\n  - inner\n    ```text\n    CodeToken\n    ```\n  <!-- HiddenToken -->\n"
+    work = Document.create!(workspace: @workspace, title: "Indented nested code", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["codetoken", "hiddentoken"], chunk_characters: 7)
+
+    assert_equal [:content, nil], matches[:field_matches]
+    assert_match(/CodeToken/, matches[:contexts][0])
+    assert_nil matches[:contexts][1]
+  end
+
+  test "oversized fenced search recognizes list fences nested in blockquotes" do
+    source = "<!-- trigger -->\n> - outer\n>   - inner\n>     ```text\n>     CodeToken\n>     ```\n>     <!-- HiddenToken -->\n"
+    work = Document.create!(workspace: @workspace, title: "Quoted nested list code", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["codetoken", "hiddentoken"], chunk_characters: 7)
+
+    assert_equal [:content, nil], matches[:field_matches]
+    assert_match(/CodeToken/, matches[:contexts][0])
+    assert_nil matches[:contexts][1]
   end
 
   test "oversized commented source is screened before its text is selected" do
@@ -456,7 +484,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     end
     screened_sources = []
     begin
-      search.send(:project_sources, [entry], ["needle"], lambda do |_work, _title, _aliases, source|
+      search.send(:project_sources, [entry], ["needle"], lambda do |_work, _title, _aliases, source, _matches|
         screened_sources << source
       end, max_render_bytes: 10, max_batch_bytes: 100)
     ensure
@@ -474,14 +502,14 @@ class WorkSearchTest < ActiveSupport::TestCase
     entry = { work: work, title: work.title, alias_contexts: [] }
     searched = []
 
-    search.send(:project_sources, [entry], ["VisibleSourceAboveLimit"], lambda do |_work, _title, _aliases, value, matches|
+    search.send(:project_sources, [entry], ["visiblesourceabovelimit"], lambda do |_work, _title, _aliases, value, matches|
       searched << [value, matches]
     end, max_render_bytes: 10, max_batch_bytes: 5, max_source_scan_characters: 8)
 
     score, matched_in, context = search.send(
       :score_work,
       work,
-      ["VisibleSourceAboveLimit"],
+      ["visiblesourceabovelimit"],
       work.title,
       [],
       searched.first&.first,

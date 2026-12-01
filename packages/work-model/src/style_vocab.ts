@@ -346,9 +346,23 @@ interface YamlFlowValueSpan {
   comments: string[];
 }
 
-function yamlFlowValueSpan(source: string, valueStart: number, metadataEnd: number): YamlFlowValueSpan | null {
+function yamlFlowValueSpan(
+  source: string,
+  valueStart: number,
+  metadataEnd: number,
+  markdownComments: readonly { start: number; end: number }[]
+): YamlFlowValueSpan | null {
   let collectionStart = valueStart
+  let markdownCommentIndex = 0
   while (collectionStart < metadataEnd) {
+    while (markdownComments[markdownCommentIndex] && markdownComments[markdownCommentIndex]!.end <= collectionStart) {
+      markdownCommentIndex += 1
+    }
+    const comment = markdownComments[markdownCommentIndex]
+    if (comment && comment.start <= collectionStart && collectionStart < comment.end) {
+      collectionStart = comment.end
+      continue
+    }
     if (/\s/.test(source[collectionStart] ?? "")) {
       collectionStart += 1
       continue
@@ -368,6 +382,14 @@ function yamlFlowValueSpan(source: string, valueStart: number, metadataEnd: numb
   let scalarExpected = true
 
   for (let index = collectionStart + 1; index < metadataEnd; index += 1) {
+    while (markdownComments[markdownCommentIndex] && markdownComments[markdownCommentIndex]!.end <= index) {
+      markdownCommentIndex += 1
+    }
+    const markdownComment = markdownComments[markdownCommentIndex]
+    if (markdownComment && markdownComment.start <= index && index < markdownComment.end) {
+      index = markdownComment.end - 1
+      continue
+    }
     const character = source[index] ?? ""
     if (quote === '"') {
       if (character === "\\") index += 1
@@ -465,18 +487,22 @@ function updateFrontMatterLine(
   const contentEnd = line.end - lineEnding.length
   const remove = value === null || value === undefined
   const commentsStayOnLine = lineComments.every(comment => comment.start >= line.start && comment.end <= contentEnd)
-  const flowValue = lineComments.length ? null : yamlFlowValueSpan(source, valueStart, metadataEnd)
+  const flowValue = yamlFlowValueSpan(source, valueStart, metadataEnd, comments)
   if (flowValue) {
     const indentation = /^[ \t]*/.exec(line.text)?.[0] ?? ""
     const eol = flowValue.lineEnding || lineEnding || "\n"
+    const retainedMarkdownComments = comments.filter(comment => comment.start < flowValue.end && flowValue.start < comment.end)
+    if (retainedMarkdownComments.some(comment => comment.start < flowValue.start || comment.end > flowValue.end)) return source
+    const retainedNotes = retainedMarkdownComments.map(comment => `${indentation}${source.slice(comment.start, comment.end)}`)
+    const movedYamlComments = flowValue.comments.map(comment => `${indentation}${comment}`).join(eol)
     if (remove) {
-      const retainedComments = flowValue.comments.map(comment => `${indentation}${comment}`).join(eol)
+      const retainedComments = [...flowValue.comments.map(comment => `${indentation}${comment}`), ...retainedNotes].join(eol)
       const replacement = retainedComments ? `${retainedComments}${eol}` : ""
       return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
     }
-    const movedComments = flowValue.comments.map(comment => `${indentation}${comment}`).join(eol)
-    const replacement = source.slice(line.start, flowValue.start) + value + flowValue.suffix +
-      (movedComments ? `${eol}${movedComments}` : "") + flowValue.lineEnding
+    const noteSuffix = retainedNotes.length ? ` ${retainedNotes.join(" ")}` : ""
+    const replacement = source.slice(line.start, flowValue.start) + value + noteSuffix + flowValue.suffix +
+      (movedYamlComments ? `${eol}${movedYamlComments}` : "") + flowValue.lineEnding
     return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
   }
   if (!lineComments.length) {
