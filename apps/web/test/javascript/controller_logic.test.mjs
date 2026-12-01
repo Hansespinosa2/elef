@@ -78,6 +78,7 @@ const LineageGraphController = await loadController("lineage_graph")
 const MermaidDiagramsController = await loadController("mermaid_diagrams", {
   base: sharedControllerPath,
   overrides: {
+    "@elef/client/editor": "const renderPythonBlocks = element => globalThis.__renderPythonBlocks(element)\n",
     "./mermaid_runtime.js": "const renderMermaidDiagrams = element => globalThis.__renderMermaidDiagrams(element)\n"
   }
 })
@@ -517,6 +518,7 @@ test("command palette restores focus once across close and native dialog dismiss
 test("Mermaid mutation render requests coalesce into one animation frame", () => {
   const callbacks = new Map()
   const renders = []
+  const pythonRenders = []
   let nextId = 0
   const restoreFrame = replaceGlobal("requestAnimationFrame", callback => {
     const id = ++nextId
@@ -527,6 +529,10 @@ test("Mermaid mutation render requests coalesce into one animation frame", () =>
   const restoreRender = replaceGlobal("__renderMermaidDiagrams", element => {
     renders.push(element)
     return Promise.resolve()
+  })
+  const restorePythonRender = replaceGlobal("__renderPythonBlocks", element => {
+    pythonRenders.push(element)
+    return Promise.resolve(false)
   })
   const element = { id: "rendered-work" }
   const controller = new MermaidDiagramsController()
@@ -540,12 +546,14 @@ test("Mermaid mutation render requests coalesce into one animation frame", () =>
     callbacks.delete(id)
     callback()
   } finally {
+    restorePythonRender()
     restoreRender()
     restoreCancel()
     restoreFrame()
   }
 
   assert.deepEqual(renders, [element])
+  assert.deepEqual(pythonRenders, [element])
   assert.equal(controller.renderFrame, null)
 })
 
