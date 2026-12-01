@@ -2,10 +2,15 @@ module DocumentLinks
   module Renderer
     module_function
 
-    def render(markdown, documents: nil, workspace: nil, media_resolver: nil, static_python_fence_lines: [])
+    def render(markdown, documents: nil, workspace: nil, media_resolver: nil, static_python_fence_lines: [], projected: false)
       source = markdown.to_s
       unless source.include?("[[")
-        return Source::Renderer.render(markdown, media_resolver: media_resolver, static_python_fence_lines: static_python_fence_lines)
+        return Source::Renderer.render(
+          markdown,
+          media_resolver: media_resolver,
+          static_python_fence_lines: static_python_fence_lines,
+          projected: projected
+        )
       end
 
       workspace ||= documents&.first&.workspace || Workspace.default
@@ -14,7 +19,8 @@ module DocumentLinks
         source,
         media_resolver: media_resolver,
         document_nodes: javascript_document_nodes(documents),
-        static_python_fence_lines: static_python_fence_lines
+        static_python_fence_lines: static_python_fence_lines,
+        projected: projected
       ).html_safe
     end
 

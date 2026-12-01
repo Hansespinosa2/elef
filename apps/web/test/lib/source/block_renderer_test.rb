@@ -45,6 +45,23 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     assert_equal 1, Nokogiri::HTML.fragment(html).css(".elef-python-block").length
   end
 
+  test "reader renders projected Markdown without projecting comment splices twice" do
+    source = "<!<!-- draft -->--visible-->"
+    parsed = Source::Document.parse(source, source_name: "Comment splice", mode: :document)
+
+    assert_equal "<!--visible-->", parsed.slides.first.blocks.first.markdown
+
+    html = Source::BlockRenderer.render(
+      source,
+      parsed: parsed,
+      documents: [],
+      workspace: Object.new
+    )
+
+    assert_includes html, "&lt;!--visible--&gt;"
+    refute_includes html, "draft"
+  end
+
   test "keeps an empty first heading editable and maps a trailing blank paragraph" do
     empty_title_source = "# "
     empty_title_map = Source::Document.editor_map(empty_title_source, mode: :document)

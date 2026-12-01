@@ -54,7 +54,8 @@ module Source
               documents: documents,
               workspace: workspace,
               media_resolver: media_resolver,
-              static_python_fence_lines: block.static_python_fence_lines
+              static_python_fence_lines: block.static_python_fence_lines,
+              projected: true
             )
           end
           rendered = editable_media(rendered, block.markdown) if valid_mapping && mapped[:kind] == "image"
@@ -94,7 +95,8 @@ module Source
               documents: documents,
               workspace: workspace,
               media_resolver: media_resolver,
-              static_python_fence_lines: block.static_python_fence_lines
+              static_python_fence_lines: block.static_python_fence_lines,
+              projected: true
             )
           end
           %(<div class="document-block #{classes}" data-source-anchor="line-#{line}" data-source-line="#{line}">#{content}</div>)
@@ -106,7 +108,8 @@ module Source
             documents: documents,
             workspace: workspace,
             media_resolver: media_resolver,
-            static_python_fence_lines: slide.static_python_fence_lines
+            static_python_fence_lines: slide.static_python_fence_lines,
+            projected: true
           ),
           source
         )
@@ -166,7 +169,8 @@ module Source
         host_mode: host_mode,
         media_resolver: media_resolver,
         document_nodes: DocumentLinks::Renderer.javascript_document_nodes(Array(documents)),
-        static_python_fence_lines: static_python_fence_lines
+        static_python_fence_lines: static_python_fence_lines,
+        projected: true
       )
     end
 
