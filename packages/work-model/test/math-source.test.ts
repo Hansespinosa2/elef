@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mathSourceAt, scanMathSource, sourceIsEscaped } from "../src/math_source.js";
+import { displayMathFenceOpenAtEnd, mathSourceAt, scanMathSource, sourceIsEscaped } from "../src/math_source.js";
 import { omitMarkdownComments } from "../src/markdown_comments.js";
 
 test("math delimiters preserve reader offsets, raw content, and display mode", () => {
@@ -141,6 +141,10 @@ test("an unfinished quote note hides math only through its quote boundary", () =
   assert.deepEqual(scanMathSource(source).map(math => math.interior), ["x"])
 })
 
+test("an unfinished quote opener without any closer leaves its math visible", () => {
+  assert.deepEqual(scanMathSource("> <!-- unfinished $shown$").map(math => math.interior), ["shown"])
+})
+
 test("math comment recovery skips another container's closer for a later matching closer", () => {
   const source = [
     "before <!-- note",
@@ -223,6 +227,11 @@ test("double-dollar math closes across a comment omitted from the visible source
   }
 })
 
+test("an escaped double-dollar pair does not close an inline display opener", () => {
+  assert.equal(displayMathFenceOpenAtEnd("$$x \\$$"), true);
+  assert.equal(displayMathFenceOpenAtEnd("$$x $$"), false);
+});
+
 test("the earliest comment-spliced display closer wins over a later raw pair", () => {
   const source = "$$x$<!-- note -->$$"
   const closerEnd = source.indexOf("-->") + 4
@@ -268,6 +277,11 @@ test("display closer scanning consumes many comments in one forward pass", () =>
   const source = `$$${"<!-- $ -->".repeat(1_200)}$$`;
   assert.equal(mathSourceAt(source)?.display, true);
 });
+
+test("display closer scanning skips comment-owned dollar pairs in one forward pass", () => {
+  const source = `$$x ${"<!-- $$ -->".repeat(1_200)}$<!-- splice -->$`;
+  assert.equal(mathSourceAt(source)?.display, true);
+})
 
 test("math scanning disables repeated closer searches after an unfinished comment", () => {
   const slash = String.fromCharCode(92);

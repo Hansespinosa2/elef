@@ -10,6 +10,7 @@ import {
   removeBlock,
   normalizeThemeValue,
   normalizeTypographyValue,
+  readStyle,
   readStyleOverrides,
   replaceFirstHeading,
   sourceAnchorLines,
@@ -56,6 +57,24 @@ test("style overrides report explicit valid values and null otherwise", () => {
   assert.deepEqual(readStyleOverrides("---\r\ntheme: dark\r\n---\r\n# T"), { theme: "dark", typography: null })
   assert.deepEqual(readStyleOverrides("\uFEFF---\ntheme: dark\n---\n# T"), { theme: "dark", typography: null })
   assert.deepEqual(readStyleOverrides("---\n theme: dark\ntitle: x\n---\n# T"), { theme: null, typography: null })
+})
+
+test("appearance updates preserve quoted keys and find YAML comments outside scalar values", () => {
+  const quotedKey = "---\ntitle: A\n\"theme\": dark\n---\n# Body"
+  assert.equal(withFrontMatterValue(quotedKey, "theme", "light"), "---\ntitle: A\n\"theme\": light\n---\n# Body")
+  assert.equal(withFrontMatterValue(quotedKey, "theme", null), "---\ntitle: A\n---\n# Body")
+  assert.equal(
+    withFrontMatterValue('---\ntheme: "A # B"\n---\n# Body', "theme", '"C"'),
+    '---\ntheme: "C"\n---\n# Body'
+  )
+  assert.equal(
+    withFrontMatterValue('---\ntheme: "A # B" # rationale\n---\n# Body', "theme", '"C"'),
+    '---\ntheme: "C" # rationale\n---\n# Body'
+  )
+  const notedValue = '---\ntheme: <!-- keep --> dark # rationale\n---\n# Body'
+  const updatedNotedValue = withFrontMatterValue(notedValue, "theme", "light")
+  assert.equal(updatedNotedValue, '---\ntheme: <!-- keep --> light # rationale\n---\n# Body')
+  assert.equal(readStyle(updatedNotedValue).theme, "light")
 })
 
 test("front matter key lookup matches whole keys at line start", () => {
@@ -124,6 +143,17 @@ test("front matter writes preserve the file line endings and match keys literall
   )
   assert.throws(() => withFrontMatterValue(null, "theme", "dark"), TypeError)
   assert.throws(() => withFrontMatterValue("# T\n", "", "dark"), TypeError)
+})
+
+test("deleting a slide counts CRLF as one line ending when joining an unfinished quote note", () => {
+  const source = "> <!-- unfinished\r\n---\r\nRemoved\r\n> suffix"
+  const delimiterStart = source.indexOf("---")
+  const suffixStart = source.indexOf("> suffix")
+  const result = deleteSlide(source, [
+    { range: { start: 0, end: delimiterStart }, delimiter_range: { start: delimiterStart, end: delimiterStart + 5 } },
+    { range: { start: delimiterStart + 5, end: suffixStart }, delimiter_range: null }
+  ], 1)
+  assert.equal(result, "> <!-- unfinished\r\n\r\n> suffix")
 })
 
 test("appearance values still validate before delegating", () => {
@@ -206,6 +236,38 @@ test("heading renames keep retained note delimiters outside a newly typed code s
   const renamed = replaceFirstHeading(source, "New" + tick)
   assert.doesNotMatch(omitMarkdownComments(renamed), /draft/)
   assert.match(renamed, /<!-- draft/);
+
+  const crossing = replaceFirstHeading("# Old <!-- keep ` -->\n", "`new <!--")
+  assert.match(crossing, /\\<!--/)
+  assert.match(crossing, /<!-- keep/)
+  assert.match(omitMarkdownComments(crossing), /`new \\<!--/)
+})
+
+test("moving slides accepts closed fences and inline code containing fence markers", () => {
+  const source = "`contains ``` ticks`\n\n> ```\n> code\n> ```\n---\nB\n---\nC"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 3)
+  assert.ok(moveSlide(source, map, 0, 1))
+})
+
+test("moving slides refuses to place a separator after an open display-math fence", () => {
+  const source = "$$\n---\nB\n---\nC"
+  const firstSeparator = source.indexOf("---")
+  const secondSeparator = source.indexOf("---", firstSeparator + 3)
+  const map = { slides: [
+    { range: { start: 0, end: firstSeparator }, delimiter_range: { start: firstSeparator, end: firstSeparator + 4 } },
+    { range: { start: firstSeparator + 4, end: secondSeparator }, delimiter_range: { start: secondSeparator, end: secondSeparator + 4 } },
+    { range: { start: secondSeparator + 4, end: source.length }, delimiter_range: null }
+  ] }
+  assert.equal(moveSlide(source, map, 0, 1), null)
+})
+
+test("moving slides refuses an unfinished comment that could capture a moved slide", () => {
+  const source = "A\n---\nB\n\n<!-- unfinished"
+  const map = buildEditorMap(source)
+
+  assert.equal(map.slides.length, 2)
+  assert.equal(moveSlide(source, map, 0, 1), null)
 })
 
 test("rename, source anchors and block removal preserve source notes", () => {

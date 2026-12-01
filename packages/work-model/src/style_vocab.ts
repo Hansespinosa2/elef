@@ -195,7 +195,8 @@ export function initialFrontMatter(source: string): FrontMatter | null {
   if (closingIndex < 0) return null
   const metadataLines = lines.slice(1, closingIndex)
   const hasRootField = metadataLines.some(line => {
-    const key = /^[ \t]*([A-Za-z_][\w-]*)\s*:/.exec(line.text)?.[1]
+    const match = /^[ \t]*(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w-]*|[0-9]+))\s*:/.exec(line.text)
+    const key = match?.[1] ?? match?.[2] ?? match?.[3]
     return Boolean(key && topLevelFrontMatterField(source, line, key, projection.comments))
   })
   const closing = lines[closingIndex]
@@ -254,6 +255,55 @@ function lineContainsOnlyCommentsAndWhitespace(
   return !source.slice(cursor, contentEnd).trim()
 }
 
+function yamlTrailingCommentStart(value: string): number | null {
+  let quote: "'" | '"' | null = null
+  let flowDepth = 0
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index]
+    if (quote === '"') {
+      if (character === "\\") {
+        index += 1
+      } else if (character === '"') {
+        quote = null
+      }
+      continue
+    }
+    if (quote === "'") {
+      if (character === "'" && value[index + 1] === "'") {
+        index += 1
+      } else if (character === "'") {
+        quote = null
+      }
+      continue
+    }
+    if (character === '"' || character === "'") {
+      quote = character
+      continue
+    }
+    if (character === "[" || character === "{") {
+      flowDepth += 1
+      continue
+    }
+    if (character === "]" || character === "}") {
+      flowDepth = Math.max(0, flowDepth - 1)
+      continue
+    }
+    if (character === "#" && flowDepth === 0 && (index === 0 || /[ \t]/.test(value[index - 1] ?? ""))) {
+      let start = index
+      while (start > 0 && /[ \t]/.test(value[start - 1] ?? "")) start -= 1
+      return start
+    }
+  }
+  return null
+}
+
+function yamlTrailingComment(value: string): string {
+  const start = yamlTrailingCommentStart(value)
+  if (start === null) return ""
+  const comment = value.slice(start)
+  return start === 0 && comment.startsWith("#") ? ` ${comment}` : comment
+}
+
 function updateFrontMatterLine(
   source: string,
   line: SourceLine,
@@ -262,11 +312,12 @@ function updateFrontMatterLine(
   comments: readonly { start: number; end: number }[]
 ): string {
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const field = new RegExp(`^\\s*${escapedKey}\\s*:`).exec(line.text)
+  const keySyntax = `(?:"${escapedKey}"|'${escapedKey}'|${escapedKey})`
+  const field = new RegExp(`^\\s*(${keySyntax})\\s*:`).exec(line.text)
   if (!field) return source
-  const keyStartInLine = line.text.indexOf(key, field.index)
+  const keyStartInLine = line.text.indexOf(field[1] ?? key, field.index)
   const keyStart = line.start + Math.max(keyStartInLine, 0)
-  const valuePrefix = new RegExp(`^\\s*${escapedKey}\\s*:\\s*`).exec(line.text)
+  const valuePrefix = new RegExp(`^\\s*${keySyntax}\\s*:\\s*`).exec(line.text)
   if (!valuePrefix) return source
   let valueStart = line.start + valuePrefix[0].length
   const lineComments = comments.filter(comment => comment.start < line.end && line.start < comment.end)
@@ -280,13 +331,15 @@ function updateFrontMatterLine(
   }
   const lineEnding = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
   const contentEnd = line.end - lineEnding.length
+  const remove = value === null || value === undefined
   const commentsStayOnLine = lineComments.every(comment => comment.start >= line.start && comment.end <= contentEnd)
   if (!lineComments.length) {
-    const replacement = value === null || value === undefined ? "" : `${key}: ${value}${lineEnding}`
-    return replaceFrontMatterKeepingComments(source, line.start, line.end, replacement)
+    if (remove) return replaceFrontMatterKeepingComments(source, line.start, line.end)
+    const separator = source.slice(line.start, valueStart).endsWith(":") ? " " : ""
+    const yamlComment = yamlTrailingComment(source.slice(valueStart, contentEnd))
+    return source.slice(0, valueStart) + separator + value + yamlComment + lineEnding + source.slice(line.end)
   }
 
-  const remove = value === null || value === undefined
   if (remove) {
     if (commentsStayOnLine) {
       const firstComment = lineComments[0]!
@@ -301,6 +354,19 @@ function updateFrontMatterLine(
     return source.slice(0, removeStart) + source.slice(removeEnd)
   }
 
+  let leadingValueNoteEnd = valueStart
+  for (const comment of lineComments) {
+    if (comment.start < leadingValueNoteEnd || comment.end > contentEnd) continue
+    if (source.slice(leadingValueNoteEnd, comment.start).trim()) break
+    leadingValueNoteEnd = comment.end
+  }
+  if (leadingValueNoteEnd > valueStart) {
+    const suffix = source.slice(leadingValueNoteEnd, contentEnd)
+    const whitespace = /^[ \t]*/.exec(suffix)?.[0] ?? ""
+    const yamlComment = yamlTrailingComment(suffix.slice(whitespace.length))
+    return source.slice(0, leadingValueNoteEnd) + (whitespace || " ") + value + yamlComment + lineEnding + source.slice(line.end)
+  }
+
   const trailingComment = lineComments.find(comment => comment.start >= valueStart && comment.start < line.end)
   if (trailingComment) {
     const visibleSuffix = trailingComment.end <= contentEnd &&
@@ -311,7 +377,7 @@ function updateFrontMatterLine(
       const retained = retainedComments.map(comment => source.slice(comment.start, comment.end)).join(" ")
       const lastComment = retainedComments.at(-1)
       const suffix = lastComment ? source.slice(lastComment.end, contentEnd) : ""
-      const yamlComment = /^[ \t]+#/.test(suffix) ? suffix : ""
+      const yamlComment = yamlTrailingComment(suffix)
       return source.slice(0, valueStart) + value + ` ${retained}${yamlComment}${lineEnding}` + source.slice(line.end)
     }
     const oldValue = source.slice(valueStart, trailingComment.start)
@@ -320,8 +386,7 @@ function updateFrontMatterLine(
     return source.slice(0, valueStart) + value + separator + source.slice(trailingComment.start)
   }
   const suffix = source.slice(valueStart, contentEnd)
-  const yamlComment = /[ \t]+#/.exec(suffix)
-  return source.slice(0, valueStart) + value + (yamlComment ? suffix.slice(yamlComment.index) : "") + lineEnding + source.slice(line.end)
+  return source.slice(0, valueStart) + value + yamlTrailingComment(suffix) + lineEnding + source.slice(line.end)
 }
 
 export function withFrontMatterValue(source: unknown, key: string, value: string | null | undefined): string {

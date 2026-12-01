@@ -150,6 +150,12 @@ test("many unmatched comment openers are protected in one source pass", () => {
   const fencedSource = "<!-- unmatched\n```md\n<!-- literal\n```"
   assert.equal(protectUnclosedMarkdownCommentOpeners(fencedSource), "\\<!-- unmatched\n```md\n<!-- literal\n```")
 
+  const exposedAfterEscape = "`x\n<!--`"
+  assert.equal(protectUnclosedMarkdownCommentOpeners(exposedAfterEscape), "`x\n\\<!--`")
+  const retained = `${prepareMarkdownCommentInsertion("`x\n<!--`visible", "<!-- hidden note -->")}<!-- hidden note -->`
+  assert.match(omitMarkdownComments(retained), /visible/)
+  assert.match(retained, /<!-- hidden note -->/)
+
   const indentedSource = "    <!-- literal -->\n\n<!-- unmatched"
   assert.equal(protectUnclosedMarkdownCommentOpeners(indentedSource), "    <!-- literal -->\n\n\\<!-- unmatched")
   const tabIndentedSource = "\t<!-- literal -->\n\n<!-- unmatched"
@@ -159,6 +165,15 @@ test("many unmatched comment openers are protected in one source pass", () => {
   const protectedIndentedSuffix = protectUnclosedMarkdownCommentOpeners(indentedSuffix)
   assert.equal(protectedIndentedSuffix.split("\\<!--").length - 1, count)
   assert.ok(protectedIndentedSuffix.endsWith("\n\tindented prose"))
+})
+
+test("a composed opener crossing the insertion prefix is escaped without hiding visible text", () => {
+  const insertion = prepareMarkdownCommentInsertion("-- visible", "<!-- retained note -->", "", "<!")
+  const source = `<!${insertion}<!-- retained note -->`
+
+  assert.match(insertion, /^\\-- visible/)
+  assert.match(omitMarkdownComments(source), /visible/)
+  assert.doesNotMatch(omitMarkdownComments(source), /retained note/)
 })
 
 test("retained-note insertion batches unmatched openers before trailing horizontal whitespace", () => {
@@ -471,12 +486,31 @@ test("comment-looking text inside YAML plain scalars stays literal", () => {
 })
 
 test("comment-looking text inside a flow-style YAML plain scalar stays literal", () => {
-  const source = "---\nmeta: [one, literal <!-- keep -->, <!-- hidden note -->]\n---\n# Visible"
+  const source = "---\nmeta: [one, literal <!-- keep -->, <!-- literal element -->]\n<!-- hidden note -->\n---\n# Visible"
   const projected = omitMarkdownComments(source)
 
   assert.match(projected, /literal <!-- keep -->/)
+  assert.match(projected, /<!-- literal element -->/)
   assert.doesNotMatch(projected, /hidden note/)
   assert.equal(extractFirstMarkdownHeading(source), "Visible")
+})
+
+test("an apostrophe in a preceding plain scalar does not hide a later flow item comment", () => {
+  const source = "---\ntitle: don't\nmeta: [<!-- keep -->]\n---\n# Body"
+  const projected = omitMarkdownComments(source)
+
+  assert.match(projected, /title: don't/)
+  assert.match(projected, /<!-- keep -->/)
+})
+
+test("repeated unmatched comment markers in flow metadata are scanned linearly", () => {
+  const source = `---\nmeta: [${"<!--, ".repeat(4_000)}]\n---\n# Body`
+  assert.equal(omitMarkdownComments(source), source)
+})
+
+test("comment-looking text in a multiline YAML flow scalar stays literal", () => {
+  const source = "---\nmeta: [\n  literal <!-- keep -->\n]\n---\n# Visible"
+  assert.match(omitMarkdownComments(source), /literal <!-- keep -->/)
 })
 
 test("comment-looking text at equal indentation continues a YAML plain scalar", () => {

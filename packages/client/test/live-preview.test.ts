@@ -168,6 +168,27 @@ test("Python fences after comments keep source offsets without enabling comment-
   assert.ok(!joinedDecorations.some((item) => item.spec.startsWith("widget:python:")));
 });
 
+test("an invalid backtick fence info string does not hide a later Python fence", () => {
+  const doc = "```not`code\n```python run\nprint(1)\n```\n";
+  const fence = findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)"));
+  const start = doc.indexOf("```python");
+  assert.deepEqual(fence, {
+    from: start,
+    to: doc.indexOf("```", start + 3) + 3,
+    code: "print(1)",
+    showCode: false
+  });
+  assert.ok(decorationsOf(previewState(doc)).some((item) => item.spec === "widget:python:print(1)"));
+});
+
+test("an invalid backtick fence info string does not hide later Mermaid or inline markup", () => {
+  const doc = "```bad`info\n```mermaid\ngraph TD\n```\n**visible**\n";
+  const decorations = decorationsOf(previewState(doc));
+  assert.ok(decorations.some((item) => item.spec.startsWith("widget:mermaid:")));
+  const visible = doc.indexOf("visible");
+  assert.ok(decorations.some((item) => item.spec === "mark:cm-live-strong" && item.from <= visible && item.to >= visible + 7));
+});
+
 test("Python run fences inside a quote stay static after a comment is removed", () => {
   const doc = "> <!-- draft -->```python run\n> print(1)\n> ```\n";
   assert.equal(findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)")), null);

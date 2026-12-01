@@ -151,6 +151,8 @@ interface ProjectedSourceContext {
   lineStarts: number[]
 }
 
+const projectedSourceContextCache = new WeakMap<object, ProjectedSourceContext>()
+
 interface ResolvedAsset {
   readonly src: string
   readonly contentType?: unknown
@@ -424,6 +426,8 @@ function followsCommentOnSourceLine(projection: ReturnType<typeof projectMarkdow
 }
 
 function projectedSourceContext(projection: ReturnType<typeof projectMarkdownComments>): ProjectedSourceContext {
+  const cached = projectedSourceContextCache.get(projection)
+  if (cached) return cached
   const lines = projection.text.split(/\r\n|\r|\n/)
   const lineStarts = [0]
   for (let offset = 0; offset < projection.text.length; offset += 1) {
@@ -434,7 +438,9 @@ function projectedSourceContext(projection: ReturnType<typeof projectMarkdownCom
       lineStarts.push(offset + 1)
     }
   }
-  return { projection, lines, lineStarts }
+  const context = { projection, lines, lineStarts }
+  projectedSourceContextCache.set(projection, context)
+  return context
 }
 
 function sourceLineIndexAtOffset(lineStarts: number[], offset: number): number {

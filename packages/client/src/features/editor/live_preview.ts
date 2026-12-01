@@ -303,6 +303,12 @@ function addMark(decorations: Range<Decoration>[], state: SelectionState, from: 
   decorations.push(markDecoration(className).range(from, to))
 }
 
+function markdownFenceMatch(line: string): RegExpMatchArray | null {
+  const match = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+  if (match?.[2]?.startsWith("`") && (match[3] ?? "").includes("`")) return null
+  return match
+}
+
 function inlineRangesOutsideFences(source: string): Array<{ from: number; to: number }> {
   const ranges: Array<{ from: number; to: number }> = []
   let offset = 0
@@ -312,7 +318,7 @@ function inlineRangesOutsideFences(source: string): Array<{ from: number; to: nu
   source.split("\n").forEach((line) => {
     const lineStart = offset
     const lineEnd = lineStart + line.length
-    const match = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+    const match = markdownFenceMatch(line)
 
     if (fence) {
       const closer = match?.[2] ?? ""
@@ -494,7 +500,7 @@ export function findExecutablePythonFenceAt(state: EditorState, pos: number): Ex
   for (const line of lines) {
     const lineStart = offset
     const lineEnd = lineStart + line.length
-    const fenceMatch = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+    const fenceMatch = markdownFenceMatch(line)
     if (fenceMatch) {
       if (!fence) {
         const py = parsePythonFenceInfo(fenceMatch[3] ?? "")
@@ -563,7 +569,7 @@ function addBlockMarkup(decorations: Range<Decoration>[], state: ProjectionState
   lines.forEach((line, index) => {
     const lineStart = offset
     const lineEnd = lineStart + line.length
-    const fenceMatch = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+    const fenceMatch = markdownFenceMatch(line)
     if (fenceMatch) {
       if (!fence) {
         const pyInfo = parsePythonFenceInfo(fenceMatch[3] ?? "")

@@ -152,16 +152,20 @@ function fencedCodeRanges(source: string): Array<{ start: number; end: number; i
   return ranges
 }
 
-export function markdownCodeRanges(source: string): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = []
+function markdownCodeRegions(source: string): Array<{ start: number; end: number; name: string }> {
+  const regions: Array<{ start: number; end: number; name: string }> = []
   parser.configure([GFM]).parse(markdownParserSource(source)).iterate({
     enter(node) {
       if (node.name === "InlineCode" || node.name === "FencedCode" || node.name === "CodeBlock") {
-        ranges.push({ start: node.from, end: node.to })
+        regions.push({ start: node.from, end: node.to, name: node.name })
       }
     }
   })
-  return ranges.sort((left, right) => left.start - right.start)
+  return regions.sort((left, right) => left.start - right.start)
+}
+
+export function markdownCodeRanges(source: string): Array<{ start: number; end: number }> {
+  return markdownCodeRegions(source).map(({ start, end }) => ({ start, end }))
 }
 
 export function isMarkdownCodeOffset(source: string, offset: number): boolean {
@@ -926,6 +930,7 @@ function escapeUnclosedMarkdownOpenersAsBatch(
   }
   if (!openers.length) return candidateSource
 
+  const originalCodeRegions = markdownCodeRegions(codeContext)
   const provisionalParts: string[] = []
   let provisionalCursor = 0
   for (const candidate of openers) {
@@ -934,12 +939,18 @@ function escapeUnclosedMarkdownOpenersAsBatch(
   }
   provisionalParts.push(candidateSource.slice(provisionalCursor))
   const provisionalSource = provisionalParts.join("")
-  const provisionalContext = codeContext.slice(0, sourceOffset) +
-    provisionalSource + codeContext.slice(sourceOffset + replacedSourceLength)
-  const provisionalCodeRanges = markdownCodeRanges(provisionalContext)
-  const toEscape = openers.filter((candidate, index) =>
-    !codeRangeAt(provisionalCodeRanges, sourceOffset + candidate + index)
-  )
+  const provisionalContext = codeContext.slice(0, sourceOffset) + provisionalSource +
+    codeContext.slice(sourceOffset + replacedSourceLength)
+  const provisionalCodeRegions = markdownCodeRegions(provisionalContext)
+  const toEscape = openers.filter((candidate, index) => {
+    if (codeRangeAt(originalCodeRegions, sourceOffset + candidate)) return false
+    const provisionalRegion = codeRangeAt(provisionalCodeRegions, sourceOffset + candidate + index)
+    // Escaping an opener can reveal a fence or indented code block that owns
+    // later literal delimiters. Inline spans revealed by that same escape
+    // remain ambiguous: treating the opener as code would let a retained
+    // closer consume newly authored text.
+    return !provisionalRegion || provisionalRegion.name === "InlineCode"
+  })
   if (!toEscape.length) return candidateSource
 
   const parts: string[] = []
@@ -1218,10 +1229,33 @@ export function prepareMarkdownCommentInsertion(
     if (inlineCode.from >= protectedSource.length) break
     protectedSource = `${protectedSource.slice(0, inlineCode.from)}\\${protectedSource.slice(inlineCode.from)}`
   }
+  const insertionBoundary = leadingSource.length + protectedSource.length
+  const finalContext = `${leadingSource}${protectedSource}${retainedComments}${trailingSource}`
+  const trailingRetainedCommentStart = trailingCommentRange && trailingCommentRange.start >= 0 &&
+    trailingCommentRange.end > trailingCommentRange.start &&
+    trailingCommentRange.end <= trailingSource.length &&
+    trailingSource.startsWith(commentOpen, trailingCommentRange.start)
+    ? insertionBoundary + retainedComments.length + trailingCommentRange.start
+    : null
+  const retainedBoundary = retainedComments.includes(commentOpen) ? insertionBoundary : trailingRetainedCommentStart
+  const crossingOpeners = projectMarkdownComments(finalContext).sourceCommentRanges
+    .filter(comment => comment.from < insertionBoundary && (
+      (comment.from >= leadingSource.length && comment.to > insertionBoundary) ||
+      (retainedBoundary !== null && comment.from + commentOpen.length > leadingSource.length && comment.to > retainedBoundary)
+    ))
+    .map(comment => Math.max(0, comment.from - leadingSource.length))
+  for (const opener of crossingOpeners.reverse()) {
+    protectedSource = `${protectedSource.slice(0, opener)}\\${protectedSource.slice(opener)}`
+  }
+  protectedSource = protectUnclosedMarkdownCommentOpeners(
+    protectedSource,
+    `${leadingSource}${protectedSource}${retainedComments}${trailingSource}`,
+    leadingSource.length
+  )
   return protectedSource
 }
 
-function codeRangeAt(ranges: readonly { start: number; end: number }[], offset: number): { start: number; end: number } | null {
+function codeRangeAt<T extends { start: number; end: number }>(ranges: readonly T[], offset: number): T | null {
   let left = 0
   let right = ranges.length
   while (left < right) {
@@ -1259,6 +1293,10 @@ function unclosedFenceAtEnd(source: string): { prefix: string; marker: string } 
   return unclosed
 }
 
+export function markdownFenceOpenAtEnd(source: string): boolean {
+  return unclosedFenceAtEnd(omitMarkdownComments(source)) !== null
+}
+
 export type SourceOffsetAffinity = "before" | "after" | "start"
 
 export function projectMarkdownComments(source: string): {
@@ -1267,7 +1305,7 @@ export function projectMarkdownComments(source: string): {
   projectedOffset(offset: number): number
   originalRanges(from: number, to: number): Array<{ from: number; to: number }>
   removedRanges: Array<{ from: number; to: number }>
-  sourceCommentRanges: Array<{ from: number; to: number; containerPrefix?: string }>
+  sourceCommentRanges: Array<{ from: number; to: number; lineStart?: number; listItemEnd?: number; containerPrefix?: string }>
   hasCommentEndingOnSourceLineBefore(offset: number): boolean
   hasOnlyWhitespaceBeforeOnSourceLine(offset: number): boolean
   isRemovedOffset(offset: number): boolean
@@ -1332,6 +1370,8 @@ export function projectMarkdownComments(source: string): {
     return {
       from: comment.start,
       to: comment.end,
+      lineStart,
+      ...(comment.listItemEnd !== undefined ? { listItemEnd: comment.listItemEnd } : {}),
       ...(containerPrefixLength > 0 ? { containerPrefix: linePrefix.slice(0, containerPrefixLength) } : {})
     }
   })
@@ -1439,7 +1479,7 @@ export function projectMarkdownComments(source: string): {
     }
     const closingLine = Math.max(0, left - 1)
     if (source.slice(end, lineEnds[closingLine] ?? source.length).trim()) {
-      if (/^[ \t]*$/.test(source.slice(prefix.lineStart, comment.start))) {
+      if (!comment.inContainer && /^[ \t]*$/.test(source.slice(prefix.lineStart, comment.start))) {
         removals.push({ start: prefix.lineStart, end: comment.start })
       }
       if (comment.end < end) removals.push({ start: comment.end, end })

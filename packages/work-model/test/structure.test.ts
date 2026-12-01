@@ -45,6 +45,9 @@ test("an indented thematic break inside a list item does not split a presentatio
   const source = "- First\n\n  ---\n\n- Second"
   assert.equal(buildEditorStructure(source, { mode: "presentation" }).slides.length, 1)
 
+  const commented = "- First\n\n  <!-- note --> ---\n\n- Second"
+  assert.equal(buildEditorStructure(commented, { mode: "presentation" }).slides.length, 1)
+
   const exposed = "A\n<!-- label -->  ---\nB"
   assert.equal(buildEditorStructure(exposed, { mode: "presentation" }).slides.length, 2)
 })
@@ -76,12 +79,22 @@ test("front matter reports body start and feeds style", () => {
   assert.deepEqual(readStyle(source), { theme: "dark", typography: "modern" })
   assert.equal(initialFrontMatter("# No fence\n"), null)
   assert.equal(initialFrontMatter("---\nnot metadata\n"), null)
+  assert.ok(initialFrontMatter("---\n123: value\n---\n# Numeric key"))
+  assert.ok(initialFrontMatter("---\n<!-- note --> 123: value\n---\n# Commented numeric key"))
+  assert.equal(initialFrontMatter("---\n  123: nested\n---\n# Body"), null)
   assert.deepEqual(readStyle("# Plain\n"), { theme: "match", typography: "book" })
+})
+
+test("front matter closes after nonbreaking whitespace before a source note", () => {
+  const source = "---\ntheme: dark\n---\u00a0<!-- note -->\n# Body"
+  assert.equal(source.slice(initialFrontMatter(source)?.bodyStart ?? 0), "# Body")
+  assert.deepEqual(readStyle(source), { theme: "dark", typography: "book" })
 })
 
 test("readStyle ignores unknown values and strips quotes and comments", () => {
   assert.deepEqual(readStyle("---\ntheme: neon\n---\n"), { theme: "match", typography: "book" })
   assert.deepEqual(readStyle("---\ntheme: \"dark\" # night\n---\n"), { theme: "dark", typography: "book" })
+  assert.deepEqual(readStyle('---\ntitle: A\n"theme": dark\n---\n'), { theme: "dark", typography: "book" })
 })
 
 test("blocks carry source ranges that slice the original bytes", () => {
@@ -131,6 +144,11 @@ test("margin settings default on and read show-in-margin overrides", () => {
   assert.equal(noted.marginSettings.section, false)
   const rationale = buildEditorStructure("---\nshow-in-margin: # rationale\n  section: false\n---\n# Hi\n", { mode: "presentation" })
   assert.equal(rationale.marginSettings.section, false)
+  const numericRootAfterComment = buildEditorStructure(
+    "---\nshow-in-margin:\n  section: true\n<!-- note --> 123:\n  section: false\n---\n# Hi\n",
+    { mode: "presentation" }
+  )
+  assert.equal(numericRootAfterComment.marginSettings.section, true)
   const otherRoot = buildEditorStructure(
     "---\nshow-in-margin:\n<!-- note --> \"other\":\n  section: false\n---\n# Hi\n",
     { mode: "presentation" }

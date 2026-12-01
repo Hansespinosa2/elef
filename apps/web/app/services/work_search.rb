@@ -2,6 +2,7 @@ class WorkSearch
   DEFAULT_LIMIT = 12
   MAX_LIMIT = 30
   MAX_SOURCE_PROJECTION_BATCH_COUNT = 64
+  MAX_SOURCE_SCAN_CHARACTERS = 4 * 1024 * 1024
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -28,21 +29,10 @@ class WorkSearch
 
     candidates = Work.where(workspace: @workspace)
     candidates = candidates.where(kind: @work_type) if @work_type
-    candidates = candidates.includes(:document_aliases).to_a
-    searchable_titles = searchable_markdown(candidates.map(&:title)).map(&:strip)
-    alias_entries = candidates.map do |work|
-      work.document? ? work.document_aliases.map(&:alias_name) : []
-    end
-    projected_aliases = searchable_markdown(alias_entries.flatten)
-    alias_cursor = 0
-    searchable_aliases = alias_entries.map do |aliases|
-      values = projected_aliases.slice(alias_cursor, aliases.length) || []
-      alias_cursor += aliases.length
-      values.join(" ")
-    end
+    candidates = candidates.select(:id, :workspace_id, :kind, :title, :updated_at)
     best = []
-    add_result = lambda do |work, title, aliases, source|
-      score, matched_in, context = score_work(work, clauses, title, aliases, source)
+    add_result = lambda do |work, title, alias_contexts, source, source_matches = nil|
+      score, matched_in, context = score_work(work, clauses, title, alias_contexts, source, source_matches)
       next if score.zero?
 
       result = {
@@ -62,49 +52,20 @@ class WorkSearch
       end
     end
 
-    source_batch = []
-    source_batch_bytes = 0
-    flush_source_batch = lambda do
-      unless source_batch.empty?
-        projected_sources = searchable_markdown(source_batch.map { |entry| entry[:source] })
-        source_batch.each_with_index do |entry, index|
-          add_result.call(entry[:work], entry[:title], entry[:aliases], projected_sources[index])
+    candidates.find_in_batches(batch_size: MAX_SOURCE_PROJECTION_BATCH_COUNT) do |works|
+      entries = searchable_entries(works, clauses.length)
+      project_aliases(entries, clauses)
+
+      pending_sources = entries.values.select do |entry|
+        clauses.each_with_index.any? do |clause, index|
+          !entry[:normalized_title].include?(clause) && !entry[:alias_contexts][index]
         end
       end
-      source_batch = []
-      source_batch_bytes = 0
+      (entries.values - pending_sources).each do |entry|
+        add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "")
+      end
+      project_sources(pending_sources, clauses, add_result)
     end
-
-    candidates.each_with_index do |work, index|
-      title = searchable_titles[index]
-      aliases = searchable_aliases[index]
-      unless source_needed_for_query?(clauses, title, aliases)
-        add_result.call(work, title, aliases, "")
-        next
-      end
-
-      source = work.source.to_s
-      unless source.include?("<!--")
-        add_result.call(work, title, aliases, source)
-        next
-      end
-
-      if source.bytesize > Source::JavascriptRenderer::MAX_RENDER_BYTES
-        add_result.call(work, title, aliases, "")
-        next
-      end
-
-      source_bytes = source.bytesize
-      if !source_batch.empty? &&
-          (source_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT ||
-            source_batch_bytes + source_bytes > Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES)
-        flush_source_batch.call
-      end
-      source_batch << { work: work, title: title, aliases: aliases, source: source }
-      source_batch_bytes += source_bytes
-      flush_source_batch.call if source_bytes > Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES
-    end
-    flush_source_batch.call
 
     sort_results(best).first(@limit).map(&:last)
   end
@@ -170,24 +131,315 @@ class WorkSearch
     markdown_values
   end
 
-  def source_needed_for_query?(clauses, title, aliases)
-    normalized_metadata = [title, aliases].map { |value| normalize(value) }
-    clauses.any? do |clause|
-      normalized_metadata.none? { |field| field.include?(clause) }
+  def each_searchable_markdown_batch(values,
+    max_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES,
+    max_batch_bytes: Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES,
+    &consumer)
+    batch = []
+    batch_bytes = 0
+    flush_batch = lambda do
+      unless batch.empty?
+        searchable_markdown(batch, max_bytes: max_bytes, max_batch_bytes: max_batch_bytes).each(&consumer)
+      end
+      batch = []
+      batch_bytes = 0
+    end
+
+    values.each do |raw_value|
+      value = raw_value.to_s
+      if value.bytesize > max_bytes
+        flush_batch.call
+        consumer.call("")
+        next
+      end
+      flush_batch.call if !batch.empty? && batch_bytes + value.bytesize > max_batch_bytes
+      batch << value
+      batch_bytes += value.bytesize
+      flush_batch.call if batch_bytes >= max_batch_bytes || batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT
+    end
+    flush_batch.call
+  end
+
+  def searchable_entries(works, clause_count)
+    titles = searchable_markdown(works.map(&:title)).map { |title| title.to_s.strip }
+    works.each_with_index.to_h do |work, index|
+      title = titles[index]
+      [work.id, {
+        work: work,
+        title: title,
+        normalized_title: normalize(title),
+        alias_contexts: Array.new(clause_count)
+      }]
     end
   end
 
-  def score_work(work, clauses, title, aliases, source)
-    fields = {
-      title: title.to_s,
-      aliases: aliases.to_s,
-      headings: source.to_s.lines.select { |line| line.match?(/\A\s{0,3}\#{1,6}\s+/) }.join,
-      content: source.to_s
-    }
+  def project_aliases(entries, clauses,
+    max_render_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES,
+    max_batch_bytes: Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES,
+    max_scan_characters: MAX_SOURCE_SCAN_CHARACTERS)
+    relevant = entries.values.select do |entry|
+      entry[:work].document? && clauses.any? { |clause| !entry[:normalized_title].include?(clause) }
+    end
+    return if relevant.empty?
+
+    metadata_batch = []
+    metadata_bytes = 0
+    flush = lambda do
+      unless metadata_batch.empty?
+        alias_ids = metadata_batch.map(&:first)
+        aliases = DocumentAlias.where(id: alias_ids).order(:id).pluck(:id, :work_id, :alias_name)
+        projected = searchable_markdown(aliases.map { |_, _, name| name.to_s })
+        aliases.each_with_index do |(id, work_id, _name), index|
+          entry = entries[work_id]
+          next unless entry
+
+          text = projected[index].to_s
+          normalized_alias = normalize(text)
+          clauses.each_with_index do |clause, clause_index|
+            next if entry[:normalized_title].include?(clause) || entry[:alias_contexts][clause_index]
+            next unless normalized_alias.include?(clause)
+
+            entry[:alias_contexts][clause_index] = context_for(text, clause)
+          end
+        end
+      end
+      metadata_batch = []
+      metadata_bytes = 0
+    end
+
+    relevant_ids = relevant.map { |entry| entry[:work].id }
+    DocumentAlias.where(work_id: relevant_ids)
+      .where("octet_length(alias_name) <= ?", max_render_bytes)
+      .select(:id, :work_id, Arel.sql("octet_length(alias_name) AS alias_bytes"))
+      .find_each(batch_size: MAX_SOURCE_PROJECTION_BATCH_COUNT) do |alias_record|
+        bytes = alias_record.read_attribute(:alias_bytes).to_i
+        if !metadata_batch.empty? && (metadata_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT || metadata_bytes + bytes > max_batch_bytes)
+          flush.call
+        end
+        metadata_batch << [alias_record.id, alias_record.work_id]
+        metadata_bytes += bytes
+        flush.call if bytes > max_batch_bytes || metadata_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT
+      end
+    flush.call
+
+    DocumentAlias.where(work_id: relevant_ids)
+      .where("octet_length(alias_name) > ?", max_render_bytes)
+      .where("position('<!--' in alias_name) = 0")
+      .select(:id, :work_id, Arel.sql("char_length(alias_name) AS alias_characters"))
+      .find_each(batch_size: MAX_SOURCE_PROJECTION_BATCH_COUNT) do |alias_record|
+        entry = entries[alias_record.work_id]
+        next unless entry
+
+        contexts = stream_alias_matches(
+          alias_record.id,
+          alias_record.read_attribute(:alias_characters).to_i,
+          clauses,
+          chunk_characters: max_scan_characters
+        )
+        contexts.each_with_index do |context, index|
+          next unless context
+          next if entry[:normalized_title].include?(clauses[index]) || entry[:alias_contexts][index]
+
+          entry[:alias_contexts][index] = context
+        end
+      end
+  end
+
+  def stream_alias_matches(alias_id, alias_characters, clauses, chunk_characters: MAX_SOURCE_SCAN_CHARACTERS)
+    tail_characters = clauses.map(&:length).max.to_i + 256
+    state = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
+    position = 1
+    while position <= alias_characters
+      chunk = DocumentAlias.where(id: alias_id).pick(Arel.sql("substring(alias_name from #{position} for #{chunk_characters})")).to_s
+      break if chunk.empty?
+
+      feed_clause_matches(state, chunk, clauses, tail_characters)
+      position += chunk.length
+    end
+    state[:contexts]
+  end
+
+  def project_sources(entries, _clauses, add_result,
+    max_render_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES,
+    max_batch_bytes: Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES,
+    max_source_scan_characters: MAX_SOURCE_SCAN_CHARACTERS)
+    return if entries.empty?
+
+    source_metadata = Work.where(id: entries.map { |entry| entry[:work].id }).pluck(
+      :id,
+      Arel.sql("octet_length(source) AS source_bytes"),
+      Arel.sql("position('<!--' in source) > 0 AS has_comment_opener"),
+      Arel.sql("char_length(source) AS source_characters")
+    )
+    entries_by_id = entries.index_by { |entry| entry[:work].id }
+    fetch_batch = []
+    fetch_bytes = 0
+    flush = lambda do
+      unless fetch_batch.empty?
+        rows = Work.where(id: fetch_batch.map(&:first)).order(:id).pluck(:id, :source)
+        sources = rows.to_h { |id, source| [id, source.to_s] }
+        projected = searchable_markdown(fetch_batch.map { |id, _bytes, _comment| sources.fetch(id, "") })
+        fetch_batch.each_with_index do |(id, _bytes, _comment), index|
+          entry = entries_by_id[id]
+          next unless entry
+
+          add_result.call(entry[:work], entry[:title], entry[:alias_contexts], projected[index])
+        end
+      end
+      fetch_batch = []
+      fetch_bytes = 0
+    end
+
+    source_metadata.each do |id, byte_count, has_comment_opener, source_characters|
+      entry = entries_by_id[id]
+      next unless entry
+
+      bytes = byte_count.to_i
+      if has_comment_opener && bytes > max_render_bytes
+        add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "")
+        next
+      end
+      if !has_comment_opener && bytes > max_batch_bytes
+        flush.call
+        source_matches = stream_source_matches(
+          id,
+          source_characters.to_i,
+          clauses,
+          chunk_characters: max_source_scan_characters
+        )
+        add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "", source_matches)
+        next
+      end
+      if !fetch_batch.empty? &&
+          (fetch_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT || fetch_bytes + bytes > max_batch_bytes)
+        flush.call
+      end
+      fetch_batch << [id, bytes, has_comment_opener]
+      fetch_bytes += bytes
+      flush.call if bytes > max_batch_bytes || fetch_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT
+    end
+    flush.call
+  end
+
+  def stream_source_matches(work_id, source_characters, clauses, chunk_characters: MAX_SOURCE_SCAN_CHARACTERS)
+    tail_characters = clauses.map(&:length).max.to_i + 256
+    content = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
+    headings = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
+    line_state = { prefix: "", heading: nil }
+    position = 1
+    while position <= source_characters
+      chunk = Work.where(id: work_id).pick(Arel.sql("substring(source from #{position} for #{chunk_characters})")).to_s
+      break if chunk.empty?
+
+      feed_clause_matches(content, chunk, clauses, tail_characters)
+      feed_heading_lines(chunk, line_state, headings, clauses, tail_characters)
+      position += chunk.length
+    end
+    finish_heading_line(line_state, headings, clauses, tail_characters)
+
+    field_matches = clauses.each_index.map do |index|
+      if headings[:contexts][index]
+        :headings
+      elsif content[:contexts][index]
+        :content
+      end
+    end
+    contexts = clauses.each_index.map { |index| headings[:contexts][index] || content[:contexts][index] }
+    { field_matches: field_matches, contexts: contexts }
+  end
+
+  def feed_clause_matches(state, text, clauses, tail_characters)
+    return if text.empty?
+
+    normalized_text = normalize(text)
+    normalized = normalize(state[:normalized_tail] + normalized_text)
+    raw = state[:raw_tail] + text
+    clauses.each_with_index do |clause, index|
+      next if state[:contexts][index] || !normalized.include?(clause)
+
+      state[:contexts][index] = normalize(raw).include?(clause) ? context_for(raw, clause) : context_for(clause, clause)
+    end
+    state[:normalized_tail] = normalized.last(tail_characters).to_s
+    state[:raw_tail] = raw.last(tail_characters).to_s
+  end
+
+  def feed_heading_lines(chunk, line_state, heading_state, clauses, tail_characters)
+    cursor = 0
+    while cursor < chunk.length
+      newline = chunk.index("\n", cursor)
+      if newline
+        feed_heading_line(line_state, heading_state, chunk[cursor...newline].to_s, true, clauses, tail_characters)
+        cursor = newline + 1
+      else
+        feed_heading_line(line_state, heading_state, chunk[cursor..].to_s, false, clauses, tail_characters)
+        break
+      end
+    end
+  end
+
+  def feed_heading_line(line_state, heading_state, fragment, newline, clauses, tail_characters)
+    remaining = fragment
+    if line_state[:heading].nil?
+      needed = [10 - line_state[:prefix].length, 0].max
+      taken = [needed, fragment.length].min
+      line_state[:prefix] += fragment.slice(0, taken).to_s
+      remaining = fragment.slice(taken..).to_s
+      status = heading_prefix_status(line_state[:prefix], complete: newline)
+      unless status.nil?
+        line_state[:heading] = status
+        feed_clause_matches(heading_state, line_state[:prefix], clauses, tail_characters) if status
+        line_state[:prefix] = ""
+      end
+    end
+    feed_clause_matches(heading_state, remaining, clauses, tail_characters) if line_state[:heading]
+    if newline
+      if line_state[:heading].nil?
+        status = heading_prefix_status(line_state[:prefix], complete: true)
+        feed_clause_matches(heading_state, line_state[:prefix], clauses, tail_characters) if status
+      end
+      feed_clause_matches(heading_state, "\n", clauses, tail_characters) if line_state[:heading]
+      line_state[:prefix] = ""
+      line_state[:heading] = nil
+    end
+  end
+
+  def finish_heading_line(line_state, heading_state, clauses, tail_characters)
+    return unless line_state[:heading].nil?
+    return unless heading_prefix_status(line_state[:prefix], complete: true)
+
+    feed_clause_matches(heading_state, line_state[:prefix], clauses, tail_characters)
+  end
+
+  def heading_prefix_status(prefix, complete: false)
+    return true if prefix.match?(/\A {0,3}\#{1,6}[ \t]/)
+    return false if prefix.length >= 10 || complete
+
+    nil
+  end
+
+  def score_work(work, clauses, title, alias_contexts, source, source_matches = nil)
+    fields = if source_matches
+      { title: title.to_s }
+    else
+      {
+        title: title.to_s,
+        aliases: "",
+        headings: source.to_s.lines.select { |line| line.match?(/\A\s{0,3}\#{1,6}\s+/) }.join,
+        content: source.to_s
+      }
+    end
     normalized_fields = fields.transform_values { |value| normalize(value) }
 
-    field_matches = clauses.map do |clause|
-      fields.keys.find { |field| normalized_fields[field].include?(clause) }
+    field_matches = clauses.each_with_index.map do |clause, index|
+      if normalized_fields[:title].include?(clause)
+        :title
+      elsif alias_contexts[index]
+        :aliases
+      elsif source_matches
+        source_matches[:field_matches][index]
+      else
+        fields.keys.drop(2).find { |field| normalized_fields[field].include?(clause) }
+      end
     end
     return [0, nil, nil] if field_matches.any?(&:nil?)
 
@@ -195,9 +447,25 @@ class WorkSearch
     score = field_matches.sum { |field| weights.fetch(field) }
     matched_field = field_matches.tally.max_by { |field, count| [count, weights.fetch(field)] }.first
     matched_in = { aliases: "alias", headings: "heading", content: "content" }.fetch(matched_field, "title")
-    context_clause = clauses.find { |clause| normalized_fields[matched_field].include?(clause) } || clauses.first
+    context_index = clauses.each_index.find do |index|
+      if matched_field == :aliases
+        !!alias_contexts[index]
+      elsif source_matches
+        source_matches[:field_matches][index] == matched_field
+      else
+        normalized_fields[matched_field].include?(clauses[index])
+      end
+    end
+    context_clause = clauses[context_index] || clauses.first
 
-    [score, matched_in, context_for(fields[matched_field], context_clause)]
+    context = if matched_field == :aliases && context_index
+      alias_contexts[context_index]
+    elsif source_matches && context_index
+      source_matches[:contexts][context_index]
+    else
+      context_for(fields[matched_field], context_clause)
+    end
+    [score, matched_in, context]
   end
 
   def normalize(text)

@@ -38,6 +38,7 @@ module Source
             mapped,
             region,
             projected_mapped_markdown[index].to_s,
+            block.markdown,
             editor_map[:source_length]
           )
           classes = position_classes(block.position)
@@ -153,9 +154,9 @@ module Source
       source[0...character_offset].scan(/\r\n|\r|\n/).length + 1
     end
 
-    def valid_editable_mapping?(mapped, region, markdown, source_length)
+    def valid_editable_mapping?(mapped, region, mapped_markdown, rendered_markdown, source_length)
       return false unless mapped && region && region[:editable]
-      return false unless mapped[:markdown] == markdown && mapped[:editable_region_id] == region[:id]
+      return false unless mapped_markdown == rendered_markdown && mapped[:editable_region_id] == region[:id]
       return false unless region[:block_id] == mapped[:id]
 
       range = region[:content_range]

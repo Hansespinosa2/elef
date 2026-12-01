@@ -6,7 +6,7 @@ test("appearance writes preserve unrelated metadata, body bytes, Unicode, and li
   for (const eol of ["\n", "\r\n", "\r"]) {
     const source = ["---", "author: Café 😀", "theme: light # override", "show-in-margin:", "  section: false", "---", "# Title", "", "Body with a --- separator", ""].join(eol)
     const themed = withAppearanceValue(source, "theme", "dark")
-    assert.equal(themed, source.replace("theme: light # override", "theme: dark"))
+    assert.equal(themed, source.replace("theme: light # override", "theme: dark # override"))
     const styled = withAppearanceValue(themed, "typography", "technical")
     assert.equal(styled, themed.replace(`${eol}---${eol}#`, `${eol}typography: technical${eol}---${eol}#`))
     assert.deepEqual(readStyle(styled), { theme: "dark", typography: "technical" })
@@ -134,6 +134,24 @@ test("front matter scanning closes after malformed flow metadata and respects YA
   const scalar = "---\ntheme: dark<!-- literal -->\n---\n# Body"
   assert.equal(omitMarkdownComments(scalar), scalar)
   assert.deepEqual(readStyle(scalar), { theme: "match", typography: "book" })
+})
+
+test("front matter flow scanning handles many quoted items on one line", () => {
+  const items = Array.from({ length: 20_000 }, () => '"x"').join(", ")
+  const source = `---\nitems: [${items}, <!-- HiddenFlowNote --> "tail"]\n---\n# Body`
+
+  const projected = omitMarkdownComments(source)
+
+  assert.doesNotMatch(projected, /HiddenFlowNote/)
+  assert.match(projected, /"tail"/)
+  assert.ok(initialFrontMatter(projected))
+})
+
+test("comment markers at the start of flow plain scalars remain metadata data", () => {
+  const source = "---\nmeta: [<!-- literal --> suffix]\n---\n# Visible"
+
+  assert.equal(omitMarkdownComments(source), source)
+  assert.ok(initialFrontMatter(source))
 })
 
 test("a multiline note does not hide real YAML indentation before a nested field", () => {

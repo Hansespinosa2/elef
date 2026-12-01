@@ -2,7 +2,8 @@ import { projectMarkdownComments } from "./markdown_comments.js"
 import { projectFrontMatterComments } from "./front_matter_comments.js"
 import { initialFrontMatter, topLevelFrontMatterField } from "./style_vocab.js"
 
-const DOCUMENT_LINK_COMMENT_ESCAPE = "<![elef-comment-open]!--"
+const DOCUMENT_LINK_COMMENT_OPEN_ESCAPE = "<![elef-comment-open!--"
+const DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE = "<![elef-comment-close!--"
 
 export interface DocumentLinkToken {
   title: string;
@@ -58,10 +59,77 @@ export function parseDocumentLinkAt(source: string, start = 0): DocumentLinkToke
   const close = source.indexOf("]]", start + 2)
   if (close < 0 || source.slice(start + 2, close).includes("\n")) return null
   return {
-    title: source.slice(start + 2, close).replaceAll(DOCUMENT_LINK_COMMENT_ESCAPE, "<!--"),
+    title: decodeDocumentLinkTitle(source.slice(start + 2, close)),
     start,
     end: close + 2
   }
+}
+
+function decodeDocumentLinkTitle(source: string): string {
+  let title = ""
+  let insideEncodedComment = false
+  for (let index = 0; index < source.length;) {
+    if (source.startsWith(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, index)) {
+      const afterEscape = index + DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.length
+      if (source.startsWith(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, afterEscape)) {
+        title += DOCUMENT_LINK_COMMENT_OPEN_ESCAPE
+        index = afterEscape + DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.length
+      } else if (hasSingleCommentCloseEscape(source, afterEscape)) {
+        title += "<!--"
+        insideEncodedComment = true
+        index = afterEscape
+      } else {
+        title += DOCUMENT_LINK_COMMENT_OPEN_ESCAPE
+        index = afterEscape
+      }
+    } else if (source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, index)) {
+      const afterEscape = index + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
+      if (source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)) {
+        title += DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE
+        index = afterEscape + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
+      } else if (insideEncodedComment) {
+        title += "-->"
+        insideEncodedComment = false
+        index = afterEscape
+      } else {
+        title += DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE
+        index = afterEscape
+      }
+    } else {
+      title += source[index] ?? ""
+      index += 1
+    }
+  }
+  return title
+}
+
+function hasSingleCommentCloseEscape(source: string, from: number): boolean {
+  let index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, from)
+  while (index >= 0) {
+    const afterEscape = index + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
+    if (!source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)) return true
+    index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length)
+  }
+  return false
+}
+
+function encodeDocumentLinkTitle(title: string): string {
+  const escaped = title
+    .replaceAll(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.repeat(2))
+    .replaceAll(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.repeat(2))
+  const parts: string[] = []
+  let cursor = 0
+  while (cursor < escaped.length) {
+    const opener = escaped.indexOf("<!--", cursor)
+    if (opener < 0) break
+    const closer = escaped.indexOf("-->", opener + 4)
+    if (closer < 0) break
+    parts.push(escaped.slice(cursor, opener), DOCUMENT_LINK_COMMENT_OPEN_ESCAPE)
+    parts.push(escaped.slice(opener + 4, closer), DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE)
+    cursor = closer + 3
+  }
+  parts.push(escaped.slice(cursor))
+  return parts.join("")
 }
 
 export function isLinkableDocumentTitle(title: unknown): boolean {
@@ -98,7 +166,8 @@ function extractDocumentLinkTokensFromProjection(
     let lineEnd = newline < 0 ? source.length : newline
     if (lineEnd > lineStart && source[lineEnd - 1] === "\r") lineEnd -= 1
     const line = source.slice(lineStart, lineEnd)
-    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    let marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (marker?.[1]?.startsWith("`") && (marker[2] ?? "").includes("`")) marker = null
     if (marker) {
       const run = marker[1] ?? ""
       const rest = marker[2] ?? ""
@@ -153,7 +222,7 @@ export function rewriteDocumentLinkTitle(source: string, oldTitle: string, newTi
       if (token.start <= comment.from && comment.to <= token.end) retained.push(source.slice(comment.from, comment.to))
     }
     result += source.slice(cursor, token.start)
-    const encodedTitle = newTitle.replaceAll("<!--", DOCUMENT_LINK_COMMENT_ESCAPE)
+    const encodedTitle = encodeDocumentLinkTitle(newTitle)
     result += `[[${retained.join("")}${encodedTitle}]]`
     cursor = token.end
   }

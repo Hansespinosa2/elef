@@ -1137,6 +1137,7 @@ function maskCommentRanges(source: string, sourceOffset: number, ranges: readonl
 
 interface InlineCommentTokenProjection {
   text: string
+  identity: boolean
   projectedOffsets: number[]
   sourceStarts: number[]
   sourceEnds: number[]
@@ -1147,6 +1148,17 @@ function inlineCommentTokenProjection(
   sourceOffset: number,
   ranges: readonly HiddenCommentRange[]
 ): InlineCommentTokenProjection {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (ranges[middle]!.to <= sourceOffset) left = middle + 1
+    else right = middle
+  }
+  const firstPossibleComment = ranges[left]
+  if (!firstPossibleComment || firstPossibleComment.from >= sourceOffset + source.length) {
+    return { text: source, identity: true, projectedOffsets: [], sourceStarts: [], sourceEnds: [] }
+  }
   const projectedOffsets = new Array<number>(source.length + 1)
   const sourceStarts: number[] = [0]
   const sourceEnds: number[] = [0]
@@ -1185,7 +1197,7 @@ function inlineCommentTokenProjection(
     projectedOffsets[sourceIndex] = projectedOffset
   }
   projectedOffsets[source.length] ??= projectedOffset
-  return { text: parts.join(""), projectedOffsets, sourceStarts, sourceEnds }
+  return { text: parts.join(""), identity: false, projectedOffsets, sourceStarts, sourceEnds }
 }
 
 function inlineTokenAtProjectedSource(
@@ -1193,15 +1205,24 @@ function inlineTokenAtProjectedSource(
   sourceIndex: number,
   formatBudget: FormatBudget | null = null
 ): InlineToken | null {
+  if (projection.identity) {
+    const token = inlineTokenAt(projection.text.slice(sourceIndex), formatBudget, projection.text[sourceIndex - 1] ?? "", false)
+    if (!token) return null
+    return {
+      ...token,
+      contentSourceStart: sourceIndex + (token.contentOffset ?? 0),
+      contentSourceEnd: sourceIndex + (token.contentOffset ?? 0) + token.content.length
+    }
+  }
   const projectedIndex = projection.projectedOffsets[sourceIndex]
   if (projectedIndex === undefined) return null
   const token = inlineTokenAt(projection.text.slice(projectedIndex), formatBudget, projection.text[projectedIndex - 1] ?? "", false)
   if (!token) return null
-  const tokenEnd = projection.sourceEnds[projectedIndex + token.length] ?? sourceIndex + token.length
+  const tokenEnd = projection.sourceStarts[projectedIndex + token.length] ?? sourceIndex + token.length
   const contentStartIndex = projectedIndex + (token.contentOffset ?? 0)
   const contentEndIndex = contentStartIndex + token.content.length
-  const contentSourceStart = projection.sourceStarts[contentStartIndex] ?? sourceIndex + (token.contentOffset ?? 0)
-  const contentSourceEnd = projection.sourceEnds[contentEndIndex] ?? contentSourceStart + token.content.length
+  const contentSourceStart = projection.sourceEnds[contentStartIndex] ?? sourceIndex + (token.contentOffset ?? 0)
+  const contentSourceEnd = projection.sourceStarts[contentEndIndex] ?? contentSourceStart + token.content.length
   return {
     ...token,
     length: Math.max(0, tokenEnd - sourceIndex),
@@ -1297,6 +1318,11 @@ function revealTokensAgree(source: string, actives: RevealActives, budget: Forma
   const sourceMathCommentRanges = mathCommentRanges(commentRanges)
   let index = 0
   while (index < source.length) {
+    const comment = commentRangeAt(commentRanges, index)
+    if (comment) {
+      index += Math.min(comment.to, source.length) - index
+      continue
+    }
     const token = inlineTokenAtProjectedSource(tokenProjection, index, walk) ||
       commentAwareMathTokenAt(source, index, 0, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (!token) {

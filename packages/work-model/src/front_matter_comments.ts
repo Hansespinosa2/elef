@@ -118,6 +118,127 @@ function metadataCommentOnlyLine(line: string, alreadyInsideComment: boolean): b
   return true
 }
 
+interface MetadataFlowRange {
+  start: number
+  end: number
+}
+
+function metadataCommentClosers(source: string): Map<number, number> {
+  const openers: number[] = []
+  const closers: number[] = []
+  for (let index = source.indexOf(commentOpen); index >= 0; index = source.indexOf(commentOpen, index + commentOpen.length)) {
+    openers.push(index)
+  }
+  for (let index = source.indexOf(commentClose); index >= 0; index = source.indexOf(commentClose, index + commentClose.length)) {
+    closers.push(index)
+  }
+
+  const result = new Map<number, number>()
+  let closerIndex = 0
+  for (const opener of openers) {
+    while (closers[closerIndex] !== undefined && closers[closerIndex]! < opener + commentOpen.length) closerIndex += 1
+    result.set(opener, closers[closerIndex] ?? -1)
+  }
+  return result
+}
+
+function metadataFlowRanges(source: string, commentClosers: ReadonlyMap<number, number>): Map<number, MetadataFlowRange> {
+  const ranges = new Map<number, MetadataFlowRange>()
+  const stack: Array<{ start: number; closer: string }> = []
+  let quote: "'" | '"' | null = null
+  let lineStart = 0
+  let lastNonWhitespace = -1
+  let tokenStart = 0
+  let quoteBoundaryAfterComment = false
+  let index = 0
+  const advanceTo = (end: number): void => {
+    while (index < end) {
+      const character = source[index] ?? ""
+      if (character === "\n") {
+        lineStart = index + 1
+        lastNonWhitespace = -1
+        tokenStart = lineStart
+        quoteBoundaryAfterComment = false
+      } else if (character !== " " && character !== "\t") {
+        if (index === lineStart || /[ \t]/.test(source[index - 1] ?? "")) tokenStart = index
+        lastNonWhitespace = index
+        quoteBoundaryAfterComment = false
+      }
+      index += 1
+    }
+  }
+  const startsQuotedToken = (): boolean => {
+    if (quoteBoundaryAfterComment || lastNonWhitespace < lineStart) return true
+    const previous = source[lastNonWhitespace] ?? ""
+    if (previous === "-" || previous === "?") return tokenStart === lastNonWhitespace
+    if (":,[{".includes(previous)) return true
+    const tokenStartCharacter = source[tokenStart] ?? ""
+    return tokenStartCharacter === "&" || tokenStartCharacter === "!"
+  }
+
+  while (index < source.length) {
+    const character = source[index] ?? ""
+    if (quote === '"') {
+      if (character === "\\") advanceTo(index + 2)
+      else {
+        if (character === '"') quote = null
+        advanceTo(index + 1)
+      }
+      continue
+    }
+    if (quote === "'") {
+      if (character === "'" && source[index + 1] === "'") advanceTo(index + 2)
+      else {
+        if (character === "'") quote = null
+        advanceTo(index + 1)
+      }
+      continue
+    }
+    if (source.startsWith(commentOpen, index)) {
+      const close = commentClosers.get(index) ?? -1
+      if (close >= 0) {
+        advanceTo(close + commentClose.length)
+        quoteBoundaryAfterComment = true
+        continue
+      }
+    }
+    if ((character === '"' || character === "'") && startsQuotedToken()) {
+      quote = character
+      advanceTo(index + 1)
+      continue
+    }
+    if (character === "#" && (index === 0 || /[\s]/.test(source[index - 1] ?? ""))) {
+      const newline = source.indexOf("\n", index)
+      advanceTo(newline < 0 ? source.length : newline + 1)
+      continue
+    }
+    if (character === "[" || character === "{") {
+      stack.push({ start: index, closer: character === "[" ? "]" : "}" })
+      advanceTo(index + 1)
+      continue
+    }
+    const opening = stack.at(-1)
+    if (opening && character === opening.closer) {
+      stack.pop()
+      ranges.set(opening.start, { start: opening.start, end: index + 1 })
+    }
+    advanceTo(index + 1)
+  }
+  return ranges
+}
+
+function flowCommentStartsAnotherNode(source: string, commentStart: number, flowEnd: number, commentClosers: ReadonlyMap<number, number>): boolean {
+  const commentEnd = commentClosers.get(commentStart) ?? -1
+  if (commentEnd < 0) return false
+  let cursor = commentEnd + commentClose.length
+  while (cursor < flowEnd - 1 && /\s/.test(source[cursor] ?? "")) cursor += 1
+  const next = source[cursor] ?? ""
+  if (next === "'" || next === '"') return true
+  while (cursor < flowEnd - 1 && !/[\s,:\]}]/.test(source[cursor] ?? "")) cursor += 1
+  while (cursor < flowEnd - 1 && /\s/.test(source[cursor] ?? "")) cursor += 1
+  return source[cursor] === ":" && metadataColonSeparator(source, cursor, true, true)
+}
+
 function maskFrontMatterLine(line: string, ranges: readonly { start: number; end: number }[]): string {
   if (!ranges.length) return line
   const parts: string[] = []
@@ -156,7 +277,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
   // Lezer consumes LF line endings. Replacing lone CR with LF preserves all
   // UTF-16 offsets while giving this metadata scan the same line boundaries.
   const normalized = source.replace(/\r(?!\n)/g, "\n")
-  const lastClose = normalized.lastIndexOf(commentClose)
+  const commentClosers = metadataCommentClosers(normalized)
+  const flowRangesByStart = metadataFlowRanges(normalized, commentClosers)
   const comments: FrontMatterCommentRange[] = []
   const protectedOpeners: number[] = []
   let insideComment = false
@@ -171,6 +293,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
   let blockScalarParentIndent: number | null = null
   let blockScalarContentIndent: number | null = null
   const flowClosers: string[] = []
+  const flowRangeEnds: Array<number | null> = []
   let closed = false
   let closingDelimiterStart: number | null = null
   let start = normalized.indexOf("\n") + 1
@@ -196,7 +319,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       (flowClosers.length > 0
         ? !scalarExpected
         : (!line.trim() || lineIndent > plainScalarIndent))
-    const closingDelimiterLine: boolean = /^---(?:[ \t]|$)/.test(line)
+    const closingDelimiterLine: boolean = /^---(?:\s|$)/.test(line)
     const commentOnlyLine: boolean = quote === null && metadataCommentOnlyLine(line, insideComment) &&
       !blockScalarContentLine && !continuesPlainScalar
 
@@ -264,16 +387,12 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
       if (line.startsWith(commentOpen, index)) {
         const absoluteStart = start + index
-        const flowCloser = flowClosers.at(-1)
-        const flowScalarClosesOnLine = flowCloser !== undefined && (() => {
-          const scalarCommentEnd = line.indexOf(commentClose, index + commentOpen.length)
-          return scalarCommentEnd >= 0 &&
-            line.indexOf(flowCloser, scalarCommentEnd + commentClose.length) >= 0
-        })()
         const withinPlainScalar = !commentOnlyLine && !closingDelimiterLine &&
-          !scalarExpected && plainScalarIndent !== null &&
-          (flowClosers.length === 0 || flowScalarClosesOnLine)
-        if (protectCommentDelimitersInPlainScalar || withinPlainScalar) {
+          !scalarExpected && plainScalarIndent !== null && (flowClosers.length === 0 || flowRangeEnds.at(-1) !== null)
+        const flowEnd = flowRangeEnds.at(-1)
+        const startsFlowScalar = flowEnd !== null && flowEnd !== undefined && scalarExpected
+        const literalFlowScalar = startsFlowScalar && !flowCommentStartsAnotherNode(normalized, absoluteStart, flowEnd, commentClosers)
+        if (protectCommentDelimitersInPlainScalar || withinPlainScalar || literalFlowScalar) {
           protectedOpeners.push(absoluteStart)
           index += commentOpen.length
           continue
@@ -288,11 +407,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
           index += commentOpen.length
           continue
         }
-        const afterOpener = absoluteStart + commentOpen.length
-        const pairedClose = afterOpener <= lastClose
-          ? normalized.indexOf(commentClose, afterOpener)
-          : -1
-        if (pairedClose >= 0 && pairedClose <= lastClose) {
+        const pairedClose = commentClosers.get(absoluteStart) ?? -1
+        if (pairedClose >= 0) {
           const close = line.indexOf(commentClose, index + commentOpen.length)
           const maskEnd = close < 0 ? line.length : close + commentClose.length
           maskedRanges.push({ start: index, end: maskEnd })
@@ -315,6 +431,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       if (character === "#" && (index === 0 || /\s/.test(line[index - 1] ?? ""))) break
       if (flowClosers.at(-1) === character) {
         flowClosers.pop()
+        flowRangeEnds.pop()
         scalarExpected = false
         plainScalarIndent = null
         linePrefixOnlyIndicators = false
@@ -367,6 +484,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
         }
         if (character === "[" || character === "{") {
           flowClosers.push(character === "[" ? "]" : "}")
+          flowRangeEnds.push(flowRangesByStart.get(start + index)?.end ?? null)
           plainScalarIndent = null
           linePrefixOnlyIndicators = false
           index += 1

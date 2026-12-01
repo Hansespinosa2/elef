@@ -645,7 +645,8 @@ test("document visual wrapping declines code blocks and active display math span
   const projection = document.querySelector("#projection") as unknown as Element;
   const codeBlock = projection.querySelector<HTMLElement>("[data-editor-block-id='c1']")!;
   const mathBlock = projection.querySelector<HTMLElement>("[data-editor-block-id='m1']")!;
-  const commentBlock = projection.querySelector<HTMLElement>("[data-editor-block-id='n1']")!;
+  const commentBlock = projection.querySelector<HTMLElement>("[data-editor-block-id='n1']");
+  assert.ok(commentBlock);
   const mathSpan = mathBlock.querySelector(".editor-math-active")!;
   Object.defineProperty(codeBlock, "contentEditable", { value: "true" });
   Object.defineProperty(mathBlock, "contentEditable", { value: "true" });

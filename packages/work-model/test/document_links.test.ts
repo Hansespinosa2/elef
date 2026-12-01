@@ -31,6 +31,12 @@ test("document link extraction ignores escaped, inline, fenced, and indented cod
   assert.deepEqual(extractDocumentLinkTitles(`${source}\r\n[[[Not a link]]]`), ["Visible|label"])
 })
 
+test("document links inside invalid backtick fences stay visible to extraction", () => {
+  const source = "```bad`info\n[[Target]]\n```"
+
+  assert.deepEqual(extractDocumentLinkTitles(source), ["Target"])
+})
+
 test("document link tokens preserve UTF-16 source ranges and share title validation", () => {
   const source = "😀 [[Target]] [[Bad\rTitle]] [[[Triple]]]"
   const tokens = extractDocumentLinkTokens(source)
@@ -68,7 +74,7 @@ test("renamed document titles with comment syntax remain resolvable", () => {
   const title = "New <!-- literal --> title"
   const rewritten = rewriteDocumentLinkTitle("[[Old]]", "Old", title)
 
-  assert.equal(rewritten, "[[New <![elef-comment-open]!-- literal --> title]]")
+  assert.equal(rewritten, "[[New <![elef-comment-open!-- literal <![elef-comment-close!-- title]]")
   assert.deepEqual(extractDocumentLinkTitles(rewritten), [title])
   assert.equal(isLinkableDocumentTitle(title), true)
   assert.equal(createDocumentLinkResolver([{ id: "target", title }])(title)?.id, "target")
@@ -86,6 +92,27 @@ test("document links preserve the legacy literal single backslash after an angle
   const source = String.raw`[[Doc <\!-- literal -->]]`
 
   assert.deepEqual(extractDocumentLinkTitles(source), [String.raw`Doc <\!-- literal -->`])
+})
+
+test("document links preserve literal HTML entities and round trip escaped ampersands", () => {
+  assert.deepEqual(extractDocumentLinkTitles("[[A &lt;!-- B]]"), ["A &lt;!-- B"])
+  assert.deepEqual(extractDocumentLinkTitles("[[Rock &amp; Roll]]"), ["Rock &amp; Roll"])
+
+  const marker = "<![elef-comment-open!--"
+  const closeMarker = "<![elef-comment-close!--"
+  const title = `A &lt;!-- B &amp; C ${marker} <!-- note -->`
+  const rewritten = rewriteDocumentLinkTitle("[[Old]]", "Old", title)
+  assert.equal(rewritten, `[[A &lt;!-- B &amp; C ${marker.repeat(2)} ${marker} note ${closeMarker}]]`)
+  assert.deepEqual(extractDocumentLinkTitles(rewritten), [title])
+})
+
+test("literal comment escape markers are not decoded as encoded comment delimiters", () => {
+  const marker = "<![elef-comment-open!--"
+  const closeMarker = "<![elef-comment-close!--"
+
+  assert.deepEqual(extractDocumentLinkTitles(`[[A ${marker} B]]`), [`A ${marker} B`])
+  assert.deepEqual(extractDocumentLinkTitles(`[[A ${marker} B -->]]`), [`A ${marker} B -->`])
+  assert.deepEqual(extractDocumentLinkTitles(`[[A ${closeMarker}]]`), [`A ${closeMarker}`])
 })
 
 test("web and desktop graph inputs use one resolver for titles, aliases, and stable keys", () => {
@@ -252,13 +279,18 @@ test("a comment-like string after a colon in a plain YAML scalar remains literal
 })
 
 test("explicit document links can encode literal comment openers in portable keys", () => {
-  const source = "[[document:a<![elef-comment-open]!--literal-->b]]"
+  const source = "[[document:a<![elef-comment-open!--literal<![elef-comment-close!--b]]"
   assert.equal(extractDocumentLinkTokens(source)[0]?.title, "document:a<!--literal-->b")
   const graph = buildDocumentGraph([
     { id: "target", title: "Target", source: `---\nelef_document_key: "a<!--literal-->b"\n---\n# Target` },
     { id: "source", title: "Source", source }
   ])
   assert.deepEqual(graph.edges, [{ source: "source", target: "target" }])
+})
+
+test("document link titles preserve text resembling the former comment escape marker", () => {
+  const marker = "<![elef-comment-open]!--"
+  assert.deepEqual(extractDocumentLinkTokens(`[[${marker}]]`), [])
 })
 
 test("portable metadata updates replace complete values around retained comments", () => {

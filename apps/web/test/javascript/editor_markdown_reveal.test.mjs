@@ -11,8 +11,10 @@ import { loadPackageBundle, loadPackageSource } from "./shared/package_source.mj
 // resolves the verified map and injects it; the differ stays
 // dependency-free. editor_reveal.ts runs from source; math_source.ts is
 // bundled from source because its Markdown parser imports packages.
+const revealSource = (await loadPackageSource("packages/editor-runtime/src/controllers/editor_reveal.ts"))
+  .replace('"@elef/work-model/markdown-comments"', JSON.stringify(markdownCommentProjectionUrl))
 const reveal = await import(
-  `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/editor-runtime/src/controllers/editor_reveal.ts")).toString("base64")}`
+  `data:text/javascript;base64,${Buffer.from(revealSource).toString("base64")}`
 )
 const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageBundle("packages/work-model/src/math_source.ts")).toString("base64")}`
 const originalModuleSource = await loadPackageSource("packages/editor-runtime/src/controllers/editor_markdown.ts")
@@ -51,6 +53,59 @@ test("revealed emphasis round-trips with delimiters in the DOM", () => {
 test("typing inside revealed emphasis commits positionally", () => {
   const { element } = block(`<p>A ${ACTIVE("format", "emphasis", "*warm*")} word</p>`)
   assert.equal(commit("A *warm* word", "A *warXm* word", element), "A *warXm* word")
+})
+
+test("revealed formatting after a source comment keeps its original source offset", () => {
+  const { element } = block(`<p>A${ACTIVE("format", "strong", "**bold**")} tail</p>`)
+  assert.equal(commit("A<!-- note -->**bold** tail", "A**boXld** tail", element), "A<!-- note -->**boXld** tail")
+})
+
+test("comments do not introduce hidden reveal tokens before visible formatting", () => {
+  const source = "A<!-- *hidden* --> **bold** tail"
+  const { element } = block("<p>A <strong>bold</strong> tail</p>")
+  const strong = element.querySelector("strong")
+  assert.ok(strong)
+  const pairs = reveal.pairRevealables(source, [strong])
+  assert.equal(pairs?.[0]?.token.start, source.indexOf("**bold**"))
+})
+
+test("formatting that crosses a hidden comment stays concealed during reveal", () => {
+  const source = "**a<!-- private note -->b**"
+  const { element } = block("<p><strong>ab</strong></p>")
+  const strong = element.querySelector("strong")
+  assert.ok(strong)
+
+  const pairs = reveal.pairRevealables(source, [strong])
+  assert.equal(pairs?.[0]?.token.containsHiddenComment, true)
+  assert.equal(reveal.inlinePointForSourceOffset([element], source, source.indexOf("b")), null)
+  assert.equal(element.querySelector("[data-editor-inline-active='true']"), null)
+})
+
+test("an already active span cannot place a caret inside a hidden comment", () => {
+  const source = "**a<!-- private note -->b**"
+  const { element } = block(`<p>${ACTIVE("format", "strong", source)}</p>`)
+
+  assert.equal(reveal.inlinePointForSourceOffset([element], source, source.indexOf("private")), null)
+})
+
+test("a comment adjacent to a formatting token does not change its source end", () => {
+  const source = "**bold**<!-- private note --> after"
+  const { element } = block("<p><strong>bold</strong> after</p>")
+  const point = reveal.inlinePointForSourceOffset([element], source, source.indexOf("bold"))
+
+  assert.ok(point)
+  const active = element.querySelector("[data-editor-inline-active='true']")
+  assert.equal(active?.textContent, "**bold**")
+})
+
+test("edits to a revealed token preserve an adjacent hidden comment", () => {
+  const source = "**bold**<!-- private note --> after"
+  const { element } = block(`<p>${ACTIVE("format", "strong", "**bold**")} after</p>`)
+
+  assert.equal(
+    commit(source, "**boXld** after", element),
+    "**boXld**<!-- private note --> after"
+  )
 })
 
 test("deleting revealed delimiters un-formats in the source", () => {

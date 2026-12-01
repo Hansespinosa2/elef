@@ -249,26 +249,27 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     region = { id: 1, block_id: "b1", editable: true, content_range: { start: 0, end: 10 } }
     mapped = { id: "b1", markdown: "hello", editable_region_id: 1 }
 
-    assert renderer.valid_editable_mapping?(mapped, region, "hello", 15)
+    assert renderer.valid_editable_mapping?(mapped, region, "hello", "hello", 15)
 
     # Markdown mismatch
-    refute renderer.valid_editable_mapping?(mapped, region, "different", 15)
+    refute renderer.valid_editable_mapping?(mapped, region, "different", "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region, "hello", "different", 15)
 
     # Region not editable
-    refute renderer.valid_editable_mapping?(mapped, region.merge(editable: false), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(editable: false), "hello", "hello", 15)
 
     # Mismatched ids
-    refute renderer.valid_editable_mapping?(mapped.merge(editable_region_id: 2), region, "hello", 15)
-    refute renderer.valid_editable_mapping?(mapped, region.merge(block_id: "b2"), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped.merge(editable_region_id: 2), region, "hello", "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(block_id: "b2"), "hello", "hello", 15)
 
     # Out of bounds range
-    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 5, end: 20 }), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 5, end: 20 }), "hello", "hello", 15)
 
     # Inverted range
-    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 10, end: 5 }), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 10, end: 5 }), "hello", "hello", 15)
 
     # Negative start
-    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: -1, end: 5 }), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: -1, end: 5 }), "hello", "hello", 15)
   end
 
   test "wraps editable media in figure and caption" do

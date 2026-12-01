@@ -5,11 +5,14 @@ import test from "node:test"
 // and verify against rendered text, so any mismatch hides the marker
 // instead of showing a wrong one.
 import { loadPackageSource } from "./shared/package_source.mjs"
+import { markdownCommentProjectionUrl } from "./shared/markdown_comment_projection.mjs"
 
-// editor_reveal.ts is import-free, so the suite runs the real module from
-// source through a data: URL instead of importing the dist file.
+// editor_reveal.ts runs from source through a data: URL, with its shared
+// projection dependency resolved to the same bundled work-model used by the host.
+const revealSource = (await loadPackageSource("packages/editor-runtime/src/controllers/editor_reveal.ts"))
+  .replace('"@elef/work-model/markdown-comments"', JSON.stringify(markdownCommentProjectionUrl))
 const reveal = await import(
-  `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/editor-runtime/src/controllers/editor_reveal.ts")).toString("base64")}`
+  `data:text/javascript;base64,${Buffer.from(revealSource).toString("base64")}`
 )
 
 test("heading markers include the exact hashes", () => {

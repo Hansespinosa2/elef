@@ -525,7 +525,7 @@ test("document links can resolve a renamed title containing comment syntax", () 
   const title = "New <!-- literal --> title"
   const html = renderPreviewCore({
     kind: "document",
-    source: "[[New <![elef-comment-open]!-- literal --> title]]",
+    source: "[[New <![elef-comment-open!-- literal <![elef-comment-close!-- title]]",
     documentNodes: [{ id: "target", title }]
   }).html
 

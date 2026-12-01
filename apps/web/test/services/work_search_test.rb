@@ -156,9 +156,35 @@ class WorkSearchTest < ActiveSupport::TestCase
     begin
       results = WorkSearch.call("ChunkedProjectionNeedle", workspace: @workspace, limit: 30)
 
-      assert_equal [64, 1], batch_sizes
+      assert_equal [32, 32, 1], batch_sizes
       assert_equal 30, results.length
       assert results.all? { |result| result[:matched_in] == "content" }
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
+    end
+  end
+
+  test "search projects aliases in bounded batches across candidate works" do
+    65.times do |index|
+      work = Document.create!(workspace: @workspace, title: "Alias batch work #{index}", source: "No match")
+      work.document_aliases.create!(
+        workspace: @workspace,
+        alias_name: "<!-- hidden -->ChunkedAliasProjectionNeedle #{index}"
+      )
+    end
+
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    batch_sizes = []
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |sources|
+      batch_sizes << sources.length
+      renderer_method.call(sources)
+    end
+    begin
+      results = WorkSearch.call("ChunkedAliasProjectionNeedle", workspace: @workspace, limit: 30)
+
+      assert_equal [64, 1], batch_sizes
+      assert_equal 30, results.length
+      assert results.all? { |result| result[:matched_in] == "alias" }
     ensure
       Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
     end
@@ -229,6 +255,106 @@ class WorkSearchTest < ActiveSupport::TestCase
     ensure
       Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
     end
+  end
+
+  test "search aliases are projected in bounded batches" do
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    observed_batches = []
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |sources|
+      observed_batches << sources.sum { |source| source.bytesize }
+      sources
+    end
+    projected = []
+    begin
+      search.send(:each_searchable_markdown_batch, ["<!--a-->", "<!--b-->", "<!--c-->"],
+        max_bytes: 20, max_batch_bytes: 16) { |value| projected << value }
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
+    end
+
+    assert_equal ["<!--a-->", "<!--b-->", "<!--c-->"], projected
+    assert_equal [16, 8], observed_batches
+  end
+
+  test "search alias projection batches have a maximum item count" do
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    observed_counts = []
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |sources|
+      observed_counts << sources.length
+      sources
+    end
+    begin
+      search.send(:each_searchable_markdown_batch, Array.new(130, "<!--x-->"), max_batch_bytes: 10_000) { |_value| }
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
+    end
+
+    assert_equal [64, 64, 2], observed_counts
+  end
+
+  test "large comment-free aliases remain searchable through bounded chunks" do
+    work = Document.create!(workspace: @workspace, title: "Large alias owner", source: "No match")
+    work.document_aliases.create!(workspace: @workspace, alias_name: "prefix Needle suffix")
+    entry = { work: work, normalized_title: "large alias owner", alias_contexts: [nil] }
+    search = WorkSearch.new("Needle", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    search.send(:project_aliases, { work.id => entry }, ["needle"], max_render_bytes: 8, max_batch_bytes: 8, max_scan_characters: 5)
+
+    assert_match(/Needle/, entry[:alias_contexts].first)
+  end
+
+  test "oversized commented source is screened before its text is selected" do
+    work = Document.create!(workspace: @workspace, title: "Bounded source", source: "<!-- concealed --> needle")
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    entry = {
+      work: work,
+      title: work.title,
+      alias_contexts: []
+    }
+    selected_source_queries = []
+    subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      sql = payload[:sql].to_s
+      selected_source_queries << sql if sql.match?(/SELECT .*FROM "works"/i) && sql.match?(/"works"\."source"/i)
+    end
+    screened_sources = []
+    begin
+      search.send(:project_sources, [entry], ["needle"], lambda do |_work, _title, _aliases, source|
+        screened_sources << source
+      end, max_render_bytes: 10, max_batch_bytes: 100)
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscription)
+    end
+
+    assert_equal [""], screened_sources
+    assert_empty selected_source_queries
+  end
+
+  test "comment-free sources remain searchable above the projection size limit" do
+    source = "# VisibleSourceAboveLimit\nTail"
+    work = Document.create!(workspace: @workspace, title: "Bounded source", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    entry = { work: work, title: work.title, alias_contexts: [] }
+    searched = []
+
+    search.send(:project_sources, [entry], ["VisibleSourceAboveLimit"], lambda do |_work, _title, _aliases, value, matches|
+      searched << [value, matches]
+    end, max_render_bytes: 10, max_batch_bytes: 5, max_source_scan_characters: 8)
+
+    score, matched_in, context = search.send(
+      :score_work,
+      work,
+      ["VisibleSourceAboveLimit"],
+      work.title,
+      [],
+      searched.first&.first,
+      searched.first&.last
+    )
+    assert_equal "", searched.first&.first
+    assert_equal 75, score
+    assert_equal "heading", matched_in
+    assert_includes context, "VisibleSourceAboveLimit"
   end
 
   test "a comment projection failure skips only comment-bearing fields" do

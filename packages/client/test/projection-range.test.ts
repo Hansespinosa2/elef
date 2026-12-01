@@ -491,6 +491,20 @@ test("a retained note cannot close an inline-code span left by deletion", () => 
   assert.doesNotMatch(projected.text, /note/);
 });
 
+test("a new code-span closer cannot expose a previously hidden note", () => {
+  const tick = String.fromCharCode(96);
+  const source = `a ${tick}b <!-- note --> c tail`;
+  const edit = preserveProjectionComments(source, { from: source.length, to: source.length, insert: tick });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.equal(edit.from, 2);
+  assert.equal(result, `a \\${tick}b <!-- note --> c tail${tick}`);
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projected.text, /note/);
+  assert.match(projected.text, /tail/);
+});
+
 test("deleting visible code before a later note cannot expose its text", () => {
   const tick = String.fromCharCode(96);
   const source = tick + "a" + tick + " cd <!-- note " + tick + " --> tail";

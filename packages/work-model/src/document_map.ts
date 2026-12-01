@@ -458,7 +458,7 @@ function marginSettings(source: string): MarginSettings {
   let inSettings = false
   for (const entry of frontMatter.lines.slice(1, frontMatter.closingLine)) {
     const line = entry.text
-    const rootMatch = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w-]*))\s*:/.exec(line)
+    const rootMatch = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z_0-9][\w-]*))\s*:/.exec(line)
     const rootKey = rootMatch?.[1] ?? rootMatch?.[2] ?? rootMatch?.[3]
     const rootField = rootKey ? topLevelFrontMatterField(source, entry, rootKey, comments) : null
     if (rootField) {
@@ -485,6 +485,13 @@ function slideSourceRanges(
   projection: ReturnType<typeof projectMarkdownComments>
 ): SlideSourceRange[] {
   const ranges: SlideSourceRange[] = []
+  const commentsByLineStart = new Map<number, typeof projection.sourceCommentRanges>()
+  for (const comment of projection.sourceCommentRanges) {
+    const lineStart = comment.lineStart ?? projection.originalOffset(comment.from, "before")
+    const comments = commentsByLineStart.get(lineStart) ?? []
+    comments.push(comment)
+    commentsByLineStart.set(lineStart, comments)
+  }
   let start = bodyStart
   let fence: FenceState | null = null
   let mathFence: string | null = null
@@ -511,11 +518,12 @@ function slideSourceRanges(
     // Comment projection can leave source whitespace in front of a separator.
     const delimiter = /^( {0,3})---[ \t]*$/.exec(line.text)
     const indentation = delimiter?.[1]?.length ?? 0
-    const commentExposedIndentation = indentation > 0 && projection.sourceCommentRanges.some(comment => {
-      const lineStart = projection.originalOffset(line.start, "before")
-      const delimiterStart = projection.originalOffset(line.start + indentation, "after")
-      return comment.from < delimiterStart && comment.to <= delimiterStart && comment.to > lineStart
-    })
+    const originalLineStart = projection.originalOffset(line.start, "before")
+    const originalDelimiterStart = projection.originalOffset(line.start + indentation, "after")
+    const commentExposedIndentation = indentation > 0 && (commentsByLineStart.get(originalLineStart) ?? []).some(comment =>
+      comment.from < originalDelimiterStart && comment.to <= originalDelimiterStart &&
+      comment.to > originalLineStart && comment.listItemEnd === undefined
+    )
     if (delimiter && (indentation === 0 || commentExposedIndentation)) {
       ranges.push({ start, end: line.start, delimiterStart: line.start, delimiterEnd: line.end })
       start = line.end

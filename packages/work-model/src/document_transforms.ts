@@ -7,7 +7,8 @@
 // map bookkeeping, commits, and DOM updates stay host-side. No DOM, React,
 // filesystem, network, Rails or Tauri.
 
-import { markdownCodeRanges, omitMarkdownComments, replaceSourceKeepingComments } from "./markdown_comments.js"
+import { markdownFenceOpenAtEnd, omitMarkdownComments, protectUnclosedMarkdownCommentOpeners, replaceSourceKeepingComments } from "./markdown_comments.js"
+import { displayMathFenceOpenAtEnd } from "./math_source.js"
 export { replaceSourceKeepingComments } from "./markdown_comments.js"
 
 // Minimal structural views of the editor map: the transforms accept any map
@@ -136,7 +137,7 @@ function separateUnfinishedQuoteNoteAtJoin(source: string, updated: string, remo
   const nextLine = suffix.split(/\r\n|\r|\n/, 1)[0] ?? ""
   if (!/^[ \t]{0,3}>/.test(nextLine)) return updated
   const trailingEndings = /(?:\r\n|\r|\n)+$/.exec(before)?.[0] ?? ""
-  if (/(?:\r\n|\r|\n)[ \t]*(?:\r\n|\r|\n)$/.test(before)) return updated
+  if (hasTwoTrailingLineEndings(before)) return updated
   const withoutEndings = before.slice(0, before.length - trailingEndings.length)
   const lineStart = Math.max(withoutEndings.lastIndexOf("\n"), withoutEndings.lastIndexOf("\r")) + 1
   const previousLine = withoutEndings.slice(lineStart)
@@ -146,10 +147,26 @@ function separateUnfinishedQuoteNoteAtJoin(source: string, updated: string, remo
   return `${before}${lineEnding}${suffix}`
 }
 
+function previousLineEndingStart(source: string, end: number): number {
+  if (end >= 2 && source.slice(end - 2, end) === "\r\n") return end - 2
+  const last = source[end - 1]
+  return last === "\r" || last === "\n" ? end - 1 : -1
+}
+
+function hasTwoTrailingLineEndings(source: string): boolean {
+  const last = previousLineEndingStart(source, source.length)
+  if (last < 0) return false
+  let previousEnd = last
+  while (previousEnd > 0 && (source[previousEnd - 1] === " " || source[previousEnd - 1] === "\t")) previousEnd -= 1
+  return previousLineEndingStart(source, previousEnd) >= 0
+}
+
 export function moveSlide(source: string, map: TransformMap | null | undefined, index: number, target: number): string | null {
   const slides = map?.slides || []
   if (!slides[index] || target < 0 || target >= slides.length) return null
   const bodyStart = map?.front_matter?.range?.end || 0
+  const bodySource = source.slice(bodyStart)
+  if (protectUnclosedMarkdownCommentOpeners(bodySource) !== bodySource) return null
   const sections: Array<{ body: string; trailing: string }> = []
   for (const slide of slides) {
     const range = slide.range
@@ -182,24 +199,10 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
     return `${section.body}${needsLineBreak ? lineEnding : ""}${separator}${needsFollowingLineBreak ? lineEnding : ""}`
   }).join("")
   for (const section of sections.slice(0, -1)) {
-    if (hasUnclosedMarkdownFence(section.body)) return null
+    const projected = omitMarkdownComments(section.body)
+    if (markdownFenceOpenAtEnd(section.body) || displayMathFenceOpenAtEnd(projected)) return null
   }
   return `${source.slice(0, bodyStart)}${body}${finalTrailing}`
-}
-
-function hasUnclosedMarkdownFence(source: string): boolean {
-  const projected = omitMarkdownComments(source)
-  const codeRanges = markdownCodeRanges(projected)
-  return codeRanges.some(range => {
-    const openingLineEnd = projected.slice(range.start).search(/[\r\n]/)
-    const openingLine = projected.slice(range.start, openingLineEnd < 0 ? projected.length : range.start + openingLineEnd)
-    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(openingLine)?.[1]
-    if (!opening) return false
-    const closing = new RegExp(`^ {0,3}${opening[0]}{${opening.length},}[ \\t]*$`)
-    const remainderStart = openingLineEnd < 0 ? projected.length : range.start + openingLineEnd + (projected[range.start + openingLineEnd] === "\r" && projected[range.start + openingLineEnd + 1] === "\n" ? 2 : 1)
-    const remainder = projected.slice(remainderStart)
-    return !remainder.split(/\r\n|\r|\n/).some(line => closing.test(line))
-  })
 }
 
 export function blockOperationStart(
