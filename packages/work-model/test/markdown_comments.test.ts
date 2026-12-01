@@ -149,6 +149,25 @@ test("many unmatched comment openers are protected in one source pass", () => {
 
   const fencedSource = "<!-- unmatched\n```md\n<!-- literal\n```"
   assert.equal(protectUnclosedMarkdownCommentOpeners(fencedSource), "\\<!-- unmatched\n```md\n<!-- literal\n```")
+
+  const indentedSource = "    <!-- literal -->\n\n<!-- unmatched"
+  assert.equal(protectUnclosedMarkdownCommentOpeners(indentedSource), "    <!-- literal -->\n\n\\<!-- unmatched")
+})
+
+test("batching unmatched openers tolerates plain tildes and earlier comments", () => {
+  const count = 3_000
+  const unmatched = "<!-- ".repeat(count)
+  const sources = [
+    `text ${unmatched}~`,
+    `<!-- earlier -->\ntext ${unmatched}~`
+  ]
+
+  for (const source of sources) {
+    const protectedSource = protectUnclosedMarkdownCommentOpeners(source)
+    assert.equal(protectedSource.split("\\<!--").length - 1, count)
+    assert.equal(prepareMarkdownCommentInsertion(source), protectedSource)
+  }
+  assert.ok(protectUnclosedMarkdownCommentOpeners(sources[1]!).startsWith("<!-- earlier -->\n"))
 })
 
 test("multiline comments that start in headings remain hidden", () => {
