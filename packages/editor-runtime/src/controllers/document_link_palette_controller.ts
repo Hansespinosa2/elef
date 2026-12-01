@@ -341,9 +341,8 @@ export default class extends Controller {
   }
 
   editorSurface(): HTMLTextAreaElement {
-    const editor = this.element.querySelector<HTMLTextAreaElement>("textarea.editor-input-proxy")
-    if (!editor) throw new Error("Document link palette requires an editor source field")
-    return editor
+    return this.element.querySelector<HTMLTextAreaElement>("textarea.editor-input-proxy")
+      ?? this.editorTarget as HTMLTextAreaElement
   }
 
   close() {
