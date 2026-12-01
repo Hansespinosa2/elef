@@ -108,7 +108,7 @@ class WorkSearchTest < ActiveSupport::TestCase
   end
 
   test "search projects comment-bearing sources before matching visible content" do
-    title_match = Document.create!(workspace: @workspace, title: "ProjectionNeedle", source: "<!-- ProjectionNeedle hidden -->")
+    title_match = Document.create!(workspace: @workspace, title: "ProjectionNeedle", source: "<!-- TitleOnlyHidden -->")
     hidden_source_match = Document.create!(workspace: @workspace, title: "Unrelated title", source: "<!-- ProjectionNeedle hidden -->")
     visible_source_match = Document.create!(workspace: @workspace, title: "Another title", source: "Visible ProjectionNeedle")
     comment_spliced_match = Document.create!(workspace: @workspace, title: "Spliced title", source: "Visible<!-- draft -->Needle")
@@ -122,6 +122,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     end
     begin
       results = WorkSearch.call("ProjectionNeedle", workspace: @workspace)
+      title_query_projection_inputs = projection_inputs.dup
       spliced_results = WorkSearch.call("VisibleNeedle", workspace: @workspace)
 
       assert_equal [title_match.id, visible_source_match.id].sort, results.map { |result| result[:id] }.sort
@@ -129,7 +130,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       assert_includes projection_inputs, "<!-- ProjectionNeedle hidden -->"
       assert_includes projection_inputs, "Visible<!-- draft -->Needle"
       assert_includes projection_inputs, "<!-- OtherHiddenText -->"
-      assert_operator projection_inputs.count("<!-- ProjectionNeedle hidden -->"), :<=, 1
+      refute_includes title_query_projection_inputs, "<!-- TitleOnlyHidden -->"
       refute_includes results.map { |result| result[:id] }, hidden_source_match.id
       refute_includes results.map { |result| result[:id] }, impossible_source.id
     ensure
