@@ -381,6 +381,13 @@ for command, condition in (
         re.search(rf'if\s+{condition}\s*\{{\s*app_commands\.push\("{command}"\);\s*\}}', build_source),
         lambda: f"build.rs must append {command} only when {condition} is enabled"
     )
+check(
+    re.search(
+        r"\.app_manifest\(\s*tauri_build::AppManifest::new\(\)\s*\.commands\(app_commands\)\s*\)",
+        build_source,
+    ),
+    lambda: "build.rs must pass the feature-selected command list to AppManifest",
+)
 
 handler_entries = handler_matrix(app_source)
 matrix_errors = []
