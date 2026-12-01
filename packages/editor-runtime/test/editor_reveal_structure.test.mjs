@@ -1,16 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-// Structural revelation helpers: markers derive from source order
-// and verify against rendered text, so any mismatch hides the marker
-// instead of showing a wrong one.
-import { loadPackageSource } from "./shared/package_source.mjs"
+import * as reveal from "../src/controllers/editor_reveal.ts"
 
-// editor_reveal.ts is import-free, so the suite runs the real module from
-// source through a data: URL instead of importing the dist file.
-const reveal = await import(
-  `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/editor-runtime/src/controllers/editor_reveal.ts")).toString("base64")}`
-)
+// Structural revelation helpers: markers derive from source order and verify
+// against rendered text, so mismatches hide markers instead of showing a wrong one.
 
 test("heading markers include the exact hashes", () => {
   assert.equal(reveal.structuralMarkerForLine("heading", ["## Warm head"], 0, "Warm head"), "## ")

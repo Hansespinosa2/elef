@@ -2,12 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
 
-import { loadPackageSource } from "./package_source.mjs"
-
-const source = await loadPackageSource("packages/editor-runtime/src/lib/preview_autoscroll.ts")
-const { computeSourceEditScrollTop, scrollPreviewToSourceOffset } = await import(
-  `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
-)
+import { computeSourceEditScrollTop, scrollPreviewToSourceOffset } from "../src/lib/preview_autoscroll.ts"
 
 function layout(element, { scrollHeight = 0, clientHeight = 0, scrollTop = 0, rect = null } = {}) {
   Object.defineProperty(element, "scrollHeight", { value: scrollHeight, configurable: true })

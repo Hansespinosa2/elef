@@ -1,14 +1,10 @@
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
 import test from "node:test"
 import { parseHTML } from "linkedom"
 
-import { loadPackageSource } from "./package_source.mjs"
-
-const source = await loadPackageSource("packages/editor-runtime/src/lib/scroll_preservation.ts")
-const { preserveSurfaceScroll } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import { preserveSurfaceScroll } from "../src/lib/scroll_preservation.ts"
 
 function layout(element, { scrollHeight = 0, clientHeight = 0, scrollTop = 0, rect = null } = {}) {
   Object.defineProperty(element, "scrollHeight", { value: scrollHeight, configurable: true })
@@ -88,9 +84,8 @@ test("window scroll restores through the same gate", async () => {
 })
 
 test("paginate captures before the rebuild and restores after", async () => {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../..")
   const controller = await readFile(
-    path.join(root, "packages/editor-runtime/src/controllers/document_pages_controller.ts"), "utf8"
+    path.resolve(process.cwd(), "src/controllers/document_pages_controller.ts"), "utf8"
   )
   const captureAt = controller.indexOf("preserveSurfaceScroll(this.surfaceTarget)")
   const wipeAt = controller.indexOf("this.surfaceTarget.replaceChildren()")

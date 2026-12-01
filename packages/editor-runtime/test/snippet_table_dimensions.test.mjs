@@ -1,9 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { loadPackageSource } from "./package_source.mjs"
-
-const source = await loadPackageSource("packages/editor-runtime/src/controllers/snippet_table_dimensions.ts")
-const tables = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import * as tables from "../src/controllers/snippet_table_dimensions.ts"
 
 test("table dimensions parse WxH with a columns-first reading", () => {
   assert.deepEqual(tables.parseTableDimensions("5x2"), { cols: 5, rows: 2 })

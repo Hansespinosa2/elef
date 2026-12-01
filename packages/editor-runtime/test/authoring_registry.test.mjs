@@ -1,10 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
-import { loadPackageSource } from "./shared/package_source.mjs"
-
-const source = await loadPackageSource("packages/editor-runtime/src/controllers/authoring_registry.ts")
-const registryModule = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import * as registryModule from "../src/controllers/authoring_registry.ts"
 
 test("both palettes can share one cached editor registry", () => {
   const entries = [{ id: "align", namespace: ":", trigger: "align" }, { id: "alpha", namespace: "@", trigger: "a" }]
