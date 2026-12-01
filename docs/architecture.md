@@ -118,6 +118,7 @@ Each mutable state has exactly one owner; anything else reads it through that ow
 | Work semantics and structure | `packages/work-model` |
 | Projection and derived HTML | `packages/renderer` |
 | Cursor, selection, undo | the editor (client feature slice) |
+| Shared projection caret, reveal, selection, and map shifting | `ProjectionEditorCore` (`packages/client/src/features/editor`) |
 | Navigation and current work | `packages/client` application shell |
 | Save lifecycle and conflict flow | `WorkSession` (`packages/client/src/session`) |
 | Web persistence, auth, sessions | Rails + PostgreSQL (`apps/web`) |
