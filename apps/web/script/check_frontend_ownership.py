@@ -38,7 +38,7 @@ def frontend_modules(root):
     ]
 
 
-def desktop_dom_sources(sources):
+def classify_desktop_dom_sources(sources):
     return {
         name
         for name, source in sources.items()
@@ -47,7 +47,7 @@ def desktop_dom_sources(sources):
 
 
 def desktop_dom_violations(sources, allowed):
-    return desktop_dom_sources(sources) - set(allowed)
+    return classify_desktop_dom_sources(sources) - set(allowed)
 
 
 dom_fixture_sources = {
@@ -914,7 +914,7 @@ desktop_dom_source_texts = {
     path.relative_to(desktop_sources).as_posix(): path.read_text()
     for path in desktop_frontend_sources
 }
-desktop_dom_sources = desktop_dom_sources(desktop_dom_source_texts)
+desktop_dom_sources = classify_desktop_dom_sources(desktop_dom_source_texts)
 desktop_frontend_dom_violations = sorted(desktop_dom_violations(desktop_dom_source_texts, desktop_dom_host_sources))
 check(
     not desktop_frontend_dom_violations,
