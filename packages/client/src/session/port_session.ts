@@ -91,6 +91,7 @@ export async function createPortSession(
         }
         if (live.text === capturedText && live.baseline.revision === revision) {
           if (generation === capturedGeneration) emitStatus({ kind: "clean" })
+          if (disposed) return { kind: "clean", baseline: live.baseline }
           if (generation !== capturedGeneration) continue
           return { kind: "clean", baseline: live.baseline }
         }
@@ -104,9 +105,11 @@ export async function createPortSession(
           revision = result.baseline.revision
           if (generation !== capturedGeneration) {
             emitStatus({ kind: "dirty" })
+            if (disposed) return result
             continue
           }
           emitStatus({ kind: "clean" })
+          if (disposed) return result
           if (generation !== capturedGeneration) continue
           return result
         }

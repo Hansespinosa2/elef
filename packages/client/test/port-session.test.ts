@@ -235,6 +235,32 @@ test("disposing during a host save preserves its committed result without callba
   assert.equal(statuses.length, statusCountAtDispose);
 });
 
+test("disposing from the clean notification preserves the completed host save result", async () => {
+  const ports = memoryPorts();
+  const session = await createPortSession(ports, ws("work-1"));
+  let armed = false;
+  let statusCountAtDispose = -1;
+  const statuses: string[] = [];
+  session.onStatus((status) => {
+    statuses.push(status.kind);
+    if (armed && status.kind === "clean") {
+      armed = false;
+      session.replaceText("later edit\n");
+      void session.flush();
+      session.dispose();
+      statusCountAtDispose = statuses.length;
+    }
+  });
+  session.replaceText("committed edit\n");
+  armed = true;
+
+  const result = await session.flush();
+
+  assert.equal(result.kind, "saved");
+  assert.equal(ports.text.current, "committed edit\n");
+  assert.equal(statuses.length, statusCountAtDispose);
+});
+
 test("a clean-status subscriber can edit and flush before the single-flight settles", async () => {
   const ports = memoryPorts();
   const originalSave = ports.saveWork.bind(ports);
