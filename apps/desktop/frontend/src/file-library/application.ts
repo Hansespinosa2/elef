@@ -520,6 +520,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   }
 
   let libraryShown = false
+  let editorLibrarySidebarOpen = false
   elements.editorForm.addEventListener("elef:editor-mode-change", () => {
     document.body.classList.toggle("is-editing-source", (elements.editorForm.dataset.editorMode || "source") === "source")
   })
@@ -528,6 +529,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     unfreezeEditorForPrint()
     elements.editorForm.previewController?.finishEditing?.()
     document.body.dataset.desktopView = "library"
+    editorLibrarySidebarOpen = false
     delete document.body.dataset.desktopSidebar
     shellElement<HTMLButtonElement>("#toggle-desktop-library-sidebar").setAttribute("aria-pressed", "false")
     document.body.classList.remove("is-editing-source")
@@ -836,6 +838,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       notice.textContent = work.notices.join(" ")
       notice.hidden = work.notices.length === 0
       delete document.body.dataset.desktopSidebar
+      editorLibrarySidebarOpen = false
       shellElement<HTMLButtonElement>("#toggle-desktop-library-sidebar").setAttribute("aria-pressed", "false")
       elements.library.hidden = true
       elements.workView.hidden = false
@@ -1454,7 +1457,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   }))
 
   function toggleEditorLibrarySidebar(): void {
-    const nextOpen = document.body.dataset.desktopSidebar !== "open"
+    const nextOpen = !editorLibrarySidebarOpen
+    editorLibrarySidebarOpen = nextOpen
     if (nextOpen) document.body.dataset.desktopSidebar = "open"
     else delete document.body.dataset.desktopSidebar
     elements.library.hidden = !nextOpen
@@ -1514,6 +1518,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     shell = await mountElef(mount, libraryHost, {
       initialUrl: location.href,
       graphEnabled: desktopFeatures.documentGraph,
+      isEditorSidebarVisible: () => editorLibrarySidebarOpen,
       // The desktop has no URL routing: work targets open in the embedded
       // editor, tab targets only move the location hash for deep-linking.
       navigate: target => {

@@ -315,9 +315,7 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
       const tag = target?.tagName?.toUpperCase() ?? "";
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable === true;
       const meta = event.metaKey || event.ctrlKey;
-      const inEditorSidebar =
-        root?.closest("#editor-library-drawer") !== null ||
-        ownerDoc.body?.dataset?.desktopView === "editor";
+      const inEditorSidebar = options.isEditorSidebarVisible?.() ?? false;
 
       if (!inEditorSidebar && meta && (event.key === "\\" || event.key.toLowerCase() === "b") && !event.shiftKey && !event.altKey) {
         event.preventDefault();

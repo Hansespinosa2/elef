@@ -22,7 +22,7 @@ The desktop booted ~45 web-host JavaScript files (~9.9k lines of Stimulus editor
 
 ### Amendment: desktop application ownership
 
-The original decision also placed desktop file-library orchestration in `packages/editor-runtime`. That orchestration is Tauri-host behavior, so it now lives in `apps/desktop/frontend/src/file-library/`; `packages/editor-runtime` owns only the shared editor shell and its host seams. Rails consumes the editor-runtime entry without packaging desktop library and print code. The desktop continues to consume the shared client and editor-runtime APIs, and still has no dependency on Rails-host JavaScript.
+The original decision also placed desktop file-library orchestration in `packages/editor-runtime`. That orchestration is Tauri-host behavior, so it now lives in `apps/desktop/frontend/src/file-library/`; `packages/editor-runtime` owns only the shared editor shell and its host seams. Rails consumes the editor-runtime entry without packaging desktop library and print code. The desktop continues to consume the shared client and editor-runtime APIs, and still has no dependency on Rails-host JavaScript. The shared library receives editor-sidebar visibility as a live mount option so host keyboard shortcuts stay in the host adapter rather than inspecting desktop DOM state.
 
 ## Consequences
 
