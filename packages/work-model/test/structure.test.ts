@@ -85,6 +85,43 @@ test("position directives attach to the following block", () => {
   assert.equal(placed.position?.horizontal, "center")
 })
 
+test("stacked position directives collapse onto the following block", () => {
+  const source = ":::align{middle left}\n:::position{bottom right}\n# Placed"
+  const structure = buildEditorStructure(source, { mode: "presentation" })
+  const slide = structure.slides[0]
+  const mapSlide = structure.editorMap.slides[0]
+  assert.ok(slide)
+  assert.ok(mapSlide)
+
+  assert.equal(slide.blocks.length, 1)
+  assert.equal(slide.blocks[0]?.markdown, "# Placed")
+  assert.deepEqual(slide.blocks[0]?.position, { horizontal: "right", vertical: "bottom", vertical_explicit: true })
+  assert.equal(mapSlide.blocks.length, 1)
+  assert.equal(mapSlide.blocks[0]?.markdown, "# Placed")
+  assert.deepEqual(mapSlide.blocks[0]?.position, { horizontal: "right", vertical: "bottom", vertical_explicit: true })
+  assert.equal(mapSlide.blocks[0]?.position_directive_id, mapSlide.directives[1]?.id)
+  assert.deepEqual(structure.warnings, [])
+})
+
+test("trailing empty editor blocks stay inside their presentation slide", () => {
+  const source = "# One\n\n---\n\n# Two\n\n"
+  const { editorMap } = buildEditorStructure(source, { mode: "presentation" })
+  const [first, second] = editorMap.slides
+  assert.ok(first)
+  assert.ok(second)
+
+  const emptyOffsets = (slide: NonNullable<typeof first>) => slide.blocks
+    .filter(block => block.empty_placeholder)
+    .map(block => block.range.start)
+  assert.deepEqual(emptyOffsets(first), [])
+  assert.deepEqual(emptyOffsets(second), [source.length])
+  for (const slide of [first, second]) {
+    for (const block of slide.blocks.filter(candidate => candidate.empty_placeholder)) {
+      assert.ok(block.range.start >= slide.range.start && block.range.end <= slide.range.end)
+    }
+  }
+})
+
 test("position vocabulary is the canonical align grammar", () => {
   assert.deepEqual(POSITION_VOCABULARY, {
     horizontal: ["left", "center", "right"],

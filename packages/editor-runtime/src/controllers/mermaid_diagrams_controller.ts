@@ -1,4 +1,5 @@
 import { Controller } from "@hotwired/stimulus"
+import { renderPythonBlocks } from "@elef/client/editor"
 import { renderMermaidDiagrams } from "./mermaid_runtime.js"
 
 // Rendered work HTML replaces itself wholesale whenever the editor preview
@@ -30,6 +31,9 @@ export default class extends Controller {
   render() {
     renderMermaidDiagrams(this.element).catch((error) => {
       console.error("Elef could not render Mermaid diagrams.", error)
+    })
+    renderPythonBlocks(this.element).catch((error) => {
+      console.error("Elef could not render Python blocks.", error)
     })
   }
 }

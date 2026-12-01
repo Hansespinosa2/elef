@@ -108,6 +108,12 @@
       "source": ":::align{center center}\n# Title",
       "expected": { "layout": "body", "middleGroups": [], "bottomLanes": [], "warningPatterns": [], "blockClasses": { "Title": ["position-center", "position-top"] } },
       "geometry": ["1 slide block rendered"]
+    },
+    {
+      "id": "F-19",
+      "source": ":::align{middle left}\n:::position{bottom right}\n# Title",
+      "expected": { "layout": "body", "middleGroups": [], "bottomLanes": [["Title"]], "warningPatterns": [], "blockClasses": { "Title": ["position-right", "position-bottom"] } },
+      "geometry": ["1 slide block rendered"]
     }
   ]
 }

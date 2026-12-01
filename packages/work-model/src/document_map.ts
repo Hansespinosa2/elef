@@ -224,7 +224,7 @@ export function buildEditorStructure(
     let regions = result.regions
     // Both modes edit empty paragraphs (Enter opens one): placeholders
     // carry empty_placeholder so read-only surfaces can skip them.
-    const empty = emptyEditorBlocks(source, index, blocks)
+    const empty = emptyEditorBlocks(source, index, range, blocks)
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
     const slideMap: MapSlide = {
@@ -689,7 +689,7 @@ function editableRegion(
   }
 }
 
-function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[]): Array<[MapBlock, MapRegion]> {
+function emptyEditorBlocks(source: string, slideIndex: number, range: SlideSourceRange, blocks: MapBlock[]): Array<[MapBlock, MapRegion]> {
   const placeholders: Array<[MapBlock, MapRegion]> = []
   let sequence = 0
   for (const [index, previous] of blocks.slice(0, -1).entries()) {
@@ -708,10 +708,13 @@ function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[
       placeholders.push(emptyEditorBlock(slideIndex, sequence, offset))
     }
   }
-  const trailing = source.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
+  const section = source.slice(range.start, range.end)
+  const trailing = range.end === source.length
+    ? section.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
+    : ""
   const endings = trailing.match(/\r\n|\r|\n/g) || []
   const trailingCount = Math.floor(endings.length / 2)
-  const trailingStart = source.length - trailing.length
+  const trailingStart = range.end - trailing.length
   for (let emptyIndex = 1; emptyIndex <= trailingCount; emptyIndex += 1) {
     const offset = trailingStart + endings.slice(0, emptyIndex * 2).join("").length
     sequence += 1
@@ -1049,12 +1052,19 @@ function parseBlocksPlain(
     const block = record.markdown
     const position = positionFromBlock(block)
     if (position) {
-      if (rawBlocks[index + 1] !== undefined) {
-        appendParsedBlock(blocks, multiConstructBlocks, rawBlocks[index + 1] as RawMarkdownBlock, position, artBindingsByStartLine, null)
-        index += 2
+      let selectedPosition = position
+      index += 1
+      while (index < rawBlocks.length) {
+        const nextPosition = positionFromBlock((rawBlocks[index] as RawMarkdownBlock).markdown)
+        if (!nextPosition) break
+        selectedPosition = nextPosition
+        index += 1
+      }
+      if (rawBlocks[index]) {
+        appendParsedBlock(blocks, multiConstructBlocks, rawBlocks[index] as RawMarkdownBlock, selectedPosition, artBindingsByStartLine, null)
+        index += 1
       } else {
         warnings.push("Dangling directive: alignment has no following Markdown block.")
-        index += 1
       }
     } else if (block === ":::" || block.startsWith(":::")) {
       warnings.push("Unknown or malformed presentation directive was removed.")
