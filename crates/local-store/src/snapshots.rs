@@ -80,7 +80,7 @@ impl Library {
         if bytes.len() > MAX_SOURCE_BYTES {
             return Err(CoreError::TooLarge);
         }
-        let dir = self.snapshot_dir(&record.id);
+        let dir = self.ensure_migrated_snapshot_dir(&record.id)?;
         fs::create_dir_all(&dir)?;
         let (taken_at_ms, file_name) = unique_snapshot_name(&dir, reason);
         let mut staged = TempFileBuilder::new()
@@ -115,7 +115,7 @@ impl Library {
     pub fn list_snapshots(&self, id: &str) -> Result<Vec<SnapshotInfo>, CoreError> {
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let dir = self.snapshot_dir(&record.id);
+        let dir = self.ensure_migrated_snapshot_dir(&record.id)?;
         let mut snapshots = Vec::new();
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -170,7 +170,7 @@ impl Library {
         let _guard = lock.lock().expect("work folder write lock poisoned");
         let mut record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let dir = self.snapshot_dir(&record.id);
+        let dir = self.ensure_migrated_snapshot_dir(&record.id)?;
         let bytes = fs::read(dir.join(format!("{snapshot_id}.snap"))).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 CoreError::NotFound
@@ -221,8 +221,31 @@ impl Library {
         self.root.join(SNAPSHOT_DIR).join(dir_name)
     }
 
-    pub(crate) fn prune_snapshots(&self, id: &str) -> Result<(), CoreError> {
+    pub(crate) fn legacy_snapshot_dir(&self, id: &str) -> Option<PathBuf> {
+        id.contains(':')
+            .then(|| self.root.join(SNAPSHOT_DIR).join(id))
+    }
+
+    fn ensure_migrated_snapshot_dir(&self, id: &str) -> Result<PathBuf, CoreError> {
         let dir = self.snapshot_dir(id);
+        if !dir.exists()
+            && let Some(legacy) = self.legacy_snapshot_dir(id)
+            && legacy.exists()
+        {
+            if let Some(parent) = dir.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            match fs::rename(&legacy, &dir) {
+                Ok(()) => {}
+                Err(_) if dir.exists() => {}
+                Err(error) => return Err(CoreError::Io(error)),
+            }
+        }
+        Ok(dir)
+    }
+
+    pub(crate) fn prune_snapshots(&self, id: &str) -> Result<(), CoreError> {
+        let dir = self.ensure_migrated_snapshot_dir(id)?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -564,5 +587,35 @@ mod tests {
             "snapshot dir leaf must not contain ':'"
         );
         assert_eq!(leaf, "path_0123456789abcdef");
+    }
+
+    #[test]
+    fn legacy_colon_snapshot_dir_is_migrated_on_read() {
+        let (temp, library) = library();
+        let work_path = temp.path().join("Legacy Deck");
+        fs::create_dir_all(&work_path).unwrap();
+        fs::write(work_path.join("presentation.md"), b"# Legacy\n").unwrap();
+        let summaries = library.list_work_folders().unwrap();
+        let legacy_id = summaries
+            .into_iter()
+            .find(|item| item.name == "Legacy Deck")
+            .unwrap()
+            .id;
+        assert!(legacy_id.starts_with("path:"));
+
+        let legacy_dir = library.legacy_snapshot_dir(&legacy_id).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join("1000-manual.snap"), b"# Old snapshot\n").unwrap();
+
+        let listed = library.list_snapshots(&legacy_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "1000-manual");
+        assert!(!legacy_dir.exists());
+        assert!(
+            library
+                .snapshot_dir(&legacy_id)
+                .join("1000-manual.snap")
+                .exists()
+        );
     }
 }

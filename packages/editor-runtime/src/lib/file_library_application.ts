@@ -1136,6 +1136,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // through showLibrary.
     const libraryWasHidden = elements.library.hidden
     elements.library.hidden = true
+    let swappedToEditor = false
     const restoreLibrary = () => { elements.library.hidden = libraryWasHidden }
     try {
       if (document.body.classList.contains("presenting-work")) await exitPresentation()
@@ -1196,6 +1197,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       // able to schedule a write for B during graph/controller preparation.
       closeSession()
       setActiveWorkFolder(null)
+      swappedToEditor = true
       try {
         configureEditorKind(elements.editorField.closest(".editor-shell"), isDocument ? "document" : "presentation", {
           documentTitles,
@@ -1282,7 +1284,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       focusOpenedEditor(editorFor(elements.editorField), elements.editorForm.dataset.editorMode || "source")
       return true
     } catch (error) {
-      restoreLibrary()
+      if (swappedToEditor) showLibrary()
+      else restoreLibrary()
       showError(error)
       return false
     }

@@ -18,9 +18,8 @@ use tauri::{
     plugin::{self, TauriPlugin},
 };
 
-const MAX_SINGLE_INSTANCE_BYTES: usize = 64 * 1024;
+const MAX_SINGLE_INSTANCE_BYTES: usize = 256 * 1024;
 const SINGLE_INSTANCE_READ_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_SUN_PATH_BYTES: usize = 96;
 
 unsafe extern "C" {
     fn geteuid() -> u32;
@@ -91,14 +90,9 @@ pub fn destroy<R: Runtime, M: Manager<R>>(manager: &M) {
 fn socket_path(config: &Config, _package_info: &tauri::PackageInfo) -> PathBuf {
     let identifier = config.identifier.replace(['.', '-'].as_ref(), "_");
     let uid = current_uid();
-    let dir_name = format!("elef-si-{uid}");
-    let sock_name = format!("{identifier}_si.sock");
-    let candidate = std::env::temp_dir().join(&dir_name).join(&sock_name);
-    if candidate.to_string_lossy().len() <= MAX_SUN_PATH_BYTES {
-        candidate
-    } else {
-        PathBuf::from("/tmp").join(dir_name).join(sock_name)
-    }
+    PathBuf::from("/tmp")
+        .join(format!("elef-si-{uid}"))
+        .join(format!("{identifier}_si.sock"))
 }
 
 fn ensure_private_socket_dir(dir: &Path) -> Result<(), Error> {
@@ -134,16 +128,23 @@ fn socket_cleanup(socket: &Path) {
 }
 
 fn notify_singleton(socket: &Path) -> Result<(), Error> {
-    let stream = UnixStream::connect(socket)?;
-    let mut bf = BufWriter::new(&stream);
     let cwd = std::env::current_dir()
         .unwrap_or_default()
         .to_str()
         .unwrap_or_default()
         .to_string();
+    let args_joined = std::env::args().collect::<Vec<String>>().join("\0");
+    let payload_len = cwd.len() + 2 + args_joined.len();
+    if payload_len > MAX_SINGLE_INSTANCE_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "single-instance launch payload exceeded limit",
+        ));
+    }
+    let stream = UnixStream::connect(socket)?;
+    let mut bf = BufWriter::new(&stream);
     bf.write_all(cwd.as_bytes())?;
     bf.write_all(b"\0\0")?;
-    let args_joined = std::env::args().collect::<Vec<String>>().join("\0");
     bf.write_all(args_joined.as_bytes())?;
     bf.flush()?;
     drop(bf);

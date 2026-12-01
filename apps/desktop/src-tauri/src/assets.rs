@@ -139,8 +139,29 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+fn decode_utf8_percent(component: &str) -> Option<String> {
+    let input = component.as_bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            let high = *input.get(index + 1)?;
+            let low = *input.get(index + 2)?;
+            decoded.push((hex_nibble(high)? << 4) | hex_nibble(low)?);
+            index += 3;
+        } else {
+            decoded.push(input[index]);
+            index += 1;
+        }
+    }
+    if decoded.iter().any(u8::is_ascii_control) {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 fn decode_header_filename(raw: &str) -> String {
-    decode_asset_path_component(raw).unwrap_or_else(|| raw.to_owned())
+    decode_utf8_percent(raw).unwrap_or_else(|| raw.to_owned())
 }
 
 #[tauri::command]
@@ -310,6 +331,7 @@ mod tests {
     #[test]
     fn decode_header_filename_decodes_utf8_and_preserves_plain_ascii() {
         assert_eq!(decode_header_filename("caf%C3%A9.png"), "café.png");
+        assert_eq!(decode_header_filename("a%5Cb.png"), "a\\b.png");
         assert_eq!(decode_header_filename("photo.png"), "photo.png");
         assert_eq!(decode_header_filename("100% legit.png"), "100% legit.png");
     }

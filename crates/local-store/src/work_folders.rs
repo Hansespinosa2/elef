@@ -272,7 +272,12 @@ impl Library {
             let temp = self.root.join(format!(".elef-rename-{}", Uuid::new_v4()));
             fs::rename(&record.path, &temp)?;
             if let Err(error) = fs::rename(&temp, &target) {
-                let _ = fs::rename(&temp, &record.path);
+                if let Err(rollback_error) = fs::rename(&temp, &record.path) {
+                    return Err(CoreError::Io(std::io::Error::other(format!(
+                        "rename failed ({error}); rollback failed ({rollback_error}); folder staged at {}",
+                        temp.display()
+                    ))));
+                }
                 return Err(error.into());
             }
         } else {
@@ -311,12 +316,26 @@ impl Library {
         // deleted deck's history. Runs after the trash succeeds so a failed
         // delete keeps its history.
         match fs::remove_dir_all(self.snapshot_dir(id)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(CoreError::Io(std::io::Error::other(format!(
-                "snapshot history purge failed: {error}"
-            )))),
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CoreError::Io(std::io::Error::other(format!(
+                    "snapshot history purge failed: {error}"
+                ))));
+            }
         }
+        if let Some(legacy_dir) = self.legacy_snapshot_dir(id) {
+            match fs::remove_dir_all(legacy_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CoreError::Io(std::io::Error::other(format!(
+                        "snapshot history purge failed: {error}"
+                    ))));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

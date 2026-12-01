@@ -73,7 +73,7 @@ export function scanMathSource(source: string): MathSource[] {
       index = close < 0 ? index + run.length : close + run.length
       continue
     }
-    const image = source[index] === "!" ? /^!\[(?:\\.|[^\]\\])*\]\((?:\\.|[^)\\])*\)/.exec(source.slice(index)) : null
+    const image = source[index] === "!" ? /^!\[(?:\\[\s\S]|[^\]\\])*\]\((?:\\[\s\S]|[^)\\])*\)/.exec(source.slice(index)) : null
     if (image) { index += image[0].length; continue }
     // Link destinations are metadata; math in a link's label remains prose.
     if (source.startsWith("](", index)) {

@@ -1053,6 +1053,11 @@ export class PresentationEditor {
     let updated: string
 
     const { horizontal, vertical, verticalExplicit } = parseAlignment(alignment)
+    const previousMap = structuredClone(this.map)
+    const blockElement = this.canvas()?.querySelector(`[data-editor-block-id="${block.id}"]`)
+    const previousPositionClasses = blockElement
+      ? [...blockElement.classList].filter((name) => name.startsWith("position-"))
+      : []
 
     const caret = this.captureCaret()
     const region = this.regionForBlock(block.id)
@@ -1139,7 +1144,6 @@ export class PresentationEditor {
     }
 
     // Immediately update visual block in presentation DOM
-    const blockElement = this.canvas()?.querySelector(`[data-editor-block-id="${block.id}"]`)
     if (blockElement) {
       blockElement.classList.remove(
         "position-left", "position-center", "position-right",
@@ -1148,20 +1152,35 @@ export class PresentationEditor {
       blockElement.classList.add(`position-${horizontal}`, `position-${vertical}`)
     }
 
+    const rollbackAlignment = () => {
+      this.map = previousMap
+      if (blockElement) {
+        blockElement.classList.remove(
+          "position-left", "position-center", "position-right",
+          "position-top", "position-middle", "position-bottom"
+        )
+        if (previousPositionClasses.length) blockElement.classList.add(...previousPositionClasses)
+      }
+      this.pendingCaretRestore = undefined
+      this.updatingSource = false
+      this.operationPending = false
+      this.setControlsDisabled(false)
+    }
+
     this.updatingSource = true
     const committed = this.editorController.commitSource
       ? this.editorController.commitSource(updated)
       : (this.editorController.replaceRange(updated, 0, this.editorController.value.length), Promise.resolve(true))
-    void Promise.resolve(committed).then(() => {
+    void Promise.resolve(committed).then((applied) => {
+      if (applied === false) {
+        rollbackAlignment()
+        return
+      }
       this.updatingSource = false
       this.operationPending = false
       this.setControlsDisabled(false)
       this.setStatus("Updating visual preview…")
-    }, () => {
-      this.updatingSource = false
-      this.operationPending = false
-      this.setControlsDisabled(false)
-    })
+    }, rollbackAlignment)
   }
 
   handleAction(event: ProjectionEvent): void {

@@ -54,5 +54,6 @@ test("math scanner handles consecutive backslashes in unclosed image syntax with
   const start = performance.now();
   assert.deepEqual(scanMathSource(`![${"\\".repeat(5000)} $x$`), [{ start: 5003, end: 5006, interior: "x", open: "$", close: "$", display: false }]);
   assert.deepEqual(scanMathSource(`![a](${"\\".repeat(5000)} $x$`), []);
+  assert.deepEqual(scanMathSource("![alt\\\n$x$](image.png)"), []);
   assert.ok(performance.now() - start < 200, "scanMathSource should complete in linear time");
 });
