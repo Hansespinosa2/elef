@@ -721,6 +721,7 @@ desktop_source_reasons = {
     "quiet-save-policy.js": "declares desktop quiet-save timing injected into the shared session factory",
     "renderer-worker.js": "starts the packaged renderer bundle in a Web Worker",
     "tauri-authoring-transport.js": "implements the shared authoring-registry seam over native registry commands",
+    "tauri-command-client.js": "normalizes Tauri results and restores WebDriver command errors for every adapter",
     "tauri-host.js": "implements the ElefHost contract over Tauri invoke for the desktop shell",
     "transport-adapter.js": "maps Rails-shaped requests to native command calls",
     "update-flow.js": "drives the Tauri updater and native relaunch",
