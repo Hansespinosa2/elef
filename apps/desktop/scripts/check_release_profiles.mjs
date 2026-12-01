@@ -518,7 +518,7 @@ assert.ok(!stableSpec.includes("stage_update"), "the single-install flow must no
 // the approved native copy; it never prompts, downloads again or relaunches.
 assert.ok(updatesSource.includes('"Install on Quit".into()') && updatesSource.includes('"Later".into()'),
   "the native offer must provide explicit Install on Quit and Later choices")
-const sharedApplication = readText("packages/editor-runtime/src/lib/file_library_application.ts")
+const sharedApplication = readText("apps/desktop/frontend/src/file-library/application.ts")
 assert.ok(sharedApplication.includes("armUpdateForQuit"), "manual update checks must request consent and prepare for quit")
 assert.ok(sharedApplication.includes("will install version"), "preparation must tell the user installation waits for quit")
 assert.ok(sharedApplication.includes("if (updateEnabled) startupUpdateCheck.schedule(10_000)"), "the idle update check must run only where updates are enabled")
@@ -532,7 +532,7 @@ assert.ok(closeFlow.includes("setClosing(true)") && closeFlow.includes("setClosi
 
 // Deferred features stay flag-kept: desktop defaults off, register rows
 // present, and no lineage controller on either desktop profile.
-const flagDefaults = readText("packages/editor-runtime/src/lib/feature_flags.ts")
+const flagDefaults = readText("apps/desktop/frontend/src/file-library/feature_flags.ts")
 assert.ok(flagDefaults.includes("ELEF_ENABLE_REVISIONS: false"), "the revisions desktop default must stay off")
 assert.ok(flagDefaults.includes("ELEF_ENABLE_LINEAGE: false"), "the lineage desktop default must stay off")
 const flagRegister = readText("docs/desktop/feature-flags.md")

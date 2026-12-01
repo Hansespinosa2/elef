@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
-import { applyDesktopFeatureFlags, desktopFeatureEnabled, DESKTOP_FEATURE_FLAGS } from "@elef/editor-runtime/test-internals"
+import { applyDesktopFeatureFlags, desktopFeatureEnabled, DESKTOP_FEATURE_FLAGS } from "../src/file-library/feature_flags.js"
 
 test("revision and lineage features default off for desktop", () => {
   assert.deepEqual(DESKTOP_FEATURE_FLAGS, {

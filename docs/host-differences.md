@@ -134,7 +134,7 @@ Capability keys come from the `HostCapabilities` interface
   (PDF options stay anchors to the print routes with `from_export`, so
   the print page opens its PDF dialog immediately; PPTX runs the
   draft-form model fetch), the desktop work view mounts it through
-  `file_library_application.ts` (PDF runs `printCurrentWork`, PPTX runs
+  `apps/desktop/frontend/src/file-library/application.ts` (PDF runs `printCurrentWork`, PPTX runs
   `exportPptxCurrentWork`). Neither host keeps its own menu markup or
   dismissal wiring. The PPTX option plus the File → Export PowerPoint…
   menu item call the desktop export seam (`exportPptx` on the

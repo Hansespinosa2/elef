@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createWorkOpenFlow } from "@elef/editor-runtime/test-internals"
+import { createWorkOpenFlow } from "../src/file-library/work_open_flow.js"
 
 test("concurrent work opens cannot replace editor state in reverse read order", async () => {
   let resolve

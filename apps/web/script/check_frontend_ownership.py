@@ -127,7 +127,7 @@ build = (ROOT / "apps/desktop/frontend/build.mjs").read_text()
 desktop_main = (ROOT / "apps/desktop/frontend/src/main.js").read_text()
 tauri_config = json.loads((ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text())
 desktop_scripts = json.loads((ROOT / "apps/desktop/frontend/package.json").read_text())["scripts"]
-desktop_application = (ROOT / "packages/editor-runtime/src/lib/file_library_application.ts").read_text()
+desktop_application = (ROOT / "apps/desktop/frontend/src/file-library/application.ts").read_text()
 work_session = (ROOT / "packages/client/src/session/work_session.ts").read_text()
 client_library_app = (ROOT / "packages/client/src/features/library/LibraryApp.tsx").read_text()
 client_library_card = (ROOT / "packages/client/src/features/library/LibraryCard.tsx").read_text()
@@ -136,7 +136,7 @@ web_authoring_settings = (ROOT / "apps/web/app/javascript/controllers/client_she
 client_authoring_dialog = (ROOT / "packages/client/src/features/settings/AuthoringDialog.tsx").read_text()
 desktop_shell_styles = (ROOT / "apps/web/app/assets/stylesheets/file_library_host.css").read_text()
 assert "globalThis.fetch =" not in desktop_application, (
-    "The shared frontend must not replace the host fetch implementation"
+    "The desktop file-library app must not replace the host fetch implementation"
 )
 shared_styles = application_stylesheet_sources()
 client_presentation = (ROOT / "packages/client/src/features/presentation/presentation.ts").read_text()
@@ -591,12 +591,13 @@ assert 'pin "@elef/editor-runtime", to: "editor-runtime/dist/index.js"' in impor
     "Rails must resolve the shared editor runtime (the controller lookup ships inside its dist)"
 )
 assert '"lib/presentation_navigation"' not in client_presentation, "the shared controller must not keep host-owned key mapping"
-for shared_module in (
-    "work_open_flow", "editor_ready",
-    "feature_flags", "performance_measurement", "renderer_worker_client",
-    "request_identity", "editor_binding",
+for desktop_module in (
+    "diagnostics_export", "desktop_menu_keys", "work_open_flow",
+    "performance_measurement", "request_identity", "editor_binding",
+    "follow_heading_title", "renderer_worker_client", "feature_flags", "print",
 ):
-    assert f'"./{shared_module}.js"' in desktop_application, f"desktop application must consume packages/editor-runtime/src/lib/{shared_module}.ts"
+    assert f'"./{desktop_module}.js"' in desktop_application, f"desktop application must own and import its {desktop_module} module"
+assert '"@elef/editor-runtime"' in desktop_application, "the desktop application must consume shared editor seams through the package API"
 assert '"@elef/editor-runtime"' in dev_graph_runtime and "createDocumentGraphCache" in dev_graph_runtime, (
     "the Dev graph runtime must consume the shared cache factory from the editor-runtime barrel"
 )
@@ -618,8 +619,8 @@ assert '"@elef/editor-runtime"' in desktop_boot, (
 assert '"lib/' not in desktop_boot and "'lib/" not in desktop_boot, (
     "desktop boot must not import host-owned lib modules"
 )
-editor_binding = (ROOT / "packages/editor-runtime/src/lib/editor_binding.ts").read_text()
-assert '"./editor_source.js"' in editor_binding, (
+editor_binding = (ROOT / "apps/desktop/frontend/src/file-library/editor_binding.ts").read_text()
+assert '"@elef/editor-runtime"' in editor_binding, (
     "the CodeMirror binding must apply sources through the shared guarded path"
 )
 assert "renderPreviewCore" in client_library_card and '"@elef/client/preview-core"' in client_library_card, (

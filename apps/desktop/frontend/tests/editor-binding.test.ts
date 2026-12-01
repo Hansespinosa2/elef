@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { createCodeMirrorBinding } from "@elef/editor-runtime/test-internals"
+import { createCodeMirrorBinding } from "../src/file-library/editor_binding.js"
 
 function setup({ editor = null, workId = "work-1", source = "live source", fallback = "fallback source" } = {}) {
   let materialized = 0

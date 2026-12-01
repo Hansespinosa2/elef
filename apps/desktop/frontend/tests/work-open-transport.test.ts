@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { prepareWorkOpen } from "@elef/editor-runtime/test-internals"
+import { prepareWorkOpen } from "../src/file-library/work_open_flow.js"
 import { createTransportAdapter } from "../src/transport-adapter.js"
 
 const hashA = "a".repeat(64)

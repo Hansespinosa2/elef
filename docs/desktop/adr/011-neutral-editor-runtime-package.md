@@ -18,9 +18,13 @@ The desktop booted ~45 web-host JavaScript files (~9.9k lines of Stimulus editor
 
 ## Decision
 
-`packages/editor-runtime` is permanent architecture, not transitional debt. The shared Stimulus editor shell and desktop bootstrap live there; both hosts consume the package and no host imports from the other host. Shared interactive UI lives in `client` (React) and `editor-runtime` (Stimulus shell), each the single owner of its surface. This supersedes the retired "Rails `app/` owns shareable product UI" arrangement. Revisit trigger (not a removal condition): if Stimulus ever blocks a product feature or demonstrably drags feature velocity, a migration may be proposed on that evidence as its own effort.
+`packages/editor-runtime` is permanent architecture, not transitional debt. The shared Stimulus editor shell lives there; both hosts consume the package and no host imports from the other host. Shared interactive UI lives in `client` (React) and `editor-runtime` (Stimulus shell), each the single owner of its surface. This supersedes the retired "Rails `app/` owns shareable product UI" arrangement. Revisit trigger (not a removal condition): if Stimulus ever blocks a product feature or demonstrably drags feature velocity, a migration may be proposed on that evidence as its own effort.
+
+### Amendment: desktop application ownership
+
+The original decision also placed desktop file-library orchestration in `packages/editor-runtime`. That orchestration is Tauri-host behavior, so it now lives in `apps/desktop/frontend/src/file-library/`; `packages/editor-runtime` owns only the shared editor shell and its host seams. Rails consumes the editor-runtime entry without packaging desktop library and print code. The desktop continues to consume the shared client and editor-runtime APIs, and still has no dependency on Rails-host JavaScript.
 
 ## Consequences
 
 - Two UI frameworks are an explicit, owned, permanent property; the seam is the narrowed boot API plus mount tokens, enforced by the boundary checkers.
-- TypeScript lives in packages only; host code stays thin JavaScript glue typed at the seams.
+- TypeScript is used in shared packages and the desktop application seam; Rails-host JavaScript remains JavaScript.

@@ -127,6 +127,20 @@ const EDITOR_VIEW = `
   </section>
 `
 
+interface OpenedEditor {
+  setSelectionRange(anchor: number): void;
+  focus(): void;
+  projectionController(): { restoreCaret(sourceOffset: number): boolean } | null | undefined;
+}
+
+export function focusOpenedEditor(editor: OpenedEditor | null | undefined, mode: string): boolean {
+  if (!editor) return false
+  editor.setSelectionRange(0)
+  if (mode === "visual") return editor.projectionController()?.restoreCaret(0) === true
+  editor.focus()
+  return true
+}
+
 const TARGET = "[data-editor-view-target]"
 
 export interface EditorViewIds {

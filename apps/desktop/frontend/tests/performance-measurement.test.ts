@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { measurePaintedAction, percentile95 } from "@elef/editor-runtime/test-internals"
+import { measurePaintedAction } from "../src/file-library/performance_measurement.js"
+import { percentile95 } from "../src/file-library/performance_metrics.mjs"
 
 test("application timing includes the actual operation and painted result", async () => {
   const order = []

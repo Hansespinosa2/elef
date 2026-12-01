@@ -2,13 +2,12 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
 import test from "node:test"
-import { fileURLToPath } from "node:url"
 
-import { reportDiagnosticsExport } from "@elef/editor-runtime/test-internals"
+import { reportDiagnosticsExport } from "../src/file-library/diagnostics_export.js"
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../..")
+const root = path.resolve(process.cwd(), "../../..")
 const shellSource = await readFile(
-  path.join(root, "packages/editor-runtime/src/lib/file_library_application.ts"),
+  path.join(root, "apps/desktop/frontend/src/file-library/application.ts"),
   "utf8"
 )
 

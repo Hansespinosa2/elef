@@ -46,14 +46,14 @@ assert performance_workflow.count("benchmark-native.mjs --binary") == 2, "the sc
 assert performance_workflow.count("--launch-count 20 --report-runner") == 2, "scheduled measurements must use an explicit bounded launch count on both platforms"
 assert 'schedule:' in performance_workflow and 'push:\n    branches:\n      - dev' in performance_workflow and "pull_request:" not in performance_workflow, "native measurements must run on dev pushes and outside pull-request authorization"
 assert 'DEFAULT_LAUNCH_COUNT = 20' in (REPO_ROOT / "apps" / "desktop" / "e2e" / "native-benchmark-config.js").read_text(), "local/target measurement default remains twenty launches"
-feature_flags_source = (REPO_ROOT / "packages" / "editor-runtime" / "src" / "lib" / "feature_flags.ts").read_text()
+feature_flags_source = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "file-library" / "feature_flags.ts").read_text()
 feature_flags_doc = (REPO_ROOT / "docs" / "desktop" / "feature-flags.md").read_text()
 document_model = (REPO_ROOT / "apps" / "web" / "app" / "lib" / "source" / "document.rb").read_text()
 javascript_renderer = (REPO_ROOT / "apps" / "web" / "app" / "lib" / "source" / "javascript_renderer.rb").read_text()
 renderer_global = (REPO_ROOT / "packages" / "editor-runtime" / "src" / "composed_renderer.ts").read_text()
 renderer_worker = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "renderer-worker.js").read_text()
 desktop_main = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "main.js").read_text()
-desktop_application = (REPO_ROOT / "packages" / "editor-runtime" / "src" / "lib" / "file_library_application.ts").read_text()
+desktop_application = (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "file-library" / "application.ts").read_text()
 native_render_styles = (REPO_ROOT / "apps" / "web" / "app" / "assets" / "stylesheets" / "file_library_host.css").read_text()
 shared_application_styles = application_stylesheet_sources()
 desktop_frontend_source = REPO_ROOT / "apps" / "desktop" / "frontend" / "src"
@@ -88,8 +88,8 @@ shared_library_sources.append(
     (REPO_ROOT / "packages" / "client" / "src" / "features" / "graph" / "graphController.ts").read_text()
 )
 assert 'import "../../../../apps/web/app/assets/stylesheets/application.css"' in desktop_main, "desktop must bundle Rails rendering and authoring styles"
-assert '"./performance_measurement.js"' in desktop_application, "desktop performance UI must reuse the shared browser measurement helper"
-assert (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "performance-measurement.js").exists() is False, "desktop must not own a second performance measurement helper"
+assert '"./performance_measurement.js"' in desktop_application, "desktop performance UI must use its frontend-owned measurement helper"
+assert (REPO_ROOT / "apps" / "desktop" / "frontend" / "src" / "file-library" / "performance_measurement.ts").is_file(), "desktop performance measurement must stay in the frontend owner"
 assert not re.search(r"^\.(?:slide-frame|slide-content|presentation-surface|document-surface|katex)(?:\s|\{|:)", native_render_styles, re.MULTILINE), "the Rails-owned host stylesheet must not duplicate rendered-content styles"
 shared_library_classes = set()
 for source in shared_library_sources:
@@ -225,7 +225,7 @@ assert not shared_command_references, (
     "Rails-owned frontend must call named platform services; keep Tauri command names in desktop adapters: "
     + ", ".join(shared_command_references)
 )
-assert not re.search(r"\binvoke\s*\(", desktop_application), "Shared application logic must not call raw Tauri IPC"
+assert not re.search(r"\binvoke\s*\(", desktop_application), "Desktop file-library orchestration must not call raw Tauri IPC"
 handler_match = re.search(
     r"tauri::generate_handler!\[(.*?)\$\(\$extra\)",
     app_source,
@@ -350,7 +350,7 @@ assert feature_flags == {
 }, f"desktop deferred-feature defaults must stay explicitly off: {feature_flags}"
 for flag in feature_flags:
     assert re.search(rf"\| `{flag}` \| off \| on \|", feature_flags_doc), f"{flag} is missing from the feature register"
-assert "applyDesktopFeatureFlags(document, featureFlags)" in desktop_application, "the shared application must apply the host feature flags at startup"
+assert "applyDesktopFeatureFlags(document, featureFlags)" in desktop_application, "the desktop file-library application must apply the host feature flags at startup"
 assert re.search(r"def editor_map\([^)]*\).*?Source::JavascriptRenderer\.editor_map", document_model, re.DOTALL), "Rails editor maps must delegate to the shared JavaScript implementation"
 assert '"ElefRenderer.buildEditorMap"' in javascript_renderer, "the Rails wrapper must call the shared map exported by the renderer bundle"
 assert "buildEditorMap" in renderer_global and "buildEditorStructure" in renderer_global, "the renderer bundle must expose the shared editor map and structure"

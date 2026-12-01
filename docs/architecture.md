@@ -54,11 +54,11 @@ Markdown is the authored source. Rendered HTML, editor projections, library card
 | apps/web/app/views, apps/web/app/javascript, apps/web/app/assets | Web-only pages and shells, thin web host adapters (`controllers/`, `host/`), shared styles, and desktop host template |
 | apps/web/app/lib/source, packages/work-model, packages/renderer | Rails renderer bridge, shared Work semantics, and shared Markdown-to-HTML projection |
 | packages/client | Host-neutral interactive UI (React): the sole owner of library, settings, source/visual editor, slide overview, presentation, graph, and export UI, mounted by both hosts via `mountElef` with a host adapter |
-| packages/editor-runtime | Shared Stimulus editor shell (controllers, editor `lib`, desktop bootstrap), consumed through its narrowed boot API (`registerEditorRuntime`, `mountEditorHosts`, `startFileLibraryApplication`, mount tokens); strict TypeScript |
+| packages/editor-runtime | Shared Stimulus editor shell (controllers and editor `lib`), consumed through its narrowed boot API (`registerEditorRuntime`, `mountEditorHosts`, editor host seams, mount tokens); strict TypeScript |
 | apps/web/config/routes.rb, apps/web/config/importmap.rb, apps/web/db/ | Web routes, frontend pins, and Rails database schema/migrations |
 | crates/local-store | Tauri-independent work folder discovery, manifests, safe writes, media, and .elef archives |
 | apps/desktop/src-tauri | Tauri commands, capability boundary, native menu/window integration, and application lifecycle |
-| apps/desktop/frontend/src | Tauri bootstrap and native adapters for file-library commands, editor transport, media, lifecycle, and updates |
+| apps/desktop/frontend/src | Desktop file-library application plus Tauri bootstrap and native adapters for file-library commands, editor transport, media, lifecycle, and updates |
 | apps/web/test/e2e/scenarios | Shared user flows run by the Playwright web runner and WebdriverIO Tauri runner |
 | apps/web/test/ | Rails model, service, request, JavaScript, architecture, and browser system tests |
 | .github/workflows | CI, desktop release packaging, and deployment automation |
@@ -71,7 +71,7 @@ The desktop media adapter also owns its preview, upload, and work-asset URL sche
 
 apps/web/app/views/desktop_host.html is a static desktop host shell consumed by the build, not a Rails response. Shared editor, library, and graph behavior lives in `packages/client`; shared styles live in Rails-owned `apps/web/app/assets`.
 
-Both hosts mount the same `packages/client` bundle for library, settings, and editor UI: Rails through a Stimulus controller with the HTTP host adapter, desktop through `packages/editor-runtime/src/lib/file_library_application.ts` with the Tauri host adapter. Host differences (routes vs in-app views, native dialogs, server templates) ride the documented mount seams; the client carries no host knowledge (boundary R9).
+Both hosts mount the same `packages/client` bundle for library, settings, and editor UI: Rails through a Stimulus controller with the HTTP host adapter, desktop through `apps/desktop/frontend/src/file-library/application.ts` with the Tauri host adapter. The editor shell and editor host seams stay in `packages/editor-runtime`; desktop file-library orchestration and print delivery stay in the desktop frontend. Host differences (routes vs in-app views, native dialogs, server templates) ride the documented mount seams; the client carries no host knowledge (boundary R9).
 
 ## Packages
 

@@ -1,11 +1,10 @@
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
 import test from "node:test"
 
 import { createTitleSaveFlow } from "@elef/client"
-import { followHeadingTitleAfterSave } from "@elef/editor-runtime/follow-heading-title"
+import { followHeadingTitleAfterSave } from "../src/file-library/follow_heading_title.js"
 
 // Mirror of the shell surfaces sessionTransport.saveSource wires into
 // followHeadingTitleAfterSave: the folder list, the open work, and the
@@ -117,9 +116,9 @@ test("the open flow adopts untitled titles before installing the session", async
   // Source-pattern pin in the desktop_host.test.js style: adoption happens
   // at open (never on session saves), so the pin asserts the opener calls
   // the helper with the opening work before the session installs.
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../..")
+  const root = path.resolve(process.cwd(), "../../..")
   const application = await readFile(
-    path.join(root, "packages/editor-runtime/src/lib/file_library_application.ts"), "utf8"
+    path.join(root, "apps/desktop/frontend/src/file-library/application.ts"), "utf8"
   )
   const anchor = application.indexOf("const { work, prepared } = transition")
   assert.ok(anchor >= 0, "open flow exists")

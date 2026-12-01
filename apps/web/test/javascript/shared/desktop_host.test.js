@@ -11,7 +11,7 @@ const [hostTemplate, shellStyles, applicationStylesheetIndex, application, boots
   read("apps/web/app/views/desktop_host.html"),
   read("apps/web/app/assets/stylesheets/file_library_host.css"),
   read("apps/web/app/assets/stylesheets/application.css"),
-  read("packages/editor-runtime/src/lib/file_library_application.ts"),
+  read("apps/desktop/frontend/src/file-library/application.ts"),
   read("apps/desktop/frontend/src/main.js"),
   read("packages/editor-runtime/src/lib/editor_runtime.ts"),
   read("apps/desktop/frontend/build.mjs"),

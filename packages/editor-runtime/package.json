@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Shared Stimulus editor-shell runtime: editor controllers, editor lib, and desktop bootstrap. Both hosts consume the narrowed boot API (registerEditorRuntime, mountEditorHosts, startFileLibraryApplication, mount tokens); per-controller deep imports are forbidden.",
+  "description": "Shared Stimulus editor-shell runtime: editor controllers and editor lib. Hosts consume the narrowed editor boot API and mount tokens; per-controller deep imports are forbidden.",
   "types": "./src/index.ts",
   "exports": {
     ".": {
@@ -18,6 +18,10 @@
       "types": "./src/lib/renderer_worker.ts",
       "default": "./dist/worker.js"
     },
+    "./editor-source": {
+      "types": "./src/lib/editor_source.ts",
+      "default": "./dist/lib/editor_source.js"
+    },
     "./test-internals": {
       "types": "./src/test_internals.ts",
       "default": "./dist/test_internals.js"
@@ -25,14 +29,6 @@
     "./art-layout": {
       "types": "./src/lib/art_layout.ts",
       "default": "./dist/lib/art_layout.js"
-    },
-    "./follow-heading-title": {
-      "types": "./src/lib/follow_heading_title.ts",
-      "default": "./dist/lib/follow_heading_title.js"
-    },
-    "./desktop-menu-keys": {
-      "types": "./src/lib/desktop_menu_keys.ts",
-      "default": "./dist/lib/desktop_menu_keys.js"
     }
   },
   "files": [

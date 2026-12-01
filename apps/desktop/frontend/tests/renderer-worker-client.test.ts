@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createRendererClient } from "@elef/editor-runtime/test-internals"
+import { createRendererClient } from "../src/file-library/renderer_worker_client.js"
 
 class FakeWorker {
   static last = null

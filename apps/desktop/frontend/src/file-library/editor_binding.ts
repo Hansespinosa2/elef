@@ -6,7 +6,7 @@
 // session never touches the view. Behavior mirrors the previous inline
 // policy closures exactly; only the construction site moved.
 import type { EditorHandle } from "@elef/client/editor";
-import { applyEditorSource } from "./editor_source.js"
+import { applyEditorSource } from "@elef/editor-runtime/editor-source"
 
 export interface CodeMirrorBindingOptions {
   getEditor(): EditorHandle | null | undefined;

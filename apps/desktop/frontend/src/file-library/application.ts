@@ -2,441 +2,20 @@ import { reportDiagnosticsExport } from "./diagnostics_export.js"
 import { canOpenPalette, desktopMenuKeyAction } from "./desktop_menu_keys.js"
 import { createWorkOpenFlow, prepareWorkOpen } from "./work_open_flow.js"
 import { measurePaintedAction } from "./performance_measurement.js"
-import { editorFor } from "./editor_controller_lookup.js"
 import { createRequestGuard } from "./request_identity.js"
-import { waitForEditorController } from "./editor_ready.js"
-import { createWorkSession, createTitleSaveFlow } from "@elef/client"
+import { createWorkSession, createTitleSaveFlow, setupAppToolbar, CREATE_WORK_EVENT, chordDisplay, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, shortcutById } from "@elef/client"
+import type { ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand } from "@elef/client"
 import { createCodeMirrorBinding } from "./editor_binding.js"
 import { followHeadingTitleAfterSave } from "./follow_heading_title.js"
-import { presentConflictDialog } from "./conflict_dialog.js"
 import { createRendererClient } from "./renderer_worker_client.js"
 import { applyDesktopFeatureFlags } from "./feature_flags.js"
-import { configureEditorKind, enableVisualModeFromInstalledPreview, renderEditorView } from "./editor_view.js"
-import { setupAppToolbar, ALL_PRINT_MARKERS, CREATE_WORK_EVENT, chordDisplay, clearPrintPageSizeStyle, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, pausePrintVideos, printMarkerClasses, printWorkKindForSourceFile, shortcutById, syncPrintPageSizeStyle } from "@elef/client"
-import type { ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand } from "@elef/client"
+import { executeDesktopPrint } from "./print.js"
+import { editorFor, waitForEditorController, presentConflictDialog, configureEditorKind, enableVisualModeFromInstalledPreview, focusOpenedEditor, renderEditorView } from "@elef/editor-runtime"
+import type { DesktopPlatform, FileLibraryStatus, WorkFolder } from "./types.js"
 
-interface OpenedEditor {
-  setSelectionRange(anchor: number): void;
-  focus(): void;
-  projectionController(): { restoreCaret(sourceOffset: number): boolean } | null | undefined;
-}
-
-export function focusOpenedEditor(editor: OpenedEditor | null | undefined, mode: string): boolean {
-  if (!editor) return false
-  editor.setSelectionRange(0)
-  if (mode === "visual") return editor.projectionController()?.restoreCaret(0) === true
-  editor.focus()
-  return true
-}
-
-export const PRINT_RESOURCE_TIMEOUT_MS = 3000
-const MAX_PRINT_SETTLE_PASSES = 3
-
-function pendingPreviewImages(preview: HTMLElement): HTMLImageElement[] {
-  return [...preview.querySelectorAll("img")].filter((image) => !image.complete)
-}
-
-function previewWaitingForFonts(): boolean {
-  return typeof document !== "undefined" && Boolean(document.fonts && document.fonts.status === "loading" && document.fonts.ready)
-}
-
-function hasPendingPreviewResources(preview: HTMLElement): boolean {
-  return pendingPreviewImages(preview).length > 0 || previewWaitingForFonts()
-}
-
-function snapshotPreviewProjection(preview: HTMLElement, previewController: any) {
-  return {
-    children: Array.from(preview.children),
-    images: Array.from(preview.querySelectorAll("img")),
-    requestId: previewController?.requestId ?? null,
-    reader: preview.querySelector<HTMLElement>('[data-controller~="document-pages"]'),
-  }
-}
-
-function isPreviewControllerFresh(preview: HTMLElement, previewController: any): boolean {
-  if (!preview.childElementCount || previewController?.active === false) return false
-  return !(
-    previewController?.timer ||
-    previewController?.requestController ||
-    previewController?.pendingProjection ||
-    previewController?.pendingRefreshWhileFrozen ||
-    previewController?.projectionFresh === false
-  )
-}
-
-function didPreviewProjectionSwap(
-  previous: ReturnType<typeof snapshotPreviewProjection>,
-  preview: HTMLElement,
-  previewController: any,
-): boolean {
-  const current = snapshotPreviewProjection(preview, previewController)
-  if (current.requestId !== previous.requestId || current.reader !== previous.reader) return true
-  if (current.children.length !== previous.children.length) return true
-  if (current.children.some((child, index) => child !== previous.children[index])) return true
-  if (current.images.length !== previous.images.length) return true
-  return current.images.some((image, index) => image !== previous.images[index])
-}
-
-// Wait briefly for in-flight fonts and images before paginating for print.
-// The timeout stays intentionally bounded so unreachable remote media in an
-// offline desktop Work never hangs or blocks PDF export forever; if a slow
-// image finishes after pagination freezes, DocumentPagesController records
-// pendingReflowWhileFrozen and reflows cleanly upon interaction recovery.
-async function waitForPreviewResources(preview: HTMLElement, timeoutMs = PRINT_RESOURCE_TIMEOUT_MS): Promise<void> {
-  const imagesToWait = [...preview.querySelectorAll("img")].filter(
-    (image) => !image.complete || (image.naturalWidth > 0 && typeof image.decode === "function"),
-  )
-  const waitingForFonts = previewWaitingForFonts()
-  if (!imagesToWait.length && !waitingForFonts) return
-
-  await new Promise<void>((resolve) => {
-    let remaining = imagesToWait.length + (waitingForFonts ? 1 : 0)
-    let finished = false
-    let observer: MutationObserver | null = null
-    const cleanups: Array<() => void> = []
-    const settleChecks: Array<() => void> = []
-    const done = () => {
-      if (finished) return
-      finished = true
-      clearTimeout(timer)
-      observer?.disconnect()
-      cleanups.forEach((cleanup) => cleanup())
-      resolve()
-    }
-    const tick = () => {
-      remaining -= 1
-      if (remaining <= 0) done()
-    }
-    const timer = setTimeout(done, Math.max(0, timeoutMs))
-
-    imagesToWait.forEach((image) => {
-      let settledOnce = false
-      let ticked = false
-      const finishTick = () => {
-        if (ticked) return
-        ticked = true
-        tick()
-      }
-      const cleanup = () => {
-        image.removeEventListener("load", settled)
-        image.removeEventListener("error", settled)
-      }
-      const settled = () => {
-        if (settledOnce) return
-        settledOnce = true
-        cleanup()
-        if (!finished && preview.contains(image) && image.complete && image.naturalWidth > 0 && typeof image.decode === "function") {
-          void image.decode().then(finishTick, finishTick)
-          return
-        }
-        finishTick()
-      }
-      const checkDetached = () => {
-        if (!preview.contains(image)) {
-          settledOnce = true
-          cleanup()
-          finishTick()
-        }
-      }
-      cleanups.push(cleanup)
-      settleChecks.push(checkDetached)
-      image.addEventListener("load", settled, { once: true })
-      image.addEventListener("error", settled, { once: true })
-      if (!preview.contains(image)) checkDetached()
-      else if (image.complete) settled()
-    })
-
-    if (!finished && imagesToWait.length && typeof MutationObserver !== "undefined") {
-      observer = new MutationObserver(() => {
-        settleChecks.forEach((check) => check())
-      })
-      observer.observe(preview, { childList: true, subtree: true })
-    }
-
-    if (waitingForFonts) {
-      void document.fonts.ready.then(
-        () => tick(),
-        () => tick(),
-      )
-    }
-  })
-}
-
-export async function flushDesktopPreviewForPrint(
-  preview: HTMLElement,
-  previewController: any,
-  options: { resourceTimeoutMs?: number } = {},
-): Promise<boolean> {
-  if (previewController?.flushForPrint) {
-    const ready = await previewController.flushForPrint()
-    if (!ready) return false
-  } else {
-    if (previewController?.finishEditing?.()) {
-      await Promise.resolve()
-      previewController.applyPendingProjection?.()
-    }
-    if (previewController?.timer) {
-      clearTimeout(previewController.timer)
-      previewController.timer = null
-      if ((await previewController.refresh(++previewController.requestId)) !== true) return false
-    }
-    if (!preview.childElementCount) {
-      if ((await previewController?.refresh?.()) !== true) return false
-    }
-  }
-  if (!preview.childElementCount) return false
-
-  const timeoutMs = Math.max(0, options.resourceTimeoutMs ?? PRINT_RESOURCE_TIMEOUT_MS)
-  const deadline = Date.now() + timeoutMs
-  let settledReader: any = null
-
-  for (let pass = 0; pass < MAX_PRINT_SETTLE_PASSES; pass++) {
-    const snapshot = snapshotPreviewProjection(preview, previewController)
-    if (snapshot.reader && !(snapshot.reader as any).documentPagesController) {
-      await Promise.resolve()
-    }
-    await waitForPreviewResources(preview, Math.max(0, deadline - Date.now()))
-    if (!isPreviewControllerFresh(preview, previewController)) {
-      return false
-    }
-
-    const swapped = didPreviewProjectionSwap(snapshot, preview, previewController)
-    settledReader = preview.querySelector<HTMLElement>('[data-controller~="document-pages"]')
-    if (!swapped) break
-    if (!hasPendingPreviewResources(preview)) {
-      const postSwapSnapshot = snapshotPreviewProjection(preview, previewController)
-      if (postSwapSnapshot.reader && !(postSwapSnapshot.reader as any).documentPagesController) {
-        await Promise.resolve()
-      }
-      await waitForPreviewResources(preview, Math.max(0, deadline - Date.now()))
-      if (!isPreviewControllerFresh(preview, previewController)) return false
-      settledReader = preview.querySelector<HTMLElement>('[data-controller~="document-pages"]')
-      if (!didPreviewProjectionSwap(postSwapSnapshot, preview, previewController)) break
-    }
-    if (pass + 1 >= MAX_PRINT_SETTLE_PASSES || Date.now() >= deadline) return false
-  }
-
-  if (settledReader && !settledReader.documentPagesController) {
-    await Promise.resolve()
-  }
-  const documentPagesController = settledReader?.documentPagesController
-  documentPagesController?.flushForPrint?.()
-  return true
-}
-
-export interface DesktopPrintOptions {
-  sourceFile: string | undefined | null;
-  getPreview: () => HTMLElement | null;
-  getPreviewController: () => any;
-  isStillActive: (preview?: HTMLElement | null, reader?: HTMLElement | null) => boolean;
-  exitPresentation: () => Promise<void>;
-  hasUnsavedChanges: () => boolean;
-  flushSave: () => Promise<boolean>;
-  nativePrintWork: (() => Promise<any>) | null | undefined;
-  showNotice: (message: string, kind?: string) => void;
-  settledTimeoutMs?: number;
-}
-
-export async function executeDesktopPrint(options: DesktopPrintOptions): Promise<boolean> {
-  if (!options.isStillActive()) return false
-  const { exitPresentation } = options
-  let documentPagesController: any = null
-  let frozenPreviewController: any = null
-  try {
-    if (document.body.classList.contains("presenting-work")) await exitPresentation()
-    if (!options.isStillActive()) return false
-    if (options.hasUnsavedChanges() && !(await options.flushSave())) return false
-    if (!options.isStillActive()) return false
-    const preview = options.getPreview()
-    if (!preview || !options.isStillActive(preview)) return false
-    const previewController = options.getPreviewController()
-    if (!(await flushDesktopPreviewForPrint(preview, previewController))) {
-      if (options.isStillActive(preview)) options.showNotice("Render the Work before printing it.", "error")
-      return false
-    }
-    if (
-      !options.isStillActive(preview) ||
-      options.getPreviewController() !== previewController ||
-      !isPreviewControllerFresh(preview, previewController)
-    ) {
-      return false
-    }
-    const preparedSnapshot = snapshotPreviewProjection(preview, previewController)
-    // Wait for any in-flight document pagination pass (which also clears source-mode
-    // scroll snapshots and surface opacity: 0) before snapshotting for print, then
-    // freeze both preview projection updates and pagination while printing.
-    const reader = preview.querySelector<HTMLElement>('[data-controller~="document-pages"]')
-    const documentSurface = preview.querySelector<HTMLElement>('[data-document-pages-target="surface"]')
-    if (documentSurface && documentSurface.dataset.documentPagesSettled === "false") {
-      await new Promise<void>(resolve => {
-        const onSettled = () => {
-          clearTimeout(timeout)
-          documentSurface.removeEventListener("elef:document-pages-settled", onSettled)
-          resolve()
-        }
-        const timeout = setTimeout(() => {
-          documentSurface.removeEventListener("elef:document-pages-settled", onSettled)
-          resolve()
-        }, options.settledTimeoutMs ?? 4000)
-        documentSurface.addEventListener("elef:document-pages-settled", onSettled, { once: true })
-      })
-    }
-    if (
-      !options.isStillActive(preview, reader) ||
-      options.getPreviewController() !== previewController ||
-      !isPreviewControllerFresh(preview, previewController) ||
-      didPreviewProjectionSwap(preparedSnapshot, preview, previewController)
-    ) {
-      return false
-    }
-    const currentReader = preview.querySelector<HTMLElement>('[data-controller~="document-pages"]')
-    if (!options.isStillActive(preview, currentReader)) return false
-    const currentSurface = preview.querySelector<HTMLElement>('[data-document-pages-target="surface"]')
-    if (currentSurface && currentSurface.style.opacity === "0") {
-      currentSurface.style.removeProperty("opacity")
-    }
-    preview.querySelectorAll<HTMLElement>(".document-page-frame.is-quiet, .document-page-frame.is-sealed").forEach(frame => {
-      frame.classList.remove("is-quiet", "is-sealed")
-    })
-    const frozenSnapshot = snapshotPreviewProjection(preview, previewController)
-    frozenPreviewController = previewController
-    frozenPreviewController?.freezeForPrint?.({ armInteractionRecovery: false })
-    documentPagesController = (currentReader as any)?.documentPagesController
-    documentPagesController?.freezeForPrint?.({ armInteractionRecovery: false })
-    // The printed payload is the Work preview only: the kind marker selects
-    // the matching web print geometry (A4 document pages, fixed 16:9
-    // presentation pages) from the shared print contract, and pausing videos
-    // mirrors the web print-view controller so PDFs carry the poster frame.
-    // The markers cover the native dialog lifetime, not the command: the
-    // platform dialog (and its PDF destination) outlives the resolve of the
-    // native print_work command, so clearing markers when the command
-    // resolves renders the unmarked live editor shell into the PDF. Markers
-    // are print-media-only (no screen rule references them), so keeping them
-    // is safe; each preparation clears every marker first, then adds the
-    // current kind pair, so switching work kinds leaves no stale marker.
-    const printKind = printWorkKindForSourceFile(options.sourceFile)
-    const printMarkers = printMarkerClasses(printKind)
-    pausePrintVideos(preview)
-    syncPrintPageSizeStyle(printKind)
-    document.body.classList.remove(...ALL_PRINT_MARKERS)
-    document.body.classList.add(...printMarkers)
-    void document.body.offsetHeight
-    await new Promise(resolve => requestAnimationFrame(resolve))
-    const stillActive = options.isStillActive(preview, currentReader)
-    if (
-      !stillActive ||
-      options.getPreviewController() !== frozenPreviewController ||
-      !isPreviewControllerFresh(preview, frozenPreviewController) ||
-      didPreviewProjectionSwap(frozenSnapshot, preview, frozenPreviewController)
-    ) {
-      frozenPreviewController?.unfreezeForPrint?.({ replayPending: stillActive })
-      documentPagesController?.unfreezeForPrint?.()
-      frozenPreviewController = null
-      documentPagesController = null
-      document.body.classList.remove(...ALL_PRINT_MARKERS)
-      clearPrintPageSizeStyle()
-      return false
-    }
-    // The platform print dialog (and its PDF destination) opens only
-    // through the native print_work command: script window.print() is a
-    // silent no-op in the desktop webviews on macOS and Linux, which is
-    // why desktop PDF export never produced a dialog. It stays as the
-    // last-resort fallback where no native pipeline answers. The native
-    // dialog fires no afterprint event, so the markers intentionally stay
-    // on every path: dialog shown, cancelled, or failed.
-    const nativePrintWork = typeof options.nativePrintWork === "function" ? options.nativePrintWork : null
-    const printViaNative = nativePrintWork !== null
-    if (nativePrintWork) {
-      await nativePrintWork()
-      documentPagesController?.armPrintInteractionRecovery?.()
-      frozenPreviewController?.armPrintInteractionRecovery?.()
-    } else {
-      window.print()
-      frozenPreviewController?.unfreezeForPrint?.()
-      documentPagesController?.unfreezeForPrint?.()
-    }
-    // Harness probe: the e2e run cannot dismiss the platform dialog, so
-    // it asserts this flag (native seam reached) instead of dialog pixels,
-    // plus the marker set below (the render-time print state).
-    if (typeof __ELEF_E2E__ !== "undefined" && __ELEF_E2E__) {
-      globalThis.__elefPrintResult = { native: printViaNative, kind: printKind }
-    }
-    return true
-  } catch (error) {
-    frozenPreviewController?.unfreezeForPrint?.()
-    documentPagesController?.unfreezeForPrint?.()
-    throw error
-  }
-}
-
-export interface WorkFolder {
-  id: string;
-  name: string;
-  source: string;
-  source_file: string;
-  content_hash: string;
-  notices: string[];
-  kind?: string;
-  [key: string]: any;
-}
-
-// The native bridge omits content_hash for unhashed work folders; normalize at
-// entry so every work folder in the system carries a hash. Empty string means
-// "unknown": it never equals a real revision, so staleness checks treat
-// hashless work folders as changed (the safe direction), and work_session declines
-// sessions for them exactly as it would for undefined.
 function ensureWorkFolderHash(workFolder: Omit<WorkFolder, "content_hash"> & { content_hash?: string }): WorkFolder {
   workFolder.content_hash ??= ""
-  // The ensure above guarantees content_hash at runtime; the cast records
-  // what it established (TypeScript cannot narrow the object from it).
   return workFolder as WorkFolder
-}
-
-export interface FileLibraryStatus {
-  root: string;
-  config?: any;
-  config_notice?: string;
-  work_folders: WorkFolder[];
-  [key: string]: any;
-}
-
-// Host seam: the desktop shell injects its Tauri/native bridge. Members stay
-// `any` because the host is untyped JavaScript; the names document the
-// contract this module consumes.
-export interface DesktopPlatform {
-  fileLibrary: any;
-  createLibraryHost: any;
-  listen: any;
-  getCurrentWindow: any;
-  getAppVersion?: any;
-  completeBootstrap: any;
-  createCloseFlow: any;
-  createTransportAdapter: any;
-  installFetchTransport: any;
-  mediaUrlsForWorkFolder: any;
-  checkForUpdate: any;
-  createIdleUpdateCheck: any;
-  installPendingUpdate: any;
-  updateRuntime?: any;
-  desktopAuthoringRegistry: any;
-  loadDesktopAuthoringRegistry: any;
-  quietSavePolicy: any;
-  registerEditorRuntime: any;
-  authoringTransport?: any;
-  updaterSeam?: any;
-  recordBootstrapFailure?: any;
-  // Stable/Dev profile contract (desktop entry/build boundary only; no Rails
-  // behavior varies by profile). features selects the capability subset,
-  // featureFlags the deferred-feature flag values, and the two runtimes carry
-  // the excluded feature implementations: the Dev entry injects the real
-  // runtimes, the Stable entry injects null, so the Stable bundle never
-  // imports the excluded slices.
-  profile?: any;
-  features?: any;
-  featureFlags?: any;
-  documentGraphRuntime?: any;
-  presentationEditorRuntime?: any;
-  updateEnabled?: any;
 }
 
 interface StageMeasurement {
@@ -457,7 +36,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   const {
     fileLibrary, createLibraryHost, listen, getCurrentWindow, getAppVersion,
     completeBootstrap, createCloseFlow, createTransportAdapter, installFetchTransport,
-    mediaUrlsForWorkFolder, checkForUpdate, createIdleUpdateCheck, installPendingUpdate,
+    mediaUrlsForWorkFolder, checkForUpdate, createIdleUpdateCheck,
     desktopAuthoringRegistry, loadDesktopAuthoringRegistry, quietSavePolicy,
     registerEditorRuntime, recordBootstrapFailure,
     features, featureFlags, documentGraphRuntime, presentationEditorRuntime,
@@ -570,7 +149,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   let sessionStatusKind = "clean"
   let lastSourceFile: string | null = null
   let e2eNextSaveDelayMs = 0
-  const documentGraphCache = desktopFeatures.documentGraph
+  const documentGraphCache = desktopFeatures.documentGraph && documentGraphRuntime
     ? documentGraphRuntime.createCache(async () => documentGraphRuntime.build(await fileLibrary.readDocumentGraph()))
     : null
   let libraryStatusLoaded = false
@@ -604,7 +183,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       authoring: {
         transport: platform.authoringTransport,
         renderExample: source => renderer.renderMarkdownBlock(source),
-        reloadEditorRegistry: loadDesktopAuthoringRegistry,
+        reloadEditorRegistry: async () => { await loadDesktopAuthoringRegistry() },
         onClose: closeAuthoringSettings,
         onSaved: setStatus
       },
@@ -654,7 +233,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         authoring: {
           transport: platform.authoringTransport,
           renderExample: source => renderer.renderMarkdownBlock(source),
-          reloadEditorRegistry: loadDesktopAuthoringRegistry,
+          reloadEditorRegistry: async () => { await loadDesktopAuthoringRegistry() },
           onSaved: setStatus
         },
         onSettingsSaved: saved => {
@@ -997,7 +576,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   const graphRequests = createRequestGuard()
   let graphController: GraphController | null = null
   async function showDocumentGraph(): Promise<void> {
-    if (!library || !desktopFeatures.documentGraph) return
+    if (!library || !desktopFeatures.documentGraph || !documentGraphRuntime) return
     const request = graphRequests.request()
     try {
       const graph = await documentGraphData()

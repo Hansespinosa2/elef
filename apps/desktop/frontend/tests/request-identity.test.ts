@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createRequestGuard } from "../src/lib/request_identity.js"
+import { createRequestGuard } from "../src/file-library/request_identity.js"
 
 test("a superseded request token is stale while the newest stays current", () => {
   const guard = createRequestGuard()

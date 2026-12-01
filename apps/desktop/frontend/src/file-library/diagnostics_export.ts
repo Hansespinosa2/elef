@@ -4,7 +4,7 @@
 // rejection carries the native user-safe error to the error notice. Kept free
 // of DOM and status copy so the committed node:test suite can prove the
 // mapping without booting the shell; the user-visible copy lives with the
-// caller in file_library_application.ts.
+// caller in the desktop file-library application.
 export async function reportDiagnosticsExport(
   exportDiagnostics: () => Promise<boolean>,
   report: { exported: () => void; failed: (error: unknown) => void },
