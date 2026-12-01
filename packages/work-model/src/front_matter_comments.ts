@@ -361,7 +361,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
           : -1
         scalarExpected = true
         protectCommentDelimitersInPlainScalar = false
-        blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
+        if (flowClosers.length === 0) blockScalarBaseIndent = metadataMappingKeyIndent(line, index)
         plainScalarIndent = null
         linePrefixOnlyIndicators = false
         index += 1
