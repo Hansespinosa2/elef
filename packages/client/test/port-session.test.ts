@@ -159,6 +159,28 @@ test("port-session persistence failures resolve as typed error results", async (
   session.dispose();
 });
 
+test("late port-session status subscribers receive the latest dirty and error status", async () => {
+  const dirtySession = await createPortSession(memoryPorts(), ws("dirty-work"));
+  dirtySession.replaceText("edited\n");
+  const dirtyStatuses: string[] = [];
+  dirtySession.onStatus((status) => dirtyStatuses.push(status.kind));
+  assert.deepEqual(dirtyStatuses, ["dirty"]);
+  dirtySession.dispose();
+
+  const errorPorts = memoryPorts();
+  errorPorts.saveWork = async () => {
+    throw { category: "storage_unavailable", message: "disk unavailable", retryable: true };
+  };
+  const errorSession = await createPortSession(errorPorts, ws("error-work"));
+  errorSession.replaceText("edited\n");
+  assert.equal((await errorSession.flush()).kind, "failed");
+  const errorStatuses: Array<{ kind: string; error?: { category: string } }> = [];
+  errorSession.onStatus((status) => errorStatuses.push(status));
+  assert.equal(errorStatuses[0]?.kind, "error");
+  assert.equal(errorStatuses[0]?.error?.category, "storage_unavailable");
+  errorSession.dispose();
+});
+
 test("disposed port sessions suppress callbacks from an in-flight flush", async () => {
   const ports = memoryPorts();
   const originalGet = ports.getWork.bind(ports);

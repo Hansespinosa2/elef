@@ -181,6 +181,7 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   let snapshotBusy = false
   let lastSnapshotErrorKey: unknown = null
   let flushInFlight: Promise<SessionFlushResult> | null = null
+  let flushInFlightForced = false
   const externalHandlers = new Set<(snapshot: SessionSnapshotNotification) => void>()
   const statusHandlers = new Set<(status: SessionStatus) => void>()
 
@@ -502,11 +503,32 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   }
 
   function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
-    if (flushInFlight) return flushInFlight
+    const force = options?.force === true
+    if (flushInFlight) {
+      if (!force || flushInFlightForced) return flushInFlight
+      const current = flushInFlight
+      const forced = current.then(
+        () => runFlush({ force: true }),
+        () => runFlush({ force: true })
+      )
+      flushInFlight = forced
+      flushInFlightForced = true
+      void forced.finally(() => {
+        if (flushInFlight === forced) {
+          flushInFlight = null
+          flushInFlightForced = false
+        }
+      })
+      return forced
+    }
     const active = runFlush(options)
     flushInFlight = active
+    flushInFlightForced = force
     void active.finally(() => {
-      if (flushInFlight === active) flushInFlight = null
+      if (flushInFlight === active) {
+        flushInFlight = null
+        flushInFlightForced = false
+      }
     })
     return active
   }

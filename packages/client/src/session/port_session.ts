@@ -29,11 +29,13 @@ export async function createPortSession(
   let disposed = false
   let generation = 0
   let inFlight: Promise<FlushResult> | null = null
+  let latestStatus: SessionStatus = { kind: "clean" }
   const statusHandlers = new Set<(status: SessionStatus) => void>()
   const externalHandlers = new Set<(snapshot: WorkSnapshot) => void>()
 
   function emitStatus(status: SessionStatus): void {
     if (disposed) return
+    latestStatus = status
     for (const handler of statusHandlers) {
       try {
         handler(status)
@@ -153,7 +155,7 @@ export async function createPortSession(
       if (disposed) return () => {}
       statusHandlers.add(handler)
       try {
-        handler({ kind: "clean" })
+        handler(latestStatus)
       } catch {
         // Match emitStatus() isolation for initial notifications.
       }
