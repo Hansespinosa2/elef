@@ -109,7 +109,7 @@ def validate_cfg(expression) -> None:
 
 
 check(
-    cfg_matches(parse_cfg('all(target_os = "macos", target_family = "unix")'), desktop_dev=False, webdriver=False, target_os="macos"),
+    cfg_matches(parse_cfg('all(target_os = "macos", target_family = "unix"))'), desktop_dev=False, webdriver=False, target_os="macos"),
     lambda: 'cfg matcher must model the Unix target family used by macOS',
 )
 try:
