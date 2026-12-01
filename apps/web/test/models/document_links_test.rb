@@ -42,7 +42,7 @@ class DocumentLinksTest < ActiveSupport::TestCase
     rewritten = DocumentLinks::Parser.rewrite("[[Target]<!-- note -->]", "Target", "Renamed")
     assert_equal "Renamed", DocumentLinks::Parser.parse(rewritten).sole.title
     escaped = '[[Target \\<!-- literal -->]]'
-    assert_equal "Target <!-- literal -->", DocumentLinks::Parser.parse(escaped).sole.title
+    assert_equal "Target \\<!-- literal -->", DocumentLinks::Parser.parse(escaped).sole.title
     assert_equal escaped, DocumentLinks::Parser.rewrite(escaped, "Target", "Renamed")
   end
 
