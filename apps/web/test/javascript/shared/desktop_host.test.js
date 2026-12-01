@@ -140,7 +140,7 @@ test("Rails and desktop consume the same client-owned save state machine", () =>
   assert.match(application, /import \{ createWorkSession, createTitleSaveFlow \} from "@elef\/client"/)
   assert.match(workSession, /import \{[^}]*createSaveFlow[^}]*\} from "\.\/save_flow\.js"/)
   assert.match(autosaveController, /import \{ presentConflictDialog \} from "@elef\/editor-runtime"/)
-  assert.match(application, /import \{ presentConflictDialog \} from "\.\/conflict_dialog\.js"/)
+  assert.match(application, /import \{[^}]*presentConflictDialog[^}]*\} from "@elef\/editor-runtime"/)
   assert.doesNotMatch(bootstrap, /createSaveFlow|conflict-dialog|autosave#schedule/)
   assert.match(bootstrap, /quietSavePolicy: createQuietSavePolicy\(\)/)
   assert.match(application, /quietSavePolicy\.saveDelay/)
@@ -380,7 +380,7 @@ test("the desktop editor offers a shared present-mode entry for presentation wor
 })
 
 test("opening a work restores the visual toggle after the awaited refresh", () => {
-  assert.match(application, /import \{[^}]*enableVisualModeFromInstalledPreview[^}]*\} from "\.\/editor_view\.js"/)
+  assert.match(application, /import \{[^}]*enableVisualModeFromInstalledPreview[^}]*\} from "@elef\/editor-runtime"/)
   const refresh = application.indexOf('measureOpenStage("previewRefresh"')
   const restore = application.indexOf("enableVisualModeFromInstalledPreview(elements.editorForm)")
   assert.ok(refresh > 0 && restore > refresh, "the restore runs after the awaited preview refresh")
