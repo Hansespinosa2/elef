@@ -10,6 +10,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
+sys.dont_write_bytecode = True
 from tooling.check_results import CheckResults, application_stylesheet_sources
 
 check_results = CheckResults("Desktop architecture checks")
