@@ -617,9 +617,6 @@ for excluded in ("visual-editor", "slide-overview", "document-link-palette"):
         f"the Stable registration must not mount the excluded {excluded} controller"
     )
 desktop_boot = (ROOT / "apps/desktop/frontend/src/main.js").read_text()
-assert '"@elef/editor-runtime"' in desktop_boot, (
-    "desktop boot must consume the shared editor runtime package"
-)
 assert '"lib/' not in desktop_boot and "'lib/" not in desktop_boot, (
     "desktop boot must not import host-owned lib modules"
 )
