@@ -77,6 +77,11 @@ export interface DesktopPreviewTrace {
   readonly [key: string]: unknown;
 }
 
+export interface DesktopFetchTransport {
+  fetchImpl: typeof fetch;
+  readTrace(): DesktopPreviewTrace[];
+}
+
 export interface DesktopPreviewTransportOptions {
   renderer: {
     warmup(): Promise<unknown>;
@@ -161,7 +166,7 @@ export interface DesktopPlatform {
   completeBootstrap(steps: DesktopBootstrapSteps): Promise<void>;
   createCloseFlow(options: DesktopCloseOptions): (event: { preventDefault(): void }) => unknown;
   createTransportAdapter(options: { onConflict(event: unknown): void }): DesktopTransportAdapter;
-  installFetchTransport(options: DesktopPreviewTransportOptions): () => DesktopPreviewTrace[];
+  installFetchTransport(options: DesktopPreviewTransportOptions): DesktopFetchTransport;
   mediaUrlsForWorkFolder(workFolder: Pick<WorkFolder, "id"> | string): {
     assetBaseUrl: string;
     previewUrl: string;
@@ -172,7 +177,7 @@ export interface DesktopPlatform {
   desktopAuthoringRegistry(): AuthoringRegistries;
   loadDesktopAuthoringRegistry(): Promise<AuthoringRegistries>;
   quietSavePolicy: { saveDelay: number; externalPollMs: number; snapshotIntervalMs: number };
-  registerEditorRuntime(): Promise<void>;
+  registerEditorRuntime(fetchImpl?: typeof fetch): Promise<void>;
   authoringTransport: AuthoringRegistryTransport;
   updaterSeam?: UpdaterSeam;
   recordBootstrapFailure?(): void;

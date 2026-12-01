@@ -60,7 +60,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   if (!updateEnabled) document.querySelector("#check-for-updates")?.remove()
 
   const renderer = createRendererClient()
-  const readPreviewTrace = installFetchTransport({
+  const fetchTransport = installFetchTransport({
     renderer,
     getContext: async (source: string) => ({
       kind: activeWorkFolder?.source_file === "document.md" ? "document" : "presentation",
@@ -70,6 +70,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       documentNodes: await previewDocumentNodes(source)
     })
   })
+  const readPreviewTrace = fetchTransport.readTrace
 
   renderEditorView(document.querySelector("#desktop-editor-mount"), {
     kind: "presentation",
@@ -732,7 +733,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
           getRevision: () => saveFlow?.revision ?? 0,
           flushSave,
           prepare: work => measureOpenStage("prepareWork", async () => {
-            await registerEditorRuntime()
+            await registerEditorRuntime(fetchTransport.fetchImpl)
             let documentTitles: string[] = []
             if (desktopFeatures.documentGraph && (work.source_file === "document.md" || work.source.includes("[["))) {
               try {
@@ -1548,6 +1549,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       // list with zero extra IPC.
       const [status] = await measureBootstrapStage("library-status", () => Promise.all([fileLibrary.getLibraryStatus(), openedFileListener]))
       library = status
+      if (status) await loadDesktopAuthoringRegistry()
       libraryConfig = status?.config || libraryConfig
       workFolders = (status?.work_folders || []).map(ensureWorkFolderHash)
       await mountLibrary(status)
@@ -1566,7 +1568,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       // longer renders card previews through it, so without this the first
       // work open pays the cold-worker spawn and bundle parse.
       void renderer.warmup()
-      await measureBootstrapStage("editor-runtime", () => registerEditorRuntime())
+      await measureBootstrapStage("editor-runtime", () => registerEditorRuntime(fetchTransport.fetchImpl))
       configureEditorKind(elements.editorField.closest(".editor-shell"), "presentation", {
         showTitle: true,
         formControllers: editorFormControllers,

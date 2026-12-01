@@ -5,6 +5,7 @@ import { scrollPreviewToSourceOffset } from "../lib/preview_autoscroll.js"
 import { markStage } from "../lib/stage_marks.js"
 import { attachCanvasScaling } from "@elef/client"
 import { PrintFreezeListeners, type PrintFreezeOptions } from "../lib/print_freeze.js"
+import { runtimeFetch } from "../lib/runtime_fetch.js"
 import type { EditorMap } from "@elef/work-model"
 
 interface PreviewPayload {
@@ -289,7 +290,7 @@ export default class extends Controller<HTMLElement> {
 
     try {
       markStage("preview-fetch-start")
-      const request = fetch(this.urlValue, {
+      const request = runtimeFetch(this.application, this.urlValue, {
         method: "POST",
         headers: {
           Accept: "application/json",

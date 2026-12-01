@@ -28,11 +28,3 @@ export async function loadDesktopAuthoringRegistry() {
   apply(registry)
   return registry
 }
-
-try {
-  const status = await invoke("get_library_status")
-  if (status) await loadDesktopAuthoringRegistry()
-  else apply(builtInRegistry)
-} catch (_error) {
-  apply(builtInRegistry)
-}

@@ -1,6 +1,7 @@
 import { Controller } from "@hotwired/stimulus"
 import { mediaInsertText } from "@elef/work-model/document-transforms"
 import { bindEditorAction } from "../lib/editor_actions.js"
+import { runtimeFetch } from "../lib/runtime_fetch.js"
 
 interface MediaTransferItem {
   kind: string;
@@ -308,7 +309,7 @@ export default class extends Controller<HTMLElement> {
       const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
         ? AbortSignal.timeout(5000)
         : undefined
-      const response = await fetch(url, signal ? { signal } : {})
+      const response = await runtimeFetch(this.application, url, signal ? { signal } : {})
       if (!response.ok) return null
       const blob = await response.blob()
 
@@ -538,7 +539,7 @@ export default class extends Controller<HTMLElement> {
       body.append("file", file, file.name)
       body.append("fit", this.hasFitTarget ? this.fitTarget.value : "contain")
 
-      const response = await fetch(this.uploadUrlValue, {
+      const response = await runtimeFetch(this.application, this.uploadUrlValue, {
         method: "POST",
         headers: {
           Accept: "application/json",

@@ -27,7 +27,6 @@ import "../../../../apps/web/app/assets/stylesheets/application.css"
 const fileLibrary = createFileLibraryTransport({ invoke })
 const updateRuntime = createDesktopUpdateRuntime({ invoke })
 const diagnosticFailures = createDiagnosticFailures(invoke)
-const nativeFetch = globalThis.fetch.bind(globalThis)
 globalThis.__ELEF_PYTHON_RUNTIME_BASE__ = "elefpython://localhost/"
 installDesktopDropGuard()
 
@@ -48,10 +47,10 @@ startFileLibraryApplication({
   createCloseFlow,
   createTransportAdapter: options => createTransportAdapter({ invoke, ...options }),
   installFetchTransport: options => {
-    const mediaFetch = createMediaFetch({ invoke, fetchImpl: nativeFetch })
+    const mediaFetch = createMediaFetch({ invoke, fetchImpl: globalThis.fetch.bind(globalThis) })
     const previewTrace = []
     if (__ELEF_E2E__) globalThis.__elefPreviewTrace = previewTrace
-    globalThis.fetch = createPreviewFetch({
+    const fetchImpl = createPreviewFetch({
       ...options,
       fetchImpl: mediaFetch,
       onFailure: diagnosticFailures.recordPreviewFailure,
@@ -60,7 +59,7 @@ startFileLibraryApplication({
         if (previewTrace.length > 512) previewTrace.shift()
       } : undefined
     })
-    return () => previewTrace.slice()
+    return { fetchImpl, readTrace: () => previewTrace.slice() }
   },
   mediaUrlsForWorkFolder,
   checkForUpdate: updateRuntime.checkForUpdate,
@@ -75,5 +74,5 @@ startFileLibraryApplication({
   updaterSeam: updateRuntime.updaterSeam,
   quietSavePolicy: createQuietSavePolicy(),
   recordBootstrapFailure: diagnosticFailures.recordBootstrapFailure,
-  registerEditorRuntime
+  registerEditorRuntime: async fetchImpl => { registerEditorRuntime({ fetchImpl }) }
 })
