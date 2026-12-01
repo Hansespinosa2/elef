@@ -1,50 +1,12 @@
 import assert from "node:assert/strict"
-import test from "node:test"
 import { readFile } from "node:fs/promises"
+import path from "node:path"
+import test from "node:test"
 import { performance } from "node:perf_hooks"
-import { loadPackageSource } from "./shared/package_source.mjs"
-
-async function importVendoredModule(filename, imports = {}) {
-  const vendorRoot = new URL("../../vendor/javascript/", import.meta.url)
-  let moduleSource = await readFile(new URL(filename, vendorRoot), "utf8")
-  for (const [specifier, url] of Object.entries(imports)) {
-    moduleSource = moduleSource.replaceAll(JSON.stringify(specifier), JSON.stringify(url))
-  }
-  const url = `data:text/javascript;base64,${Buffer.from(moduleSource).toString("base64")}`
-  return { url, module: await import(url) }
-}
-
-const lezerCommon = await importVendoredModule("@lezer--common.js")
-const findClusterBreak = await importVendoredModule("@marijn--find-cluster-break.js")
-const lezerHighlight = await importVendoredModule("@lezer--highlight.js", { "@lezer/common": lezerCommon.url })
-const lezerMarkdown = await importVendoredModule("@lezer--markdown.js", {
-  "@lezer/common": lezerCommon.url,
-  "@lezer/highlight": lezerHighlight.url
-})
-const codemirrorState = await importVendoredModule("@codemirror--state.js", {
-  "@marijn/find-cluster-break": findClusterBreak.url
-})
-
-const visualAssistSource = await loadPackageSource("packages/editor-runtime/src/lib/visual_assist.ts")
-const source = (await loadPackageSource("packages/editor-runtime/src/controllers/math_shorthand_controller.ts"))
-  .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
-  .replace('import { syntaxTree } from "@codemirror/language"', "const syntaxTree = (state) => state.tree")
-  .replace('import { editorFor } from "../lib/editor_controller_lookup.js"', "const editorFor = () => null")
-  .replace('import { assistsInMode, placeVisualCaret, projectionHostFor } from "../lib/visual_assist.js"', () => visualAssistSource)
-  .replace('import { editorPopupOpen } from "../lib/vim_escape.js"', "const editorPopupOpen = () => false")
-const math = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
-globalThis.__mathTestHelpers = math
-const paletteSource = (await loadPackageSource("packages/editor-runtime/src/controllers/math_shortcut_palette_controller.ts"))
-  .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
-  .replace('import { editorFor } from "../lib/editor_controller_lookup.js"', "const editorFor = () => null")
-  .replace('import { assistsInMode, mirrorPopupAccessibility, placePaletteBelow, placeVisualCaret, projectionHostFor, visualCaretRect } from "../lib/visual_assist.js"', () => visualAssistSource)
-  .replace('import { forwardEscapeToVim } from "../lib/vim_escape.js"', "const forwardEscapeToVim = () => false")
-  .replace('import { application } from "./application.js"', "const application = { getControllerForElementAndIdentifier: () => null }")
-  .replace('import { editorInsideMath, expandMathShorthand, innermostMathChainWindow, mathShorthandAtEditor, parseMathShorthand } from "./math_shorthand_controller.js"', "const { editorInsideMath, expandMathShorthand, innermostMathChainWindow, mathShorthandAtEditor, parseMathShorthand } = globalThis.__mathTestHelpers")
-  .replace('import { authoringRegistryFor } from "./authoring_registry.js"', "const authoringRegistryFor = () => []")
-  .replace('import { snippetStopsEffect } from "./snippet_stops.js"', "const snippetStopsEffect = { of: (value) => value }")
-const mathPalette = await import(`data:text/javascript;base64,${Buffer.from(paletteSource).toString("base64")}`)
-delete globalThis.__mathTestHelpers
+import * as math from "../src/controllers/math_shorthand_controller.ts"
+import * as mathPalette from "../src/controllers/math_shortcut_palette_controller.ts"
+import { EditorState } from "@codemirror/state"
+import { parser as markdownParser } from "@lezer/markdown"
 
 test("rejects unknown @ shortcuts instead of wrapping their source text", () => {
   assert.equal(math.expandMathShorthand("@alpha.b"), null)
@@ -1126,13 +1088,12 @@ test("uses the editor syntax tree to classify code and scan only the active math
 })
 
 test("keeps synchronous math assist within the performance gate during 1,000 real editor-state edits", (t) => {
-  const { EditorState } = codemirrorState.module
   const body = "x + ".repeat(1250)
   const source = `$$${body}$$`
   assert.equal(body.length, 5000)
 
   let editorState = EditorState.create({ doc: source })
-  let viewState = { doc: editorState.doc, tree: lezerMarkdown.module.parser.parse(editorState.doc.toString()) }
+  let viewState = { doc: editorState.doc, tree: markdownParser.parse(editorState.doc.toString()) }
   const editor = { view: { get state() { return viewState } } }
   const editPosition = 2 + 4500
   const measurements = []
@@ -1144,7 +1105,7 @@ test("keeps synchronous math assist within the performance gate during 1,000 rea
     }).state
     viewState = {
       doc: editorState.doc,
-      tree: lezerMarkdown.module.parser.parse(editorState.doc.toString())
+      tree: markdownParser.parse(editorState.doc.toString())
     }
 
     const startedAt = performance.now()
@@ -1165,7 +1126,7 @@ test("keeps synchronous math assist within the performance gate during 1,000 rea
 })
 
 const AT_REGISTRY = JSON.parse(
-  await readFile(new URL("../../app/javascript/data/default_authoring_registry.json", import.meta.url), "utf8")
+  await readFile(path.resolve(process.cwd(), "../../apps/web/app/javascript/data/default_authoring_registry.json"), "utf8")
 ).filter((entry) => entry.namespace === "@")
 
 function atPaletteForQuery(queryText, registry = AT_REGISTRY) {

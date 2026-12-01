@@ -1,6 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { loadPackageSource } from "./shared/package_source.mjs"
+import * as vimEscape from "../src/lib/vim_escape.ts"
+import * as snippet from "../src/controllers/snippet_palette_controller.ts"
+import * as mathShortcut from "../src/controllers/math_shortcut_palette_controller.ts"
+import * as documentLink from "../src/controllers/document_link_palette_controller.ts"
+import * as mermaid from "../src/controllers/mermaid_assist_controller.ts"
+import * as metadata from "../src/controllers/metadata_assist_controller.ts"
+import * as shorthand from "../src/controllers/math_shorthand_controller.ts"
 
 // Single-Escape dismissal: one Escape press closes any open fuzzy popup
 // (`:`/`/` snippet, `@`/`.` math shortcut, `/diagram` mermaid, YAML
@@ -8,29 +14,8 @@ import { loadPackageSource } from "./shared/package_source.mjs"
 // Normal mode when Vim mode is on. Previously each popup's capture-phase
 // keydown handler swallowed Escape, so Vim never saw it and authors had to
 // press Escape twice.
-// Suites under test transpile from editor-runtime source, so a green run
-// proves the current sources — not the last build. The drift assertion
-// below fails loudly if a source edit renames a stubbed import.
-async function loadModule(path, replacements = {}) {
-  let source = await loadPackageSource(`packages/editor-runtime/src/${path.replace(/\.js$/, ".ts")}`)
-  for (const [from, to] of Object.entries(replacements)) {
-    assert.ok(source.includes(from), `stub drift: ${path} no longer contains ${from}`)
-    source = source.replace(from, to)
-  }
-  return import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
-}
-
-const STIMULUS_STUB = 'import { Controller } from "@hotwired/stimulus";'
-const CONTROLLER_BASE = "class Controller {}"
-const EDITOR_FOR = 'import { editorFor } from "../lib/editor_controller_lookup.js";'
-const EDITOR_FOR_STUB = "const editorFor = () => null"
-const VIM_ESCAPE_IMPORT = 'import { forwardEscapeToVim } from "../lib/vim_escape.js";'
-// Merged controllers also position popups against the visual projection;
-// inline the real helper so Escape dismissal runs its true close path.
-const visualAssistSource = await loadPackageSource("packages/editor-runtime/src/lib/visual_assist.ts")
-const VISUAL_ASSIST_6 = 'import { assistsInMode, mirrorPopupAccessibility, placePaletteBelow, placeVisualCaret, projectionHostFor, visualCaretRect } from "../lib/visual_assist.js";'
-const VISUAL_ASSIST_LINK = 'import { mirrorPopupAccessibility, placePaletteBelow, placeVisualCaret, projectionHostFor, visualCaretRect } from "../lib/visual_assist.js";'
-const VISUAL_ASSIST_MATH = 'import { assistsInMode, placeVisualCaret, projectionHostFor } from "../lib/visual_assist.js";'
+// Package tests bundle these imports from their TypeScript sources. The
+// runner replaces only platform bases and APIs that need deterministic probes.
 
 function escapeEvent(overrides = {}) {
   return {
@@ -41,6 +26,11 @@ function escapeEvent(overrides = {}) {
     propagationStopped: false,
     ...overrides,
   }
+}
+
+function assertVimForwarded(editor, event) {
+  assert.deepEqual(globalThis.__vimHandleKeyCalls, [[editor.vim, "<Esc>", "user"]])
+  assert.equal(event.elefEscapeForwarded, true)
 }
 
 function stubPaletteTarget() {
@@ -78,11 +68,6 @@ function vimEditor(overrides = {}) {
 }
 
 // Real shared helper (Vim engine stubbed): proves the forward contract.
-const vimEscape = await loadModule("lib/vim_escape.js", {
-  'import { Vim } from "@replit/codemirror-vim";':
-    "const Vim = { handleKey(...args) { globalThis.__vimHandleKeyCalls.push(args) } }\n",
-})
-
 test("forwardEscapeToVim sends one Escape to Vim in insert mode", () => {
   globalThis.__vimHandleKeyCalls = []
   const editor = vimEditor()
@@ -133,21 +118,8 @@ test("editorPopupOpen reports any visible listbox popup", () => {
   assert.equal(vimEscape.editorPopupOpen(null), false)
 })
 
-const snippet = await loadModule("controllers/snippet_palette_controller.js", {
-  [STIMULUS_STUB]: CONTROLLER_BASE,
-  [EDITOR_FOR]: EDITOR_FOR_STUB,
-  [VIM_ESCAPE_IMPORT]: "const forwardEscapeToVim = (...args) => { globalThis.__forwardEscapeCalls.push(args) }\n",
-  [VISUAL_ASSIST_6]: visualAssistSource,
-  'import { editorInsideCode, editorInsideMath } from "./math_shorthand_controller.js";':
-    "const editorInsideCode = () => false\nconst editorInsideMath = () => false\n",
-  'import { authoringRegistryFor } from "./authoring_registry.js";': "const authoringRegistryFor = () => []\n",
-  'import { snippetStopsEffect } from "./snippet_stops.js";': "const snippetStopsEffect = { of: (value) => value }\n",
-  'import { parseAssistQuery, parseTableDimensions, tableGridBody } from "./snippet_table_dimensions.js";': "const parseAssistQuery = () => null\nconst parseTableDimensions = () => null\nconst tableGridBody = () => \"\"\n",
-  'import { expandSnippet } from "@elef/work-model/document-transforms";': "const expandSnippet = () => null\n",
-})
-
 test(":/ snippet popup closes and forwards one Escape to Vim", () => {
-  globalThis.__forwardEscapeCalls = []
+  globalThis.__vimHandleKeyCalls = []
   const editor = vimEditor()
   const controller = new snippet.default()
   controller.editorController = editor
@@ -166,12 +138,11 @@ test(":/ snippet popup closes and forwards one Escape to Vim", () => {
 
   assert.equal(event.defaultPrevented, true)
   assert.equal(controller.paletteTarget.hidden, true)
-  assert.equal(globalThis.__forwardEscapeCalls.length, 1)
-  assert.deepEqual(globalThis.__forwardEscapeCalls[0], [editor, event])
+  assertVimForwarded(editor, event)
 })
 
 test(":/ snippet popup ends snippet stops on the same Escape", () => {
-  globalThis.__forwardEscapeCalls = []
+  globalThis.__vimHandleKeyCalls = []
   const editor = vimEditor()
   const controller = new snippet.default()
   controller.editorController = editor
@@ -187,27 +158,15 @@ test(":/ snippet popup ends snippet stops on the same Escape", () => {
   controller.directiveQueryAtCaret = () => null
   controller.queryAtCaret = () => ({ prefix: ":", text: "", start: 5 })
 
-  controller.keydown(escapeEvent())
+  const event = escapeEvent()
+  controller.keydown(event)
 
   assert.equal(ended, 1)
-  assert.equal(globalThis.__forwardEscapeCalls.length, 1)
-})
-
-const mathShortcut = await loadModule("controllers/math_shortcut_palette_controller.js", {
-  [STIMULUS_STUB]: CONTROLLER_BASE,
-  [EDITOR_FOR]: EDITOR_FOR_STUB,
-  [VIM_ESCAPE_IMPORT]: "const forwardEscapeToVim = (...args) => { globalThis.__forwardEscapeCalls.push(args) }\n",
-  [VISUAL_ASSIST_6]: visualAssistSource,
-  'import { application } from "./application.js";':
-    "const application = { getControllerForElementAndIdentifier: () => null }\n",
-  'import { editorInsideMath, expandMathShorthand, innermostMathChainWindow, mathShorthandAtEditor, parseMathShorthand } from "./math_shorthand_controller.js";':
-    "const editorInsideMath = () => true\nconst expandMathShorthand = () => null\nconst innermostMathChainWindow = () => null\nconst mathShorthandAtEditor = () => null\nconst parseMathShorthand = () => null\n",
-  'import { authoringRegistryFor } from "./authoring_registry.js";': "const authoringRegistryFor = () => []\n",
-  'import { snippetStopsEffect } from "./snippet_stops.js";': "const snippetStopsEffect = { of: (value) => value }\n",
+  assertVimForwarded(editor, event)
 })
 
 test("@/. math shortcut popup closes and forwards one Escape to Vim", () => {
-  globalThis.__forwardEscapeCalls = []
+  globalThis.__vimHandleKeyCalls = []
   const editor = vimEditor()
   const controller = new mathShortcut.default()
   controller.editorController = editor
@@ -222,19 +181,11 @@ test("@/. math shortcut popup closes and forwards one Escape to Vim", () => {
 
   assert.equal(event.defaultPrevented, true)
   assert.equal(controller.paletteTarget.hidden, true)
-  assert.equal(globalThis.__forwardEscapeCalls.length, 1)
-  assert.deepEqual(globalThis.__forwardEscapeCalls[0], [editor, event])
-})
-
-const documentLink = await loadModule("controllers/document_link_palette_controller.js", {
-  [STIMULUS_STUB]: CONTROLLER_BASE,
-  [EDITOR_FOR]: EDITOR_FOR_STUB,
-  [VIM_ESCAPE_IMPORT]: "const forwardEscapeToVim = (...args) => { globalThis.__forwardEscapeCalls.push(args) }\n",
-  [VISUAL_ASSIST_LINK]: visualAssistSource,
+  assertVimForwarded(editor, event)
 })
 
 test("[[ document link popup closes and forwards one Escape to Vim", () => {
-  globalThis.__forwardEscapeCalls = []
+  globalThis.__vimHandleKeyCalls = []
   const editor = vimEditor()
   const controller = new documentLink.default()
   controller.editorController = editor
@@ -248,21 +199,11 @@ test("[[ document link popup closes and forwards one Escape to Vim", () => {
 
   assert.equal(event.defaultPrevented, true)
   assert.equal(controller.paletteTarget.hidden, true)
-  assert.equal(globalThis.__forwardEscapeCalls.length, 1)
-  assert.deepEqual(globalThis.__forwardEscapeCalls[0], [editor, event])
-})
-
-const mermaid = await loadModule("controllers/mermaid_assist_controller.js", {
-  [STIMULUS_STUB]: CONTROLLER_BASE,
-  [EDITOR_FOR]: EDITOR_FOR_STUB,
-  [VIM_ESCAPE_IMPORT]: "const forwardEscapeToVim = (...args) => { globalThis.__forwardEscapeCalls.push(args) }\n",
-  [VISUAL_ASSIST_6]: visualAssistSource,
-  'import { diagramTemplate, mermaidCompletion, mermaidEnterEdit, mermaidTabEdit, MERMAID_DIAGRAMS, slashDiagramQuery } from "./mermaid_syntax.js";':
-    "const diagramTemplate = () => null\nconst mermaidCompletion = () => null\nconst mermaidEnterEdit = () => null\nconst mermaidTabEdit = () => null\nconst MERMAID_DIAGRAMS = []\nconst slashDiagramQuery = () => null\n",
+  assertVimForwarded(editor, event)
 })
 
 test("/diagram mermaid popup closes and forwards one Escape to Vim", () => {
-  globalThis.__forwardEscapeCalls = []
+  globalThis.__vimHandleKeyCalls = []
   const editor = vimEditor({ selectionStart: 9, selectionEnd: 9, view: { destroyed: false } })
   const controller = new mermaid.default()
   controller.editorController = editor
@@ -279,53 +220,27 @@ test("/diagram mermaid popup closes and forwards one Escape to Vim", () => {
 
   assert.equal(event.defaultPrevented, true)
   assert.equal(controller.paletteTarget.hidden, true)
-  assert.equal(globalThis.__forwardEscapeCalls.length, 1)
-  assert.deepEqual(globalThis.__forwardEscapeCalls[0], [editor, event])
-})
-
-const metadata = await loadModule("controllers/metadata_assist_controller.js", {
-  [STIMULUS_STUB]: CONTROLLER_BASE,
-  [EDITOR_FOR]: EDITOR_FOR_STUB,
-  [VIM_ESCAPE_IMPORT]: "const forwardEscapeToVim = (...args) => { globalThis.__forwardEscapeCalls.push(args) }\n",
-  [VISUAL_ASSIST_6]: visualAssistSource,
-  [`import {
-  fieldScore,
-  metadataCandidatesFor,
-  metadataQueryAt,
-  rankMetadataCandidates
-} from "../lib/metadata_assist.js";`]:
-    "const fieldScore = () => 0\nconst metadataCandidatesFor = () => []\nconst metadataQueryAt = () => ({ kind: \"key\", text: \"\", start: 5 })\nconst rankMetadataCandidates = (candidates) => candidates\n",
+  assertVimForwarded(editor, event)
 })
 
 test("YAML front-matter popup closes and forwards one Escape to Vim", () => {
-  globalThis.__forwardEscapeCalls = []
-  const editor = vimEditor({ value: "---\ntitle: \n---\n", selectionStart: 5, selectionEnd: 5 })
+  globalThis.__vimHandleKeyCalls = []
+  const editor = vimEditor({ value: "---\ntheme: \n---\n", selectionStart: 11, selectionEnd: 11 })
   const controller = new metadata.default()
   controller.editorController = editor
   controller.paletteTarget = stubPaletteTarget()
   controller.matches = ["title"]
   controller.selectedIndex = 0
-  controller.query = { kind: "key", text: "" }
-  controller.queryStart = 5
+  controller.query = { kind: "value", text: "", key: "theme" }
+  controller.queryStart = 11
   const event = escapeEvent()
 
   controller.keydown(event)
 
   assert.equal(event.defaultPrevented, true)
   assert.equal(controller.paletteTarget.hidden, true)
-  assert.equal(globalThis.__forwardEscapeCalls.length, 1)
-  assert.deepEqual(globalThis.__forwardEscapeCalls[0], [editor, event])
+  assertVimForwarded(editor, event)
 })
-
-globalThis.__vimEscape = vimEscape
-const shorthand = await loadModule("controllers/math_shorthand_controller.js", {
-  [STIMULUS_STUB]: CONTROLLER_BASE,
-  'import { syntaxTree } from "@codemirror/language";': "const syntaxTree = (state) => state.tree\n",
-  [EDITOR_FOR]: EDITOR_FOR_STUB,
-  'import { editorPopupOpen } from "../lib/vim_escape.js";': "const { editorPopupOpen } = globalThis.__vimEscape\n",
-  [VISUAL_ASSIST_MATH]: visualAssistSource,
-})
-delete globalThis.__vimEscape
 
 function shorthandEditor(value, caret, { popup = false } = {}) {
   const editor = {

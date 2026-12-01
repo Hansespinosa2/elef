@@ -39,6 +39,21 @@ await esbuild.build({
       build.onResolve({ filter: /^@hotwired\/stimulus$/ }, () => ({
         path: join(tests, "fixtures/stimulus.ts"),
       }))
+      build.onResolve({ filter: /^@replit\/codemirror-vim$/ }, (args) => {
+        if (args.importer.endsWith("/lib/vim_escape.ts")) {
+          return { path: join(tests, "fixtures/codemirror_vim.ts") }
+        }
+      })
+      build.onResolve({ filter: /^@codemirror\/language$/ }, (args) => {
+        if (args.importer.endsWith("/math_shorthand_controller.ts")) {
+          return { path: join(tests, "fixtures/codemirror_language.ts") }
+        }
+      })
+      build.onResolve({ filter: /^\.\/application\.js$/ }, (args) => {
+        if (args.importer.endsWith("/math_shortcut_palette_controller.ts")) {
+          return { path: join(tests, "fixtures/application.ts") }
+        }
+      })
       build.onResolve({ filter: /^\.\.\/lib\/katex_loader\.js$/ }, () => ({
         path: join(tests, "fixtures/katex_loader.ts"),
       }))
@@ -48,5 +63,5 @@ await esbuild.build({
 });
 
 const bundled = files.map((name) => join(outdir, name.replace(/\.(?:[cm]?js|tsx?)$/, ".js")));
-const run = spawnSync(process.execPath, ["--test", ...bundled], { stdio: "inherit" });
+const run = spawnSync(process.execPath, ["--test", ...bundled], { cwd: here, stdio: "inherit" });
 process.exit(run.status ?? 1);
