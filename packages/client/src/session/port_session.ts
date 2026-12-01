@@ -91,6 +91,7 @@ export async function createPortSession(
         }
         if (live.text === capturedText && live.baseline.revision === revision) {
           if (generation === capturedGeneration) emitStatus({ kind: "clean" })
+          if (generation !== capturedGeneration) continue
           return { kind: "clean", baseline: live.baseline }
         }
         emitStatus({ kind: "saving" })
@@ -106,6 +107,7 @@ export async function createPortSession(
             continue
           }
           emitStatus({ kind: "clean" })
+          if (generation !== capturedGeneration) continue
           return result
         }
         notifyExternal(result.current)

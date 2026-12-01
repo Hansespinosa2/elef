@@ -234,3 +234,65 @@ test("disposing during a host save preserves its committed result without callba
   assert.equal(ports.text.current, "committed edit\n");
   assert.equal(statuses.length, statusCountAtDispose);
 });
+
+test("a clean-status subscriber can edit and flush before the single-flight settles", async () => {
+  const ports = memoryPorts();
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("work-1"));
+  let armed = false;
+  let editedFromCleanStatus = false;
+  session.onStatus((status) => {
+    if (armed && status.kind === "clean" && !editedFromCleanStatus) {
+      editedFromCleanStatus = true;
+      session.replaceText("second edit\n");
+      void session.flush();
+    }
+  });
+  session.replaceText("first edit\n");
+  armed = true;
+
+  const result = await session.flush();
+
+  assert.equal(result.kind, "saved");
+  assert.equal(saveCount, 2);
+  assert.equal(ports.text.current, "second edit\n");
+  session.dispose();
+});
+
+test("a clean read retries when a clean-status subscriber edits during notification", async () => {
+  const ports = memoryPorts();
+  const originalGet = ports.getWork.bind(ports);
+  ports.getWork = async (...args) => {
+    const snapshot = await originalGet(...args);
+    return { ...snapshot, text: "first edit\n" };
+  };
+  let saveCount = 0;
+  const originalSave = ports.saveWork.bind(ports);
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("work-1"));
+  let armed = false;
+  session.onStatus((status) => {
+    if (armed && status.kind === "clean") {
+      armed = false;
+      session.replaceText("second edit\n");
+      void session.flush();
+    }
+  });
+  session.replaceText("first edit\n");
+  armed = true;
+
+  const result = await session.flush();
+
+  assert.equal(result.kind, "saved");
+  assert.equal(saveCount, 1);
+  assert.equal(ports.text.current, "second edit\n");
+  session.dispose();
+});
