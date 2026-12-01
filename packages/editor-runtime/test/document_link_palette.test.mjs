@@ -1,14 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { loadPackageSource } from "./shared/package_source.mjs"
-
-const visualAssistSource = await loadPackageSource("packages/editor-runtime/src/lib/visual_assist.ts")
-const source = (await loadPackageSource("packages/editor-runtime/src/controllers/document_link_palette_controller.ts"))
-  .replace('import { Controller } from "@hotwired/stimulus"', "class Controller {}")
-  .replace('import { editorFor } from "../lib/editor_controller_lookup.js"', "const editorFor = () => null")
-  .replace('import { mirrorPopupAccessibility, placePaletteBelow, placeVisualCaret, projectionHostFor, visualCaretRect } from "../lib/visual_assist.js"', () => visualAssistSource)
-  .replace('import { forwardEscapeToVim } from "../lib/vim_escape.js"', "const forwardEscapeToVim = () => false")
-const palette = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import * as palette from "../src/controllers/document_link_palette_controller.ts"
 
 const { insideCode, insideInlineCode, rankLinkTitles, scoreLinkTitle } = palette
 
@@ -142,7 +134,7 @@ function build({ titles = [], value = "", caret = value.length, editorController
     }
   }
 
-  const controller = new palette.default()
+  const controller = Object.create(palette.default.prototype)
   Object.assign(controller, {
     element,
     editorTarget,

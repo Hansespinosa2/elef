@@ -1,11 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseHTML } from "linkedom"
-import { loadPackageSource } from "./package_source.mjs"
-
-const source = (await loadPackageSource("packages/editor-runtime/src/controllers/editor_math.ts"))
-  .replace('import { cachedKatex, loadKatex } from "../lib/katex_loader.js"', "const cachedKatex = () => ({ renderToString: () => '<span class=katex>x^2</span>' }); const loadKatex = () => Promise.resolve(cachedKatex())")
-const editorMath = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
+import * as editorMath from "../src/controllers/editor_math.ts"
 
 test("active display math keeps its source delimiters and is editable immediately", () => {
   const { document } = parseHTML("<html><body></body></html>")

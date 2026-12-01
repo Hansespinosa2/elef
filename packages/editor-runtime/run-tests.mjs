@@ -20,13 +20,30 @@ if (files.length === 0) {
 }
 
 const outdir = mkdtempSync(join(tmpdir(), "elef-editor-runtime-tests-"));
-esbuild.buildSync({
+await esbuild.build({
   entryPoints: files.map((name) => join(tests, name)),
   outdir,
   bundle: true,
   format: "esm",
   platform: "node",
   target: "es2022",
+  plugins: [{
+    name: "editor-runtime-test-dependencies",
+    setup(build) {
+      build.onResolve({ filter: /^@elef\/work-model\/math-source$/ }, () => ({
+        path: join(here, "../work-model/src/math_source.ts"),
+      }))
+      build.onResolve({ filter: /^@elef\/work-model\/style-vocab$/ }, () => ({
+        path: join(here, "../work-model/src/style_vocab.ts"),
+      }))
+      build.onResolve({ filter: /^@hotwired\/stimulus$/ }, () => ({
+        path: join(tests, "fixtures/stimulus.ts"),
+      }))
+      build.onResolve({ filter: /^\.\.\/lib\/katex_loader\.js$/ }, () => ({
+        path: join(tests, "fixtures/katex_loader.ts"),
+      }))
+    },
+  }],
   logLevel: "warning",
 });
 
