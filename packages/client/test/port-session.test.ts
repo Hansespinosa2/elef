@@ -116,6 +116,7 @@ test("a same-generation flush from a clean subscriber joins the completed result
     return originalGet(...args);
   };
   const session = await createPortSession(ports, ws("work-1"));
+  readCount = 0;
   let armed = false;
   let subscriberFlush: Promise<FlushResult> | undefined;
   session.onStatus((status) => {
