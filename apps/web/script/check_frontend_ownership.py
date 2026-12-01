@@ -498,7 +498,7 @@ assert '"apps/web/app/views/shared/_authoring_settings_dialog.html.erb"' not in 
 )
 assert '"lib/library_card"' not in desktop_application, "desktop must not keep the retired card renderer"
 assert "export function cardDomId" in client_library_card, "desktop library cards must be owned by the shared client"
-assert '"./editor_controller_lookup.js"' in desktop_application, "desktop editor lookup must use the package-owned controller helper"
+assert '"@elef/editor-runtime"' in desktop_application, "desktop editor lookup must use the package-owned controller helper"
 dev_graph_runtime = (ROOT / "apps/desktop/frontend/src/document-graph-runtime-dev.js").read_text()
 assert '"@elef/work-model"' in dev_graph_runtime and "buildDocumentGraph" in dev_graph_runtime, (
     "desktop graph construction must consume the shared work-model resolver"
@@ -620,7 +620,7 @@ assert '"lib/' not in desktop_boot and "'lib/" not in desktop_boot, (
     "desktop boot must not import host-owned lib modules"
 )
 editor_binding = (ROOT / "apps/desktop/frontend/src/file-library/editor_binding.ts").read_text()
-assert '"@elef/editor-runtime"' in editor_binding, (
+assert '"@elef/editor-runtime/editor-source"' in editor_binding, (
     "the CodeMirror binding must apply sources through the shared guarded path"
 )
 assert "renderPreviewCore" in client_library_card and '"@elef/client/preview-core"' in client_library_card, (
