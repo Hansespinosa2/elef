@@ -393,7 +393,7 @@ class ArtTest < ApplicationSystemTestCase
     assert three.fetch("items").all? { |width, client_width, height, client_height| width <= client_width + 1 && height <= client_height + 1 }, three.inspect
   end
 
-  test "grouped Art controls stay anchored across Rails and JavaScript renderers" do
+  test "grouped Art controls stay anchored in the shared JavaScript projection" do
     source = ["# Work", *%w[left center right].map do |horizontal|
       title = horizontal.titleize
       [
@@ -413,45 +413,6 @@ class ArtTest < ApplicationSystemTestCase
     assert_grouped_art_control_geometry(javascript_geometry)
     first_art_index = javascript_geometry.first.fetch("blockIndex")
     first_footer_index = javascript_geometry[1].fetch("blockIndex")
-
-    editor_map = Source::Document.editor_map(source, source_name: presentation.title, mode: :presentation)
-    rails_html = PresentationsController.renderer.render(
-      partial: "presentations/slides",
-      locals: { presentation: presentation, editable: true, editor_map: editor_map }
-    )
-    rails_geometry = page.evaluate_script(<<~JAVASCRIPT, rails_html)
-      (() => {
-        const staging = document.createElement("div");
-        staging.innerHTML = arguments[0];
-        const surface = staging.firstElementChild;
-        surface.style.cssText = "position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99999;pointer-events:none";
-        document.body.append(surface);
-        // Pill placement is JS-owned: run the live controller's placement on
-        // staged Rails markup exactly as mount does for rendered previews.
-        [...surface.querySelectorAll(".slide-block-shell")].forEach((shell) => document.querySelector(".visual-editor-form").presentationEditorController.placeAlignmentPill(shell));
-        const result = [...surface.querySelectorAll(".slide-region-block")].filter((region) => region.querySelector("[data-elef-art-root]")).map((region) => {
-          const shell = region.querySelector(":scope > .slide-block-shell");
-          const controls = shell?.querySelector(":scope > .presentation-editor-block-controls");
-          const select = controls?.querySelector("select[data-presentation-editor-align]");
-          const shellRect = shell?.getBoundingClientRect();
-          const controlsRect = controls?.getBoundingClientRect();
-          return {
-            classes: region.className.split(/\\s+/).filter(name => name.startsWith("position-")),
-            shellDirect: controls?.parentElement === shell,
-            relative: shell && getComputedStyle(shell).position === "relative",
-            absoluteControls: controls && getComputedStyle(controls).position === "absolute",
-            topOffset: controlsRect && shellRect ? Math.abs(controlsRect.top - shellRect.top) : null,
-            leftGap: controlsRect && shellRect ? controlsRect.left - shellRect.right : null,
-            rightGap: controlsRect && shellRect ? shellRect.left - controlsRect.right : null,
-            blockIndex: select?.dataset.blockIndex ?? null,
-            blockId: shell?.querySelector(":scope > .slide-block")?.dataset.editorBlockId ?? null
-          };
-        });
-        surface.remove();
-        return result;
-      })()
-    JAVASCRIPT
-    assert_grouped_art_control_geometry(rails_geometry)
 
     first(".presentation-surface.presentation-editor-projection [data-elef-art-root]").hover
     hover_state = page.evaluate_script(<<~JAVASCRIPT)
@@ -493,7 +454,7 @@ class ArtTest < ApplicationSystemTestCase
     assert_includes find(".slide-block[data-editor-block-id='#{first_footer_block_id}']")["class"], "position-center"
   end
 
-  test "titleless body Art controls stay anchored in middle stacks and bottom lanes" do
+  test "titleless body Art controls stay anchored in the shared projection" do
     source = [
       ":::align{middle left}\n:::art\n- Middle Art",
       ":::align{center}\nMiddle follower",
@@ -508,48 +469,6 @@ class ArtTest < ApplicationSystemTestCase
 
     javascript_geometry = body_grouped_art_control_geometry(".presentation-surface.presentation-editor-projection")
     assert_body_grouped_art_control_geometry(javascript_geometry)
-
-    editor_map = Source::Document.editor_map(source, source_name: presentation.title, mode: :presentation)
-    rails_html = PresentationsController.renderer.render(
-      partial: "presentations/slides",
-      locals: { presentation: presentation, editable: true, editor_map: editor_map }
-    )
-    rails_geometry = page.evaluate_script(<<~JAVASCRIPT, rails_html)
-      (() => {
-        const staging = document.createElement("div");
-        staging.innerHTML = arguments[0];
-        const surface = staging.firstElementChild;
-        surface.style.cssText = "position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99999;pointer-events:none";
-        document.body.append(surface);
-        // Pill placement is JS-owned: run the live controller's placement on
-        // staged Rails markup exactly as mount does for rendered previews.
-        [...surface.querySelectorAll(".slide-block-shell")].forEach((shell) => document.querySelector(".visual-editor-form").presentationEditorController.placeAlignmentPill(shell));
-        const result = [...surface.querySelectorAll(".slide-middle-group > .slide-block-item > .slide-region-block, .slide-bottom-lane > .slide-block-item > .slide-region-block")]
-          .filter((region) => region.querySelector("[data-elef-art-root]"))
-          .map((region) => {
-            const shell = region.querySelector(":scope > .slide-block-shell");
-          const controls = shell?.querySelector(":scope > .presentation-editor-block-controls");
-            const select = controls?.querySelector("select[data-presentation-editor-align]");
-            const shellRect = shell?.getBoundingClientRect();
-            const controlsRect = controls?.getBoundingClientRect();
-            return {
-              lane: region.closest(".slide-middle-group") ? "middle" : "bottom",
-              classes: region.className.split(/\\s+/).filter(name => name.startsWith("position-")),
-              shellDirect: controls?.parentElement === shell,
-              relative: shell && getComputedStyle(shell).position === "relative",
-              absoluteControls: controls && getComputedStyle(controls).position === "absolute",
-              topOffset: controlsRect && shellRect ? Math.abs(controlsRect.top - shellRect.top) : null,
-            leftGap: controlsRect && shellRect ? controlsRect.left - shellRect.right : null,
-              rightGap: controlsRect && shellRect ? shellRect.left - controlsRect.right : null,
-              blockIndex: select?.dataset.blockIndex ?? null,
-              blockId: shell?.querySelector(":scope > .slide-block")?.dataset.editorBlockId ?? null
-            };
-          });
-        surface.remove();
-        return result;
-      })()
-    JAVASCRIPT
-    assert_body_grouped_art_control_geometry(rails_geometry)
 
     first(".presentation-surface.presentation-editor-projection [data-elef-art-root]").hover
     body_hover = page.evaluate_script(<<~JAVASCRIPT)

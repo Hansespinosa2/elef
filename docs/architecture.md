@@ -73,6 +73,8 @@ apps/web/app/views/desktop_host.html is a static desktop host shell consumed by 
 
 Both hosts mount the same `packages/client` bundle for library, settings, and editor UI: Rails through a Stimulus controller with the HTTP host adapter, desktop through `apps/desktop/frontend/src/file-library/application.ts` with the Tauri host adapter. The editor shell and editor host seams stay in `packages/editor-runtime`; desktop file-library orchestration and print delivery stay in the desktop frontend. Host differences (routes vs in-app views, native dialogs, server templates) ride the documented mount seams. When the library is shown beside an editor, the host supplies live sidebar visibility so the client can delegate Cmd/Ctrl+B to the host without inspecting host DOM or identity (boundary R9).
 
+Rails document and presentation partials render read-only views. The interactive editor projection is installed by `packages/editor-runtime`; Rails does not keep a second server-rendered editable projection.
+
 ## Packages
 
 Each package exists for exactly one reason; anything else is a module inside its owner.

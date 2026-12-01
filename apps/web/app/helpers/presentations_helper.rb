@@ -1,8 +1,6 @@
 module PresentationsHelper
-  # Saved presentation views (show/present/print share the slide partials)
-  # render bare blocks, exactly like the PPTX export model: no editor-only
-  # attributes (`data-editor-*`, `contenteditable`) leak into read-only
-  # output. Only the editable projection carries editor chrome.
+  # Saved presentation views render read-only blocks. Interactive editor
+  # projections are installed by the shared editor runtime in the webview.
   def render_markdown(markdown, work: @presentation, art: false, host_mode: "fixed", bare: true)
     if art
       return Source::Renderer.render_art_block(
@@ -14,19 +12,6 @@ module PresentationsHelper
     return Source::Renderer.render(markdown, bare: bare) unless work&.id
 
     Source::Renderer.render(markdown, media_resolver: presentation_media_resolver(work), bare: bare)
-  end
-
-  def render_editor_block(markdown, editor_block, work: @presentation)
-    rendered = render_markdown(markdown, work: work, art: !!editor_block&.dig(:art), bare: false)
-    return rendered unless editor_block&.dig(:kind) == "image"
-
-    alt = markdown.to_s.match(/\A\s*!\[([^\]]*)\]/)&.[](1).to_s
-    content_tag(:figure, class: "editor-media") do
-      safe_join([
-        rendered,
-        content_tag(:figcaption, alt, class: "editor-media-caption", aria: { label: "Editable image alt text" }, title: "Edit image alt text")
-      ])
-    end
   end
 
   def presentation_media_resolver(work)
@@ -42,22 +27,8 @@ module PresentationsHelper
     "position-#{horizontal} position-#{vertical}"
   end
 
-  def alignment_value(position)
-    return "left" unless position
-    return position.horizontal if position.vertical == "top"
-    return position.horizontal unless position.vertical_explicit
-
-    "#{position.vertical} #{position.horizontal}"
-  end
-
   def total_slides(presentation = nil)
     (presentation || @presentation)&.slides&.length || 0
   end
 
-  def lineage_depth(presentation, seen = {})
-    return 0 unless presentation.parent
-    return 0 if seen[presentation.id]
-
-    lineage_depth(presentation.parent, seen.merge(presentation.id => true)) + 1
-  end
 end
