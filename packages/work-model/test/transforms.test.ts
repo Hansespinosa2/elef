@@ -348,3 +348,26 @@ test("a body note stays attached to its separator after a front matter closing n
   assert.equal(delimiter.start, source.indexOf("<!-- body -->"))
   assert.equal(source.slice(delimiter.start, delimiter.end), "<!-- body -->---\n")
 })
+
+test("a spaced body note does not hide a thematic slide separator", () => {
+  const source = "---\ntheme: dark\n--- <!-- closing\n--> <!-- body -->---\nA\n---\nB"
+  const map = buildEditorMap(source)
+  const delimiter = map.slides[0]?.delimiter_range
+
+  assert.equal(map.slides.length, 3)
+  assert.ok(delimiter)
+  assert.equal(source.slice(delimiter.start, delimiter.end), " <!-- body -->---\n")
+})
+
+test("moving a slide keeps a body-note separator on its own line", () => {
+  for (const lineEnding of ["\n", "\r\n"]) {
+    const source = ["---", "theme: dark", "--- <!-- closing", "--><!-- body -->---", "A", "---", "B"].join(lineEnding)
+    const map = buildEditorMap(source)
+    assert.equal(map.slides.length, 3)
+
+    const moved = moveSlide(source, map, 2, 0)
+    assert.ok(moved)
+    assert.equal(buildEditorMap(moved).slides.length, 3)
+    assert.ok(moved.includes(`B${lineEnding}<!-- body -->---${lineEnding}`))
+  }
+})

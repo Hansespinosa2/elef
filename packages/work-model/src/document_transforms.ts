@@ -149,11 +149,17 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
   }
   const last = sections.at(-1)
   if (!last) return null
+  const lineEnding = source.match(/\r\n|\r|\n/)?.[0] || "\n"
   const finalTrailing = last.trailing
   const moved = sections.splice(index, 1)[0]
   if (!moved) return null
   sections.splice(target, 0, moved)
-  const body = sections.map((section, sectionIndex) => `${section.body}${separators[sectionIndex] || ""}`).join("")
+  const body = sections.map((section, sectionIndex) => {
+    const separator = separators[sectionIndex] || ""
+    const needsLineBreak = section.body.length > 0 && separator.length > 0 &&
+      !/[\r\n]$/.test(section.body) && !/^[ \t]*(?:\r\n|\r|\n)/.test(separator)
+    return `${section.body}${needsLineBreak ? lineEnding : ""}${separator}`
+  }).join("")
   return `${source.slice(0, bodyStart)}${body}${finalTrailing}`
 }
 

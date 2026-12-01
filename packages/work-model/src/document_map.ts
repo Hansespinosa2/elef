@@ -495,7 +495,9 @@ function slideSourceRanges(source: string, bodyStart: number): SlideSourceRange[
       mathFence = openingMathFence
       continue
     }
-    if (/^---[ \t]*$/.test(line.text)) {
+    // CommonMark accepts up to three leading spaces before a thematic break.
+    // Comment projection can leave source whitespace in front of a separator.
+    if (/^ {0,3}---[ \t]*$/.test(line.text)) {
       ranges.push({ start, end: line.start, delimiterStart: line.start, delimiterEnd: line.end })
       start = line.end
     }
