@@ -814,7 +814,12 @@ class WebEditorUi {
         svgCount: activeFrame.querySelectorAll(".elef-python-figures img.elef-python-svg").length,
         tableCount: activeFrame.querySelectorAll(".elef-python-dataframe-wrap table").length,
         stdout: activeFrame.querySelector(".elef-python-stdout")?.textContent || "",
-        sliderValue: sliderValue?.textContent || null
+        sliderValue: sliderValue?.textContent || null,
+        frames: [...block.querySelectorAll(".elef-python-frame")].map(frame => ({
+          value: frame.dataset.sliderValue || null,
+          hidden: frame.hidden,
+          stdout: frame.querySelector(".elef-python-stdout")?.textContent || ""
+        }))
       }
     }))
   }

@@ -169,6 +169,31 @@ test("urlFromTransfer extracts plain text URLs", () => {
   assert.equal(urlFromTransfer(transfer), "https://example.com/logo.webp")
 })
 
+test("data image drops decode locally under a strict connect-src policy", async () => {
+  const media = new mediaModule.default()
+  const originalFetch = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    throw new Error("data image drops must not use fetch")
+  }
+
+  try {
+    const dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+i9MwAAAAASUVORK5CYII="
+    const file = await media.fileFromUrl(dataUrl)
+    assert.ok(file instanceof File)
+    assert.equal(file.type, "image/png")
+    const uploadFile = await media.fileForSourceUpload(file)
+    assert.equal(uploadFile?.name, "dropped-image.png")
+    assert.ok((await file.arrayBuffer()).byteLength > 0)
+    assert.equal(await media.fileFromUrl("data:image/svg+xml,<svg></svg>"), null)
+    assert.equal(await media.fileFromUrl("data:text/html,<script>alert(1)</script>"), null)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test("urlFromTransfer ignores non-URL plain text", () => {
   const transfer = {
     getData: (type) => (type === "text/plain" ? "Just ordinary notes." : "")

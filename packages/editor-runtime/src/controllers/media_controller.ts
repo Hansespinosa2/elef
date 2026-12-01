@@ -34,10 +34,75 @@ const IMAGE_TYPES_BY_EXTENSION: Record<string, string> = {
 }
 
 const SAFE_IMAGE_CONTENT_TYPES = new Set(Object.values(IMAGE_TYPES_BY_EXTENSION))
+const MAX_DATA_IMAGE_BYTES = 50 * 1024 * 1024
+const MAX_BASE64_DATA_IMAGE_CHARS = Math.ceil(MAX_DATA_IMAGE_BYTES / 3) * 4
 
 export function imageTypeForFilename(filename = ""): string | null {
   const extension = filename.match(/\.([^.]+)$/)?.[1]?.toLowerCase()
   return (extension && IMAGE_TYPES_BY_EXTENSION[extension]) || null
+}
+
+export function safeImageBlobFromDataUrl(url: string): Blob | null {
+  if (!/^data:/i.test(url)) return null
+  const comma = url.indexOf(",")
+  if (comma < 5) return null
+
+  const [declaredType = "", ...parameters] = url.slice(5, comma).split(";")
+  const contentType = declaredType.trim().toLowerCase()
+  if (!SAFE_IMAGE_CONTENT_TYPES.has(contentType)) return null
+
+  const payload = url.slice(comma + 1)
+  const base64 = parameters.some((parameter) => parameter.trim().toLowerCase() === "base64")
+  let bytes: Uint8Array
+  if (base64) {
+    const encoded = payload.replace(/[\t\n\f\r ]/g, "")
+    if (
+      !encoded || encoded.length > MAX_BASE64_DATA_IMAGE_CHARS ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)
+    ) return null
+    let binary: string
+    try {
+      binary = atob(encoded)
+    } catch {
+      return null
+    }
+    if (binary.length > MAX_DATA_IMAGE_BYTES) return null
+    bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index)
+    }
+  } else {
+    if (payload.length > MAX_DATA_IMAGE_BYTES * 3) return null
+    let byteLength = 0
+    for (let index = 0; index < payload.length; index += 1) {
+      if (payload[index] === "%") {
+        if (!/^[\da-f]{2}$/i.test(payload.slice(index + 1, index + 3))) return null
+        index += 2
+      } else if (payload.charCodeAt(index) > 0x7f) {
+        return null
+      }
+      byteLength += 1
+      if (byteLength > MAX_DATA_IMAGE_BYTES) return null
+    }
+    if (!byteLength) return null
+
+    bytes = new Uint8Array(byteLength)
+    let offset = 0
+    for (let index = 0; index < payload.length; index += 1) {
+      if (payload[index] === "%") {
+        bytes[offset] = Number.parseInt(payload.slice(index + 1, index + 3), 16)
+        index += 2
+      } else {
+        bytes[offset] = payload.charCodeAt(index)
+      }
+      offset += 1
+    }
+  }
+
+  if (!bytes.length) return null
+  const blobBytes = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(blobBytes).set(bytes)
+  return new Blob([blobBytes], { type: contentType })
 }
 
 export async function imageTypeFromContents(file: Blob): Promise<string | null> {
@@ -275,6 +340,11 @@ export default class extends Controller<HTMLElement> {
   async fileFromUrl(url: string): Promise<File | null> {
     if (!url) return null
     try {
+      if (/^data:/i.test(url)) {
+        const blob = safeImageBlobFromDataUrl(url)
+        return blob ? new File([blob], "dropped-image", { type: blob.type }) : null
+      }
+
       const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
         ? AbortSignal.timeout(5000)
         : undefined
