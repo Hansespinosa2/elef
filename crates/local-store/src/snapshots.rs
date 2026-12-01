@@ -117,7 +117,7 @@ impl Library {
         let _guard = lock.lock().expect("work folder write lock poisoned");
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let dir = self.ensure_migrated_snapshot_dir(&record.id)?;
+        let dir = self.resolve_snapshot_dir_for_read(&record.id)?;
         let mut snapshots = Vec::new();
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -172,7 +172,7 @@ impl Library {
         let _guard = lock.lock().expect("work folder write lock poisoned");
         let mut record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let dir = self.ensure_migrated_snapshot_dir(&record.id)?;
+        let dir = self.resolve_snapshot_dir_for_read(&record.id)?;
         let bytes = fs::read(dir.join(format!("{snapshot_id}.snap"))).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 CoreError::NotFound
@@ -244,6 +244,21 @@ impl Library {
             }
         }
         Ok(dir)
+    }
+
+    fn resolve_snapshot_dir_for_read(&self, id: &str) -> Result<PathBuf, CoreError> {
+        match self.ensure_migrated_snapshot_dir(id) {
+            Ok(dir) => Ok(dir),
+            Err(CoreError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Some(legacy) = self.legacy_snapshot_dir(id)
+                    && legacy.exists()
+                {
+                    return Ok(legacy);
+                }
+                Ok(self.snapshot_dir(id))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn prune_snapshots(&self, id: &str) -> Result<(), CoreError> {

@@ -135,6 +135,7 @@ fn socket_cleanup(socket: &Path) {
 }
 
 fn notify_singleton(socket: &Path) -> Result<(), Error> {
+    let stream = UnixStream::connect(socket)?;
     let cwd = std::env::current_dir()
         .unwrap_or_default()
         .to_str()
@@ -148,7 +149,6 @@ fn notify_singleton(socket: &Path) -> Result<(), Error> {
             "single-instance launch payload exceeded limit",
         ));
     }
-    let stream = UnixStream::connect(socket)?;
     let mut bf = BufWriter::new(&stream);
     bf.write_all(cwd.as_bytes())?;
     bf.write_all(b"\0\0")?;
