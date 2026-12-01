@@ -1,12 +1,11 @@
-/// <reference path="../../work-model/src/types/markdown-it.d.ts" />
+/// <reference path="./types/markdown-it.d.ts" />
 /// <reference path="./types/highlightjs-common.d.ts" />
 import MarkdownIt from "markdown-it"
 import hljs from "highlight.js/lib/common"
 import katex from "katex"
-import { buildEditorStructure, createDocumentLinkResolver, parseDocumentLinkAt, parsePythonFenceInfo } from "@elef/work-model"
-import { mathSourceAt, sourceIsEscaped } from "@elef/work-model/math-source"
-import { analyzeArtList, ART_DIAGNOSTICS } from "@elef/work-model/art-source"
-import { slidePositionClasses, slidePositionLayout } from "@elef/work-model/slide-position-layout"
+import { createDocumentLinkResolver, mathSourceAt, parseDocumentLinkAt, parsePythonFenceInfo, slidePositionClasses, slidePositionLayout, sourceIsEscaped } from "@elef/work-model"
+import { analyzeArtList, ART_DIAGNOSTICS } from "./art_source.js"
+import { buildEditorStructure } from "./document_map.js"
 import type {
   EditorMap,
   EditorStyle,

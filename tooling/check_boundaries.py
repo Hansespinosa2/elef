@@ -193,7 +193,12 @@ def package_sources(package: str) -> list[Path]:
     root = PACKAGES / package / "src"
     if not root.is_dir():
         return []
-    return sorted(p for p in root.rglob("*.js") if "node_modules" not in p.parts)
+    return sorted(
+        p
+        for suffix in ("*.ts", "*.tsx")
+        for p in root.rglob(suffix)
+        if "node_modules" not in p.parts
+    )
 
 
 def check_package_direction() -> list[str]:
@@ -569,6 +574,16 @@ def run_all() -> list[str]:
 # the self-test stage programmatically (the scopes they cover have no file
 # fixtures under tooling/canary/).
 STAGED_CANARIES = {
+    # R3: local-store must not depend on the desktop host's Tauri API.
+    "crates/local-store/src/canary.rs": (
+        "// DELIBERATE CANARY (R3): local-store must remain host-free.\n"
+        'const HOST: &str = "tauri";\n'
+    ),
+    # R5: every direct package directory must have a frozen manifest.
+    "packages/canary-missing-manifest/src/index.ts": (
+        "// DELIBERATE CANARY (R5): this package has no package.json.\n"
+        "export const canary = true;\n"
+    ),
     # R2 repo-wide: a web test reaching into package internals relatively.
     "apps/web/test/javascript/canary-deep.js": (
         "// DELIBERATE CANARY (R2 repo-wide): a test importing beneath a\n"
@@ -646,7 +661,7 @@ def self_test() -> int:
             found = run_all()
         finally:
             ROOT, PACKAGES = old_root, old_packages
-    expected = {"R1", "R2", "R4", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13"}
+    expected = {"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13"}
     seen = {line.split()[0] for line in found}
     missing = expected - seen
     if missing:

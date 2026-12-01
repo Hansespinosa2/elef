@@ -37,12 +37,12 @@ abort "CI must run for pull requests" unless events.key?("pull_request")
 abort "CI must retain manual validation" unless events.key?("workflow_dispatch")
 
 attestation = jobs.fetch("record-ci-attestation")
-abort "the attestation must depend on every required check" unless
-  attestation.fetch("needs").sort == required_checks.sort
+evidence_jobs = required_checks + ["arch-package"]
+abort "the attestation must depend on every evidence job" unless
+  attestation.fetch("needs").sort == evidence_jobs.sort
 abort "the attestation must only be recorded for pull requests" unless
   attestation["if"] == "github.event_name == 'pull_request'"
 
-evidence_jobs = required_checks + ["arch-package"]
 gate = jobs.fetch("release-gate")
 abort "release-gate must wait for exactly the thirteen evidence jobs, never the plan or matrix jobs" unless
   gate.fetch("needs").sort == evidence_jobs.sort

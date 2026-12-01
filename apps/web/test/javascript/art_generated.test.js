@@ -3,7 +3,7 @@ import test from "node:test"
 import { parseHTML } from "linkedom"
 import { renderArtBlock, renderPreviewCore } from "@elef/renderer"
 import { editorChrome } from "@elef/editor-runtime/editor-chrome"
-import { resolveArtBindings } from "@elef/work-model"
+import { resolveArtBindings } from "@elef/renderer"
 import { sequenceHorizontalEligible } from "@elef/editor-runtime/art-layout"
 
 const renderPreview = input => renderPreviewCore(input, { chrome: editorChrome })

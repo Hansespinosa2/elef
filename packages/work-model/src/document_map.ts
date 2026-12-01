@@ -1,4 +1,4 @@
-import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
+import { ART_DIAGNOSTICS, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis, type ArtMarkdownParser } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
 import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, type SourceLine } from "./style_vocab.js"
@@ -158,6 +158,12 @@ export interface EditorStructure {
   marginSettings: MarginSettings;
 }
 
+export interface EditorMapOptions {
+  sourceName?: string
+  mode?: string
+  parseArtMarkdown?: ArtMarkdownParser
+}
+
 interface SlideSourceRange {
   start: number;
   end: number;
@@ -178,17 +184,18 @@ interface FenceState {
 
 export function buildEditorMap(
   source: unknown,
-  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {}
+  options: EditorMapOptions = {}
 ): EditorMap {
-  return buildEditorStructure(source, { sourceName, mode }).editorMap
+  return buildEditorStructure(source, options).editorMap
 }
 
 export function buildEditorStructure(
   source: unknown,
-  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {}
+  { sourceName = "Untitled presentation", mode = "presentation", parseArtMarkdown }: EditorMapOptions = {}
 ): EditorStructure {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   if (mode !== "presentation" && mode !== "document") throw new TypeError("Unsupported document mode")
+  if (!parseArtMarkdown) throw new TypeError("An Art Markdown parser is required to build the editor structure.")
 
   const frontMatter = initialFrontMatter(source)
   const bodyStart = frontMatter?.bodyStart ?? 0
@@ -216,7 +223,7 @@ export function buildEditorStructure(
     const sectionSource = source.slice(range.start, range.end)
     const normalizedSection = sectionSource.replace(/\r\n?/g, "\n")
     const idPrefix = `slide-${index + 1}-art`
-    const artResolution = resolveArtBindings(sectionSource, { idPrefix })
+    const artResolution = resolveArtBindings(sectionSource, { idPrefix, parseMarkdown: parseArtMarkdown })
     const boundaryMap = artResolution.boundary_map
     const metadata = slideMetadata(normalizedSection, context, mode, artResolution, boundaryMap)
     const result = editorBlocks(source, range.start, range.end, metadata, index, mode, artResolution, boundaryMap)
@@ -1136,7 +1143,7 @@ function parsedBlock(
 ): ParsedBlock {
   const block: ParsedBlock = { markdown: record.markdown, position }
   const binding = artBindingsByStartLine.get(record.startLine)
-  if (binding) block.art = { directive_id: binding.directive_id, ...analyzeArtList(record.markdown) }
+  if (binding) block.art = { directive_id: binding.directive_id, ...binding.analysis }
   const revealEvent = eventByLine?.[record.startLine]
   if (revealEvent !== undefined) block.reveal_event = revealEvent
   return block

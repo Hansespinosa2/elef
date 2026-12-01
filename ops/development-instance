@@ -30,6 +30,11 @@ die() {
   exit 1
 }
 
+if [[ "${1:-}" == "help" || "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  usage
+  exit 0
+fi
+
 command -v docker >/dev/null 2>&1 || die "Docker is required"
 [[ -f "$COMPOSE_FILE" ]] || die "Compose file not found: $COMPOSE_FILE"
 
@@ -64,7 +69,7 @@ case "${1:-}" in
     ;;
   logs)
     shift
-    compose logs --follow "${1:-}"
+    compose logs --follow "$@"
     ;;
   status)
     compose ps
@@ -80,9 +85,6 @@ case "${1:-}" in
     ;;
   shell)
     compose exec web bash
-    ;;
-  help|--help|-h)
-    usage
     ;;
   *)
     usage >&2

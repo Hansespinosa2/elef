@@ -1,5 +1,23 @@
-import { collectMediaReferences, renderArtBlock, renderMarkdownBlock as renderMarkdownBlockCore, renderPreviewCore } from "@elef/renderer"
+import { buildEditorMap, buildEditorStructure, collectMediaReferences, renderArtBlock, renderMarkdownBlock as renderMarkdownBlockCore, renderPreviewCore, resolveArtBindings } from "@elef/renderer"
 import type { MarkdownBlockOptions, RenderPreviewInput } from "@elef/renderer"
+import {
+  buildDocumentGraph,
+  extractDocumentLinkTokens,
+  extractFirstMarkdownHeading,
+  frontMatterHasKey,
+  isLinkableDocumentTitle,
+  linkableDocumentTitles,
+  normalizeThemeValue,
+  normalizeTypographyValue,
+  parsePortableDocumentLinks,
+  readStyle,
+  readStyleOverrides,
+  replaceFirstHeading,
+  sourceAnchorLines,
+  withAppearanceValue,
+  withFrontMatterValue
+} from "@elef/work-model"
+import { slidePositionLayout } from "@elef/work-model/slide-position-layout"
 import { editorChrome } from "./preview_chrome.js"
 
 // Editor-runtime-owned composition of bare projection with editor chrome,
@@ -18,28 +36,6 @@ const renderMarkdownBlockBare = (source?: string, options?: MarkdownBlockOptions
   delete bareOptions.chrome
   return renderMarkdownBlockCore(source, bareOptions)
 }
-import {
-  buildDocumentGraph,
-  buildEditorMap,
-  buildEditorStructure,
-  extractDocumentLinkTokens,
-  extractFirstMarkdownHeading,
-  frontMatterHasKey,
-  isLinkableDocumentTitle,
-  linkableDocumentTitles,
-  normalizeThemeValue,
-  normalizeTypographyValue,
-  parsePortableDocumentLinks,
-  readStyle,
-  readStyleOverrides,
-  replaceFirstHeading,
-  resolveArtBindings,
-  sourceAnchorLines,
-  withAppearanceValue,
-  withFrontMatterValue
-} from "@elef/work-model"
-import { slidePositionLayout } from "@elef/work-model/slide-position-layout"
-
 declare global {
   // Bundle seam for MiniRacer, workers and importmap consumers: untyped by
   // design, since only JS/Ruby read it. TypeScript consumers import the

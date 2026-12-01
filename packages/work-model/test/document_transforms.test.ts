@@ -5,7 +5,6 @@ import {
   addSlide,
   blockOperationRange,
   blockOperationStart,
-  buildEditorMap,
   deleteSlide,
   directiveLineSpan,
   exciseRanges,
@@ -18,6 +17,7 @@ import {
   parseAlignment,
   removeBlock
 } from "../src/index.js"
+import { buildEditorMap } from "./support/markdown.js"
 import type { MapSlide } from "../src/index.js"
 
 const TWO_SLIDES = "# One\n\nBody one.\n\n---\n\n# Two\n\nBody two.\n"

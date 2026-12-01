@@ -12,7 +12,7 @@
 // This module ships as the deferred @elef/client/pptx-model entry,
 // never in the boot barrel: the projection (KaTeX, highlight.js,
 // markdown-it) stays out of the boot entry like preview-core.
-import { buildEditorStructure } from "@elef/work-model/document-map"
+import { buildEditorStructure } from "@elef/renderer"
 import type { ParsedBlock } from "@elef/work-model/document-map"
 import { collectMediaReferences } from "@elef/renderer"
 import type { MediaMap } from "@elef/renderer"

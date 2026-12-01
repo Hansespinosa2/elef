@@ -1,7 +1,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { parseHTML } from "linkedom";
-import { buildEditorStructure } from "@elef/work-model/document-map";
+import { buildEditorStructure } from "@elef/renderer";
 
 import {
   mountPresentationEditor,

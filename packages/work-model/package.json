@@ -43,7 +43,7 @@
       "default": "./dist/heading.js"
     }
   },
-  "dependencies": {
+  "devDependencies": {
     "markdown-it": "14.3.3"
   },
   "files": [

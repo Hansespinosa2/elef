@@ -23,6 +23,23 @@ assert_active_line "$SCRIPT" "bin/rails db:migrate"
 assert_active_line "$SCRIPT" "wrong Rails environment"
 assert_active_line "$ROOT/apps/web/bin/dev" "bundle exec foreman"
 
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$DOCKER_ARGS_FILE"
+DOCKER
+chmod +x "$tmp/bin/docker"
+touch "$tmp/env"
+DOCKER_ARGS_FILE="$tmp/args" ELEF_DEVELOPMENT_ENV_FILE="$tmp/missing.env" \
+  "$SCRIPT" help >/dev/null
+DOCKER_ARGS_FILE="$tmp/args" ELEF_DEVELOPMENT_ENV_FILE="$tmp/env" \
+  PATH="$tmp/bin:$PATH" "$SCRIPT" logs
+mapfile -t docker_args < "$tmp/args"
+[[ "${docker_args[-2]}" == "logs" && "${docker_args[-1]}" == "--follow" ]]
+! grep -Fxq '' "$tmp/args"
+
 assert_active_line_rejects_comments
 
 echo "development instance checks passed"
