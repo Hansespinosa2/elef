@@ -1,6 +1,7 @@
 class WorkSearch
   DEFAULT_LIMIT = 12
   MAX_LIMIT = 30
+  MAX_SOURCE_PROJECTION_BATCH_COUNT = 64
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -39,17 +40,8 @@ class WorkSearch
       alias_cursor += aliases.length
       values.join(" ")
     end
-    searchable_sources = candidates.each_with_index.map do |work, index|
-      source = work.source.to_s
-      if source_needed_for_query?(clauses, searchable_titles[index], searchable_aliases[index])
-        source
-      else
-        ""
-      end
-    end
-    searchable_sources = searchable_markdown(searchable_sources)
-
-    candidates.zip(searchable_titles, searchable_aliases, searchable_sources).filter_map do |work, title, aliases, source|
+    best = []
+    add_result = lambda do |work, title, aliases, source|
       score, matched_in, context = score_work(work, clauses, title, aliases, source)
       next if score.zero?
 
@@ -64,8 +56,57 @@ class WorkSearch
         matched_in: matched_in,
         context: context
       }
-      [score, work.updated_at.to_f, result]
-    end.sort_by { |score, updated_at, result| [-score, -updated_at, result[:title].downcase, -result[:id].to_i] }.first(@limit).map(&:last)
+      best << [score, work.updated_at.to_f, result]
+      if best.length > @limit * 2
+        best = sort_results(best).first(@limit)
+      end
+    end
+
+    source_batch = []
+    source_batch_bytes = 0
+    flush_source_batch = lambda do
+      unless source_batch.empty?
+        projected_sources = searchable_markdown(source_batch.map { |entry| entry[:source] })
+        source_batch.each_with_index do |entry, index|
+          add_result.call(entry[:work], entry[:title], entry[:aliases], projected_sources[index])
+        end
+      end
+      source_batch = []
+      source_batch_bytes = 0
+    end
+
+    candidates.each_with_index do |work, index|
+      title = searchable_titles[index]
+      aliases = searchable_aliases[index]
+      unless source_needed_for_query?(clauses, title, aliases)
+        add_result.call(work, title, aliases, "")
+        next
+      end
+
+      source = work.source.to_s
+      unless source.include?("<!--")
+        add_result.call(work, title, aliases, source)
+        next
+      end
+
+      if source.bytesize > Source::JavascriptRenderer::MAX_RENDER_BYTES
+        add_result.call(work, title, aliases, "")
+        next
+      end
+
+      source_bytes = source.bytesize
+      if !source_batch.empty? &&
+          (source_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT ||
+            source_batch_bytes + source_bytes > Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES)
+        flush_source_batch.call
+      end
+      source_batch << { work: work, title: title, aliases: aliases, source: source }
+      source_batch_bytes += source_bytes
+      flush_source_batch.call if source_bytes > Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES
+    end
+    flush_source_batch.call
+
+    sort_results(best).first(@limit).map(&:last)
   end
 
   private
@@ -74,6 +115,12 @@ class WorkSearch
     @query.scan(/"([^"]+)"|(\S+)/).filter_map do |phrase, word|
       clause = normalize(phrase.presence || word)
       clause.presence
+    end
+  end
+
+  def sort_results(results)
+    results.sort_by do |score, updated_at, result|
+      [-score, -updated_at, result[:title].downcase, -result[:id].to_i]
     end
   end
 

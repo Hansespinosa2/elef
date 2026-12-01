@@ -138,6 +138,32 @@ class WorkSearchTest < ActiveSupport::TestCase
     end
   end
 
+  test "search projects comment-bearing sources in bounded batches" do
+    65.times do |index|
+      Document.create!(
+        workspace: @workspace,
+        title: "Batch work #{index}",
+        source: "<!-- hidden -->ChunkedProjectionNeedle"
+      )
+    end
+
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    batch_sizes = []
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |sources|
+      batch_sizes << sources.length
+      renderer_method.call(sources)
+    end
+    begin
+      results = WorkSearch.call("ChunkedProjectionNeedle", workspace: @workspace, limit: 30)
+
+      assert_equal [64, 1], batch_sizes
+      assert_equal 30, results.length
+      assert results.all? { |result| result[:matched_in] == "content" }
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
+    end
+  end
+
   test "search projection joins text across removed comment-only list items" do
     doc = Document.create!(workspace: @workspace, title: "Separated Notes", source: "Alpha\n- <!-- note -->\nBeta")
 

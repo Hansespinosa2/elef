@@ -166,6 +166,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
   let quote: "'" | '"' | null = null
   let scalarExpected = true
   let plainScalarIndent: number | null = null
+  let plainScalarParentIndent: number | null = null
   let blockScalarBaseIndent: number | null = null
   let blockScalarParentIndent: number | null = null
   let blockScalarContentIndent: number | null = null
@@ -182,16 +183,21 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
     const hasBlockMappingKeyPrefix = metadataBlockMappingKeyPrefix(line, maskedRanges)
     const lineIndent = /^[ \t]*/.exec(line)?.[0].length ?? 0
     const mappingIndent = metadataMappingIndent(line)
-    const blockScalarContentLine = !insideComment && blockScalarParentIndent !== null && (
+    const startsPlainScalarOnContinuationLine: boolean = !insideComment && scalarExpected && plainScalarIndent === null &&
+      flowClosers.length === 0 && plainScalarParentIndent !== null &&
+      lineIndent > plainScalarParentIndent && lineIndent >= (blockScalarBaseIndent ?? 0)
+    const blockScalarContentLine: boolean = !insideComment && blockScalarParentIndent !== null && (
       !line.trim() ||
       (blockScalarContentIndent === null
         ? lineIndent > blockScalarParentIndent
         : lineIndent >= blockScalarContentIndent)
     )
-    const continuesPlainScalar = !insideComment && quote === null && flowClosers.length === 0 &&
-      plainScalarIndent !== null && (!line.trim() || lineIndent > plainScalarIndent)
-    const closingDelimiterLine = /^---(?:[ \t]|$)/.test(line)
-    const commentOnlyLine = quote === null && metadataCommentOnlyLine(line, insideComment) &&
+    const continuesPlainScalar: boolean = !insideComment && quote === null && plainScalarIndent !== null &&
+      (flowClosers.length > 0
+        ? !scalarExpected
+        : (!line.trim() || lineIndent > plainScalarIndent))
+    const closingDelimiterLine: boolean = /^---(?:[ \t]|$)/.test(line)
+    const commentOnlyLine: boolean = quote === null && metadataCommentOnlyLine(line, insideComment) &&
       !blockScalarContentLine && !continuesPlainScalar
 
     if (blockScalarParentIndent !== null && !commentOnlyLine) {
@@ -211,7 +217,7 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
       blockScalarContentIndent = null
     }
     if (quote === null && !insideComment && !commentOnlyLine && flowClosers.length === 0) {
-      const preservesScalarAcrossComment = commentOnlyLine && plainScalarIndent !== null
+      const preservesScalarAcrossComment: boolean = commentOnlyLine && plainScalarIndent !== null
       scalarExpected = !continuesPlainScalar && !preservesScalarAcrossComment
       if (!continuesPlainScalar && !preservesScalarAcrossComment) plainScalarIndent = null
     }
@@ -258,8 +264,15 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
 
       if (line.startsWith(commentOpen, index)) {
         const absoluteStart = start + index
+        const flowCloser = flowClosers.at(-1)
+        const flowScalarClosesOnLine = flowCloser !== undefined && (() => {
+          const scalarCommentEnd = line.indexOf(commentClose, index + commentOpen.length)
+          return scalarCommentEnd >= 0 &&
+            line.indexOf(flowCloser, scalarCommentEnd + commentClose.length) >= 0
+        })()
         const withinPlainScalar = !commentOnlyLine && !closingDelimiterLine &&
-          !scalarExpected && flowClosers.length === 0 && plainScalarIndent !== null
+          !scalarExpected && plainScalarIndent !== null &&
+          (flowClosers.length === 0 || flowScalarClosesOnLine)
         if (protectCommentDelimitersInPlainScalar || withinPlainScalar) {
           protectedOpeners.push(absoluteStart)
           index += commentOpen.length
@@ -360,7 +373,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
           continue
         }
         scalarExpected = false
-        if (flowClosers.length === 0) plainScalarIndent = lineIndent
+        plainScalarIndent = startsPlainScalarOnContinuationLine ? lineIndent - 1 : lineIndent
+        if (flowClosers.length === 0) plainScalarParentIndent = null
         linePrefixOnlyIndicators = false
       } else if (flowClosers.length > 0 && character === ",") {
         scalarExpected = true
@@ -379,7 +393,10 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
           : -1
         scalarExpected = true
         protectCommentDelimitersInPlainScalar = false
-        if (flowClosers.length === 0) blockScalarBaseIndent = metadataMappingKeyIndent(mappingIndent, index)
+        if (flowClosers.length === 0) {
+          blockScalarBaseIndent = metadataMappingKeyIndent(mappingIndent, index)
+          plainScalarParentIndent = mappingIndent.leadingWhitespace
+        }
         plainScalarIndent = null
         linePrefixOnlyIndicators = false
         index += 1

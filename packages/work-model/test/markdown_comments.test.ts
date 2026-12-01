@@ -171,6 +171,16 @@ test("retained-note insertion batches unmatched openers before trailing horizont
   }
 })
 
+test("unmatched openers before tab-indented literal delimiters stay linear", () => {
+  const count = 2_000
+  const source = `text ${"<!--".repeat(count)}\n\n\tindented <!-- literal -->`
+
+  const protectedSource = protectUnclosedMarkdownCommentOpeners(source)
+
+  assert.equal(protectedSource.split("\\<!--").length - 1, count)
+  assert.ok(protectedSource.endsWith("\n\n\tindented <!-- literal -->"))
+})
+
 test("batching unmatched openers tolerates plain tildes and earlier comments", () => {
   const count = 3_000
   const unmatched = "<!-- ".repeat(count)
@@ -460,6 +470,23 @@ test("comment-looking text inside YAML plain scalars stays literal", () => {
   assert.equal(extractFirstMarkdownHeading(source), "Visible")
 })
 
+test("comment-looking text inside a flow-style YAML plain scalar stays literal", () => {
+  const source = "---\nmeta: [one, literal <!-- keep -->, <!-- hidden note -->]\n---\n# Visible"
+  const projected = omitMarkdownComments(source)
+
+  assert.match(projected, /literal <!-- keep -->/)
+  assert.doesNotMatch(projected, /hidden note/)
+  assert.equal(extractFirstMarkdownHeading(source), "Visible")
+})
+
+test("comment-looking text at equal indentation continues a YAML plain scalar", () => {
+  const source = "---\nnote:\n  plain\n  <!-- SearchToken -->\n---\n# Visible"
+  const projected = omitMarkdownComments(source)
+
+  assert.match(projected, /<!-- SearchToken -->/)
+  assert.equal(extractFirstMarkdownHeading(source), "Visible")
+})
+
 test("comment markers inside quoted front matter values stay literal", () => {
   const source = [
     "---",
@@ -514,6 +541,12 @@ test("comment markers in an indented plain-scalar continuation stay literal", ()
     const source = `---\nnote: plain\n${separator}  \"with <!-- hidden --> text\"\n---\n# Visible`
     assert.match(omitMarkdownComments(source), /<!-- hidden -->/)
   }
+})
+
+test("same-indent plain-scalar continuation comments remain literal", () => {
+  const source = "---\nnote:\n  plain\n  <!-- SearchToken -->\n---\n# Visible"
+
+  assert.match(omitMarkdownComments(source), /<!-- SearchToken -->/)
 })
 
 test("a standalone Markdown comment preserves plain-scalar continuation context", () => {

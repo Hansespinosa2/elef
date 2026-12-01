@@ -200,8 +200,9 @@ export function initialFrontMatter(source: string): FrontMatter | null {
   })
   const closing = lines[closingIndex]
   if (!closing) return null
+  const delimiterOffset = closing.start + closing.text.lastIndexOf("---")
   const hasOnlySourceNotes = metadataLines.every(line => !line.text.trim()) &&
-    projection.comments.some(comment => comment.start < closing.start && comment.end <= closing.start)
+    projection.comments.some(comment => comment.start < delimiterOffset && comment.end <= delimiterOffset)
   if (!hasRootField && !hasOnlySourceNotes) return null
   let bodyStart = closing.end
   const closingNote = projection.comments.find(comment =>

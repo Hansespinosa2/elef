@@ -92,6 +92,14 @@ test("comment-only front matter keeps its delimiters out of the document", () =>
   assert.deepEqual(structure.slides[0]?.blocks.map(block => block.markdown), ["# Body"])
 })
 
+test("a source note before the closing delimiter makes comment-only front matter readable", () => {
+  const source = "---\n<!-- note --> ---\n# Body"
+  const structure = buildEditorStructure(source, { mode: "document" })
+
+  assert.ok(initialFrontMatter(source))
+  assert.deepEqual(structure.slides[0]?.blocks.map(block => block.markdown), ["# Body"])
+})
+
 test("multiline notes after the closing delimiter keep front matter readable", () => {
   const source = "---\ntheme: dark\n--- <!-- note\ncontinued -->\n# Body"
   assert.ok(initialFrontMatter(source))

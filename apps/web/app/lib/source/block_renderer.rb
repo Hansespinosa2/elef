@@ -13,6 +13,9 @@ module Source
         editor_map ||= Source::Document.editor_map(source.to_s.gsub(/\r\n?/, "\n"), source_name: source_name, mode: :document)
         mapped_blocks = editor_map.dig(:slides, 0, :blocks) || []
         mapped_content_blocks = mapped_blocks.reject { |mapped| mapped[:empty_placeholder] }
+        projected_mapped_markdown = Source::JavascriptRenderer.omit_markdown_comments_many(
+          mapped_content_blocks.map { |mapped| mapped[:markdown].to_s }
+        )
         empty_blocks = mapped_blocks.select { |mapped| mapped[:empty_placeholder] }
         mapped_regions = editor_map.dig(:slides, 0, :editable_regions) || []
         regions_by_block_id = mapped_regions.index_by { |region| region[:block_id] }
@@ -31,7 +34,12 @@ module Source
             empty_block_index += 1
           end
           region = regions_by_block_id[mapped&.dig(:id)]
-          valid_mapping = valid_editable_mapping?(mapped, region, block.markdown, editor_map[:source_length])
+          valid_mapping = valid_editable_mapping?(
+            mapped,
+            region,
+            projected_mapped_markdown[index].to_s,
+            editor_map[:source_length]
+          )
           classes = position_classes(block.position)
           class_names = ["document-editor-block", classes].reject(&:blank?).join(" ")
           if valid_mapping
@@ -40,7 +48,7 @@ module Source
             attributes = %( class="#{ERB::Util.html_escape(class_names)}" contenteditable="false" aria-readonly="true")
           end
           render_source, caret_token = if valid_mapping && %w[list quote].include?(mapped[:kind])
-            editable_structured_render_source(mapped[:markdown], mapped[:kind])
+            editable_structured_render_source(block.markdown, mapped[:kind])
           else
             [block.markdown, nil]
           end

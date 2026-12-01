@@ -62,6 +62,27 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     refute_includes html, "draft"
   end
 
+  test "commented visible blocks remain editable in the visual document reader" do
+    source = "# Heading\n\nVisible<!-- draft note --> text"
+    parsed = Source::Document.parse(source, source_name: "Commented block", mode: :document)
+    editor_map = Source::Document.editor_map(source, mode: :document)
+
+    html = Source::BlockRenderer.render(
+      source,
+      parsed: parsed,
+      editable: true,
+      editor_map: editor_map,
+      documents: [],
+      workspace: Workspace.default
+    )
+    blocks = Nokogiri::HTML.fragment(html).css(".document-editor-block")
+    visible_block = blocks.find { |block| block.text.include?("Visible text") }
+
+    assert visible_block
+    assert_equal "true", visible_block["contenteditable"]
+    refute_includes html, "draft note"
+  end
+
   test "keeps an empty first heading editable and maps a trailing blank paragraph" do
     empty_title_source = "# "
     empty_title_map = Source::Document.editor_map(empty_title_source, mode: :document)

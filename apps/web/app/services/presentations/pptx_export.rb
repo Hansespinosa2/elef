@@ -98,14 +98,16 @@ module Presentations
           markdown,
           host_mode: "fixed",
           media_resolver: method(:resolve_asset),
-          static_python_fence_lines: static_python_fence_lines
+          static_python_fence_lines: static_python_fence_lines,
+          projected: true
         )
       else
         Source::Renderer.render(
           markdown,
           media_resolver: method(:resolve_asset),
           bare: true,
-          static_python_fence_lines: static_python_fence_lines
+          static_python_fence_lines: static_python_fence_lines,
+          projected: true
         )
       end
       fragment = Nokogiri::HTML::DocumentFragment.parse(html.to_s)
