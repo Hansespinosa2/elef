@@ -1,5 +1,4 @@
 require "test_helper"
-require "minitest/mock"
 
 class WorkSearchTest < ActiveSupport::TestCase
   setup do
@@ -101,8 +100,14 @@ class WorkSearchTest < ActiveSupport::TestCase
   test "a comment projection failure skips only comment-bearing fields" do
     search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
 
-    Source::JavascriptRenderer.stub(:omit_markdown_comments_many, ->(_sources) { raise "projection failed" }) do
+    renderer_method = Source::JavascriptRenderer.method(:omit_markdown_comments_many)
+    Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many) do |_sources|
+      raise "projection failed"
+    end
+    begin
       assert_equal ["", "visible"], search.send(:searchable_markdown, ["<!-- private -->", "visible"])
+    ensure
+      Source::JavascriptRenderer.define_singleton_method(:omit_markdown_comments_many, &renderer_method)
     end
   end
 
