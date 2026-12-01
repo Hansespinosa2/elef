@@ -140,6 +140,32 @@ test("a single-flight flush also saves edits made during its in-flight write", a
   session.dispose();
 });
 
+test("a port-session flush makes one catch-up write when edits continue", async () => {
+  const ports = memoryPorts();
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  let session!: Awaited<ReturnType<typeof createPortSession>>;
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    const result = await originalSave(...args);
+    if (saveCount <= 3) session.replaceText(`edit ${saveCount}\n`);
+    return result;
+  };
+  session = await createPortSession(ports, ws("work-1"));
+  session.replaceText("initial edit\n");
+  const statuses: string[] = [];
+  session.onStatus((status) => statuses.push(status.kind));
+
+  const result = await session.flush();
+
+  assert.equal(result.kind, "saved");
+  assert.equal(saveCount, 2);
+  assert.equal(ports.text.current, "edit 1\n");
+  assert.equal(session.getText(), "edit 2\n");
+  assert.equal(statuses.at(-1), "dirty");
+  session.dispose();
+});
+
 test("port-session persistence failures resolve as typed error results", async () => {
   const ports = memoryPorts();
   ports.saveWork = async () => {

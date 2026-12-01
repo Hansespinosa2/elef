@@ -78,6 +78,9 @@ export async function createPortSession(
       return result
     }
 
+    // Catch edits made while the first host operation is in flight, but keep
+    // this caller bounded if edits continue during the catch-up write.
+    let retried = false
     while (true) {
       if (disposed) {
         return finish({
@@ -95,9 +98,15 @@ export async function createPortSession(
           capturedGeneration = generation
         }
         if (live.text === capturedText && live.baseline.revision === revision) {
-          if (generation === capturedGeneration) emitStatus({ kind: "clean" })
+          if (generation === capturedGeneration) {
+            if (retried) markCompleted()
+            emitStatus({ kind: "clean" })
+          }
           if (disposed) return finish({ kind: "clean", baseline: live.baseline })
-          if (generation !== capturedGeneration) continue
+          if (generation !== capturedGeneration && !retried) {
+            retried = true
+            continue
+          }
           return finish({ kind: "clean", baseline: live.baseline })
         }
         emitStatus({ kind: "saving" })
@@ -109,13 +118,22 @@ export async function createPortSession(
         if (result.kind === "saved") {
           revision = result.baseline.revision
           if (generation !== capturedGeneration) {
+            if (retried) markCompleted()
             emitStatus({ kind: "dirty" })
             if (disposed) return finish(result)
-            continue
+            if (!retried) {
+              retried = true
+              continue
+            }
+            return result
           }
+          if (retried) markCompleted()
           emitStatus({ kind: "clean" })
           if (disposed) return finish(result)
-          if (generation !== capturedGeneration) continue
+          if (generation !== capturedGeneration && !retried) {
+            retried = true
+            continue
+          }
           return finish(result)
         }
         markCompleted()
