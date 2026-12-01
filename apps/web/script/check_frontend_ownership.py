@@ -23,7 +23,15 @@ check = check_results.require
 SHARED_RAILS_PATHS = ("apps/web/app", "apps/web/bin", "apps/web/config", "apps/web/lib", "apps/web/script")
 DESKTOP_SOURCE_REFERENCE = re.compile(r"apps/desktop/")
 MODULE_SPECIFIER = re.compile(r"(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)[\"']([^\"']+)[\"']")
+FRONTEND_MODULE_EXTENSIONS = {".js", ".mjs", ".cjs", ".ts", ".mts", ".jsx", ".tsx"}
 checker = Path(__file__).resolve()
+
+
+def frontend_modules(root):
+    return [
+        path for path in root.rglob("*")
+        if path.is_file() and path.suffix in FRONTEND_MODULE_EXTENSIONS
+    ]
 
 violations = []
 for directory in SHARED_RAILS_PATHS:
@@ -71,15 +79,15 @@ check(
 # stylesheets, registry JSON) is not a module import and stays allowed.
 retired_specifier_schemes = ("#elef/", "controllers/", "lib/")
 desktop_host_import_violations = []
-for path in (ROOT / "apps/desktop/frontend/src").rglob("*.js"):
+for path in frontend_modules(ROOT / "apps/desktop/frontend/src"):
     for specifier in MODULE_SPECIFIER.findall(path.read_text()):
         if specifier.startswith(retired_specifier_schemes):
             desktop_host_import_violations.append(f"{path.relative_to(ROOT)} uses retired alias {specifier}")
         elif specifier.startswith(("./", "../")):
             target = (path.parent / specifier).resolve()
-            probes = [target] if target.suffix else [target.with_suffix(".js"), target.with_suffix(".ts")]
+            probes = [target] if target.suffix else [target.with_suffix(suffix) for suffix in FRONTEND_MODULE_EXTENSIONS]
             for probe in probes:
-                if probe.suffix not in {".js", ".mjs", ".cjs", ".ts"}:
+                if probe.suffix not in FRONTEND_MODULE_EXTENSIONS:
                     continue
                 try:
                     probe.relative_to(app_frontend)
@@ -93,7 +101,7 @@ check(
 )
 
 frontend_import_violations = []
-for path in app_frontend.rglob("*.js"):
+for path in frontend_modules(app_frontend):
     source = path.read_text()
     if "@tauri-apps/" in source or "__TAURI__" in source:
         frontend_import_violations.append(f"{path.relative_to(ROOT)} directly uses Tauri APIs")
@@ -110,7 +118,7 @@ check(
     lambda: 'Rails frontend modules must not depend on Tauri or desktop source: ' + ', '.join(frontend_import_violations)
 )
 
-app_host_sources = [*app_frontend.rglob("*.js"), ROOT / "apps/web/app/views/desktop_host.html"]
+app_host_sources = [*frontend_modules(app_frontend), ROOT / "apps/web/app/views/desktop_host.html"]
 desktop_protocol_violations = [
     path.relative_to(ROOT).as_posix()
     for path in app_host_sources
@@ -135,9 +143,14 @@ client_library_filtering = (ROOT / "packages/client/src/features/library/filteri
 web_authoring_settings = (ROOT / "apps/web/app/javascript/controllers/client_shell_controller.js").read_text()
 client_authoring_dialog = (ROOT / "packages/client/src/features/settings/AuthoringDialog.tsx").read_text()
 desktop_shell_styles = (ROOT / "apps/web/app/assets/stylesheets/file_library_host.css").read_text()
+desktop_fetch_monkey_patches = [
+    path.relative_to(ROOT).as_posix()
+    for path in frontend_modules(ROOT / "apps/desktop/frontend/src")
+    if re.search(r"\bglobalThis\.fetch\s*=", path.read_text())
+]
 check(
-    'globalThis.fetch =' not in desktop_application,
-    lambda: 'The desktop file-library app must not replace the host fetch implementation'
+    not desktop_fetch_monkey_patches,
+    lambda: 'Desktop transports must receive fetch callbacks instead of replacing globalThis.fetch: ' + ', '.join(desktop_fetch_monkey_patches)
 )
 shared_styles = application_stylesheet_sources(ROOT)
 client_presentation = (ROOT / "packages/client/src/features/presentation/presentation.ts").read_text()
@@ -159,7 +172,7 @@ math_modules = (
 # Rails browser imports resolve through importmap, while desktop esbuild resolves
 # the same app-owned modules directly. Walk the Rails controller dependency graph
 # so transitive app-owned modules cannot be missing from the importmap.
-pending_modules = list((app_frontend / "controllers").rglob("*.js"))
+pending_modules = frontend_modules(app_frontend / "controllers")
 visited_modules = set()
 frontend_lib_imports = set()
 while pending_modules:
@@ -189,7 +202,7 @@ check(
 )
 frontend_shared_aliases = {
     specifier
-    for path in app_frontend.rglob("*.js")
+    for path in frontend_modules(app_frontend)
     for specifier in MODULE_SPECIFIER.findall(path.read_text())
     if specifier.startswith("#elef/")
 }
@@ -204,7 +217,7 @@ check(
 # app/javascript is importmap-served and must be pinned.
 frontend_package_imports = {
     specifier
-    for path in app_frontend.rglob("*.js")
+    for path in frontend_modules(app_frontend)
     for specifier in MODULE_SPECIFIER.findall(path.read_text())
     if specifier.startswith("@elef/")
 }
