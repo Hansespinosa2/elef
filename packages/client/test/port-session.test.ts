@@ -135,6 +135,53 @@ test("a same-generation flush from a clean subscriber joins the completed result
   session.dispose();
 });
 
+test("a clean read keeps newer edits dirty while their flush is queued", async () => {
+  const ports = memoryPorts();
+  const originalGet = ports.getWork.bind(ports);
+  let releaseFirstRead!: () => void;
+  let releaseSecondRead!: () => void;
+  let firstReadStarted!: () => void;
+  let secondReadStarted!: () => void;
+  const firstReadGate = new Promise<void>((resolve) => { releaseFirstRead = resolve; });
+  const secondReadGate = new Promise<void>((resolve) => { releaseSecondRead = resolve; });
+  const firstStarted = new Promise<void>((resolve) => { firstReadStarted = resolve; });
+  const secondStarted = new Promise<void>((resolve) => { secondReadStarted = resolve; });
+  let readCount = 0;
+  const session = await createPortSession(ports, ws("work-1"));
+  ports.getWork = async (...args) => {
+    readCount += 1;
+    if (readCount === 1) {
+      firstReadStarted();
+      await firstReadGate;
+    } else if (readCount === 2) {
+      secondReadStarted();
+      await secondReadGate;
+    }
+    return originalGet(...args);
+  };
+  const statuses: string[] = [];
+  session.onStatus((status) => statuses.push(status.kind));
+  statuses.length = 0;
+
+  const first = session.flush();
+  await firstStarted;
+  session.replaceText("newer local edit\n");
+  const second = session.flush();
+  assert.notEqual(first, second);
+  releaseFirstRead();
+
+  assert.equal((await first).kind, "clean");
+  await secondStarted;
+  assert.equal(statuses.at(-1), "dirty");
+  assert.equal(statuses.includes("clean"), false);
+
+  releaseSecondRead();
+  assert.equal((await second).kind, "saved");
+  assert.equal(statuses.at(-1), "clean");
+  assert.equal(ports.text.current, "newer local edit\n");
+  session.dispose();
+});
+
 test("flush requests made during a write serialize later text generations", async () => {
   const ports = memoryPorts();
   const originalSave = ports.saveWork.bind(ports);

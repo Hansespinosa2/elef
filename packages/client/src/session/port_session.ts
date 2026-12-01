@@ -108,7 +108,7 @@ export async function createPortSession(
       if (live.text === capturedText && live.baseline.revision === revision) {
         const result: FlushResult = { kind: "clean", baseline: live.baseline }
         finish(result)
-        emitStatus({ kind: "clean" })
+        emitStatus(generation === capturedGeneration ? { kind: "clean" } : { kind: "dirty" })
         return result
       }
       emitStatus({ kind: "saving" })
