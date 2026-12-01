@@ -294,7 +294,8 @@ export class PresentationEditor extends ProjectionEditorCore {
       syncEngineSelectionFromCaret: () => this.syncEngineSelectionFromCaret(),
       shiftMapAfterEdit: (from, to, length, blockId) => this.shiftMapAfterEdit(from, to, length, blockId),
       getElementNodeType: () => this.Node.ELEMENT_NODE,
-      getBlockFragments: (blockId) => {
+      getBlockFragments: (blockId, liveBlock) => {
+        if (liveBlock && liveBlock.getAttribute("data-editor-block-id") === blockId) return [liveBlock]
         const block = [...(this.canvas()?.querySelectorAll("[data-editor-block-id]") ?? [])]
           .find((candidate) => (candidate as HTMLElement).dataset.editorBlockId === blockId)
         return block ? [block] : []

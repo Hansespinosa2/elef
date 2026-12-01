@@ -14,6 +14,7 @@ test("surface theme resolution retains explicit theme and image foreground polic
     <html><body>
       <div class="work-theme-dark"><div id="themed"></div></div>
       <div id="image-surface"></div>
+      <div id="unknown-surface"></div>
     </body></html>
   `)
   const scope = globalThis as Record<string, unknown>
@@ -23,7 +24,7 @@ test("surface theme resolution retains explicit theme and image foreground polic
   scope["window"] = {
     getComputedStyle: (node: Element) => {
       const style = {
-        backgroundColor: node === document.body ? "rgb(255, 255, 255)" : "rgba(0, 0, 0, 0)",
+        backgroundColor: node === document.body ? "rgb(255, 255, 255)" : node.id === "unknown-surface" ? "lab(0 none none)" : "rgba(0, 0, 0, 0)",
         backgroundImage: node.id === "image-surface" ? "url(surface.png)" : "none",
         color: "rgb(255, 255, 255)",
         getPropertyValue: () => ""
@@ -35,11 +36,14 @@ test("surface theme resolution retains explicit theme and image foreground polic
   try {
     const themed = document.querySelector("#themed")
     const imageSurface = document.querySelector("#image-surface")
+    const unknownSurface = document.querySelector("#unknown-surface")
     assert.ok(themed)
     assert.ok(imageSurface)
+    assert.ok(unknownSurface)
     assert.equal(surfaceIsDark(themed, { explicitThemeClasses: true }), true)
     assert.equal(surfaceIsDark(imageSurface), false)
     assert.equal(surfaceIsDark(imageSurface, { backgroundImageUsesForeground: true }), true)
+    assert.equal(surfaceIsDark(unknownSurface, { unknownBackgroundIsDark: true }), true)
   } finally {
     if (previousWindow === undefined) delete scope["window"]
     else scope["window"] = previousWindow

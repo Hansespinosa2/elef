@@ -100,7 +100,7 @@ export interface ProjectionEditorCoreHost {
   syncEngineSelectionFromCaret(): void
   shiftMapAfterEdit(from: number, to: number, replacementLength: number, editedBlockId?: string | null): void
   getElementNodeType(): number
-  getBlockFragments(blockId: string | undefined): Element[]
+  getBlockFragments(blockId: string | undefined, liveBlock?: Element | null): Element[]
   getVisibleTextLength(element: Element): number
   getVisibleOffsetInBlockGroup(element: Element, node: Node | null, offset: number): number | null
   getProjectionFresh(): boolean | undefined
@@ -196,8 +196,9 @@ class ProjectionEditorCoreAlgorithms {
       ? (focusNode.nodeType === this.host.getElementNodeType() ? focusNode : focusNode.parentElement) as Element | null
       : null
     const block = container?.closest?.("[data-editor-block-id]") as HTMLElement | null | undefined
-    const current: ProjectionCaret | null | undefined = block && root?.contains(block)
-      ? { blockId: block.dataset.editorBlockId ?? "", visibleOffset: this.host.getVisibleOffsetInBlockGroup(block, focusNode, selection?.focusOffset ?? 0) ?? -1 }
+    const liveBlock = block && root?.contains(block) ? block : null
+    const current: ProjectionCaret | null | undefined = liveBlock
+      ? { blockId: liveBlock.dataset.editorBlockId ?? "", visibleOffset: this.host.getVisibleOffsetInBlockGroup(liveBlock, focusNode, selection?.focusOffset ?? 0) ?? -1 }
       : this.host.getLastProjectionCaret()
     if (!current || current.visibleOffset < 0) return null
 
@@ -205,7 +206,7 @@ class ProjectionEditorCoreAlgorithms {
     const editor = this.host.getEditor()
     if (!region || !editor) return null
     const source = editor.value.slice(region.content_range.start, region.content_range.end)
-    const fragments = this.host.getBlockFragments(current.blockId)
+    const fragments = this.host.getBlockFragments(current.blockId, liveBlock)
 
     const activeDisplayMath = container?.closest?.(".editor-math-active.editor-live-math-display")
     if (focusNode && activeDisplayMath && source === activeDisplayMath.textContent) {

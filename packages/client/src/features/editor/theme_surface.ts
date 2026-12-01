@@ -66,6 +66,7 @@ export function surfaceIsDark(
       if (style.backgroundColor && !isTransparentBackground(style.backgroundColor)) {
         const luminance = rgbLuminance(style.backgroundColor)
         if (luminance !== null) return luminance < DARK_LUMINANCE_THRESHOLD
+        if (!backgroundImageUsesForeground) return unknownBackgroundIsDark
       }
       if (backgroundImageUsesForeground && style.backgroundImage && style.backgroundImage !== "none") {
         const textLuminance = rgbLuminance(style.color || "")

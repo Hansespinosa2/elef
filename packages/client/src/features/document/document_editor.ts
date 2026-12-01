@@ -264,7 +264,7 @@ export class DocumentEditor extends ProjectionEditorCore {
       getMap: () => this.map,
       getRoot: () => this.projectionTarget,
       getEditor: () => this.editorController,
-      getSelection: () => window.getSelection(),
+      getSelection: () => globalThis.window?.getSelection?.() ?? null,
       hasEditorHost: () => Boolean(this.element),
       captureCaret: () => this.captureCaret(),
       selectionPointForSourceOffset: (offset, preferredBlockId) => this.selectionPointForSourceOffset(offset, preferredBlockId),
