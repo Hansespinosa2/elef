@@ -4,6 +4,7 @@ import type { RevealActives, RevealToken } from "./editor_reveal.js"
 import { mathSourceAt, scanMathSource } from "@elef/work-model/math-source"
 import {
   expandDeletionAcrossEmptyInlineCode,
+  markdownCodeFenceMarkerAt,
   markdownCodeRanges,
   prepareMarkdownCommentInsertion,
   projectMarkdownComments
@@ -11,6 +12,7 @@ import {
 
 type HiddenCommentRange = { from: number; to: number; containerPrefix?: string }
 type MathCommentRange = { start: number; end: number }
+type ActiveEmptyMathToken = InlineToken & { commentGap?: boolean }
 
 export interface InlineToken {
   length: number;
@@ -690,6 +692,11 @@ function replaceSourceRangeKeepingComments(
         safeInsertion = protectedEdit.insert
       }
     }
+    const protectedCodeOpener = protectSpliceCommentCodeOpener(source, safeFrom, safeTo, safeInsertion, commentRanges)
+    if (protectedCodeOpener) {
+      safeFrom = protectedCodeOpener.from
+      safeInsertion = protectedCodeOpener.insert
+    }
     if (adjacentAfter && hasOddTrailingBackslashes(source, safeFrom, safeInsertion)) safeInsertion += "\\"
     if (adjacentBefore || adjacentAfter) {
       safeInsertion = prepareMarkdownCommentInsertion(
@@ -768,6 +775,49 @@ function protectSpliceCommentOpener(
     const segment = candidate.slice(safeFrom, insertedEnd)
     const safeInsert = `${segment.slice(0, relativeOpener)}\\${segment.slice(relativeOpener)}`
     return { from: safeFrom, insert: safeInsert }
+  }
+  return null
+}
+
+function protectSpliceCommentCodeOpener(
+  source: string,
+  from: number,
+  to: number,
+  insertion: string,
+  retainedComments: readonly HiddenCommentRange[]
+): { from: number; insert: string } | null {
+  if (!retainedComments.length || !insertion.includes("`")) return null
+
+  // A newly inserted backtick can pair with an older opener before a hidden
+  // note, making that note part of inline code. Escape the opener to preserve
+  // the existing projection.
+  const candidate = `${source.slice(0, from)}${insertion}${source.slice(to)}`
+  const insertedEnd = from + insertion.length
+  const projectedCommentStarts = new Set(projectMarkdownComments(candidate).sourceCommentRanges.map(range => range.from))
+  const codeRanges = markdownCodeRanges(candidate)
+  let codeRangeIndex = 0
+  for (const comment of retainedComments) {
+    const candidateCommentStart = comment.from < from
+      ? comment.from
+      : comment.from + insertion.length - (to - from)
+    if (projectedCommentStarts.has(candidateCommentStart)) continue
+
+    let codeRange = codeRanges[codeRangeIndex]
+    while (codeRange && codeRange.end <= candidateCommentStart) {
+      codeRangeIndex += 1
+      codeRange = codeRanges[codeRangeIndex]
+    }
+    if (!codeRange || codeRange.start > candidateCommentStart) continue
+    if (codeRange.start >= insertedEnd || codeRange.end <= from) continue
+    if (markdownCodeFenceMarkerAt(candidate, candidateCommentStart)) continue
+
+    const opener = /^`+/.exec(candidate.slice(codeRange.start))?.[0]
+    if (!opener) continue
+    const safeFrom = Math.min(from, codeRange.start)
+    const prefix = candidate.slice(safeFrom, codeRange.start)
+    const suffix = candidate.slice(codeRange.start + opener.length, insertedEnd)
+    const escapedOpener = [...opener].map(character => `\\${character}`).join("")
+    return { from: safeFrom, insert: `${prefix}${escapedOpener}${suffix}` }
   }
   return null
 }
@@ -941,9 +991,11 @@ function inlineProjection(
       index += skipTo - absoluteOffset
       continue
     }
-    const token = inlineTokenAtProjectedSource(tokenProjection, index, formatBudget) ||
+    const emptyActiveMath = activeEmptyMathTokenAt(source, index, allMathElements[mathIndex], sourceOffset, sourceCommentRanges)
+    const token = (emptyActiveMath?.commentGap ? emptyActiveMath : null) ||
+      inlineTokenAtProjectedSource(tokenProjection, index, formatBudget) ||
       commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource) ||
-      activeEmptyMathTokenAt(source, index, allMathElements[mathIndex])
+      emptyActiveMath
     if (!token) {
       const codePoint = source.codePointAt(index) ?? 0
       const width = codePoint > 0xffff ? 2 : 1
@@ -958,7 +1010,7 @@ function inlineProjection(
       const mathElement = allMathElements[mathIndex]
       const isActive = mathElement?.dataset?.editorMathActive === "true"
       if (isActive) {
-        appendPlain(source.slice(index, index + token.length), sourceOffset + index)
+        appendCommentAwarePlain(index, index + token.length)
       } else {
         const protectedElement = protectedElements[protectedIndex]
         appendProtected(protectedElement ? atomMarker(protectedStartIndex + protectedIndex) : token.content, sourceOffset + index, sourceOffset + index + token.length)
@@ -1381,6 +1433,14 @@ function matchingEmptyActiveMathCount(
       index += Math.min(source.length, comment.to - sourceOffset) - index
       continue
     }
+    const emptyMath = activeEmptyMathTokenAt(source, index, allMathElements[state.mathIndex], sourceOffset, sourceCommentRanges)
+    if (emptyMath?.commentGap) {
+      state.mathIndex += 1
+      state.count += 1
+      index += emptyMath.length
+      continue
+    }
+
     const token = inlineTokenAtProjectedSource(tokenProjection, index) ||
       commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (token) {
@@ -1395,7 +1455,6 @@ function matchingEmptyActiveMathCount(
       continue
     }
 
-    const emptyMath = activeEmptyMathTokenAt(source, index, allMathElements[state.mathIndex])
     if (emptyMath) {
       state.mathIndex += 1
       state.count += 1
@@ -1410,21 +1469,39 @@ function matchingEmptyActiveMathCount(
   return state.count
 }
 
-function activeEmptyMathTokenAt(source: string, index: number, element: HTMLElement | undefined): InlineToken | null {
+function activeEmptyMathTokenAt(
+  source: string,
+  index: number,
+  element: HTMLElement | undefined,
+  sourceOffset = 0,
+  sourceCommentRanges: readonly HiddenCommentRange[] = []
+): ActiveEmptyMathToken | null {
   if (element?.dataset?.editorMathActive !== "true") return null
 
   const open = element.dataset.editorMathOpen || "$"
   const close = element.dataset.editorMathClose || open
-  const delimiter = `${open}${close}`
-  if (!source.startsWith(delimiter, index)) return null
+  if (!source.startsWith(open, index)) return null
+
+  let closeStart = index + open.length
+  let commentGap = false
+  while (true) {
+    const comment = commentRangeAt(sourceCommentRanges, sourceOffset + closeStart)
+    if (!comment || comment.from !== sourceOffset + closeStart) break
+    const next = Math.min(source.length, comment.to - sourceOffset)
+    if (next <= closeStart) break
+    closeStart = next
+    commentGap = true
+  }
+  if (!source.startsWith(close, closeStart)) return null
+  const length = closeStart + close.length - index
 
   if (open.startsWith("$") && close.startsWith("$")) {
-    if (source[index - 1] === "$" || source[index + delimiter.length] === "$") return null
+    if (source[index - 1] === "$" || source[index + length] === "$") return null
   } else if (isEscapedAt(source, index)) {
     return null
   }
 
-  return { length: delimiter.length, content: "", kind: "math" }
+  return { length, content: "", kind: "math", ...(commentGap ? { commentGap: true } : {}) }
 }
 
 function isEscapedAt(source: string, index: number): boolean {

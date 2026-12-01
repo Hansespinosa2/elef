@@ -40,14 +40,14 @@ class WorkSearch
         id: work.id,
         type: work.work_type,
         type_label: work.document? ? "Document" : "Presentation",
-        title: title,
+        title: title.presence || work.default_title,
         url: work.document? ? Rails.application.routes.url_helpers.document_path(work) : Rails.application.routes.url_helpers.presentation_path(work),
         updated_at: work.updated_at.iso8601,
         score: score,
         matched_in: matched_in,
         context: context
       }
-      best << [score, work.updated_at.to_f, result]
+      best << [score, work.updated_at.to_f, title.to_s.downcase, result]
       if best.length > @limit * 2
         best = sort_results(best).first(@limit)
       end
@@ -81,9 +81,29 @@ class WorkSearch
   end
 
   def sort_results(results)
-    results.sort_by do |score, updated_at, result|
-      [-score, -updated_at, result[:title].downcase, -result[:id].to_i]
+    results.sort_by do |score, updated_at, sort_title, result|
+      [-score, -updated_at, sort_title, -result[:id].to_i]
     end
+  end
+
+  def sqlite_adapter?
+    ActiveRecord::Base.connection.adapter_name == "SQLite"
+  end
+
+  def octet_length_sql(column)
+    sqlite_adapter? ? "length(CAST(#{column} AS BLOB))" : "octet_length(#{column})"
+  end
+
+  def character_length_sql(column)
+    sqlite_adapter? ? "length(#{column})" : "char_length(#{column})"
+  end
+
+  def comment_opener_position_sql(column)
+    sqlite_adapter? ? "instr(#{column}, '<!--')" : "position('<!--' in #{column})"
+  end
+
+  def substring_sql(column, from, length)
+    sqlite_adapter? ? "substr(#{column}, #{from}, #{length})" : "substring(#{column} from #{from} for #{length})"
   end
 
   def searchable_markdown(values,
@@ -210,8 +230,8 @@ class WorkSearch
 
     relevant_ids = relevant.map { |entry| entry[:work].id }
     DocumentAlias.where(work_id: relevant_ids)
-      .where("octet_length(alias_name) <= ?", max_render_bytes)
-      .select(:id, :work_id, Arel.sql("octet_length(alias_name) AS alias_bytes"))
+      .where("#{octet_length_sql('alias_name')} <= ?", max_render_bytes)
+      .select(:id, :work_id, Arel.sql("#{octet_length_sql('alias_name')} AS alias_bytes"))
       .find_each(batch_size: MAX_WORK_SEARCH_BATCH_COUNT) do |alias_record|
         bytes = alias_record.read_attribute(:alias_bytes).to_i
         if !metadata_batch.empty? && (metadata_batch.length >= MAX_WORK_SEARCH_BATCH_COUNT || metadata_bytes + bytes > max_batch_bytes)
@@ -224,9 +244,9 @@ class WorkSearch
     flush.call
 
     DocumentAlias.where(work_id: relevant_ids)
-      .where("octet_length(alias_name) > ?", max_render_bytes)
-      .where("position('<!--' in alias_name) = 0")
-      .select(:id, :work_id, Arel.sql("char_length(alias_name) AS alias_characters"))
+      .where("#{octet_length_sql('alias_name')} > ?", max_render_bytes)
+      .where("#{comment_opener_position_sql('alias_name')} = 0")
+      .select(:id, :work_id, Arel.sql("#{character_length_sql('alias_name')} AS alias_characters"))
       .find_each(batch_size: MAX_WORK_SEARCH_BATCH_COUNT) do |alias_record|
         entry = entries[alias_record.work_id]
         next unless entry
@@ -258,15 +278,16 @@ class WorkSearch
     return Array.new(clauses.length) if indexes.empty?
 
     tail_characters = clauses.map(&:length).max.to_i + 256
-    state = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
+    state = empty_match_state(clauses.length)
     position = 1
     while position <= alias_characters && indexes.any? { |index| !state[:contexts][index] }
-      chunk = DocumentAlias.where(id: alias_id).pick(Arel.sql("substring(alias_name from #{position} for #{chunk_characters})")).to_s
+      chunk = DocumentAlias.where(id: alias_id).pick(Arel.sql(substring_sql("alias_name", position, chunk_characters))).to_s
       break if chunk.empty?
 
       feed_clause_matches(state, chunk, clauses, tail_characters, indexes)
       position += chunk.length
     end
+    finish_clause_matches(state, clauses, indexes)
     state[:contexts]
   end
 
@@ -278,9 +299,9 @@ class WorkSearch
 
     source_metadata = Work.where(id: entries.map { |entry| entry[:work].id }).pluck(
       :id,
-      Arel.sql("octet_length(source) AS source_bytes"),
-      Arel.sql("position('<!--' in source) > 0 AS has_comment_opener"),
-      Arel.sql("char_length(source) AS source_characters"),
+      Arel.sql("#{octet_length_sql('source')} AS source_bytes"),
+      Arel.sql("#{comment_opener_position_sql('source')} > 0 AS has_comment_opener"),
+      Arel.sql("#{character_length_sql('source')} AS source_characters"),
       :lock_version
     )
     entries_by_id = entries.index_by { |entry| entry[:work].id }
@@ -307,14 +328,15 @@ class WorkSearch
       next unless entry
 
       bytes = byte_count.to_i
-      if has_comment_opener && bytes > max_render_bytes
+      comment_bearing = ActiveModel::Type::Boolean.new.cast(has_comment_opener)
+      if comment_bearing && bytes > max_render_bytes
         # Comment-bearing sources beyond the shared renderer's projection
         # bound are skipped rather than reparsed with host-specific Markdown
         # rules. Titles and aliases remain searchable above this source bound.
         add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "")
         next
       end
-      if !has_comment_opener && bytes > max_batch_bytes
+      if !comment_bearing && bytes > max_batch_bytes
         flush.call
         source_matches = stream_source_matches(
           id,
@@ -330,7 +352,7 @@ class WorkSearch
           (fetch_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT || fetch_bytes + bytes > max_batch_bytes)
         flush.call
       end
-      fetch_batch << [id, bytes, has_comment_opener]
+      fetch_batch << [id, bytes, comment_bearing]
       fetch_bytes += bytes
       flush.call if bytes > max_batch_bytes || fetch_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT
     end
@@ -343,13 +365,13 @@ class WorkSearch
     return empty_source_matches(clauses) if version.nil?
 
     tail_characters = clauses.map(&:length).max.to_i + 256
-    content = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
-    headings = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
+    content = empty_match_state(clauses.length)
+    headings = empty_match_state(clauses.length)
     line_state = { prefix: "", heading: nil }
     position = 1
     while position <= source_characters
       chunk = Work.where(id: work_id, lock_version: version)
-        .pick(Arel.sql("substring(source from #{position} for #{chunk_characters})")).to_s
+        .pick(Arel.sql(substring_sql("source", position, chunk_characters))).to_s
       break if chunk.empty?
 
       feed_clause_matches(content, chunk, clauses, tail_characters)
@@ -357,6 +379,8 @@ class WorkSearch
       position += chunk.length
     end
     finish_heading_line(line_state, headings, clauses, tail_characters)
+    finish_clause_matches(content, clauses)
+    finish_clause_matches(headings, clauses)
 
     return empty_source_matches(clauses) unless Work.where(id: work_id, lock_version: version).exists?
 
@@ -375,20 +399,55 @@ class WorkSearch
     { field_matches: Array.new(clauses.length), contexts: Array.new(clauses.length) }
   end
 
+  def empty_match_state(clause_count)
+    {
+      raw_tail: "",
+      normalized_tail: "",
+      contexts: Array.new(clause_count),
+      match_positions: Array.new(clause_count),
+      characters_seen: 0
+    }
+  end
+
   def feed_clause_matches(state, text, clauses, tail_characters, indexes = nil)
     return if text.empty?
 
+    previous_tail = state[:raw_tail]
+    combined_start = [state[:characters_seen] - previous_tail.length, 0].max
     normalized_text = normalize(text)
     normalized = normalize(state[:normalized_tail] + normalized_text)
-    raw = state[:raw_tail] + text
+    raw = previous_tail + text
+    normalized_raw = normalize(raw)
     (indexes || clauses.each_index).each do |index|
       clause = clauses[index]
-      next if state[:contexts][index] || !normalized.include?(clause)
+      next if state[:contexts][index]
 
-      state[:contexts][index] = normalize(raw).include?(clause) ? context_for(raw, clause) : context_for(clause, clause)
+      if state[:match_positions][index].nil?
+        next unless normalized.include?(clause)
+
+        match_offset = normalized_raw.index(clause) || normalized.index(clause)
+        state[:match_positions][index] = combined_start + match_offset if match_offset
+      end
+      next unless state[:match_positions][index]
+
+      context_end = [180, state[:match_positions][index] + 110].max
+      next if state[:characters_seen] + text.length < context_end
+
+      state[:contexts][index] = normalized_raw.include?(clause) ? context_for(raw, clause) : context_for(clause, clause)
     end
     state[:normalized_tail] = normalized.last(tail_characters).to_s
     state[:raw_tail] = raw.last(tail_characters).to_s
+    state[:characters_seen] += text.length
+  end
+
+  def finish_clause_matches(state, clauses, indexes = clauses.each_index)
+    raw = state[:raw_tail]
+    normalized = normalize(raw)
+    indexes.each do |index|
+      next if state[:contexts][index] || !state[:match_positions][index]
+
+      state[:contexts][index] = normalized.include?(clauses[index]) ? context_for(raw, clauses[index]) : context_for(clauses[index], clauses[index])
+    end
   end
 
   def feed_heading_lines(chunk, line_state, heading_state, clauses, tail_characters)

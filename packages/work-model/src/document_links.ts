@@ -1,6 +1,5 @@
 import { projectMarkdownComments } from "./markdown_comments.js"
-import { projectFrontMatterComments } from "./front_matter_comments.js"
-import { initialFrontMatter, topLevelFrontMatterField } from "./style_vocab.js"
+import { initialFrontMatter } from "./style_vocab.js"
 
 // V2 markers contain `]`, which the link-title grammar excludes. They are reserved
 // transport syntax; the encoder doubles literal marker text before writing it.
@@ -242,6 +241,7 @@ function extractDocumentLinkTokensFromProjection(
 }
 
 export function rewriteDocumentLinkTitle(source: string, oldTitle: string, newTitle: string): string {
+  if (!isLinkableDocumentTitle(newTitle)) return source
   const projection = projectMarkdownComments(source)
   const tokens = extractDocumentLinkTokensFromProjection(source, projection)
   if (!tokens.some(token => token.title === oldTitle)) return source
@@ -282,12 +282,10 @@ export function parsePortableDocumentLinks(source: string = ""): PortableDocumen
   const front = initialFrontMatter(source)
   if (!front) return { documentKey: null, aliases: [] }
   const values = new Map<string, string>()
-  const comments = projectFrontMatterComments(source).comments
   for (const line of front.lines.slice(1, front.closingLine)) {
-    for (const key of ["elef_document_key", "elef_aliases"]) {
-      const field = topLevelFrontMatterField(source, line, key, comments)
-      if (field && !values.has(key)) values.set(key, field.value.trim())
-    }
+    const match = /^(elef_document_key|elef_aliases)\s*:\s*(.*)$/.exec(line.text)
+    const key = match?.[1]
+    if (key && !values.has(key)) values.set(key, (match?.[2] ?? "").trim())
   }
 
   let documentKey: string | null = null

@@ -1,10 +1,9 @@
-import { markdownCommentRanges, omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments, startsWithFrontMatter, type SourceOffsetAffinity } from "./markdown_comments.js"
-import { projectFrontMatterComments } from "./front_matter_comments.js"
+import { markdownCommentRanges, omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments, type SourceOffsetAffinity } from "./markdown_comments.js"
 export { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
-import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, topLevelFrontMatterField, type SourceLine } from "./style_vocab.js"
+import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, type SourceLine } from "./style_vocab.js"
 
 // Style vocabulary + front-matter read/write live in style_vocab.ts
 // (dependency-free micro-entry); re-exported here so existing
@@ -200,7 +199,7 @@ export function buildEditorStructure(
   const projectedSource = projection.text
   const originalOffset = projection.originalOffset
   let sourceComments: ReturnType<typeof markdownCommentRanges> | null = null
-  const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(source) : null
+  const frontMatter = initialFrontMatter(source)
   const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
   const beforeNextLine = (offset: number): SourceOffsetAffinity =>
     offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
@@ -237,7 +236,7 @@ export function buildEditorStructure(
     let regions = result.regions
     // Both modes edit empty paragraphs (Enter opens one): placeholders
     // carry empty_placeholder so read-only surfaces can skip them.
-    const empty = emptyEditorBlocks(source, index, blocks)
+    const empty = emptyEditorBlocks(source, index, blocks, projectedSource, originalOffset)
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
     const rawDelimiterStart = range.delimiterStart === null ? null : originalOffset(range.delimiterStart, "after")
@@ -305,13 +304,12 @@ export function buildEditorStructure(
 
 export function readStyle(source: string): EditorStyle {
   const frontMatter = initialFrontMatter(source)
-  const comments = projectFrontMatterComments(source).comments
   const read = (key: string, fallback: string, vocabulary: Set<string>): string => {
     if (!frontMatter) return fallback
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
-      const field = topLevelFrontMatterField(source, line, key, comments)
-      if (!field) continue
-      const cleaned = field.value.trim().replace(/\s+#.*$/, "").trim()
+      const match = new RegExp(`^${key}\\s*:\\s*(.*)$`).exec(line.text)
+      if (!match) continue
+      const cleaned = (match[1] ?? "").trim().replace(/\s+#.*$/, "").trim()
       const unquoted = cleaned.match(/^(['"])(.*)\1$/)?.[2] ?? cleaned
       return vocabulary.has(unquoted) ? unquoted : fallback
     }
@@ -325,13 +323,12 @@ export function readStyle(source: string): EditorStyle {
 
 export function readStyleOverrides(source: string): { theme: string | null; typography: string | null } {
   const frontMatter = initialFrontMatter(source)
-  const comments = projectFrontMatterComments(source).comments
   const read = (key: string, normalizer: (value: unknown) => string): string | null => {
     if (!frontMatter) return null
     for (const line of frontMatter.lines.slice(1, frontMatter.closingLine)) {
-      const field = topLevelFrontMatterField(source, line, key, comments)
-      if (!field) continue
-      const raw = field.value
+      const match = new RegExp(`^${key}\\s*:\\s*(.*)$`).exec(line.text)
+      if (!match) continue
+      const raw = match[1] ?? ""
       const normalized = normalizer(raw)
       const cleaned = raw.trim().replace(/\s+#.*$/, "").trim().replace(/^(['"])(.*)\1$/, "$2")
       return normalized === cleaned ? normalized : null
@@ -372,7 +369,7 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
   const projection = projectMarkdownComments(source)
-  const front = startsWithFrontMatter(source) ? initialFrontMatter(source) : null
+  const front = initialFrontMatter(source)
   const projectedBodyStart = front ? projection.projectedOffset(front.bodyStart) : 0
   const bodyStart = front ? Math.max(front.bodyStart, projection.originalOffset(projectedBodyStart, "after")) : 0
   const comments = markdownCommentRanges(source)
@@ -454,19 +451,11 @@ function marginSettings(source: string): MarginSettings {
   const settings: MarginSettings = { section: true, subsection: true, footnote: true, slide_count: true }
   const frontMatter = initialFrontMatter(source)
   if (!frontMatter) return settings
-  const comments = projectFrontMatterComments(source).comments
   let inSettings = false
-  for (const entry of frontMatter.lines.slice(1, frontMatter.closingLine)) {
-    const line = entry.text
-    const rootMatch = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z_0-9][\w-]*))\s*:/.exec(line)
-    const rootKey = rootMatch?.[1] ?? rootMatch?.[2] ?? rootMatch?.[3]
-    const rootField = rootKey ? topLevelFrontMatterField(source, entry, rootKey, comments) : null
-    if (rootField) {
-      const visibleValue = rootField.value.trim()
-      inSettings = rootKey === "show-in-margin" && (!visibleValue || visibleValue.startsWith("#"))
-      continue
-    }
-    if (inSettings && /^\s+([A-Za-z][\w-]*)\s*:\s*(true|false)\s*$/.test(line)) {
+  for (const line of frontMatter.lines.slice(1, frontMatter.closingLine).map(entry => entry.text)) {
+    if (/^show-in-margin\s*:\s*$/.test(line)) {
+      inSettings = true
+    } else if (inSettings && /^\s+([A-Za-z][\w-]*)\s*:\s*(true|false)\s*$/.test(line)) {
       const match = /^\s+([A-Za-z][\w-]*)\s*:\s*(true|false)\s*$/.exec(line)
       const name = match?.[1] ?? ""
       const flag = match?.[2] ?? ""
@@ -825,7 +814,13 @@ function editableRegion(
   }
 }
 
-function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[]): Array<[MapBlock, MapRegion]> {
+function emptyEditorBlocks(
+  source: string,
+  slideIndex: number,
+  blocks: MapBlock[],
+  projectedSource: string,
+  originalOffset: (offset: number, affinity?: SourceOffsetAffinity) => number
+): Array<[MapBlock, MapRegion]> {
   const placeholders: Array<[MapBlock, MapRegion]> = []
   let sequence = 0
   for (const [index, previous] of blocks.slice(0, -1).entries()) {
@@ -844,12 +839,13 @@ function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[
       placeholders.push(emptyEditorBlock(slideIndex, sequence, offset))
     }
   }
-  const trailing = source.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
+  const trailing = projectedSource.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
   const endings = trailing.match(/\r\n|\r|\n/g) || []
   const trailingCount = Math.floor(endings.length / 2)
-  const trailingStart = source.length - trailing.length
+  const trailingStart = projectedSource.length - trailing.length
   for (let emptyIndex = 1; emptyIndex <= trailingCount; emptyIndex += 1) {
-    const offset = trailingStart + endings.slice(0, emptyIndex * 2).join("").length
+    const projectedOffset = trailingStart + endings.slice(0, emptyIndex * 2).join("").length
+    const offset = originalOffset(projectedOffset, "before")
     sequence += 1
     placeholders.push(emptyEditorBlock(slideIndex, sequence, offset))
   }

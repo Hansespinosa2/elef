@@ -7,8 +7,9 @@
 // map bookkeeping, commits, and DOM updates stay host-side. No DOM, React,
 // filesystem, network, Rails or Tauri.
 
-import { markdownFenceOpenAtEnd, omitMarkdownComments, protectUnclosedMarkdownCommentOpeners, replaceSourceKeepingComments } from "./markdown_comments.js"
+import { markdownCommentRanges, markdownFenceOpenAtEnd, omitMarkdownComments, replaceSourceKeepingComments } from "./markdown_comments.js"
 import { displayMathFenceOpenAtEnd } from "./math_source.js"
+import { initialFrontMatter } from "./style_vocab.js"
 export { replaceSourceKeepingComments } from "./markdown_comments.js"
 
 // Minimal structural views of the editor map: the transforms accept any map
@@ -165,8 +166,6 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
   const slides = map?.slides || []
   if (!slides[index] || target < 0 || target >= slides.length) return null
   const bodyStart = map?.front_matter?.range?.end || 0
-  const bodySource = source.slice(bodyStart)
-  if (protectUnclosedMarkdownCommentOpeners(bodySource) !== bodySource) return null
   const sections: Array<{ body: string; trailing: string }> = []
   for (const slide of slides) {
     const range = slide.range
@@ -175,12 +174,21 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
     const trailing = body.match(/\s*$/)?.[0] || ""
     sections.push({ body: body.slice(0, body.length - trailing.length), trailing })
   }
-  const separators: string[] = []
+  const sourceComments = markdownCommentRanges(source)
+  const separatorParts: Array<{ text: string; markerOffset: number }> = []
   for (const [slideIndex, slide] of slides.slice(0, -1).entries()) {
     const section = sections[slideIndex]
     const delimiter = slide.delimiter_range
     if (!section || !delimiter) return null
-    separators.push(`${section.trailing}${source.slice(delimiter.start, delimiter.end)}`)
+    let marker = source.indexOf("---", delimiter.start)
+    while (marker >= 0 && marker + 3 <= delimiter.end && sourceComments.some(comment => comment.start <= marker && marker < comment.end)) {
+      marker = source.indexOf("---", marker + 3)
+    }
+    if (marker < 0 || marker + 3 > delimiter.end) return null
+    separatorParts.push({
+      text: `${section.trailing}${source.slice(delimiter.start, delimiter.end)}`,
+      markerOffset: section.trailing.length + marker - delimiter.start
+    })
   }
   const last = sections.at(-1)
   if (!last) return null
@@ -189,20 +197,42 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
   const moved = sections.splice(index, 1)[0]
   if (!moved) return null
   sections.splice(target, 0, moved)
+  const separatorMarkerOffsets: number[] = []
+  let emittedLength = 0
   const body = sections.map((section, sectionIndex) => {
-    const separator = separators[sectionIndex] || ""
+    const separatorPart = separatorParts[sectionIndex]
+    const separator = separatorPart?.text ?? ""
     const following = sections[sectionIndex + 1]
     const needsLineBreak = section.body.length > 0 && separator.length > 0 &&
       !/[\r\n]$/.test(section.body) && !/^[ \t]*(?:\r\n|\r|\n)/.test(separator)
     const needsFollowingLineBreak = Boolean(following?.body.length && separator.length > 0 &&
       !/[\r\n]$/.test(separator) && !/^[ \t]*(?:\r\n|\r|\n)/.test(following.body))
-    return `${section.body}${needsLineBreak ? lineEnding : ""}${separator}${needsFollowingLineBreak ? lineEnding : ""}`
+    const beforeSeparatorLength = section.body.length + (needsLineBreak ? lineEnding.length : 0)
+    if (separatorPart) separatorMarkerOffsets.push(bodyStart + emittedLength + beforeSeparatorLength + separatorPart.markerOffset)
+    const rendered = `${section.body}${needsLineBreak ? lineEnding : ""}${separator}${needsFollowingLineBreak ? lineEnding : ""}`
+    emittedLength += rendered.length
+    return rendered
   }).join("")
   for (const section of sections.slice(0, -1)) {
     const projected = omitMarkdownComments(section.body)
     if (markdownFenceOpenAtEnd(section.body) || displayMathFenceOpenAtEnd(projected)) return null
   }
-  return `${source.slice(0, bodyStart)}${body}${finalTrailing}`
+  const updated = `${source.slice(0, bodyStart)}${body}${finalTrailing}`
+  const updatedComments = markdownCommentRanges(updated)
+  if (separatorMarkerOffsets.some(offset => updatedComments.some(comment => comment.start <= offset && offset < comment.end))) {
+    return null
+  }
+  const originalFrontMatter = initialFrontMatter(source)
+  const updatedFrontMatter = initialFrontMatter(updated)
+  if (Boolean(originalFrontMatter) !== Boolean(updatedFrontMatter) ||
+      (originalFrontMatter && updatedFrontMatter && originalFrontMatter.bodyStart !== updatedFrontMatter.bodyStart)) {
+    return null
+  }
+  // The move keeps every slide separator. The checks above keep each new
+  // section boundary outside an open Markdown or math fence; preserving the
+  // original front-matter boundary prevents a body section from consuming
+  // leading separators as metadata.
+  return updated
 }
 
 export function blockOperationStart(

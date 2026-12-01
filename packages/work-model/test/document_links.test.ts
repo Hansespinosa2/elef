@@ -12,8 +12,6 @@ import {
   parsePortableDocumentLinks,
   rewriteDocumentLinkTitle
 } from "../src/document_links.js"
-import { omitMarkdownComments } from "../src/markdown_comments.js"
-import { withFrontMatterValue } from "../src/style_vocab.js"
 
 test("document link extraction ignores escaped, inline, fenced, and indented code", () => {
   const source = [
@@ -228,87 +226,6 @@ test("portable Markdown front matter resolves stable keys and aliases in the sha
   assert.deepEqual(graph.edges, [{ source: "source", target: "manifest-uuid" }])
 })
 
-test("portable metadata skips nested keys and reads root keys after a leading source note", () => {
-  const source = `---\nmeta:\n  elef_document_key: "nested-key"\n<!-- note --> elef_document_key: "portable-key"\nelef_aliases: ["Old title"]\n---\n# Current title`
-  assert.deepEqual(parsePortableDocumentLinks(source), {
-    documentKey: "portable-key",
-    aliases: ["Old title"]
-  })
-})
-
-test("portable metadata accepts one separator after each consecutive leading note", () => {
-  const source = `---\n<!-- first --> <!-- second --> elef_document_key: "portable"\n---\n# Body`
-  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
-  assert.equal(parsePortableDocumentLinks(`---\n <!-- note --> elef_document_key: "indented"\n---\n`).documentKey, null)
-  const adjacentWithoutSpace = `---\nelef_document_key: "portable"\n<!-- first --><!-- second --> ---\n# Body`
-  assert.equal(parsePortableDocumentLinks(adjacentWithoutSpace).documentKey, "portable")
-  const overSeparated = `---\nelef_document_key: "portable"\n<!-- first -->  <!-- second --> ---\n# Body`
-  assert.equal(parsePortableDocumentLinks(overSeparated).documentKey, null)
-})
-
-test("portable metadata recognizes a note after a flow separator without whitespace", () => {
-  const source = ["---", 'elef_aliases: ["A",<!-- note --> "B"]', "---"].join("\n");
-  assert.deepEqual(parsePortableDocumentLinks(source).aliases, ["A", "B"]);
-  const closingNote = ["---", 'elef_document_key: "portable"', "<!-- close --> ---"].join("\n");
-  assert.equal(parsePortableDocumentLinks(closingNote).documentKey, "portable");
-  const overSeparated = ["---", 'elef_document_key: "portable"', "<!-- close -->  ---"].join("\n");
-  assert.equal(parsePortableDocumentLinks(overSeparated).documentKey, null);
-});
-
-test("portable metadata closes after a same-line leading note", () => {
-  const source = `---\nelef_document_key: "portable"\n<!-- close note --> ---\n# Body`
-  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
-  assert.equal(buildDocumentGraph([{ id: "record", title: "Body", source }]).nodes[0]?.documentKey, "portable")
-  assert.equal(parsePortableDocumentLinks("---\ntheme: dark\n  ---\n# Body").documentKey, null)
-})
-
-test("portable metadata recognizes a note after an opening flow sequence token", () => {
-  const source = ["---", 'elef_aliases: [<!-- draft --> "Old"]', "---"].join("\n")
-  assert.deepEqual(parsePortableDocumentLinks(source).aliases, ["Old"])
-  assert.deepEqual(parsePortableDocumentLinks(["---", 'elef_aliases: ["<!-- literal -->"]', "---"].join("\n")).aliases, ["<!-- literal -->"])
-})
-
-test("portable metadata accepts a note immediately after a mapping colon", () => {
-  const source = `---\nelef_document_key:<!-- draft --> "portable"\n---\n# Body`
-  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
-})
-
-test("portable metadata closes when the delimiter follows a note without padding", () => {
-  const source = `---\nelef_document_key: "portable"\n<!-- note -->---\n# Body`
-  assert.equal(parsePortableDocumentLinks(source).documentKey, "portable")
-  assert.equal(extractFirstMarkdownHeading(source), "Body")
-})
-
-test("a non-indicator dash keeps comment-like text inside a YAML plain scalar", () => {
-  const source = `---\n- -"x <!-- draft -->"\n---\n# Body`
-  assert.match(omitMarkdownComments(source), /<!-- draft -->/)
-
-  const indentedSource = `---\n  - -"x <!-- draft -->"\n---\n# Body`
-  assert.match(omitMarkdownComments(indentedSource), /<!-- draft -->/)
-})
-
-test("a sequence mapping comment after its key colon remains a comment", () => {
-  const source = `---\n- -"x": <!-- draft --> "value"\n---\n# Body`
-  const projected = omitMarkdownComments(source)
-
-  assert.doesNotMatch(projected, /draft/)
-  assert.match(projected, /- -"x":\s+"value"/)
-})
-
-test("a sequence mapping comment without colon padding remains a comment", () => {
-  const source = `---\ntitle: A\nmetadata:\n  - -"x":<!-- draft --> "value"\n---\n# Body`
-  const projected = omitMarkdownComments(source)
-
-  assert.doesNotMatch(projected, /draft/)
-  assert.match(projected, /- -"x":\s+"value"/)
-})
-
-test("a comment-like string after a colon in a plain YAML scalar remains literal", () => {
-  const source = `---\ntitle: https:<!-- literal -->\n---\n# Body`
-
-  assert.match(omitMarkdownComments(source), /https:<!-- literal -->/)
-})
-
 test("explicit document links can encode literal comment openers in portable keys", () => {
   const source = "[[document:a<![elef-comment-open]!--v2literal<![elef-comment-close]!--v2b]]"
   assert.equal(extractDocumentLinkTokens(source)[0]?.title, "document:a<!--literal-->b")
@@ -322,27 +239,6 @@ test("explicit document links can encode literal comment openers in portable key
 test("document link titles preserve text resembling the former comment escape marker", () => {
   const marker = "<![elef-comment-open]!--"
   assert.deepEqual(extractDocumentLinkTokens(`[[${marker}]]`), [])
-})
-
-test("portable metadata updates replace complete values around retained comments", () => {
-  const source = `---\nelef_document_key: "portable-key"\nelef_aliases: ["A" <!-- keep -->, "B"]\n---\n# Body`
-  const updated = withFrontMatterValue(source, "elef_aliases", '["C"]')
-  assert.equal(updated, `---\nelef_document_key: "portable-key"\nelef_aliases: ["C"] <!-- keep -->\n---\n# Body`)
-  assert.deepEqual(parsePortableDocumentLinks(updated), { documentKey: "portable-key", aliases: ["C"] })
-
-  const removed = withFrontMatterValue(source, "elef_aliases", null)
-  assert.equal(removed, `---\nelef_document_key: "portable-key"\n<!-- keep -->\n---\n# Body`)
-  assert.deepEqual(parsePortableDocumentLinks(removed), { documentKey: "portable-key", aliases: [] })
-})
-
-test("front matter delimiters keep accepting nonbreaking trailing whitespace", () => {
-  for (const source of [
-    `---\u00a0\nelef_document_key: "portable-key"\n---\n# Portable title`,
-    `---\nelef_document_key: "portable-key"\n---\u00a0\n# Portable title`
-  ]) {
-    assert.deepEqual(parsePortableDocumentLinks(source), { documentKey: "portable-key", aliases: [] })
-    assert.equal(extractFirstMarkdownHeading(source), "Portable title")
-  }
 })
 
 test("duplicate portable keys and aliases stay unresolved instead of selecting the last document", () => {
@@ -409,43 +305,4 @@ test("commented headings and links do not supply Work metadata", () => {
     start: source.indexOf("[[Public]]"),
     end: source.length
   }])
-})
-
-test("quoted portable metadata keeps literal comment delimiters", () => {
-  const source = [
-    "---",
-    "<!--",
-    'elef_document_key: "ignored"',
-    "---",
-    "-->",
-    'elef_document_key: "my<!--literal-->key"',
-    'elef_aliases: ["literal <!-- content --> here"]',
-    "---",
-    "# Visible"
-  ].join("\n")
-  assert.deepEqual(parsePortableDocumentLinks(source), {
-    documentKey: "my<!--literal-->key",
-    aliases: ["literal <!-- content --> here"]
-  })
-})
-
-test("quoted portable values remain literal when no space follows the colon", () => {
-  assert.deepEqual(parsePortableDocumentLinks(`---\nelef_document_key:"A <!-- literal --> B"\nelef_aliases:["An <!-- alias -->"]\n---\n`), {
-    documentKey: "A <!-- literal --> B",
-    aliases: ["An <!-- alias -->"]
-  })
-})
-
-test("quoted portable metadata stays literal after a leading comment", () => {
-  const source = [
-    "---",
-    '<!-- note --> elef_document_key: "my<!--literal-->key"',
-    '<!-- elef_document_key: "ignored" -->',
-    "---",
-    "# Visible"
-  ].join("\n")
-  assert.deepEqual(parsePortableDocumentLinks(source), {
-    documentKey: "my<!--literal-->key",
-    aliases: []
-  })
 })

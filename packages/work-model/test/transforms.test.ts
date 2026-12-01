@@ -2,7 +2,6 @@ import { addSlide, deleteSlide, moveBlock, moveSlide } from "../src/document_tra
 import test from "node:test"
 import assert from "node:assert/strict"
 import { extractFirstMarkdownHeading } from "../src/heading.js"
-import { initialFrontMatter } from "../src/style_vocab.js"
 import {
   frontMatterHasKey,
   buildEditorMap,
@@ -59,141 +58,6 @@ test("style overrides report explicit valid values and null otherwise", () => {
   assert.deepEqual(readStyleOverrides("---\n theme: dark\ntitle: x\n---\n# T"), { theme: null, typography: null })
 })
 
-test("appearance updates preserve quoted keys and find YAML comments outside scalar values", () => {
-  const quotedKey = "---\ntitle: A\n\"theme\": dark\n---\n# Body"
-  assert.equal(withFrontMatterValue(quotedKey, "theme", "light"), "---\ntitle: A\n\"theme\": light\n---\n# Body")
-  assert.equal(withFrontMatterValue(quotedKey, "theme", null), "---\ntitle: A\n---\n# Body")
-  assert.equal(
-    withFrontMatterValue('---\ntheme: "A # B"\n---\n# Body', "theme", '"C"'),
-    '---\ntheme: "C"\n---\n# Body'
-  )
-  assert.equal(
-    withFrontMatterValue('---\ntheme: "A # B" # rationale\n---\n# Body', "theme", '"C"'),
-    '---\ntheme: "C" # rationale\n---\n# Body'
-  )
-  const notedValue = '---\ntheme: <!-- keep --> dark # rationale\n---\n# Body'
-  const updatedNotedValue = withFrontMatterValue(notedValue, "theme", "light")
-  assert.equal(updatedNotedValue, '---\ntheme: <!-- keep --> light # rationale\n---\n# Body')
-  assert.equal(readStyle(updatedNotedValue).theme, "light")
-
-  assert.equal(
-    withFrontMatterValue("---\nlabel: Paul's # rationale\n---\n# Body", "label", "New label"),
-    "---\nlabel: New label # rationale\n---\n# Body"
-  )
-
-  const flow = "---\nitems: [a, # keep this note\n  b]\n---\n# Body"
-  assert.equal(
-    withFrontMatterValue(flow, "items", "[c]"),
-    "---\nitems: [c]\n# keep this note\n---\n# Body"
-  )
-  assert.equal(
-    withFrontMatterValue(flow, "items", null),
-    "<!-- # keep this note -->\n# Body"
-  )
-  const anchoredFlow = "---\nitems: &items [a, # keep this note\n  b]\n---\n# Body"
-  assert.equal(
-    withFrontMatterValue(anchoredFlow, "items", "[c]"),
-    "---\nitems: &items [c]\n# keep this note\n---\n# Body"
-  )
-  assert.equal(
-    withFrontMatterValue('---\nitems: [!foo "Paul # literal", b] # rationale\n---\n# Body', "items", "[c]"),
-    "---\nitems: [c] # rationale\n---\n# Body"
-  )
-  const notedAnchoredFlow = '---\nitems: &items [\n  "A",\n  <!-- keep this note -->\n  "B"]\nother: x\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(notedAnchoredFlow, "items", "[c]"),
-    '---\nitems: &items [c] <!-- keep this note -->\nother: x\n---\n# Body'
-  )
-  assert.equal(
-    withFrontMatterValue(notedAnchoredFlow, "items", null),
-    '---\n<!-- keep this note -->\nother: x\n---\n# Body'
-  )
-  const bracketNoteFlow = '---\nitems: [a,\n  <!-- keep ] -->\n  b]\nother: x\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(bracketNoteFlow, "items", "[c]"),
-    '---\nitems: [c] <!-- keep ] -->\nother: x\n---\n# Body'
-  )
-  assert.equal(
-    withFrontMatterValue(bracketNoteFlow, "items", null),
-    '---\n<!-- keep ] -->\nother: x\n---\n# Body'
-  )
-  const lastFieldFlowNote = '---\nitems: [a,\n  # keep this note\n  b]\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(lastFieldFlowNote, "items", null),
-    '<!-- # keep this note -->\n# Body'
-  )
-  assert.equal(
-    withFrontMatterValue('---\nitems: [a] # rationale\n---\n# Body', "items", null),
-    '<!-- # rationale -->\n# Body'
-  )
-  assert.equal(
-    withFrontMatterValue('---\ntheme: dark # note <!-- opener --> --!> tail\n---\n# Body', "theme", null),
-    '<!-- # note &lt;!-- opener --&gt; --!&gt; tail -->\n# Body'
-  )
-  const interleavedFlowNotes = '---\nitems: [a,\n  <!-- first note -->\n  # second note\n  b]\nother: x\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(interleavedFlowNotes, "items", null),
-    '---\n<!-- first note -->\n# second note\nother: x\n---\n# Body'
-  )
-  const trailingFlowNote = '---\nitems: [a] <!-- keep after value # literal -->\nother: x\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(trailingFlowNote, "items", null),
-    '---\n<!-- keep after value # literal -->\nother: x\n---\n# Body'
-  )
-  const trailingFlowMarkdownAndYamlNotes = '---\nitems: [a] <!-- keep before the YAML note --> # rationale\nother: x\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(trailingFlowMarkdownAndYamlNotes, "items", null),
-    '---\n<!-- keep before the YAML note -->\n# rationale\nother: x\n---\n# Body'
-  )
-})
-
-test("removing a YAML block scalar drops its data without exposing comment-like content", () => {
-  const finalField = '---\ndescription: |\n  # literal block-scalar data\n---\n# Body'
-  assert.equal(withFrontMatterValue(finalField, "description", null), "# Body")
-
-  const retainedField = '---\ndescription: |\n  # literal block-scalar data\ntheme: dark\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(retainedField, "description", null),
-    '---\ntheme: dark\n---\n# Body'
-  )
-
-  const retainedNote = '---\ndescription: |\n  # literal block-scalar data\n# keep this YAML note\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(retainedNote, "description", null),
-    '<!-- # keep this YAML note -->\n# Body'
-  )
-
-  const explicitScalar = '---\ndescription: |2\n    literal block-scalar text\n  # literal comment-like data\n# keep this YAML note\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(explicitScalar, "description", null),
-    '<!-- # keep this YAML note -->\n# Body'
-  )
-
-  const nextLineIndicator = '---\ndescription:\n  |2-\n    # literal block-scalar data\ntheme: dark\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(nextLineIndicator, "description", null),
-    '---\ntheme: dark\n---\n# Body'
-  )
-
-  const nextLineExplicitIndent = '---\ndescription:\n  |2-\n  # literal block-scalar data\ntheme: dark\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(nextLineExplicitIndent, "description", null),
-    '---\ntheme: dark\n---\n# Body'
-  )
-
-  const dottedKey = '---\na.b: |2\n  literal data\n  # literal comment-like data\ntheme: dark\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(dottedKey, "a.b", null),
-    '---\ntheme: dark\n---\n# Body'
-  )
-
-  const colonKey = '---\na:b: |2\n  literal data\n  # literal comment-like data\ntheme: dark\n---\n# Body'
-  assert.equal(
-    withFrontMatterValue(colonKey, "a:b", null),
-    '---\ntheme: dark\n---\n# Body'
-  )
-})
-
 test("front matter key lookup matches whole keys at line start", () => {
   const source = "---\ntheme: dark\ntypography: modern\n---\n# T"
   assert.equal(frontMatterHasKey(source, "theme"), true)
@@ -204,7 +68,6 @@ test("front matter key lookup matches whole keys at line start", () => {
   assert.equal(frontMatterHasKey("---\n theme: dark\ntitle: x\n---\n# T", "theme"), true)
   assert.equal(frontMatterHasKey("---\ntitle: x\n---\n# T", "a.b"), false)
   assert.equal(frontMatterHasKey("---\na.b: 1\ntitle: x\n---\n# T", "a.b"), true)
-  assert.equal(withFrontMatterValue("---\n123abc: old\n---\n# Body", "123abc", "new"), "---\n123abc: new\n---\n# Body")
   assert.throws(() => frontMatterHasKey(null, "theme"), TypeError)
 })
 
@@ -234,14 +97,6 @@ test("front matter writes create, replace, and remove values", () => {
 
 test("front matter removal strips the last key and its empty block", () => {
   assert.equal(withFrontMatterValue("---\ntheme: light\n---\n# T\n", "theme", null), "# T\n")
-  assert.equal(
-    withFrontMatterValue("---\ntheme: dark\n<!-- note -->\n---\n# Body", "theme", null),
-    "<!-- note -->\n# Body"
-  )
-  assert.equal(
-    withFrontMatterValue("---\ntheme: dark\n--- <!-- note\ncontinuation -->\n# Body", "theme", null),
-    "<!-- note\ncontinuation -->\n# Body"
-  )
   assert.equal(withFrontMatterValue("# T\n", "theme", null), "# T\n")
   assert.equal(withFrontMatterValue("---\ntitle: A\n---\n# T\n", "theme", null), "---\ntitle: A\n---\n# T\n")
 })
@@ -343,9 +198,6 @@ test("anchor lines number content lines after front matter", () => {
 test("source anchors follow the first visible character after comments", () => {
   assert.deepEqual(sourceAnchorLines("  <!-- draft\n--> # Title"), [2])
   assert.deepEqual(sourceAnchorLines("  <!-- one --> <!-- two -->\n  # Title"), [2])
-  assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing note\ncontinued -->\n:::align{center}\n"), [5])
-  assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing note\n--> Tail\n"), [4])
-  assert.deepEqual(sourceAnchorLines("---\ntheme: dark\n--- <!-- closing\n--> :::align{center}"), [4])
 })
 
 test("heading renames keep retained note delimiters outside a newly typed code span", () => {
@@ -394,22 +246,6 @@ test("rename, source anchors and block removal preserve source notes", () => {
   assert.deepEqual(sourceAnchorLines(source), [5, 11])
   const slide = buildEditorMap(source, { mode: "presentation" }).slides[0]
   assert.equal(removeBlock(source, slide, slide?.blocks[1]), source.slice(0, source.indexOf(":::align")) + "<!-- keep this -->\n")
-})
-
-test("appearance updates preserve standalone and multiline source notes in front matter", () => {
-  const source = "---\n<!-- Keep\nthis note -->\ntheme: light\n<!--\ntheme: ignored\n---\n-->\n---\n# One"
-  const updated = withAppearanceValue(source, "theme", "dark")
-  assert.equal(readStyleOverrides(updated).theme, "dark")
-  assert.ok(updated.includes("<!-- Keep\nthis note -->"))
-  assert.ok(updated.includes("<!--\ntheme: ignored\n---\n-->"))
-  assert.deepEqual(sourceAnchorLines("A <!-- note\nsecret\n--> B\n\nC"), [1, 5])
-})
-
-test("front matter insertion stays before a comment crossing the closing delimiter", () => {
-  const source = "---\ntheme: dark\n<!-- keep\n--> ---\n# Body"
-  const updated = withFrontMatterValue(source, "typography", "modern")
-  assert.equal(updated, "---\ntheme: dark\ntypography: modern\n<!-- keep\n--> ---\n# Body")
-  assert.equal(readStyleOverrides(updated).typography, "modern")
 })
 
 test("slide operations keep source notes on separators and preserve contiguous ranges", () => {
@@ -464,38 +300,6 @@ test("end-of-source separators and moved blocks own their full comment ranges", 
   const slide = buildEditorMap(mixedEndings).slides[0]
   assert.equal(moveBlock(mixedEndings, slide, 0, 1), "B<!--\na\n-->\r\n\r\nA")
 
-  const metadata = "---\ntheme: light\n--- <!-- note -->"
-  assert.equal(buildEditorMap(metadata).front_matter?.body_start, metadata.length)
-  assert.equal(replaceFirstHeading(metadata, "New"), metadata + "\n# New")
-})
-
-test("the first slide insertion boundary follows the complete front-matter note", () => {
-  const source = "---\ntheme: dark\n--- <!-- note -->\n# Body\n"
-  const map = buildEditorMap(source)
-  assert.equal(map.front_matter?.body_start, source.indexOf("# Body"))
-  const inserted = addSlide(source, map.slides, 0)
-  assert.ok(inserted)
-  assert.ok(inserted.includes("<!-- note -->"))
-  assert.match(inserted, /<!-- note -->\n# New slide/)
-  assert.match(inserted, /Start writing here\.\n---\n# Body/)
-
-  const multiline = "---\ntheme: dark\n--- <!-- keep\nnotes -->\n# Body\n"
-  assert.equal(initialFrontMatter(multiline)?.bodyStart, multiline.indexOf("# Body"), "front matter body start")
-  const multilineMap = buildEditorMap(multiline)
-  assert.equal(multilineMap.front_matter?.body_start, multiline.indexOf("# Body"), "editor map body start")
-  const multilineInserted = addSlide(multiline, multilineMap.slides, 0)
-  assert.ok(multilineInserted)
-  assert.ok(multilineInserted.includes("--- <!-- keep\nnotes -->\n# New slide"))
-  assert.ok(buildEditorMap(multilineInserted).front_matter)
-
-  const withSecondSlide = `${multiline}\n---\n# Second\n`
-  const secondSlideMap = buildEditorMap(withSecondSlide)
-  const moved = moveSlide(withSecondSlide, secondSlideMap, 0, 1)
-  assert.ok(moved)
-  assert.equal(
-    moved.slice(0, secondSlideMap.front_matter?.range.end),
-    withSecondSlide.slice(0, multiline.indexOf("# Body"))
-  )
 })
 
 test("a body separator note does not move the first slide boundary", () => {
@@ -513,45 +317,6 @@ test("a body separator note does not move the first slide boundary", () => {
   assert.ok(moved)
   assert.equal((moved.match(/<!-- note -->/g) ?? []).length, 1)
   assert.equal(buildEditorMap(moved).slides.length, 2)
-})
-
-test("a front matter closing note is not assigned to a body slide delimiter", () => {
-  const source = "---\ntheme: dark\n--- <!-- closing\n-->---\nB"
-  const map = buildEditorMap(source)
-  assert.ok(map.slides.every(slide => slide.range.start <= slide.range.end))
-})
-
-test("a body note stays attached to its separator after a front matter closing note", () => {
-  const source = "---\ntheme: dark\n--- <!-- closing\n--><!-- body -->---\nB"
-  const map = buildEditorMap(source)
-  const delimiter = map.slides[0]?.delimiter_range
-
-  assert.ok(delimiter)
-  assert.equal(delimiter.start, source.indexOf("<!-- body -->"))
-  assert.equal(source.slice(delimiter.start, delimiter.end), "<!-- body -->---\n")
-})
-
-test("a spaced body note does not hide a thematic slide separator", () => {
-  const source = "---\ntheme: dark\n--- <!-- closing\n--> <!-- body -->---\nA\n---\nB"
-  const map = buildEditorMap(source)
-  const delimiter = map.slides[0]?.delimiter_range
-
-  assert.equal(map.slides.length, 3)
-  assert.ok(delimiter)
-  assert.equal(source.slice(delimiter.start, delimiter.end), " <!-- body -->---\n")
-})
-
-test("moving a slide keeps a body-note separator on its own line", () => {
-  for (const lineEnding of ["\n", "\r\n"]) {
-    const source = ["---", "theme: dark", "--- <!-- closing", "--><!-- body -->---", "A", "---", "B"].join(lineEnding)
-    const map = buildEditorMap(source)
-    assert.equal(map.slides.length, 3)
-
-    const moved = moveSlide(source, map, 2, 0)
-    assert.ok(moved)
-    assert.equal(buildEditorMap(moved).slides.length, 3)
-    assert.ok(moved.includes(`B${lineEnding}<!-- body -->---${lineEnding}`))
-  }
 })
 
 test("moving an empty last slide keeps an EOF separator before following content", () => {

@@ -127,6 +127,18 @@ test("an edit ending at a hidden note keeps a note-owned backtick from opening a
   assert.equal(markdownComments.projectMarkdownComments(changed).text, "a " + slash + tick + " tail")
 });
 
+test("a legacy end insertion cannot pull an earlier hidden note into a code span", () => {
+  const tick = String.fromCharCode(96)
+  const source = `a${tick}b<!-- draft -->c tail`
+  const visible = markdownComments.projectMarkdownComments(source).text
+  const changed = editorMarkdown.markdownForVisibleText(source, visible + tick, "paragraph", null)
+  const projection = markdownComments.projectMarkdownComments(changed)
+
+  assert.equal(projection.sourceCommentRanges.length, 1)
+  assert.doesNotMatch(projection.text, /draft/)
+  assert.equal(changed, `a\\${tick}b<!-- draft -->c tail${tick}`)
+});
+
 test("hidden comment delimiters cannot close visible emphasis during an edit", () => {
   const source = "*a<!--*-->b* tail"
   const changed = editorMarkdown.markdownForVisibleText(source, "ab tailX", "paragraph", null)

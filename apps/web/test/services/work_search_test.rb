@@ -72,6 +72,20 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_includes result[:context], "CodeExampleToken"
   end
 
+  test "uses a default title for a comment-only title without changing search order" do
+    untitled = Document.create!(workspace: @workspace, title: "<!-- Hidden title -->", source: "SharedResultNeedle")
+    named = Document.create!(workspace: @workspace, title: "Alpha result", source: "SharedResultNeedle")
+    same_updated_at = Time.current
+    Work.where(id: [untitled.id, named.id]).update_all(updated_at: same_updated_at)
+
+    results = WorkSearch.call("SharedResultNeedle", workspace: @workspace)
+
+    assert_equal [untitled.id, named.id], results.map { |result| result[:id] }
+    assert_equal "Untitled document", results.first[:title]
+    assert_equal 40, results.first[:score]
+    assert_equal "content", results.first[:matched_in]
+  end
+
   test "projects each document alias independently before searching" do
     work = Document.create!(workspace: @workspace, title: "Alias Owner", source: "# Alias Owner")
     work.document_aliases.create!(workspace: @workspace, alias_name: "<!--")
@@ -307,7 +321,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       alias_id_bound = Array(payload[:binds]).any? do |bind|
         bind.respond_to?(:value_before_type_cast) && bind.value_before_type_cast.to_i == alias_record.id
       end
-      chunk_queries << sql if alias_id_bound && sql.match?(/substring\(alias_name from \d+ for 5\)/i)
+      chunk_queries << sql if alias_id_bound && sql_chunk_read?(sql, column: "alias_name", length: 5)
     end
 
     begin
@@ -317,7 +331,33 @@ class WorkSearchTest < ActiveSupport::TestCase
     end
 
     assert_match(/Needle/, entry[:alias_contexts].first)
-    assert_equal 2, chunk_queries.length
+    assert_includes entry[:alias_contexts].first, "suffix suffix"
+    assert_operator chunk_queries.length, :>, 2
+  end
+
+  test "retains the first streamed match and extends its context across SQL chunks" do
+    source = "#{'x' * 398}Needle phrase first trailing context. #{'filler ' * 35}Needle phrase second trailing context."
+    work = Document.create!(workspace: @workspace, title: "Chunk boundary", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    matches = search.send(
+      :stream_source_matches,
+      work.id,
+      source.length,
+      ["needle phrase"],
+      chunk_characters: 10,
+      lock_version: work.lock_version
+    )
+
+    assert_equal [:content], matches[:field_matches]
+    assert_includes matches[:contexts].first, "first trailing context"
+    refute_includes matches[:contexts].first, "second trailing context"
+  end
+
+  test "recognizes SQL chunk reads in PostgreSQL and SQLite syntax" do
+    assert sql_chunk_read?("SELECT substring(alias_name from 6 for 5)", column: "alias_name", length: 5)
+    assert sql_chunk_read?('SELECT substr("works"."source", 1, 7)', column: "source", length: 7)
+    refute sql_chunk_read?("SELECT title FROM works", column: "source", length: 7)
   end
 
   test "multi-clause streaming search uses title context when another clause matches source" do
@@ -426,7 +466,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     updated = false
     subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
       next if updated
-      next unless payload[:sql].to_s.match?(/substring\(source from 1 for 7\)/i)
+      next unless sql_chunk_read?(payload[:sql].to_s, column: "source", position: 1, length: 7)
 
       updated = true
       Work.where(id: work.id).update_all(
@@ -547,5 +587,14 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert context.start_with?("…")
     assert context.end_with?("…")
     assert_includes context, "UniqueAnchor"
+  end
+
+  private
+
+  def sql_chunk_read?(sql, column:, length:, position: nil)
+    identifier = /(?:(?:"[^"]+"|[A-Za-z_]\w*)\.)?["`]?#{Regexp.escape(column)}["`]?/
+    start = position ? Regexp.escape(position.to_s) : "\\d+"
+    size = Regexp.escape(length.to_s)
+    sql.match?(/\b(?:substring|substr)\s*\(\s*#{identifier}\s*(?:from\s+#{start}\s+for\s+#{size}|,\s*#{start}\s*,\s*#{size})\s*\)/i)
   end
 end

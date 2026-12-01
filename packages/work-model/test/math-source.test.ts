@@ -88,11 +88,6 @@ test("comment openers inside Markdown code cannot consume a later source comment
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"])
 })
 
-test("comment delimiters inside front matter strings cannot consume body math", () => {
-  const source = "---\ndescription: \"<!-- literal\"\n---\n$x$ <!-- real note -->"
-  assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["x"])
-})
-
 test("comment delimiters inside inline code cannot consume later math", () => {
   const source = "`<!-- literal` $shown$ --> $later$"
   assert.deepEqual(scanMathSource(source).map((math) => math.interior), ["shown", "later"])
@@ -141,8 +136,8 @@ test("an unfinished quote note hides math only through its quote boundary", () =
   assert.deepEqual(scanMathSource(source).map(math => math.interior), ["x"])
 })
 
-test("an unfinished quote opener without any closer leaves its math visible", () => {
-  assert.deepEqual(scanMathSource("> <!-- unfinished $shown$").map(math => math.interior), ["shown"])
+test("an unclosed comment hides math through the end of the document", () => {
+  assert.deepEqual(scanMathSource("<!-- unfinished $shown$").map(math => math.interior), [])
 })
 
 test("math comment recovery skips another container's closer for a later matching closer", () => {
@@ -215,6 +210,19 @@ test("double-dollar math opens across a comment omitted from the visible source"
   assert.equal(mathSourceAt(source)?.interior, "x")
 })
 
+test("double-dollar math preserves offsets after a very large adjacent comment run", () => {
+  const commentCount = 140_000
+  const comments = "<!---->".repeat(commentCount)
+  const source = `$${comments}$x$$`
+  const math = mathSourceAt(source)
+
+  assert.equal(math?.display, true)
+  assert.equal(math?.start, 0)
+  assert.equal(math?.contentStart, comments.length + 2)
+  assert.equal(math?.interior, "x")
+  assert.equal(math?.end, source.length)
+})
+
 test("double-dollar math closes across a comment omitted from the visible source", () => {
   const source = "$$x$<!-- note -->$"
   const note = { start: source.indexOf("<!--"), end: source.indexOf("-->") + 3 }
@@ -281,6 +289,18 @@ test("display closer scanning consumes many comments in one forward pass", () =>
 test("display closer scanning skips comment-owned dollar pairs in one forward pass", () => {
   const source = `$$x ${"<!-- $$ -->".repeat(1_200)}$<!-- splice -->$`;
   assert.equal(mathSourceAt(source)?.display, true);
+})
+
+test("display closer scanning stays local across many comment-spliced formulas", () => {
+  const formulaCount = 4_000
+  const formula = "$<!-- note -->$x$<!-- note -->$"
+  const source = `${formula}\n`.repeat(formulaCount)
+  const matches = scanMathSource(source)
+
+  assert.equal(matches.length, formulaCount)
+  assert.ok(matches.every(match => match.display && match.interior === "x"))
+  assert.equal(matches[0]?.end, formula.length)
+  assert.equal(matches.at(-1)?.end, (formula.length + 1) * (formulaCount - 1) + formula.length)
 })
 
 test("math scanning disables repeated closer searches after an unfinished comment", () => {

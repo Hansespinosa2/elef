@@ -128,6 +128,27 @@ test("commented math before an empty active math keeps atom recovery aligned", a
   }
 })
 
+test("an empty active inline-math span recovers delimiters split by a hidden note", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div>A <span data-editor-math-active="true" data-editor-math-open="$" data-editor-math-close="$">$$</span> tail</div>'
+  )
+  const source = "A $<!-- note -->$ tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "A $$ tail!", "paragraph", block, { documentMode: true }),
+      "A $<!-- note -->$ tail!"
+    )
+    assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(source, block, 4), source.indexOf(" tail"))
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
 test("math atom counting descends through formats using original commented source", async () => {
   const { parseHTML } = await import("linkedom")
   const { document } = parseHTML(

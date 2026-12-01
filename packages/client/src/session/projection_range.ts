@@ -7,8 +7,7 @@ import {
   markdownCodeFenceMarkerAt,
   markdownCodeRanges,
   prepareMarkdownCommentInsertion,
-  projectMarkdownComments,
-  protectUnclosedMarkdownCommentOpeners
+  projectMarkdownComments
 } from "@elef/work-model/markdown-comments"
 
 export interface ProjectionRangeInput {
@@ -151,13 +150,38 @@ function protectBoundaryCommentOpener(
 
 export function projectionRangeCrossesHiddenComment(source: string, from: number, to: number): boolean {
   if (from >= to || !source.includes("<!--")) return false
-  return projectMarkdownComments(source).sourceCommentRanges.some(range => range.from < to && range.to > from)
+  const comments = projectMarkdownComments(source).sourceCommentRanges
+  const range = resolveCommentTouchingRange(from, to, comments)
+  return comments.some(comment => comment.from < range.to && comment.to > range.from)
 }
 
 export function expandProjectionRangeToComments(source: string, from: number, to: number): { from: number; to: number } {
   if (from >= to || !source.includes("<!--")) return { from, to }
   const comments = projectMarkdownComments(source).sourceCommentRanges
-  return expandRangeToComments(from, to, comments)
+  const range = resolveCommentTouchingRange(from, to, comments)
+  return expandRangeToComments(range.from, range.to, comments)
+}
+
+function resolveCommentTouchingRange(
+  from: number,
+  to: number,
+  comments: readonly { from: number; to: number }[]
+): { from: number; to: number } {
+  let resolvedFrom = from
+  for (const comment of comments) {
+    if (comment.from > resolvedFrom) break
+    if (comment.from === resolvedFrom) resolvedFrom = comment.to
+  }
+
+  let resolvedTo = to
+  for (let index = comments.length - 1; index >= 0; index -= 1) {
+    const comment = comments[index]
+    if (!comment || comment.to > resolvedTo) continue
+    if (comment.to < resolvedTo) break
+    resolvedTo = comment.from
+  }
+
+  return resolvedFrom < resolvedTo ? { from: resolvedFrom, to: resolvedTo } : { from, to }
 }
 
 function expandRangeToComments(from: number, to: number, comments: readonly { from: number; to: number }[]): { from: number; to: number } {
@@ -212,21 +236,6 @@ function preserveProjectionCommentsCore(source: string, edit: ProjectionRangeEdi
         source
       )
       return { ...edit, from: boundary.from, insert, insertedLength: insert.length }
-    }
-    const prefix = source.slice(0, edit.from) + edit.insert
-    if (prefix.endsWith("<!--")) {
-      const protectedPrefix = protectUnclosedMarkdownCommentOpeners(prefix)
-      const openerStart = prefix.length - "<!--".length
-      if (protectedPrefix.slice(openerStart, openerStart + "\\<!--".length) === "\\<!--") {
-        const from = Math.min(openerStart, edit.from)
-        const insert = protectedPrefix.slice(from)
-        return {
-          from,
-          to: edit.to,
-          insert,
-          insertedLength: insert.length
-        }
-      }
     }
     const safeInsert = prepareMarkdownCommentInsertion(
       insert,
@@ -351,12 +360,14 @@ function preventEditFromExposingHiddenComment(source: string, edit: ProjectionRa
     if (!code) continue
 
     const fence = markdownCodeFenceMarkerAt(candidate, mappedStart)
+    let inlineCodeMarker = false
     let markerStart: number | null = null
     let markerEnd: number | null = null
     if (fence) {
       markerStart = fence.from
       markerEnd = fence.to
     } else {
+      inlineCodeMarker = true
       const marker = /^`+/.exec(candidate.slice(code.start))?.[0]
       if (!marker) continue
       const openingEnd = code.start + marker.length
@@ -370,16 +381,27 @@ function preventEditFromExposingHiddenComment(source: string, edit: ProjectionRa
     let precedingBackslashes = 0
     for (let cursor = markerStart - 1; cursor >= 0 && candidate[cursor] === "\\"; cursor -= 1) precedingBackslashes += 1
     if (precedingBackslashes % 2 === 1) continue
-    if (markerStart >= edit.from && markerEnd <= insertedEnd) {
-      const relative = markerStart - edit.from
-      const insert = `${edit.insert.slice(0, relative)}\\${edit.insert.slice(relative)}`
-      return { ...edit, insert, insertedLength: insert.length }
-    }
-    if (markerEnd <= edit.from) {
-      const from = Math.min(edit.from, markerStart)
-      const insert = candidate.slice(from, markerStart) + `\\${candidate.slice(markerStart, markerEnd)}` +
-        candidate.slice(markerEnd, insertedEnd)
-      return { ...edit, from, insert, insertedLength: insert.length }
+    const marker = candidate.slice(markerStart, markerEnd)
+    const escapedMarker = inlineCodeMarker
+      ? marker.replace(/`/g, "\\`")
+      : `\\${marker}`
+    const from = Math.min(edit.from, markerStart)
+    const to = markerEnd > insertedEnd
+      ? Math.max(edit.to, edit.to + markerEnd - insertedEnd)
+      : edit.to
+    const insert = candidate.slice(from, markerStart) + escapedMarker + candidate.slice(markerEnd, insertedEnd)
+    const repaired: ProjectionRangeEdit = { ...edit, from, to, insert, insertedLength: insert.length }
+    const repairedSource = source.slice(0, repaired.from) + repaired.insert + source.slice(repaired.to)
+    const repairedCandidate = candidate.slice(0, markerStart) + escapedMarker + candidate.slice(markerEnd)
+    const repairedCommentStart = mappedStart < markerStart
+      ? mappedStart
+      : mappedStart + escapedMarker.length - marker.length
+    const repairedCommentStarts = new Set(
+      projectMarkdownComments(repairedSource).sourceCommentRanges.map(retained => retained.from)
+    )
+    if (repairedSource === repairedCandidate && repairedSource.startsWith("<!--", repairedCommentStart) &&
+        repairedCommentStarts.has(repairedCommentStart)) {
+      return repaired
     }
   }
   return edit

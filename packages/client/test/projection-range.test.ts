@@ -366,6 +366,27 @@ test("visual selections map both directions for Markdown wrapping", () => {
   }
 });
 
+test("visual wrapping shifts a touched hidden-note boundary away from the selected range", () => {
+  const source = "a<!--n-->bc";
+  const commentStart = source.indexOf("<!--");
+  const commentEnd = source.indexOf("-->") + "-->".length;
+
+  assert.equal(projectionRangeCrossesHiddenComment(source, commentStart, source.length), false);
+  assert.deepEqual(expandProjectionRangeToComments(source, commentStart, source.length), {
+    from: commentEnd,
+    to: source.length,
+  });
+  assert.equal(projectionRangeCrossesHiddenComment(source, 0, source.length), true);
+
+  const trailingNote = "bc<!--n-->";
+  const trailingNoteStart = trailingNote.indexOf("<!--");
+  assert.equal(projectionRangeCrossesHiddenComment(trailingNote, 0, trailingNote.length), false);
+  assert.deepEqual(expandProjectionRangeToComments(trailingNote, 0, trailingNote.length), {
+    from: 0,
+    to: trailingNoteStart,
+  });
+});
+
 test("visual wrapping declines code, math, and cross-cell table ranges while allowing single-cell wrapping", () => {
   const { document } = parseHTML(
     `<main>` +
@@ -489,6 +510,19 @@ test("a retained note cannot close an inline-code span left by deletion", () => 
   assert.equal(result, tick + "a" + tick + "<!-- note " + tick + " --> tail");
   assert.equal(projected.sourceCommentRanges.length, 1);
   assert.doesNotMatch(projected.text, /note/);
+});
+
+test("a retained note stays hidden when an inline opener contains multiple backticks", () => {
+  const tick = String.fromCharCode(96);
+  const source = `a${tick}${tick} b<!-- draft ${tick} here -->c tail`;
+  const from = source.indexOf("c tail");
+  const edit = preserveProjectionComments(source, { from, to: source.length, insert: tick + tick });
+  const result = source.slice(0, edit.from) + edit.insert + source.slice(edit.to);
+  const projected = projectMarkdownComments(result);
+
+  assert.ok(result.startsWith(`a\\${tick}\\${tick} b`));
+  assert.equal(projected.sourceCommentRanges.length, 1);
+  assert.doesNotMatch(projected.text, /draft/);
 });
 
 test("a new code-span closer cannot expose a previously hidden note", () => {

@@ -1,5 +1,9 @@
-import { GFM, parser } from "@lezer/markdown"
-import { protectedFrontMatterCommentOpeners } from "./front_matter_comments.js"
+import {
+  markdownCommentRanges,
+  markdownSourceRanges,
+  type MarkdownContainerRange as MathContainerRange,
+  type MarkdownInlineContext as MathInlineContext
+} from "./markdown_comments.js"
 
 // Math delimiter semantics shared by the reader and editor projections.
 // Offsets index UTF-16 source. Markdown context (code, images, escapes) is
@@ -31,61 +35,8 @@ function nextUnescapedCommentStart(source: string, from: number, before = source
   return -1
 }
 
-interface MathContainerRange {
-  start: number
-  end: number
-  id: number
-  parent: number | null
-}
-
-interface MathInlineContext {
-  start: number
-  end: number
-  id: number
-}
-
-function markdownRanges(source: string): {
-  code: Array<{ start: number; end: number }>
-  fences: Array<{ start: number; end: number }>
-  containers: MathContainerRange[]
-  inlineContexts: MathInlineContext[]
-} {
-  const codeRanges: Array<{ start: number; end: number }> = []
-  const fences: Array<{ start: number; end: number }> = []
-  const containers: MathContainerRange[] = []
-  const inlineContexts: MathInlineContext[] = []
-  // Lezer consumes LF endings. Replacing lone CR with LF keeps every offset
-  // unchanged while allowing fenced code to close correctly on old Mac files.
-  const normalized = source.replace(/\r(?!\n)/g, "\n")
-  parser.configure([GFM]).parse(normalized).iterate({
-    enter(node) {
-      if (node.name === "InlineCode" || node.name === "FencedCode" || node.name === "CodeBlock") {
-        codeRanges.push({ start: node.from, end: node.to })
-      }
-      if (node.name === "FencedCode") fences.push({ start: node.from, end: node.to })
-      if (node.name === "Blockquote" || node.name === "ListItem") {
-        containers.push({ start: node.from, end: node.to, id: containers.length, parent: null })
-      }
-      if (node.name === "Paragraph" || node.name === "TableCell" ||
-          node.name.startsWith("ATXHeading") || node.name.startsWith("SetextHeading")) {
-        inlineContexts.push({ start: node.from, end: node.to, id: inlineContexts.length })
-      }
-    }
-  })
-  codeRanges.sort((left, right) => left.start - right.start)
-  containers.sort((left, right) => left.start - right.start || right.end - left.end)
-  const active: MathContainerRange[] = []
-  containers.forEach((range, id) => {
-    range.id = id
-    while (active.length && (active.at(-1)?.end ?? 0) <= range.start) active.pop()
-    range.parent = active.at(-1)?.id ?? null
-    active.push(range)
-  })
-  return { code: codeRanges, fences, containers, inlineContexts }
-}
-
 export function displayMathFenceOpenAtEnd(source: string): boolean {
-  const fences = markdownRanges(source).fences
+  const fences = markdownSourceRanges(source).fences
   let fenceIndex = 0
   let mathFence: string | null = null
   let lineStart = 0
@@ -166,22 +117,6 @@ function sameContainerContext(
   const left = containerContextAt(ranges, leftOffset)
   const right = containerContextAt(ranges, rightOffset)
   return left.length === right.length && left.every((id, index) => id === right[index])
-}
-
-function containerContextKey(ranges: readonly MathContainerRange[], offset: number): string {
-  return containerContextAt(ranges, offset).join(",")
-}
-
-function offsetAtOrAfter(offsets: readonly number[] | undefined, target: number): number {
-  if (!offsets) return -1
-  let left = 0
-  let right = offsets.length
-  while (left < right) {
-    const middle = (left + right) >>> 1
-    if (offsets[middle]! < target) left = middle + 1
-    else right = middle
-  }
-  return offsets[left] ?? -1
 }
 
 function withoutCommentRanges(
@@ -305,7 +240,7 @@ function visibleCharacterAfter(
   return undefined
 }
 
-function commentSplicedDoubleDollarCloser(
+function nextVisibleDoubleDollarCloser(
   source: string,
   from: number,
   commentRanges: readonly { start: number; end: number }[] | undefined,
@@ -319,8 +254,9 @@ function commentSplicedDoubleDollarCloser(
     if (firstDollar < 0) return null
 
     if (commentRanges) {
-      while (commentRanges[nextCommentIndex] && commentRanges[nextCommentIndex]!.start - sourceOffset <= firstDollar) {
-        const comment = commentRanges[nextCommentIndex]!
+      while (true) {
+        const comment = commentRanges[nextCommentIndex]
+        if (!comment || comment.start - sourceOffset > firstDollar) break
         const commentStart = comment.start - sourceOffset
         const commentEnd = comment.end - sourceOffset
         if (commentEnd <= firstDollar) {
@@ -391,67 +327,6 @@ function sameInlineContext(
     !/(?:\r\n|\r(?!\n)|\n)[\t ]*(?:\r\n|\r(?!\n)|\n)/.test(source.slice(leftOffset, rightOffset))
 }
 
-function completeCommentRanges(
-  source: string,
-  codeRanges: readonly { start: number; end: number }[],
-  containers: readonly MathContainerRange[]
-): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = []
-  if (!source.includes("<!--")) return ranges
-  const protectedOpeners = new Set(protectedFrontMatterCommentOpeners(source))
-  const closersByContext = new Map<string, number[]>()
-  const eligibleClosers: number[] = []
-  let closerCodeIndex = 0
-  for (let close = source.indexOf("-->"); close >= 0; close = source.indexOf("-->", close + 3)) {
-    while (codeRanges[closerCodeIndex] && codeRanges[closerCodeIndex]!.end <= close) closerCodeIndex += 1
-    const codeRange = codeRanges[closerCodeIndex]
-    if (codeRange && codeRange.start <= close && close < codeRange.end) continue
-    eligibleClosers.push(close)
-    const key = containerContextKey(containers, close)
-    const existing = closersByContext.get(key)
-    if (existing) existing.push(close)
-    else closersByContext.set(key, [close])
-  }
-  let codeIndex = 0
-  let cursor = 0
-  while (cursor < source.length) {
-    const start = nextUnescapedCommentStart(source, cursor)
-    if (start < 0) break
-    if (protectedOpeners.has(start)) {
-      cursor = start + 4
-      continue
-    }
-    while (codeRanges[codeIndex] && codeRanges[codeIndex]!.end <= start) codeIndex += 1
-    const codeRange = codeRanges[codeIndex]
-    if (codeRange && codeRange.start <= start && start < codeRange.end) {
-      cursor = codeRange.end
-      continue
-    }
-    const close = offsetAtOrAfter(closersByContext.get(containerContextKey(containers, start)), start + 4)
-    if (close < 0) {
-      const container = containerContextAt(containers, start)
-        .map(id => containers[id])
-        .find(range => range && range.end > start)
-      const laterCloser = offsetAtOrAfter(eligibleClosers, start + 4)
-      if (container && laterCloser >= 0) {
-        ranges.push({ start, end: container.end })
-        cursor = container.end
-        continue
-      }
-      cursor = start + 4
-      continue
-    }
-    if (!sameContainerContext(containers, start, close)) {
-      cursor = start + 4
-      continue
-    }
-    const end = close + 3
-    ranges.push({ start, end })
-    cursor = end
-  }
-  return ranges
-}
-
 // The reader's existing rule: an unescaped matching delimiter closes;
 // a single dollar surrounded by another dollar cannot close inline math.
 export function mathSourceAt(
@@ -479,14 +354,14 @@ export function mathSourceAt(
   }
   let open = bracket ? source.slice(start, start + 2) : source[start + 1] === "$" ? "$$" : "$"
   let openingEnd = start + open.length
-  const openingComments: Array<{ start: number; end: number }> = []
+  let skippedComments: Array<{ start: number; end: number }> = []
   if (!bracket && open === "$") {
     const lookahead = skipImmediateComments(source, start + 1, commentRanges, sourceOffset, commentIndex)
     if (source[lookahead.offset] === "$") {
       open = "$$"
       openingEnd = lookahead.offset + 1
       commentIndex = lookahead.commentIndex
-      openingComments.push(...lookahead.skipped)
+      skippedComments = lookahead.skipped
     } else if (/\s/.test(source[lookahead.offset] || "")) {
       return null
     }
@@ -496,17 +371,12 @@ export function mathSourceAt(
   let end = openingEnd
   let foundClose = false
   let searchCommentClosers = true
-  const skippedComments: Array<{ start: number; end: number }> = openingComments
   const findCloser = (offset: number): { start: number; end: number } | null => {
+    if (close === "$$") {
+      return nextVisibleDoubleDollarCloser(source, offset, commentRanges, sourceOffset, commentIndex)
+    }
     const rawStart = source.indexOf(close, offset)
-    if (close !== "$$") return rawStart < 0 ? null : { start: rawStart, end: rawStart + close.length }
-
-    const commentBeforeRawCloser = rawStart >= 0 && (commentRanges
-      ? (commentRanges[commentIndex]?.start ?? Number.POSITIVE_INFINITY) - sourceOffset < rawStart
-      : nextUnescapedCommentStart(source, offset, rawStart) >= 0)
-    if (rawStart >= 0 && !commentBeforeRawCloser) return { start: rawStart, end: rawStart + close.length }
-
-    return commentSplicedDoubleDollarCloser(source, offset, commentRanges, sourceOffset, commentIndex)
+    return rawStart < 0 ? null : { start: rawStart, end: rawStart + close.length }
   }
   let closer = findCloser(end)
   let closeStart = closer?.start ?? -1
@@ -618,9 +488,9 @@ function matchingInlineCodeEnd(
 
 export function scanMathSource(source: string): MathSource[] {
   const matches: MathSource[] = []
-  const ranges = markdownRanges(source)
+  const ranges = markdownSourceRanges(source)
   const codeRanges = ranges.code
-  const commentRanges = completeCommentRanges(source, codeRanges, ranges.containers)
+  const commentRanges = markdownCommentRanges(source)
   let codeIndex = 0
   let commentIndex = 0
   let index = 0

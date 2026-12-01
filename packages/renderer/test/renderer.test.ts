@@ -79,14 +79,6 @@ test("document preview renders basic Markdown with safe content-addressed local 
   assert.match(preview.html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
 })
 
-test("preview handles dense empty comments without retaining per-comment parser state", () => {
-  const source = "<!---->".repeat(100_000) + "\n    "
-  const preview = renderPreviewCore({ kind: "document", source })
-
-  assert.equal(preview.editor_map.source_length, source.length)
-  assert.doesNotMatch(preview.html, /<!--|-->/)
-})
-
 test("document preview joins blocks without inserting punctuation between them", () => {
   const html = renderPreviewCore({
     kind: "document",
@@ -631,8 +623,8 @@ test("comment delimiters remain literal in Markdown code and escaped prose", () 
     "<!-- unfinished"
   ].join("\n")
   const html = renderMarkdownBlock(source)
-  for (const word of ["inline", "indented", "fenced", "escaped", "unfinished"]) assert.match(html, new RegExp(word))
-  assert.doesNotMatch(html, /hidden|<code>\s*<strong>/)
+  for (const word of ["inline", "indented", "fenced", "escaped"]) assert.match(html, new RegExp(word))
+  assert.doesNotMatch(html, /hidden|unfinished|<code>\s*<strong>/)
   assert.match(html, /<strong>visible<\/strong>/)
   assert.match(renderMarkdownBlock("<script>script text</script>"), /&lt;script&gt;/)
 })

@@ -1,4 +1,4 @@
-import { omitMarkdownComments, projectMarkdownComments, startsWithFrontMatter } from "./markdown_comments.js"
+import { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
 import { initialFrontMatter } from "./style_vocab.js"
 
 // First-h1 extraction shared by every host. This lives outside the document
@@ -12,7 +12,7 @@ interface CodeFence {
 
 export function extractFirstMarkdownHeading(source: string = ""): string | null {
   if (typeof source !== "string") return null
-  const frontMatter = startsWithFrontMatter(source) ? initialFrontMatter(source) : null
+  const frontMatter = initialFrontMatter(source)
   const projection = frontMatter ? projectMarkdownComments(source) : null
   const visibleSource = projection?.text ?? omitMarkdownComments(source)
   const bodyStart = frontMatter && projection ? projection.projectedOffset(frontMatter.bodyStart) : 0
@@ -20,7 +20,8 @@ export function extractFirstMarkdownHeading(source: string = ""): string | null 
 
   let fence: CodeFence | null = null
   for (const line of lines) {
-    const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/)
+    let marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (marker?.[1]?.startsWith("`") && (marker[2] ?? "").includes("`")) marker = null
     if (marker) {
       const run = marker[1] ?? ""
       const rest = marker[2] ?? ""
