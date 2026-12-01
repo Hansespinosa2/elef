@@ -206,3 +206,31 @@ test("disposed port sessions suppress callbacks from an in-flight flush", async 
   assert.equal((await pending).kind, "failed");
   assert.equal(callbackCount, countAtDispose);
 });
+
+test("disposing during a host save preserves its committed result without callbacks", async () => {
+  const ports = memoryPorts();
+  const originalSave = ports.saveWork.bind(ports);
+  let releaseSave!: () => void;
+  let saveStarted!: () => void;
+  const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+  const started = new Promise<void>((resolve) => { saveStarted = resolve; });
+  ports.saveWork = async (...args) => {
+    saveStarted();
+    await saveGate;
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("work-1"));
+  const statuses: string[] = [];
+  session.onStatus((status) => statuses.push(status.kind));
+  session.replaceText("committed edit\n");
+  const pending = session.flush();
+  await started;
+  session.dispose();
+  const statusCountAtDispose = statuses.length;
+  releaseSave();
+
+  const result = await pending;
+  assert.equal(result.kind, "saved");
+  assert.equal(ports.text.current, "committed edit\n");
+  assert.equal(statuses.length, statusCountAtDispose);
+});

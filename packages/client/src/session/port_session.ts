@@ -95,7 +95,10 @@ export async function createPortSession(
         }
         emitStatus({ kind: "saving" })
         const result = await ports.saveWork(workId, capturedText, { revision })
-        if (disposed) return { kind: "failed", error: { category: "cancelled", message: "Session disposed.", retryable: false } }
+        // The host operation cannot be cancelled by dispose(). Preserve its
+        // committed result for the in-flight caller, while the cleared status
+        // and external handlers still suppress post-dispose notifications.
+        if (disposed) return result
         if (result.kind === "saved") {
           revision = result.baseline.revision
           if (generation !== capturedGeneration) {
