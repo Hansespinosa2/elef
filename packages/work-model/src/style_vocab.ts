@@ -425,7 +425,7 @@ function yamlBlockScalarSpanForLine(
       if (/^[ \t]*#/.test(candidateText)) continue
       const headerIndent = /^[ \t]*/.exec(candidateText)?.[0].length ?? 0
       if (headerIndent <= mappingIndent) return null
-      info = yamlBlockScalarHeaderInfo(candidateText.slice(headerIndent), headerIndent)
+      info = yamlBlockScalarHeaderInfo(candidateText.slice(headerIndent), mappingIndent)
       if (!info) return null
       scanStart = candidate.end
       spanEnd = candidate.end
@@ -685,11 +685,22 @@ function updateFrontMatterLine(
       }
       const visibleSuffix = frontMatterLineWithoutMarkdownComments(source, suffixLine, comments)
       const trailingCommentStart = yamlTrailingCommentStart(visibleSuffix)
-      const trailingYamlComment = trailingCommentStart === null
+      const trailingHashOffset = trailingCommentStart === null
+        ? -1
+        : visibleSuffix.indexOf("#", trailingCommentStart)
+      const trailingMarkdownCommentStart = trailingHashOffset < 0
+        ? null
+        : removedMarkdownComments
+          .filter(comment => comment.start >= flowValue.end + trailingHashOffset)
+          .reduce<number | null>((start, comment) => start === null ? comment.start : Math.min(start, comment.start), null)
+      const trailingYamlComment = trailingHashOffset < 0
         ? null
         : {
-          start: flowValue.end + trailingCommentStart,
-          text: flowValue.suffix.slice(trailingCommentStart).trimEnd()
+          start: flowValue.end + trailingHashOffset,
+          text: flowValue.suffix.slice(
+            trailingHashOffset,
+            trailingMarkdownCommentStart === null ? undefined : trailingMarkdownCommentStart - flowValue.end
+          ).trimEnd()
         }
       const retainedComments = [
         ...flowValue.comments,

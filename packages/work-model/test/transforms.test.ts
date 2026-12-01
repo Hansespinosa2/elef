@@ -140,6 +140,11 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
     withFrontMatterValue(trailingFlowNote, "items", null),
     '---\n<!-- keep after value # literal -->\nother: x\n---\n# Body'
   )
+  const trailingFlowMarkdownAndYamlNotes = '---\nitems: [a] <!-- keep before the YAML note --> # rationale\nother: x\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(trailingFlowMarkdownAndYamlNotes, "items", null),
+    '---\n<!-- keep before the YAML note -->\n# rationale\nother: x\n---\n# Body'
+  )
 })
 
 test("removing a YAML block scalar drops its data without exposing comment-like content", () => {
@@ -167,6 +172,12 @@ test("removing a YAML block scalar drops its data without exposing comment-like 
   const nextLineIndicator = '---\ndescription:\n  |2-\n    # literal block-scalar data\ntheme: dark\n---\n# Body'
   assert.equal(
     withFrontMatterValue(nextLineIndicator, "description", null),
+    '---\ntheme: dark\n---\n# Body'
+  )
+
+  const nextLineExplicitIndent = '---\ndescription:\n  |2-\n  # literal block-scalar data\ntheme: dark\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(nextLineExplicitIndent, "description", null),
     '---\ntheme: dark\n---\n# Body'
   )
 
