@@ -61,6 +61,10 @@ for (const [file, workflow] of workflows) {
     if (reference.startsWith("./")) continue
     assert.match(reference, /@[0-9a-f]{40}$/, `${file} action must use a full commit SHA: ${reference}`)
   }
+  for (const match of workflow.matchAll(/^\s*uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}\s*$/gm)) {
+    const actionBlock = workflow.slice(match.index, match.index + 180)
+    assert.match(actionBlock, /\n\s+with:\n\s+toolchain:\s+stable(?:\s|$)/, `${file} must specify stable explicitly when rust-toolchain is SHA-pinned`)
+  }
   assert.match(workflow, /^permissions:\s*(?:\{\}|\n)/m, `${file} must declare top-level permissions`)
 
   const missingTimeouts = []
