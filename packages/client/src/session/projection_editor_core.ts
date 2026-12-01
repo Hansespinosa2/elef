@@ -1,8 +1,8 @@
-import { fragmentedTableSourceOffset, tableRelativeForVisible, tableVisibleForSource } from "../../session/table_motion.js"
-import { alignSourceOffset, alignVisibleOffset, visibleBlockText } from "../../session/projection_input.js"
-import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/projection_assist.js"
-import { mathEndPlacement, mathMatchForSpan } from "../../session/projection_math.js"
-import { paintProjectionSelections } from "../../session/projection_selections.js"
+import { fragmentedTableSourceOffset, tableRelativeForVisible, tableVisibleForSource } from "./table_motion.js"
+import { alignSourceOffset, alignVisibleOffset, visibleBlockText } from "./projection_input.js"
+import { applyVisualAssistInsert, type AssistInsertEdit } from "./projection_assist.js"
+import { mathEndPlacement, mathMatchForSpan } from "./projection_math.js"
+import { paintProjectionSelections } from "./projection_selections.js"
 
 export interface ProjectionEditorRange {
   start: number

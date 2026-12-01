@@ -34,7 +34,7 @@ import { tableGridForBlock, tableRelativeForVisible, tableSourceOffset } from ".
 import { activeDisplayMathForNodes, mathMatchForSpan } from "../../session/projection_math.js"
 import { projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
-import { ProjectionEditorCore } from "../editor/projection_editor_core.js"
+import { ProjectionEditorCore } from "../../session/projection_editor_core.js"
 
 export interface EditorSourceRange {
   start: number
