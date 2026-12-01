@@ -5,7 +5,10 @@ const registries = new WeakMap<object, RegistryEntry[]>()
 
 function registryEntries(entries: unknown): RegistryEntry[] {
   if (!Array.isArray(entries)) return []
-  return entries.filter((entry): entry is RegistryEntry => typeof entry === "object" && entry !== null && !Array.isArray(entry))
+  const isEntry = (entry: unknown): entry is RegistryEntry =>
+    typeof entry === "object" && entry !== null && !Array.isArray(entry)
+  if (entries.every(isEntry)) return entries as RegistryEntry[]
+  return entries.filter(isEntry)
 }
 
 export function authoringRegistryFor(element: Element): RegistryEntry[] {
