@@ -20,9 +20,9 @@ export function sourceIsEscaped(source: string, index: number): boolean {
 // The reader's existing rule: an unescaped matching delimiter closes;
 // a single dollar surrounded by another dollar cannot close inline math.
 export function mathSourceAt(source: string, start = 0): MathSource | null {
-  if (sourceIsEscaped(source, start)) return null
   const bracket = source[start] === "\\" && (source[start + 1] === "(" || source[start + 1] === "[")
   if (!bracket && source[start] !== "$") return null
+  if (sourceIsEscaped(source, start)) return null
   const open = bracket ? source.slice(start, start + 2) : source[start + 1] === "$" ? "$$" : "$"
   const close = open === "\\(" ? "\\)" : open === "\\[" ? "\\]" : open
   const display = open === "$$" || open === "\\["
