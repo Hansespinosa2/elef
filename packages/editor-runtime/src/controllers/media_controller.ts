@@ -107,7 +107,14 @@ export function safeImageBlobFromDataUrl(url: string): Blob | null {
 
 export async function readBoundedResponseBlob(response: Response, maxBytes = MAX_IMAGE_TRANSFER_BYTES): Promise<Blob | null> {
   const contentLength = response.headers.get("content-length")
-  if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) return null
+  if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) {
+    try {
+      await response.body?.cancel()
+    } catch {
+      // The response may already be unusable; rejection still stays fail-closed.
+    }
+    return null
+  }
   if (!response.body) return null
 
   const reader = response.body.getReader()

@@ -203,9 +203,13 @@ test("remote image URL drops enforce a byte limit with and without Content-Lengt
   assert.equal(smallBlob?.size, 3)
 
   let declaredLengthReads = 0
+  let declaredLengthCancelled = false
   const declaredLengthResponse = {
     headers: new Headers({ "content-length": "5", "content-type": "image/png" }),
     body: {
+      cancel() {
+        declaredLengthCancelled = true
+      },
       getReader() {
         declaredLengthReads += 1
         throw new Error("oversized declared body should not be read")
@@ -214,6 +218,7 @@ test("remote image URL drops enforce a byte limit with and without Content-Lengt
   }
   assert.equal(await mediaModule.readBoundedResponseBlob(declaredLengthResponse, 4), null)
   assert.equal(declaredLengthReads, 0, "an oversized declared body should be rejected before reading")
+  assert.equal(declaredLengthCancelled, true, "an oversized declared body should be cancelled immediately")
 
   let cancelled = false
   const streamedResponse = new Response(new ReadableStream({
