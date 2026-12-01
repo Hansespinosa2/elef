@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use local_store::diagnostics::EventCode;
@@ -6,6 +6,7 @@ use local_store::{CoreError, ImportResolution, ImportResult, Library};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+use crate::atomic_export::write_atomically;
 use crate::diagnostics::{record_bool_command_result, record_command_result};
 use crate::dialogs::confirm_native_action;
 use crate::error::CommandError;
@@ -267,38 +268,9 @@ fn write_elef_archive(
     work_id: &str,
     destination: &Path,
 ) -> Result<(), CommandError> {
-    let parent = destination.parent().ok_or_else(|| {
-        CommandError::new("path_rejected", "Choose a valid export folder.", false)
-    })?;
-    let parent = fs::canonicalize(parent)
-        .map_err(|_| CommandError::new("path_rejected", "Choose a valid export folder.", false))?;
-    let file_name = destination.file_name().ok_or_else(|| {
-        CommandError::new("path_rejected", "Choose a valid export file name.", false)
-    })?;
-    let destination = parent.join(file_name);
-    if let Ok(metadata) = fs::symlink_metadata(&destination)
-        && (metadata.file_type().is_symlink() || !metadata.is_file())
-    {
-        return Err(CommandError::new(
-            "path_rejected",
-            "The selected export destination is not a regular file.",
-            false,
-        ));
-    }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".elef-export-")
-        .suffix(".tmp")
-        .tempfile_in(&parent)
-        .map_err(CoreError::Io)?;
-    library.export_elef(work_id, &mut temporary)?;
-    temporary.as_file().sync_all().map_err(CoreError::Io)?;
-    temporary
-        .persist(&destination)
-        .map_err(|error| CoreError::Io(error.error))?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(CoreError::Io)?;
-    Ok(())
+    write_atomically(destination, ".elef-export-", |temporary| {
+        library.export_elef(work_id, temporary)
+    })
 }
 #[tauri::command]
 pub(crate) fn import_elef_bytes(

@@ -1,5 +1,6 @@
 mod archives;
 mod assets;
+mod atomic_export;
 mod diagnostics;
 mod dialogs;
 mod error;
