@@ -41,7 +41,7 @@ ENV APP_HOME=/rails \
     RAILS_ENV=production
 
 RUN apt-get update \
-  && apt-get install --no-install-recommends -y ca-certificates libpq5 libsqlite3-0 libstdc++6 \
+  && apt-get install --no-install-recommends -y ca-certificates curl libpq5 libsqlite3-0 libstdc++6 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR ${APP_HOME}

@@ -962,7 +962,7 @@ jobs:
           required_jobs='["desktop-fast","scan_ruby","scan_js","test","sqlite-test","system-test","affected","desktop","arch-package","desktop-macos","renderer-macos","production-smoke","development-smoke"]'
           plan='{"mode":"shadow","enforced":false,"planner":"tooling/ci_affected.py"}'
           jq -n \
-            --argjson schema_version 3 \
+            --argjson schema_version 4 \
             --argjson pr_number "$PR_NUMBER" \
             --argjson workflow_run_id "$WORKFLOW_RUN_ID" \
             --argjson run_attempt "$WORKFLOW_RUN_ATTEMPT" \

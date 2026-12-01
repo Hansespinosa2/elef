@@ -128,7 +128,7 @@ build_fixtures() {
   fi
 
   jq -n \
-    --argjson schema_version 3 \
+    --argjson schema_version 4 \
     --argjson pr_number 52 \
     --argjson workflow_run_id 900 \
     --argjson run_attempt "$artifact_attempt" \

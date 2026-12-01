@@ -58,13 +58,15 @@ Order of operations: caches, then in-job parallel lanes, then measured sharding,
 
 ## Deploy gating
 
-Both `dev` and `main` auto-deploy to the Mac mini servers on a green full pass; red never deploys. The mechanism is unchanged from the pre-v0 flow, with the attestation now at schema 3 carrying the shadow plan block:
+Both `dev` and `main` auto-deploy to the Mac mini servers on a green full pass; red never deploys. The attestation is schema 4, with the required-job manifest and shadow plan block:
 
-1. A PR runs the full evidence suite; `record-ci-attestation` writes `deployment-attestation.json` (schema 3, required-job manifest, non-gating policy, shadow plan, tested tree).
+1. A PR runs the full evidence suite; `record-ci-attestation` writes `deployment-attestation.json` (schema 4, required-job manifest, non-gating policy, shadow plan, tested tree).
 2. After merge, `publish-deployment-ref` re-verifies the merged PR's checks, the attestation, and the tested tree, then advances `elef-deploy-dev` or `elef-deploy-main` (fast-forward only).
 3. The machine-local watcher builds and starts the matching Compose instance. See the [Mac mini deployment runbook](mac-mini-deployment.md#automatic-deployment).
 
 There are no exemptions: the verifier gates `dev` and `main` identically, and with enforcement off every merge to either branch passes full PR CI. `dev` may still go red after merge (flakes, systemic failures) — that is what the slow lane surfaces and the shepherd loop cleans up — but no branch is exempt from the full-suite gate, and nothing in this doc authorizes leaving `dev` red.
+
+Schema 4 versions the expanded evidence-job manifest. The deployment verifier rejects schema 3 attestations; any PR whose CI was recorded before this contract change must rerun CI before its merge can authorize deployment.
 
 ## Manual promotion (user only)
 

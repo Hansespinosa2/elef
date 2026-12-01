@@ -71,6 +71,9 @@ def terminate_process_group(process: subprocess.Popen, grace_s: float = 5.0) -> 
         return
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
+        # Reap the direct child as soon as it exits, but continue checking the
+        # process group because descendants can outlive it and retain pipes.
+        process.poll()
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:

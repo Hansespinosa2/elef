@@ -149,14 +149,14 @@ abort "the attestation must name the required CI jobs and non-gating measurement
     attestation_run.include?("required_jobs: $required_jobs") &&
     attestation_run.include?("non_gating_measurements: $non_gating_measurements") &&
     attestation_run.include?('["native-performance"]')
-abort "the attestation must record the schema-3 shadow plan block" unless
-  attestation_run.include?("--argjson schema_version 3") &&
+abort "the attestation must record the schema-4 job manifest and shadow plan block" unless
+  attestation_run.include?("--argjson schema_version 4") &&
     attestation_run.include?("plan: $plan") &&
     attestation_run.include?('"mode":"shadow"') &&
     attestation_run.include?("tooling/ci_affected.py")
 verifier = File.read(File.expand_path("../../../../tooling/release/verify-deployment-authorization", __dir__))
 abort "the verifier must validate the benchmark policy and required-job manifest" unless
-  verifier.include?(".schema_version == 3") &&
+  verifier.include?(".schema_version == 4") &&
     verifier.include?(".required_jobs == $required_jobs") &&
     verifier.include?('.non_gating_measurements == ["native-performance"]') &&
     verifier.include?('.plan.mode == "shadow"') &&

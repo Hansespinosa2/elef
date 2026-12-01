@@ -20,7 +20,7 @@ const slowLane = workflows.get("slow-lane.yml")
 const dependabot = await readFile(path.join(repoRoot, ".github/dependabot.yml"), "utf8")
 
 function jobBlock(workflow, file, name) {
-  const headings = [...workflow.matchAll(/^  ([a-z0-9-]+):$/gm)]
+  const headings = [...workflow.matchAll(/^  ([a-z0-9_-]+):$/gm)]
   const index = headings.findIndex(match => match[1] === name)
   assert.ok(index >= 0, `${file} is missing the ${name} job`)
   const start = headings[index].index
@@ -38,9 +38,9 @@ function runBodies(workflow) {
   const lines = workflow.split("\n")
   const bodies = []
   for (let index = 0; index < lines.length; index += 1) {
-    const header = /^(\s*)run:\s*\|[+-]?\s*$/.exec(lines[index])
+    const header = /^([ ]*)(-[ ]+)?run:\s*[|>][+-]?\s*$/.exec(lines[index])
     if (!header) continue
-    const indentation = header[1].length
+    const indentation = header[1].length + (header[2]?.length ?? 0)
     const body = []
     for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
       const line = lines[cursor]
@@ -52,16 +52,32 @@ function runBodies(workflow) {
   return bodies
 }
 
+function actionReferences(workflow) {
+  return [...workflow.matchAll(/^[ ]*(?:-[ ]+)?uses:\s*([^\s#]+)/gm)].map(match => match[1])
+}
+
+const parserCanary = [
+  "jobs:",
+  "  scan_ruby:",
+  "    steps:",
+  "      - uses: actions/checkout@0123456789012345678901234567890123456789",
+  "      - run: >-",
+  "          echo ${{ github.ref_name }}"
+].join("\n")
+assert.deepEqual(actionReferences(parserCanary), ["actions/checkout@0123456789012345678901234567890123456789"])
+assert.deepEqual(runBodies(parserCanary), ["          echo ${{ github.ref_name }}"])
+assert.match(parserCanary, /^  ([a-z0-9_-]+):$/m, "job parsing must recognize underscore IDs such as scan_ruby")
+
 // Every external Action is pinned to an immutable commit. Dependabot keeps
 // those reviewed pins current through the github-actions ecosystem updater.
 assert.match(dependabot, /package-ecosystem:\s*github-actions/, "Dependabot must update pinned GitHub Actions")
 for (const [file, workflow] of workflows) {
-  const actionRefs = [...workflow.matchAll(/^\s*uses:\s*([^\s#]+)/gm)].map(match => match[1])
+  const actionRefs = actionReferences(workflow)
   for (const reference of actionRefs) {
     if (reference.startsWith("./")) continue
     assert.match(reference, /@[0-9a-f]{40}$/, `${file} action must use a full commit SHA: ${reference}`)
   }
-  for (const match of workflow.matchAll(/^\s*uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}\s*$/gm)) {
+  for (const match of workflow.matchAll(/^[ ]*(?:-[ ]+)?uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}\s*$/gm)) {
     const actionBlock = workflow.slice(match.index, match.index + 180)
     assert.match(actionBlock, /\n\s+with:\n\s+toolchain:\s+stable(?:\s|$)/, `${file} must specify stable explicitly when rust-toolchain is SHA-pinned`)
   }
@@ -71,7 +87,7 @@ for (const [file, workflow] of workflows) {
   const jobsStart = workflow.search(/^jobs:\s*$/m)
   if (jobsStart >= 0) {
     const jobsSource = workflow.slice(jobsStart)
-    const jobHeads = [...jobsSource.matchAll(/^  ([a-z0-9-]+):\s*$/gm)]
+    const jobHeads = [...jobsSource.matchAll(/^  ([a-z0-9_-]+):\s*$/gm)]
     for (let index = 0; index < jobHeads.length; index += 1) {
       const start = jobHeads[index].index
       const end = index + 1 < jobHeads.length ? jobHeads[index + 1].index : jobsSource.length
@@ -83,7 +99,7 @@ for (const [file, workflow] of workflows) {
 
   const interpolatedRuns = runBodies(workflow).filter(body => /\$\{\{/.test(body))
   assert.deepEqual(interpolatedRuns, [], `${file} must pass workflow values to shell steps through env, not expression interpolation`)
-  assert.doesNotMatch(workflow, /^\s*run:\s*[^|\n].*\$\{\{/m, `${file} inline shell commands must not interpolate expressions`)
+  assert.doesNotMatch(workflow, /^[ ]*(?:-[ ]+)?run:\s*[^|>\n].*\$\{\{/m, `${file} inline shell commands must not interpolate expressions`)
 }
 
 // The evidence artifact remains manual-only, and release writes are scoped
@@ -94,7 +110,7 @@ assert.match(release, /^permissions:\s*\{\}\s*$/m, "desktop release must default
 assert.match(releasePermissions.get("macos"), /permissions:\n      contents: write/, "macOS release creation needs only contents write")
 assert.match(releasePermissions.get("arch-asset"), /permissions:\n      contents: write/, "Arch release uploads need only contents write")
 assert.match(releasePermissions.get("publish"), /permissions:\n      contents: write/, "release publication needs only contents write")
-assert.match(releasePermissions.get("aur-publish"), /permissions:\n      contents: read/, "AUR publication must not receive repository write access")
+assert.match(releasePermissions.get("aur-publish"), /permissions:\n      contents: write/, "AUR publication must update the public release notes after publishing")
 
 assert.match(prHygiene, /if: github\.actor != 'dependabot\[bot\]'/, "description hygiene must use the actor identity for Dependabot")
 assert.doesNotMatch(prHygiene, /startsWith\([^\n]*dependabot\//, "PR hygiene must not infer the actor from the branch prefix")

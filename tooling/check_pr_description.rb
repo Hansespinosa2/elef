@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "uri"
 
 module PullRequestDescription
   REQUIRED_SECTIONS = [
@@ -17,7 +18,7 @@ module PullRequestDescription
   ].freeze
 
   IMAGE_REF = /!\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)/.freeze
-  HOSTED_SCREENSHOT_URL = %r!\Ahttps://(?:github\.com/user-attachments/assets/[A-Za-z0-9._-]+|user-images\.githubusercontent\.com/[A-Za-z0-9._/-]+|raw\.githubusercontent\.com/Hansespinosa2/elef/pr-screenshot-assets/[A-Za-z0-9._/-]+)\z!i.freeze
+  HOSTED_SCREENSHOT_URL = %r!\Ahttps://(?:github\.com/user-attachments/assets/[A-Za-z0-9._-]+|user-images\.githubusercontent\.com/(?:[A-Za-z0-9._/-]|%[0-9a-f]{2})+|raw\.githubusercontent\.com/Hansespinosa2/elef/pr-screenshot-assets/(?:[A-Za-z0-9._/-]|%[0-9a-f]{2})+)\z!i.freeze
   SCREENSHOT_PATH = %r!(?:\A|/)(?:pr-shots|pr-screenshots|screenshots|desktop-library-ui-parity)(?:/|\z)!i.freeze
   SCREENSHOT_FILENAME = %r!(?:before|after|screenshot|screen-shot|capture)[^/]*\.(?:png|jpe?g|webp|gif|bmp|tiff?)\z!i.freeze
   RASTER_IMAGE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?)\z/i.freeze
@@ -72,7 +73,25 @@ module PullRequestDescription
   def self.hosted_screenshot_url?(url)
     return false unless HOSTED_SCREENSHOT_URL.match?(url)
 
-    !url.split("/").include?("..")
+    uri = URI.parse(url)
+    decoded_path = URI::DEFAULT_PARSER.unescape(uri.path)
+    segments = decoded_path.split("/", -1)
+    return false if segments.any? do |segment|
+      segment == "." || segment == ".." || segment.include?("\\") || segment.include?("%") || segment.match?(/[\x00-\x1f\x7f]/)
+    end
+
+    case uri.host.downcase
+    when "github.com"
+      segments.length == 4 && segments[1, 2] == %w[user-attachments assets] && !segments[3].empty?
+    when "user-images.githubusercontent.com"
+      segments.length > 1 && segments[1..].all? { |segment| !segment.empty? }
+    when "raw.githubusercontent.com"
+      segments.length > 4 && segments[1, 3] == %w[Hansespinosa2 elef pr-screenshot-assets] && segments[4..].all? { |segment| !segment.empty? }
+    else
+      false
+    end
+  rescue URI::InvalidURIError, ArgumentError
+    false
   end
 
   def self.blocked_screenshot_asset_path?(path)

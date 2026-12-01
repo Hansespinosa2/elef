@@ -36,9 +36,16 @@ DOCKER_ARGS_FILE="$tmp/args" ELEF_DEVELOPMENT_ENV_FILE="$tmp/missing.env" \
   "$SCRIPT" help >/dev/null
 DOCKER_ARGS_FILE="$tmp/args" ELEF_DEVELOPMENT_ENV_FILE="$tmp/env" \
   PATH="$tmp/bin:$PATH" "$SCRIPT" logs
-mapfile -t docker_args < "$tmp/args"
-[[ "${docker_args[-2]}" == "logs" && "${docker_args[-1]}" == "--follow" ]]
-! grep -Fxq '' "$tmp/args"
+docker_args=()
+while IFS= read -r docker_arg; do
+  docker_args+=("$docker_arg")
+done < "$tmp/args"
+docker_arg_count="${#docker_args[@]}"
+[[ "${docker_args[$((docker_arg_count - 2))]}" == "logs" && "${docker_args[$((docker_arg_count - 1))]}" == "--follow" ]]
+if grep -Fxq '' "$tmp/args"; then
+  echo "development instance logs passed an empty Docker argument" >&2
+  exit 1
+fi
 
 assert_active_line_rejects_comments
 

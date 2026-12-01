@@ -83,6 +83,26 @@ class CheckPrDescriptionTest < Minitest::Test
     assert_empty PullRequestDescription.errors(body)
   end
 
+  def test_accepts_percent_encoded_scratch_asset_filenames
+    body = VALID_BODY
+      .sub("https://github.com/user-attachments/assets/before-image-id", "https://raw.githubusercontent.com/Hansespinosa2/elef/pr-screenshot-assets/pr-shots/before%20image.png")
+      .sub("https://github.com/user-attachments/assets/after-image-id", "https://raw.githubusercontent.com/Hansespinosa2/elef/pr-screenshot-assets/pr-shots/after%20image.png")
+
+    assert_empty PullRequestDescription.errors(body)
+  end
+
+  def test_rejects_encoded_path_traversal_in_scratch_asset_urls
+    body = VALID_BODY.sub(
+      "https://github.com/user-attachments/assets/before-image-id",
+      "https://raw.githubusercontent.com/Hansespinosa2/elef/pr-screenshot-assets/pr-shots/%2e%2e/secret.png"
+    )
+
+    assert_includes(
+      PullRequestDescription.errors(body),
+      "screenshots must use GitHub-hosted attachment URLs or the pr-screenshot-assets scratch branch; repository paths and other hosts are not accepted"
+    )
+  end
+
   def test_rejects_unhosted_screenshot_urls
     body = VALID_BODY.sub("https://github.com/user-attachments/assets/before-image-id", "screenshots/before.png")
 

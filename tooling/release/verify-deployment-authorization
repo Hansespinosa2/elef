@@ -195,7 +195,7 @@ if ! jq -e \
   ' .pr_number == $pr
     and .workflow_run_id == $run
     and .run_attempt == $attempt
-    and .schema_version == 3
+    and .schema_version == 4
     and .required_jobs == $required_jobs
     and .non_gating_measurements == ["native-performance"]
     and .plan.mode == "shadow"
