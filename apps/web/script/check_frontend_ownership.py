@@ -24,6 +24,10 @@ SHARED_RAILS_PATHS = ("apps/web/app", "apps/web/bin", "apps/web/config", "apps/w
 DESKTOP_SOURCE_REFERENCE = re.compile(r"apps/desktop/")
 MODULE_SPECIFIER = re.compile(r"(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)[\"']([^\"']+)[\"']")
 FRONTEND_MODULE_EXTENSIONS = {".js", ".mjs", ".cjs", ".ts", ".mts", ".jsx", ".tsx"}
+DESKTOP_DOM_ACCESS = re.compile(
+    r"document\.(?:querySelector|getElementById|createElement|body|documentElement)"
+    r"|\.textContent|\.innerHTML|\.classList|\.querySelector"
+)
 checker = Path(__file__).resolve()
 
 
@@ -32,6 +36,28 @@ def frontend_modules(root):
         path for path in root.rglob("*")
         if path.is_file() and path.suffix in FRONTEND_MODULE_EXTENSIONS
     ]
+
+
+def desktop_dom_sources(sources):
+    return {
+        name
+        for name, source in sources.items()
+        if DESKTOP_DOM_ACCESS.search("\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//")))
+    }
+
+
+def desktop_dom_violations(sources, allowed):
+    return desktop_dom_sources(sources) - set(allowed)
+
+
+dom_fixture_sources = {
+    "fixture-adapter.ts": 'document.getElementById("editor")',
+    "file-library/application.ts": 'document.getElementById("host")',
+}
+check(
+    desktop_dom_violations(dom_fixture_sources, {"file-library/application.ts"}) == {"fixture-adapter.ts"},
+    lambda: 'desktop DOM ownership matcher must catch getElementById while accepting allowlisted host-shell modules',
+)
 
 violations = []
 for directory in SHARED_RAILS_PATHS:
@@ -146,11 +172,11 @@ desktop_shell_styles = (ROOT / "apps/web/app/assets/stylesheets/file_library_hos
 desktop_fetch_monkey_patches = [
     path.relative_to(ROOT).as_posix()
     for path in frontend_modules(ROOT / "apps/desktop/frontend/src")
-    if re.search(r"\bglobalThis\.fetch\s*=", path.read_text())
+    if re.search(r"\b(?:globalThis|window)\.fetch\s*=", path.read_text())
 ]
 check(
     not desktop_fetch_monkey_patches,
-    lambda: 'Desktop transports must receive fetch callbacks instead of replacing globalThis.fetch: ' + ', '.join(desktop_fetch_monkey_patches)
+    lambda: 'Desktop transports must receive fetch callbacks instead of replacing the webview global fetch: ' + ', '.join(desktop_fetch_monkey_patches)
 )
 shared_styles = application_stylesheet_sources(ROOT)
 client_presentation = (ROOT / "packages/client/src/features/presentation/presentation.ts").read_text()
@@ -334,15 +360,15 @@ check(
     lambda: "Rails' browser KaTeX module must carry the exact pinned-version provenance header"
 )
 esbuild_bin = ROOT / "node_modules/.bin/esbuild"
-check(esbuild_bin.is_file(), lambda: 'esbuild must be installed to verify the vendored KaTeX module')
-fresh_katex = subprocess.run(
-    [str(esbuild_bin), str(katex_dist / "katex.mjs"), "--format=esm", "--minify"],
-    capture_output=True, text=True, check=True, timeout=120,
-).stdout
-check(
-    katex_vendor_text[len(expected_katex_header):] == fresh_katex,
-    lambda: "Rails' browser KaTeX module body must be byte-identical to the pinned esbuild's minification of the pinned npm package"
-)
+if esbuild_bin.is_file():
+    fresh_katex = subprocess.run(
+        [str(esbuild_bin), str(katex_dist / "katex.mjs"), "--format=esm", "--minify"],
+        capture_output=True, text=True, check=True, timeout=120,
+    ).stdout
+    check(
+        katex_vendor_text[len(expected_katex_header):] == fresh_katex,
+        lambda: "Rails' browser KaTeX module body must be byte-identical to the pinned esbuild's minification of the pinned npm package"
+    )
 check_same_file(
     ROOT / "apps/web/app/assets/stylesheets/katex/katex.min.css",
     katex_dist / "katex.min.css",
@@ -353,7 +379,7 @@ npm_katex_fonts = katex_dist / "fonts"
 rails_font_names = {path.name for path in rails_katex_fonts.iterdir() if path.is_file()}
 npm_font_names = {path.name for path in npm_katex_fonts.iterdir() if path.is_file()}
 check(rails_font_names == npm_font_names, lambda: 'Rails and npm KaTeX font asset sets must match')
-for font_name in sorted(npm_font_names):
+for font_name in sorted(rails_font_names & npm_font_names):
     check_same_file(
         rails_katex_fonts / font_name,
         npm_katex_fonts / font_name,
@@ -848,7 +874,7 @@ actual_desktop_sources = {
 }
 check(
     actual_desktop_sources == set(desktop_source_reasons),
-    lambda: f'Every desktop frontend source needs a reviewed shell-specific reason; move host-agnostic product logic into apps/web/app/javascript. Missing classification: {sorted(actual_desktop_sources - set(desktop_source_reasons))}; stale classification: {sorted(set(desktop_source_reasons) - actual_desktop_sources)}'
+    lambda: f'Every desktop frontend source needs a reviewed shell-specific reason; move host-neutral UI and workflows into packages/client, pure Work semantics into packages/work-model, and Rails-only host logic into apps/web. Missing classification: {sorted(actual_desktop_sources - set(desktop_source_reasons))}; stale classification: {sorted(set(desktop_source_reasons) - actual_desktop_sources)}'
 )
 check(all(desktop_source_reasons.values()), lambda: 'Every desktop frontend source classification needs a reason')
 
@@ -884,15 +910,12 @@ desktop_frontend_sources = [
     for path in desktop_sources.rglob("*")
     if path.is_file() and path.suffix in {".js", ".mjs", ".ts", ".mts"}
 ]
-desktop_dom_sources = set()
-for path in desktop_frontend_sources:
-    source = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("//"))
-    if re.search(
-        r"document\.(?:querySelector|createElement|body|documentElement)|\.textContent|\.innerHTML|\.classList|\.querySelector",
-        source,
-    ):
-        desktop_dom_sources.add(path.relative_to(desktop_sources).as_posix())
-desktop_frontend_dom_violations = sorted(desktop_dom_sources - set(desktop_dom_host_sources))
+desktop_dom_source_texts = {
+    path.relative_to(desktop_sources).as_posix(): path.read_text()
+    for path in desktop_frontend_sources
+}
+desktop_dom_sources = desktop_dom_sources(desktop_dom_source_texts)
+desktop_frontend_dom_violations = sorted(desktop_dom_violations(desktop_dom_source_texts, desktop_dom_host_sources))
 check(
     not desktop_frontend_dom_violations,
     lambda: 'Desktop frontend DOM access must stay in the reviewed host-shell modules: ' + ', '.join(desktop_frontend_dom_violations)

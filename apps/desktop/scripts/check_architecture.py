@@ -74,10 +74,51 @@ def cfg_matches(expression, *, desktop_dev: bool, webdriver: bool, target_os: st
     _, name, value = expression
     features = {"desktop-dev": desktop_dev, "webdriver": webdriver}
     if name == "feature":
-        return features.get(value, False)
+        return features[value]
     if name == "target_os":
         return target_os == value
-    return False
+    if name == "target_family":
+        return value == "unix" and target_os in {"linux", "macos"}
+    raise ValueError(f"unsupported Rust cfg predicate: {name} = {value!r}")
+
+
+def validate_cfg(expression) -> None:
+    operator = expression[0]
+    if operator in {"all", "any"}:
+        for item in expression[1]:
+            validate_cfg(item)
+        return
+    if operator == "not":
+        if len(expression[1]) != 1:
+            raise ValueError("Rust cfg not(...) must contain exactly one predicate")
+        validate_cfg(expression[1][0])
+        return
+    if operator != "equals":
+        raise ValueError(f"unsupported Rust cfg expression: {operator}")
+
+    _, name, value = expression
+    supported_values = {
+        "feature": {"desktop-dev", "webdriver"},
+        "target_os": {"linux", "macos"},
+        "target_family": {"unix"},
+    }
+    if name not in supported_values:
+        raise ValueError(f"unsupported Rust cfg predicate: {name} = {value!r}")
+    if value not in supported_values[name]:
+        raise ValueError(f"unsupported Rust cfg value: {name} = {value!r}")
+
+
+check(
+    cfg_matches(parse_cfg('all(target_os = "macos", target_family = "unix")'), desktop_dev=False, webdriver=False, target_os="macos"),
+    lambda: 'cfg matcher must model the Unix target family used by macOS',
+)
+try:
+    validate_cfg(parse_cfg('target_vendor = "apple"'))
+except ValueError:
+    unsupported_cfg_rejected = True
+else:
+    unsupported_cfg_rejected = False
+check(unsupported_cfg_rejected, lambda: 'cfg validator must reject predicates outside its modeled target matrix')
 
 
 def handler_matrix(source: str):
@@ -91,6 +132,7 @@ def handler_matrix(source: str):
     for match in pattern.finditer(source):
         try:
             cfg = parse_cfg(match.group("cfg"))
+            validate_cfg(cfg)
         except ValueError as error:
             check(False, lambda: f"invalid Rust cfg on invoke handler: {error}")
             continue
@@ -110,6 +152,7 @@ def check_cfg_behavior(label: str, source: str, item_pattern: str, expected) -> 
         return
     try:
         cfg = parse_cfg(match.group("cfg"))
+        validate_cfg(cfg)
     except ValueError as error:
         check(False, lambda: f"{label} has an invalid cfg gate: {error}")
         return
@@ -590,10 +633,12 @@ check(
 check('import "./composed_renderer.js"' in renderer_worker, lambda: 'the desktop worker must load the same renderer bundle as Rails')
 package_bundle = REPO_ROOT / "packages" / "editor-runtime" / "dist" / "composed_renderer.js"
 desktop_bundle = REPO_ROOT / "apps" / "desktop" / "frontend" / "dist" / "assets" / "composed_renderer.js"
+check(package_bundle.is_file(), lambda: 'build the editor-runtime composed renderer before checking the shared renderer bundle')
 check(desktop_bundle.is_file(), lambda: 'build the desktop frontend before checking the shared renderer bundle')
-package_hash = hashlib.sha256(package_bundle.read_bytes()).hexdigest()
-desktop_hash = hashlib.sha256(desktop_bundle.read_bytes()).hexdigest()
-check(package_hash == desktop_hash, lambda: 'package and desktop renderer bundle hashes differ; run npm run build:packages')
+if package_bundle.is_file() and desktop_bundle.is_file():
+    package_hash = hashlib.sha256(package_bundle.read_bytes()).hexdigest()
+    desktop_hash = hashlib.sha256(desktop_bundle.read_bytes()).hexdigest()
+    check(package_hash == desktop_hash, lambda: 'package and desktop renderer bundle hashes differ; run npm run build:packages')
 check(
     not re.search('def (?:editor_blocks|editable_region_for_block|utf16_range)\\b', document_model),
     lambda: 'Rails must not retain a second editor-map implementation'
