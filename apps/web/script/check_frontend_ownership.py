@@ -125,6 +125,8 @@ assert not desktop_protocol_violations, (
 
 build = (ROOT / "apps/desktop/frontend/build.mjs").read_text()
 desktop_main = (ROOT / "apps/desktop/frontend/src/main.js").read_text()
+desktop_editor_runtime_dev = (ROOT / "apps/desktop/frontend/src/editor-runtime-dev.js").read_text()
+desktop_editor_runtime_stable = (ROOT / "apps/desktop/frontend/src/editor-runtime-stable.js").read_text()
 tauri_config = json.loads((ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text())
 desktop_scripts = json.loads((ROOT / "apps/desktop/frontend/package.json").read_text())["scripts"]
 desktop_application = (ROOT / "apps/desktop/frontend/src/file-library/application.ts").read_text()
@@ -445,7 +447,9 @@ assert 'import "../../../../apps/web/app/assets/stylesheets/application.css"' in
 assert "startFileLibraryApplication" in desktop_main and "document.querySelector" not in desktop_main, (
     "the desktop entry point must only wire native services into the shared application"
 )
-assert 'from "@elef/editor-runtime"' in desktop_main, "desktop must consume the shared Stimulus editor runtime package"
+assert 'from "#desktop/editor-runtime"' in desktop_main, "desktop must consume its profile-selected shared Stimulus editor runtime"
+assert 'from "@elef/editor-runtime"' in desktop_editor_runtime_dev, "desktop Dev must consume the shared Stimulus editor runtime package"
+assert 'from "@elef/editor-runtime"' in desktop_editor_runtime_stable, "desktop Stable must consume the shared Stimulus editor runtime package"
 assert "@tauri-apps/" not in desktop_application and "desktop/" not in desktop_application, (
     "the shared file-library application must depend on injected host services, not desktop code"
 )
