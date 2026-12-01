@@ -381,7 +381,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     end
     screened_sources = []
     begin
-      search.send(:project_sources, [entry], ["needle"], lambda do |_work, _title, _aliases, source, _matches|
+      search.send(:project_sources, [entry], ["needle"], lambda do |_work, _title, _aliases, source, _matches = nil|
         screened_sources << source
       end, max_render_bytes: 10, max_batch_bytes: 100)
     ensure
