@@ -63,6 +63,13 @@ pub fn init<R: Runtime>(cb: Box<SingleInstanceCallback<R>>) -> TauriPlugin<R> {
                             socket_cleanup(&socket);
                             listen_for_other_instances(&socket, app.clone(), cb);
                         }
+                        ErrorKind::InvalidInput => {
+                            tracing::error!(
+                                "single_instance launch payload exceeded limit - exiting: {}",
+                                e
+                            );
+                            std::process::exit(1);
+                        }
                         _ => {
                             tracing::debug!(
                                 "single_instance failed to notify - launching normally: {}",

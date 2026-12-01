@@ -113,6 +113,8 @@ impl Library {
 
     /// Lists this work folder's snapshots newest first. Read-only: never prunes.
     pub fn list_snapshots(&self, id: &str) -> Result<Vec<SnapshotInfo>, CoreError> {
+        let lock = self.write_lock(id);
+        let _guard = lock.lock().expect("work folder write lock poisoned");
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
         let dir = self.ensure_migrated_snapshot_dir(&record.id)?;
