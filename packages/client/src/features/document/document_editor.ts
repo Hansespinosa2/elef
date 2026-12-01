@@ -263,7 +263,7 @@ export class DocumentEditor extends ProjectionEditorCore {
     this.initializeProjectionCore({
       getMap: () => this.map,
       getRoot: () => this.projectionTarget,
-      getEditor: () => this.readyEditor ?? this.cachedEditor,
+      getEditor: () => this.editorController,
       getSelection: () => window.getSelection(),
       hasEditorHost: () => Boolean(this.element),
       captureCaret: () => this.captureCaret(),
