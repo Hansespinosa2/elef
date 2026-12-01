@@ -66,6 +66,9 @@ export default class extends Controller {
 
   disconnect() {
     this.active = false
+    const database = this.database
+    this.database = null
+    Promise.resolve(database).then((opened) => opened?.close()).catch(() => {})
     if (this.hasConflictTarget) {
       this.conflictTarget.removeEventListener("cancel", this.preventConflictDismiss)
       this.conflictTarget.removeEventListener("click", this.resolveConflictClick)

@@ -71,6 +71,28 @@ test("the Rails transport saves the live editor source without requesting a sour
   assert.equal(dispatchedEvents.includes("elef:before-save"), false)
 })
 
+test("disconnect closes the IndexedDB connection after its open request settles", async () => {
+  let closed = 0
+  const database = { close() { closed += 1 } }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: { querySelector: () => null },
+    active: true,
+    database: Promise.resolve(database),
+    flow: { dispose() {} },
+    editorReadyCleanup: null,
+    requestTimeout: null,
+    requestController: null,
+    hasConflictTarget: false
+  })
+
+  controller.disconnect()
+  await Promise.resolve()
+
+  assert.equal(closed, 1)
+  assert.equal(controller.database, null)
+})
+
 test("Rails autosave rebuilds its payload after recovery storage finishes", async () => {
   const sourceField = { name: "presentation[source]", value: "# Before" }
   const titleField = { name: "presentation[title]", value: "Before" }
