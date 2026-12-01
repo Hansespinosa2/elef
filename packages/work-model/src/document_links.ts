@@ -2,8 +2,11 @@ import { projectMarkdownComments } from "./markdown_comments.js"
 import { projectFrontMatterComments } from "./front_matter_comments.js"
 import { initialFrontMatter, topLevelFrontMatterField } from "./style_vocab.js"
 
-const DOCUMENT_LINK_COMMENT_OPEN_ESCAPE = "<![elef-comment-open!--"
-const DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE = "<![elef-comment-close!--"
+// V2 markers contain `]`, which the link-title grammar excludes. They are reserved
+// transport syntax; the encoder doubles literal marker text before writing it.
+const DOCUMENT_LINK_COMMENT_OPEN_ESCAPE = "<![elef-comment-open]!--v2"
+const DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE = "<![elef-comment-close]!--v2"
+const DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE = "<![elef-comment-unmatched-open]!--v2"
 
 export interface DocumentLinkToken {
   title: string;
@@ -68,19 +71,35 @@ export function parseDocumentLinkAt(source: string, start = 0): DocumentLinkToke
 function decodeDocumentLinkTitle(source: string): string {
   let title = ""
   let insideEncodedComment = false
+  const singleCloseEscapes = singleCommentCloseEscapeOffsets(source)
+  let closeEscapeIndex = 0
   for (let index = 0; index < source.length;) {
-    if (source.startsWith(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, index)) {
+    if (source.startsWith(DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE, index)) {
+      const afterEscape = index + DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE.length
+      if (source.startsWith(DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE, afterEscape)) {
+        title += DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE
+        index = afterEscape + DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE.length
+      } else {
+        title += "<!--"
+        index = afterEscape
+      }
+    } else if (source.startsWith(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, index)) {
       const afterEscape = index + DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.length
       if (source.startsWith(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, afterEscape)) {
         title += DOCUMENT_LINK_COMMENT_OPEN_ESCAPE
         index = afterEscape + DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.length
-      } else if (hasSingleCommentCloseEscape(source, afterEscape)) {
-        title += "<!--"
-        insideEncodedComment = true
-        index = afterEscape
       } else {
-        title += DOCUMENT_LINK_COMMENT_OPEN_ESCAPE
-        index = afterEscape
+        while (singleCloseEscapes[closeEscapeIndex] !== undefined && singleCloseEscapes[closeEscapeIndex]! < afterEscape) {
+          closeEscapeIndex += 1
+        }
+        if (singleCloseEscapes[closeEscapeIndex] !== undefined) {
+          title += "<!--"
+          insideEncodedComment = true
+          index = afterEscape
+        } else {
+          title += DOCUMENT_LINK_COMMENT_OPEN_ESCAPE
+          index = afterEscape
+        }
       }
     } else if (source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, index)) {
       const afterEscape = index + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
@@ -91,9 +110,15 @@ function decodeDocumentLinkTitle(source: string): string {
         title += "-->"
         insideEncodedComment = false
         index = afterEscape
+        if (singleCloseEscapes[closeEscapeIndex] === index - DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length) {
+          closeEscapeIndex += 1
+        }
       } else {
         title += DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE
         index = afterEscape
+        if (singleCloseEscapes[closeEscapeIndex] === index - DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length) {
+          closeEscapeIndex += 1
+        }
       }
     } else {
       title += source[index] ?? ""
@@ -103,30 +128,44 @@ function decodeDocumentLinkTitle(source: string): string {
   return title
 }
 
-function hasSingleCommentCloseEscape(source: string, from: number): boolean {
-  let index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, from)
-  while (index >= 0) {
+function singleCommentCloseEscapeOffsets(source: string): number[] {
+  const offsets: number[] = []
+  for (let index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE); index >= 0;) {
     const afterEscape = index + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
-    if (!source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)) return true
-    index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length)
+    if (source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)) {
+      index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length)
+    } else {
+      offsets.push(index)
+      index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)
+    }
   }
-  return false
+  return offsets
 }
 
 function encodeDocumentLinkTitle(title: string): string {
   const escaped = title
     .replaceAll(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.repeat(2))
     .replaceAll(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.repeat(2))
+    .replaceAll(DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE, DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE.repeat(2))
+  const closers: number[] = []
+  for (let index = escaped.indexOf("-->"); index >= 0; index = escaped.indexOf("-->", index + 3)) closers.push(index)
   const parts: string[] = []
   let cursor = 0
+  let closerIndex = 0
   while (cursor < escaped.length) {
     const opener = escaped.indexOf("<!--", cursor)
     if (opener < 0) break
-    const closer = escaped.indexOf("-->", opener + 4)
-    if (closer < 0) break
+    while (closers[closerIndex] !== undefined && closers[closerIndex]! < opener + 4) closerIndex += 1
+    const closer = closers[closerIndex]
+    if (closer === undefined) {
+      parts.push(escaped.slice(cursor, opener), DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE)
+      cursor = opener + 4
+      continue
+    }
     parts.push(escaped.slice(cursor, opener), DOCUMENT_LINK_COMMENT_OPEN_ESCAPE)
-    parts.push(escaped.slice(opener + 4, closer), DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE)
+    parts.push(escaped.slice(opener + 4, closer).replaceAll("<!--", DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE), DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE)
     cursor = closer + 3
+    closerIndex += 1
   }
   parts.push(escaped.slice(cursor))
   return parts.join("")

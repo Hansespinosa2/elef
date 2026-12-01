@@ -75,6 +75,30 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
   const updatedNotedValue = withFrontMatterValue(notedValue, "theme", "light")
   assert.equal(updatedNotedValue, '---\ntheme: <!-- keep --> light # rationale\n---\n# Body')
   assert.equal(readStyle(updatedNotedValue).theme, "light")
+
+  assert.equal(
+    withFrontMatterValue("---\nlabel: Paul's # rationale\n---\n# Body", "label", "New label"),
+    "---\nlabel: New label # rationale\n---\n# Body"
+  )
+
+  const flow = "---\nitems: [a, # keep this note\n  b]\n---\n# Body"
+  assert.equal(
+    withFrontMatterValue(flow, "items", "[c]"),
+    "---\nitems: [c]\n# keep this note\n---\n# Body"
+  )
+  assert.equal(
+    withFrontMatterValue(flow, "items", null),
+    "---\n# keep this note\n---\n# Body"
+  )
+  const anchoredFlow = "---\nitems: &items [a, # keep this note\n  b]\n---\n# Body"
+  assert.equal(
+    withFrontMatterValue(anchoredFlow, "items", "[c]"),
+    "---\nitems: &items [c]\n# keep this note\n---\n# Body"
+  )
+  assert.equal(
+    withFrontMatterValue('---\nitems: [!foo "Paul # literal", b] # rationale\n---\n# Body', "items", "[c]"),
+    "---\nitems: [c] # rationale\n---\n# Body"
+  )
 })
 
 test("front matter key lookup matches whole keys at line start", () => {
@@ -87,6 +111,7 @@ test("front matter key lookup matches whole keys at line start", () => {
   assert.equal(frontMatterHasKey("---\n theme: dark\ntitle: x\n---\n# T", "theme"), true)
   assert.equal(frontMatterHasKey("---\ntitle: x\n---\n# T", "a.b"), false)
   assert.equal(frontMatterHasKey("---\na.b: 1\ntitle: x\n---\n# T", "a.b"), true)
+  assert.equal(withFrontMatterValue("---\n123abc: old\n---\n# Body", "123abc", "new"), "---\n123abc: new\n---\n# Body")
   assert.throws(() => frontMatterHasKey(null, "theme"), TypeError)
 })
 

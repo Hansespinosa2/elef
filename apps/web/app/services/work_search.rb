@@ -1,7 +1,8 @@
 class WorkSearch
   DEFAULT_LIMIT = 12
   MAX_LIMIT = 30
-  MAX_SOURCE_PROJECTION_BATCH_COUNT = 64
+  MAX_WORK_SEARCH_BATCH_COUNT = 64
+  MAX_SOURCE_PROJECTION_BATCH_COUNT = 32
   MAX_SOURCE_SCAN_CHARACTERS = 4 * 1024 * 1024
   MAX_SOURCE_SCAN_LINE_CHARACTERS = 256 * 1024
   WORK_TYPES = {
@@ -53,7 +54,7 @@ class WorkSearch
       end
     end
 
-    candidates.find_in_batches(batch_size: MAX_SOURCE_PROJECTION_BATCH_COUNT) do |works|
+    candidates.find_in_batches(batch_size: MAX_WORK_SEARCH_BATCH_COUNT) do |works|
       entries = searchable_entries(works, clauses.length)
       project_aliases(entries, clauses)
 
@@ -156,7 +157,7 @@ class WorkSearch
       flush_batch.call if !batch.empty? && batch_bytes + value.bytesize > max_batch_bytes
       batch << value
       batch_bytes += value.bytesize
-      flush_batch.call if batch_bytes >= max_batch_bytes || batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT
+      flush_batch.call if batch_bytes >= max_batch_bytes || batch.length >= MAX_WORK_SEARCH_BATCH_COUNT
     end
     flush_batch.call
   end
@@ -212,14 +213,14 @@ class WorkSearch
     DocumentAlias.where(work_id: relevant_ids)
       .where("octet_length(alias_name) <= ?", max_render_bytes)
       .select(:id, :work_id, Arel.sql("octet_length(alias_name) AS alias_bytes"))
-      .find_each(batch_size: MAX_SOURCE_PROJECTION_BATCH_COUNT) do |alias_record|
+      .find_each(batch_size: MAX_WORK_SEARCH_BATCH_COUNT) do |alias_record|
         bytes = alias_record.read_attribute(:alias_bytes).to_i
-        if !metadata_batch.empty? && (metadata_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT || metadata_bytes + bytes > max_batch_bytes)
+        if !metadata_batch.empty? && (metadata_batch.length >= MAX_WORK_SEARCH_BATCH_COUNT || metadata_bytes + bytes > max_batch_bytes)
           flush.call
         end
         metadata_batch << [alias_record.id, alias_record.work_id]
         metadata_bytes += bytes
-        flush.call if bytes > max_batch_bytes || metadata_batch.length >= MAX_SOURCE_PROJECTION_BATCH_COUNT
+        flush.call if bytes > max_batch_bytes || metadata_batch.length >= MAX_WORK_SEARCH_BATCH_COUNT
       end
     flush.call
 
@@ -227,15 +228,21 @@ class WorkSearch
       .where("octet_length(alias_name) > ?", max_render_bytes)
       .where("position('<!--' in alias_name) = 0")
       .select(:id, :work_id, Arel.sql("char_length(alias_name) AS alias_characters"))
-      .find_each(batch_size: MAX_SOURCE_PROJECTION_BATCH_COUNT) do |alias_record|
+      .find_each(batch_size: MAX_WORK_SEARCH_BATCH_COUNT) do |alias_record|
         entry = entries[alias_record.work_id]
         next unless entry
+
+        clause_indexes = clauses.each_index.reject do |index|
+          entry[:normalized_title].include?(clauses[index]) || entry[:alias_contexts][index]
+        end
+        next if clause_indexes.empty?
 
         contexts = stream_alias_matches(
           alias_record.id,
           alias_record.read_attribute(:alias_characters).to_i,
           clauses,
-          chunk_characters: max_scan_characters
+          chunk_characters: max_scan_characters,
+          indexes: clause_indexes
         )
         contexts.each_with_index do |context, index|
           next unless context
@@ -246,21 +253,25 @@ class WorkSearch
       end
   end
 
-  def stream_alias_matches(alias_id, alias_characters, clauses, chunk_characters: MAX_SOURCE_SCAN_CHARACTERS)
+  def stream_alias_matches(alias_id, alias_characters, clauses,
+    chunk_characters: MAX_SOURCE_SCAN_CHARACTERS,
+    indexes: clauses.each_index.to_a)
+    return Array.new(clauses.length) if indexes.empty?
+
     tail_characters = clauses.map(&:length).max.to_i + 256
     state = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
     position = 1
-    while position <= alias_characters
+    while position <= alias_characters && indexes.any? { |index| !state[:contexts][index] }
       chunk = DocumentAlias.where(id: alias_id).pick(Arel.sql("substring(alias_name from #{position} for #{chunk_characters})")).to_s
       break if chunk.empty?
 
-      feed_clause_matches(state, chunk, clauses, tail_characters)
+      feed_clause_matches(state, chunk, clauses, tail_characters, indexes)
       position += chunk.length
     end
     state[:contexts]
   end
 
-  def project_sources(entries, _clauses, add_result,
+  def project_sources(entries, clauses, add_result,
     max_render_bytes: Source::JavascriptRenderer::MAX_RENDER_BYTES,
     max_batch_bytes: Source::JavascriptRenderer::MAX_COMMENT_PROJECTION_BATCH_BYTES,
     max_source_scan_characters: MAX_SOURCE_SCAN_CHARACTERS)
@@ -357,21 +368,45 @@ class WorkSearch
 
   def stream_fenced_code_matches(work_id, source_characters, clauses, chunk_characters: MAX_SOURCE_SCAN_CHARACTERS)
     tail_characters = clauses.map(&:length).max.to_i + 256
-    state = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
+    contexts = Array.new(clauses.length)
+    block_state = nil
     line_buffer = ""
     fence = nil
     inside_comment = false
     stopped = false
+    merge_block = lambda do
+      if block_state
+        block_state[:contexts].each_with_index do |context, index|
+          contexts[index] ||= context
+        end
+      end
+      block_state = nil
+    end
     process_line = lambda do |raw_line|
-      line = raw_line.delete_suffix("\r")
       if fence
+        line = strip_markdown_quote_prefixes(raw_line, fence[:quote_depth])
+        if line.nil?
+          merge_block.call
+          fence = nil
+          process_line.call(raw_line)
+          next
+        end
+        line = strip_markdown_fence_indent(line, fence[:list_indent])
+        if line.nil?
+          merge_block.call
+          fence = nil
+          process_line.call(raw_line)
+          next
+        end
         marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(line)
         if marker && marker[1][0] == fence[:character] && marker[1].length >= fence[:length] && marker[2].strip.empty?
+          merge_block.call
           fence = nil
         else
-          feed_clause_matches(state, "#{line}\n", clauses, tail_characters)
+          feed_clause_matches(block_state, "#{line}\n", clauses, tail_characters)
         end
       else
+        line = raw_line
         visible_line = +""
         cursor = 0
         while cursor < line.length
@@ -392,9 +427,16 @@ class WorkSearch
           inside_comment = true
           cursor = opener + 4
         end
-        marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(visible_line)
+        fence_line, quote_depth, list_indent = strip_markdown_fence_prefix(visible_line)
+        marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(fence_line)
         if marker && !(marker[1].start_with?("`") && marker[2].include?("`"))
-          fence = { character: marker[1][0], length: marker[1].length }
+          fence = {
+            character: marker[1][0],
+            length: marker[1].length,
+            quote_depth: quote_depth,
+            list_indent: list_indent
+          }
+          block_state = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
         end
       end
     end
@@ -404,31 +446,107 @@ class WorkSearch
       chunk = Work.where(id: work_id).pick(Arel.sql("substring(source from #{position} for #{chunk_characters})")).to_s
       break if chunk.empty?
 
-      lines = (line_buffer + chunk).split("\n", -1)
-      line_buffer = lines.pop.to_s
-      lines.each do |line|
-        process_line.call(line)
-        break if stopped
+      buffer = line_buffer + chunk
+      line_start = 0
+      reached_end = position + chunk.length - 1 >= source_characters
+      index = 0
+      while index < buffer.length
+        character = buffer[index]
+        if character == "\r" || character == "\n"
+          break if character == "\r" && index + 1 == buffer.length && !reached_end
+
+          process_line.call(buffer.slice(line_start...index).to_s)
+          index += 1 if character == "\r" && buffer[index + 1] == "\n"
+          line_start = index + 1
+        end
+        index += 1
       end
+      line_buffer = buffer.slice(line_start..).to_s
       stopped = true if line_buffer.length > MAX_SOURCE_SCAN_LINE_CHARACTERS
       position += chunk.length
     end
     process_line.call(line_buffer) if !stopped && !line_buffer.empty?
+    merge_block.call
 
-    contexts = state[:contexts]
     {
       field_matches: contexts.map { |context| context ? :content : nil },
       contexts: contexts
     }
   end
 
-  def feed_clause_matches(state, text, clauses, tail_characters)
+  def strip_markdown_fence_prefix(line)
+    cursor = 0
+    quote_depth = 0
+    list_indent = 0
+    loop do
+      whitespace = /\A[ \t]{0,3}/.match(line.slice(cursor..).to_s)&.[](0).to_s
+      cursor += whitespace.length
+      if line[cursor] == ">"
+        quote_depth += 1
+        cursor += 1
+        cursor += 1 if line[cursor] == " " || line[cursor] == "\t"
+        next
+      end
+      list_marker = /\A(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.match(line.slice(cursor..).to_s)
+      if list_marker
+        list_indent += markdown_indent_columns(whitespace) + markdown_indent_columns(list_marker[0])
+        cursor += list_marker[0].length
+        next
+      end
+      break
+    end
+    [line.slice(cursor..).to_s, quote_depth, list_indent]
+  end
+
+  def strip_markdown_fence_indent(line, columns)
+    return line if columns.zero?
+    return "" if line.strip.empty?
+
+    cursor = 0
+    indentation = 0
+    while cursor < line.length && indentation < columns
+      case line[cursor]
+      when " "
+        indentation += 1
+      when "\t"
+        indentation += 4 - (indentation % 4)
+      else
+        break
+      end
+      cursor += 1
+    end
+    return nil if indentation < columns
+
+    line.slice(cursor..).to_s
+  end
+
+  def markdown_indent_columns(value)
+    value.each_char.sum { |character| character == "\t" ? 4 : 1 }
+  end
+
+  def strip_markdown_quote_prefixes(line, quote_depth)
+    return line if quote_depth.zero?
+
+    cursor = 0
+    quote_depth.times do
+      whitespace = /\A[ \t]{0,3}/.match(line.slice(cursor..).to_s)&.[](0).to_s
+      cursor += whitespace.length
+      return nil unless line[cursor] == ">"
+
+      cursor += 1
+      cursor += 1 if line[cursor] == " " || line[cursor] == "\t"
+    end
+    line.slice(cursor..).to_s
+  end
+
+  def feed_clause_matches(state, text, clauses, tail_characters, indexes = nil)
     return if text.empty?
 
     normalized_text = normalize(text)
     normalized = normalize(state[:normalized_tail] + normalized_text)
     raw = state[:raw_tail] + text
-    clauses.each_with_index do |clause, index|
+    (indexes || clauses.each_index).each do |index|
+      clause = clauses[index]
       next if state[:contexts][index] || !normalized.include?(clause)
 
       state[:contexts][index] = normalize(raw).include?(clause) ? context_for(raw, clause) : context_for(clause, clause)

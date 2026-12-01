@@ -195,7 +195,7 @@ export function initialFrontMatter(source: string): FrontMatter | null {
   if (closingIndex < 0) return null
   const metadataLines = lines.slice(1, closingIndex)
   const hasRootField = metadataLines.some(line => {
-    const match = /^[ \t]*(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w-]*|[0-9]+))\s*:/.exec(line.text)
+    const match = /^[ \t]*(?:"([^"]+)"|'([^']+)'|([A-Za-z_0-9][\w-]*))\s*:/.exec(line.text)
     const key = match?.[1] ?? match?.[2] ?? match?.[3]
     return Boolean(key && topLevelFrontMatterField(source, line, key, projection.comments))
   })
@@ -255,9 +255,23 @@ function lineContainsOnlyCommentsAndWhitespace(
   return !source.slice(cursor, contentEnd).trim()
 }
 
+function yamlPropertyEnd(value: string, index: number, limit = value.length): number | null {
+  const marker = value[index]
+  if (marker !== "!" && marker !== "&") return null
+  if (marker === "!" && value[index + 1] === "<") {
+    const close = value.indexOf(">", index + 2)
+    return close >= 0 && close < limit ? close + 1 : null
+  }
+
+  let end = index + 1
+  while (end < limit && !/[\s\[\]{} ,]/.test(value[end] ?? "")) end += 1
+  return end > index + 1 || marker === "!" ? end : null
+}
+
 function yamlTrailingCommentStart(value: string): number | null {
   let quote: "'" | '"' | null = null
   let flowDepth = 0
+  let scalarExpected = true
   for (let index = 0; index < value.length; index += 1) {
     const character = value[index]
     if (quote === '"') {
@@ -276,23 +290,42 @@ function yamlTrailingCommentStart(value: string): number | null {
       }
       continue
     }
-    if (character === '"' || character === "'") {
-      quote = character
-      continue
-    }
-    if (character === "[" || character === "{") {
-      flowDepth += 1
-      continue
-    }
-    if (character === "]" || character === "}") {
-      flowDepth = Math.max(0, flowDepth - 1)
-      continue
-    }
-    if (character === "#" && flowDepth === 0 && (index === 0 || /[ \t]/.test(value[index - 1] ?? ""))) {
+    if (/\s/.test(character ?? "")) continue
+    if (character === "#" && (index === 0 || /[ \t]/.test(value[index - 1] ?? ""))) {
       let start = index
       while (start > 0 && /[ \t]/.test(value[start - 1] ?? "")) start -= 1
       return start
     }
+    if (scalarExpected && (character === '"' || character === "'")) {
+      quote = character
+      scalarExpected = false
+      continue
+    }
+    const propertyEnd = scalarExpected ? yamlPropertyEnd(value, index) : null
+    if (propertyEnd !== null) {
+      index = propertyEnd - 1
+      continue
+    }
+    if (scalarExpected && (character === "[" || character === "{")) {
+      flowDepth += 1
+      continue
+    }
+    if ((character === "]" || character === "}") && flowDepth > 0) {
+      flowDepth = Math.max(0, flowDepth - 1)
+      scalarExpected = false
+      continue
+    }
+    if (character === "," && flowDepth > 0) {
+      scalarExpected = true
+      continue
+    }
+    const next = value[index + 1] ?? ""
+    if (character === ":" && (!next || /\s/.test(next) ||
+        (flowDepth > 0 && /[\[\]{},:'"]/.test(next)))) {
+      scalarExpected = true
+      continue
+    }
+    scalarExpected = false
   }
   return null
 }
@@ -304,12 +337,111 @@ function yamlTrailingComment(value: string): string {
   return start === 0 && comment.startsWith("#") ? ` ${comment}` : comment
 }
 
+interface YamlFlowValueSpan {
+  start: number;
+  end: number;
+  replaceEnd: number;
+  suffix: string;
+  lineEnding: string;
+  comments: string[];
+}
+
+function yamlFlowValueSpan(source: string, valueStart: number, metadataEnd: number): YamlFlowValueSpan | null {
+  let collectionStart = valueStart
+  while (collectionStart < metadataEnd) {
+    if (/\s/.test(source[collectionStart] ?? "")) {
+      collectionStart += 1
+      continue
+    }
+    const propertyEnd = yamlPropertyEnd(source, collectionStart, metadataEnd)
+    if (propertyEnd !== null) {
+      collectionStart = propertyEnd
+      continue
+    }
+    break
+  }
+  const first = source[collectionStart]
+  if (first !== "[" && first !== "{") return null
+  const closers = [first === "[" ? "]" : "}"]
+  const comments: string[] = []
+  let quote: "'" | '"' | null = null
+  let scalarExpected = true
+
+  for (let index = collectionStart + 1; index < metadataEnd; index += 1) {
+    const character = source[index] ?? ""
+    if (quote === '"') {
+      if (character === "\\") index += 1
+      else if (character === '"') quote = null
+      continue
+    }
+    if (quote === "'") {
+      if (character === "'" && source[index + 1] === "'") index += 1
+      else if (character === "'") quote = null
+      continue
+    }
+    if (/\s/.test(character)) continue
+    if (character === "#" && (index === valueStart + 1 || /\s/.test(source[index - 1] ?? ""))) {
+      let commentEnd = index
+      while (commentEnd < metadataEnd && source[commentEnd] !== "\r" && source[commentEnd] !== "\n") commentEnd += 1
+      comments.push(source.slice(index, commentEnd))
+      index = commentEnd - 1
+      continue
+    }
+    if (scalarExpected && (character === '"' || character === "'")) {
+      quote = character
+      scalarExpected = false
+      continue
+    }
+    const propertyEnd = scalarExpected ? yamlPropertyEnd(source, index, metadataEnd) : null
+    if (propertyEnd !== null) {
+      index = propertyEnd - 1
+      continue
+    }
+    if (scalarExpected && (character === "[" || character === "{")) {
+      closers.push(character === "[" ? "]" : "}")
+      continue
+    }
+    if (character === closers.at(-1)) {
+      closers.pop()
+      scalarExpected = false
+      if (closers.length === 0) {
+        let contentEnd = index + 1
+        while (contentEnd < metadataEnd && source[contentEnd] !== "\r" && source[contentEnd] !== "\n") contentEnd += 1
+        const lineEnding = source.startsWith("\r\n", contentEnd) ? "\r\n"
+          : source[contentEnd] === "\r" || source[contentEnd] === "\n" ? source[contentEnd] ?? ""
+            : ""
+        return {
+          start: collectionStart,
+          end: index + 1,
+          replaceEnd: contentEnd + lineEnding.length,
+          suffix: source.slice(index + 1, contentEnd),
+          lineEnding,
+          comments
+        }
+      }
+      continue
+    }
+    if (character === ",") {
+      scalarExpected = true
+      continue
+    }
+    const next = source[index + 1] ?? ""
+    if (character === ":" && (!next || /\s/.test(next) || /[\[\]{},:'"]/.test(next))) {
+      scalarExpected = true
+      continue
+    }
+    scalarExpected = false
+  }
+  return null
+}
+
 function updateFrontMatterLine(
   source: string,
   line: SourceLine,
   key: string,
   value: string | null | undefined,
-  comments: readonly { start: number; end: number }[]
+  comments: readonly { start: number; end: number }[],
+  metadataEnd: number
 ): string {
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const keySyntax = `(?:"${escapedKey}"|'${escapedKey}'|${escapedKey})`
@@ -333,6 +465,20 @@ function updateFrontMatterLine(
   const contentEnd = line.end - lineEnding.length
   const remove = value === null || value === undefined
   const commentsStayOnLine = lineComments.every(comment => comment.start >= line.start && comment.end <= contentEnd)
+  const flowValue = lineComments.length ? null : yamlFlowValueSpan(source, valueStart, metadataEnd)
+  if (flowValue) {
+    const indentation = /^[ \t]*/.exec(line.text)?.[0] ?? ""
+    const eol = flowValue.lineEnding || lineEnding || "\n"
+    if (remove) {
+      const retainedComments = flowValue.comments.map(comment => `${indentation}${comment}`).join(eol)
+      const replacement = retainedComments ? `${retainedComments}${eol}` : ""
+      return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
+    }
+    const movedComments = flowValue.comments.map(comment => `${indentation}${comment}`).join(eol)
+    const replacement = source.slice(line.start, flowValue.start) + value + flowValue.suffix +
+      (movedComments ? `${eol}${movedComments}` : "") + flowValue.lineEnding
+    return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
+  }
   if (!lineComments.length) {
     if (remove) return replaceFrontMatterKeepingComments(source, line.start, line.end)
     const separator = source.slice(line.start, valueStart).endsWith(":") ? " " : ""
@@ -412,7 +558,8 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
       const blank = /^(?:\r\n|\r|\n)/.exec(source.slice(cleanupEnd))?.[0].length ?? 0
       return replaceFrontMatterKeepingComments(source, 0, cleanupEnd + blank)
     }
-    return updateFrontMatterLine(source, matching, key, value, frontMatterComments)
+    const closing = front.lines[front.closingLine]
+    return updateFrontMatterLine(source, matching, key, value, frontMatterComments, closing?.start ?? source.length)
   }
   if (remove) return source
   const closing = front.lines[front.closingLine]

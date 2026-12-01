@@ -74,7 +74,7 @@ test("renamed document titles with comment syntax remain resolvable", () => {
   const title = "New <!-- literal --> title"
   const rewritten = rewriteDocumentLinkTitle("[[Old]]", "Old", title)
 
-  assert.equal(rewritten, "[[New <![elef-comment-open!-- literal <![elef-comment-close!-- title]]")
+  assert.equal(rewritten, "[[New <![elef-comment-open]!--v2 literal <![elef-comment-close]!--v2 title]]")
   assert.deepEqual(extractDocumentLinkTitles(rewritten), [title])
   assert.equal(isLinkableDocumentTitle(title), true)
   assert.equal(createDocumentLinkResolver([{ id: "target", title }])(title)?.id, "target")
@@ -99,20 +99,51 @@ test("document links preserve literal HTML entities and round trip escaped amper
   assert.deepEqual(extractDocumentLinkTitles("[[Rock &amp; Roll]]"), ["Rock &amp; Roll"])
 
   const marker = "<![elef-comment-open!--"
-  const closeMarker = "<![elef-comment-close!--"
+  const encodedOpenMarker = "<![elef-comment-open]!--v2"
+  const encodedCloseMarker = "<![elef-comment-close]!--v2"
   const title = `A &lt;!-- B &amp; C ${marker} <!-- note -->`
   const rewritten = rewriteDocumentLinkTitle("[[Old]]", "Old", title)
-  assert.equal(rewritten, `[[A &lt;!-- B &amp; C ${marker.repeat(2)} ${marker} note ${closeMarker}]]`)
+  assert.equal(rewritten, `[[A &lt;!-- B &amp; C ${marker} ${encodedOpenMarker} note ${encodedCloseMarker}]]`)
   assert.deepEqual(extractDocumentLinkTitles(rewritten), [title])
 })
 
 test("literal comment escape markers are not decoded as encoded comment delimiters", () => {
   const marker = "<![elef-comment-open!--"
   const closeMarker = "<![elef-comment-close!--"
+  const unmatchedMarker = "<![elef-comment-unmatched-open!--"
+  const reservedMarker = "<![elef-comment-unmatched-open]!--v2"
 
   assert.deepEqual(extractDocumentLinkTitles(`[[A ${marker} B]]`), [`A ${marker} B`])
   assert.deepEqual(extractDocumentLinkTitles(`[[A ${marker} B -->]]`), [`A ${marker} B -->`])
   assert.deepEqual(extractDocumentLinkTitles(`[[A ${closeMarker}]]`), [`A ${closeMarker}`])
+  assert.deepEqual(extractDocumentLinkTitles(`[[A ${unmatchedMarker} B]]`), [`A ${unmatchedMarker} B`])
+  assert.deepEqual(extractDocumentLinkTitles(`[[A ${marker} B ${closeMarker}]]`), [`A ${marker} B ${closeMarker}`])
+  assert.equal(isLinkableDocumentTitle(reservedMarker), false)
+
+  const legacyMarkerTitle = `A ${marker} B ${closeMarker}`
+  const rewritten = rewriteDocumentLinkTitle("[[Old]]", "Old", legacyMarkerTitle)
+  assert.deepEqual(extractDocumentLinkTitles(rewritten), [legacyMarkerTitle])
+})
+
+test("an unmatched comment opener in a renamed link cannot consume a later note", () => {
+  const source = rewriteDocumentLinkTitle("[[Old]]\n<!-- note -->", "Old", "A <!--")
+
+  assert.equal(extractDocumentLinkTitles(source)[0], "A <!--")
+  assert.match(source, /<!-- note -->/)
+})
+
+test("renaming to many unmatched comment openers stays linear and preserves the title", () => {
+  const title = "<!-- draft".repeat(20_000)
+  const source = rewriteDocumentLinkTitle("[[Old]]", "Old", title)
+
+  assert.deepEqual(extractDocumentLinkTitles(source), [title])
+})
+
+test("many literal link escape markers decode in a linear scan", () => {
+  const marker = "<![elef-comment-open!--"
+  const title = `${marker}x`.repeat(32_000)
+
+  assert.deepEqual(extractDocumentLinkTitles(`[[${title}]]`), [title])
 })
 
 test("web and desktop graph inputs use one resolver for titles, aliases, and stable keys", () => {
@@ -279,7 +310,7 @@ test("a comment-like string after a colon in a plain YAML scalar remains literal
 })
 
 test("explicit document links can encode literal comment openers in portable keys", () => {
-  const source = "[[document:a<![elef-comment-open!--literal<![elef-comment-close!--b]]"
+  const source = "[[document:a<![elef-comment-open]!--v2literal<![elef-comment-close]!--v2b]]"
   assert.equal(extractDocumentLinkTokens(source)[0]?.title, "document:a<!--literal-->b")
   const graph = buildDocumentGraph([
     { id: "target", title: "Target", source: `---\nelef_document_key: "a<!--literal-->b"\n---\n# Target` },

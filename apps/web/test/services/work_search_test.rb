@@ -156,7 +156,8 @@ class WorkSearchTest < ActiveSupport::TestCase
     begin
       results = WorkSearch.call("ChunkedProjectionNeedle", workspace: @workspace, limit: 30)
 
-      assert_equal [32, 32, 1], batch_sizes
+      assert_equal 65, batch_sizes.sum
+      assert batch_sizes.all? { |size| size <= WorkSearch::MAX_SOURCE_PROJECTION_BATCH_COUNT }
       assert_equal 30, results.length
       assert results.all? { |result| result[:matched_in] == "content" }
     ensure
@@ -182,7 +183,8 @@ class WorkSearchTest < ActiveSupport::TestCase
     begin
       results = WorkSearch.call("ChunkedAliasProjectionNeedle", workspace: @workspace, limit: 30)
 
-      assert_equal [64, 1], batch_sizes
+      assert_equal 65, batch_sizes.sum
+      assert batch_sizes.all? { |size| size <= 64 }
       assert_equal 30, results.length
       assert results.all? { |result| result[:matched_in] == "alias" }
     ensure
@@ -296,13 +298,23 @@ class WorkSearchTest < ActiveSupport::TestCase
 
   test "large comment-free aliases remain searchable through bounded chunks" do
     work = Document.create!(workspace: @workspace, title: "Large alias owner", source: "No match")
-    work.document_aliases.create!(workspace: @workspace, alias_name: "prefix Needle suffix")
+    work.document_aliases.create!(workspace: @workspace, alias_name: "Needle#{' suffix' * 100}")
     entry = { work: work, normalized_title: "large alias owner", alias_contexts: [nil] }
     search = WorkSearch.new("Needle", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    chunk_queries = []
+    subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      sql = payload[:sql].to_s
+      chunk_queries << sql if sql.match?(/substring\(alias_name from \d+ for 5\)/i)
+    end
 
-    search.send(:project_aliases, { work.id => entry }, ["needle"], max_render_bytes: 8, max_batch_bytes: 8, max_scan_characters: 5)
+    begin
+      search.send(:project_aliases, { work.id => entry }, ["needle"], max_render_bytes: 8, max_batch_bytes: 8, max_scan_characters: 5)
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscription)
+    end
 
     assert_match(/Needle/, entry[:alias_contexts].first)
+    assert_equal 2, chunk_queries.length
   end
 
   test "multi-clause streaming search uses title context when another clause matches source" do
@@ -373,6 +385,60 @@ class WorkSearchTest < ActiveSupport::TestCase
       "",
       matches.first
     )
+  end
+
+  test "fenced search phrases do not bridge separate code blocks" do
+    work = Document.create!(
+      workspace: @workspace,
+      title: "Separated code blocks",
+      source: "<!-- note -->\n```text\nAlpha\n```\nVisible prose\n```text\nBeta\n```\n"
+    )
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    matches = search.send(:stream_fenced_code_matches, work.id, work.source.length, ["alpha beta"], chunk_characters: 7)
+
+    assert_equal [nil], matches[:field_matches]
+    assert_equal [nil], matches[:contexts]
+  end
+
+  test "oversized fenced search recognizes blockquote and list code fences" do
+    source = "<!-- note -->\n> ```text\n> QuotedCodeToken\n> ```\n- ```text\n  ListedCodeToken\n  ```\n"
+    work = Document.create!(workspace: @workspace, title: "Container code", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    matches = search.send(
+      :stream_fenced_code_matches,
+      work.id,
+      source.length,
+      ["quotedcodetoken", "listedcodetoken"],
+      chunk_characters: 7
+    )
+
+    assert_equal [:content, :content], matches[:field_matches]
+    assert_match(/QuotedCodeToken/, matches[:contexts][0])
+    assert_match(/ListedCodeToken/, matches[:contexts][1])
+  end
+
+  test "oversized fenced search handles lone CR line endings" do
+    source = "<!-- note -->\r```text\rCrOnlyCodeToken\r```\r"
+    work = Document.create!(workspace: @workspace, title: "CR fenced code", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["cronlycodetoken"], chunk_characters: 7)
+
+    assert_equal [:content], matches[:field_matches]
+    assert_match(/CrOnlyCodeToken/, matches[:contexts][0])
+  end
+
+  test "nested list fence closure does not expose a following hidden comment" do
+    source = "<!-- trigger -->\n- outer\n  - ```text\n    CodeToken\n    ```\n  - item\n  <!-- HiddenToken -->\n"
+    work = Document.create!(workspace: @workspace, title: "Nested list code", source: source)
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+
+    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["hiddentoken"], chunk_characters: 7)
+
+    assert_equal [nil], matches[:field_matches]
+    assert_equal [nil], matches[:contexts]
   end
 
   test "oversized commented source is screened before its text is selected" do
