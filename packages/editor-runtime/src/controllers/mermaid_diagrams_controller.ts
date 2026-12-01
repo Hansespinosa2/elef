@@ -7,6 +7,9 @@ import { renderMermaidDiagrams } from "./mermaid_runtime.js"
 // freshly inserted diagrams. `mermaid.run` skips containers it already drew, so
 // repeated passes are cheap.
 export default class extends Controller {
+  declare renderFrame: number | null
+  declare observer: MutationObserver | null
+
   connect() {
     this.renderFrame = null
     this.observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => this.scheduleRender())

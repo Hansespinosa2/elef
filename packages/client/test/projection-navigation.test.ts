@@ -23,7 +23,7 @@ function withHarness(run: (harness: Harness) => void) {
       `</div></form>`,
   );
   const view = (document as unknown as { defaultView: Record<string, unknown> }).defaultView;
-  const form = document.querySelector("form") as unknown as HTMLElement;
+  const form = document.querySelector("form") as unknown as HTMLFormElement;
   const block = document.querySelector(".document-editor-block") as unknown as Element;
   const text = document.querySelector("p")?.firstChild ?? null;
 

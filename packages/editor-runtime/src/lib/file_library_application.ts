@@ -947,7 +947,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   function showLibrary(): void {
     activeWorkSessionToken += 1
     unfreezeEditorForPrint()
-    elements.editorForm.previewController?.finishEditing()
+    elements.editorForm.previewController?.finishEditing?.()
     document.body.dataset.desktopView = "library"
     delete document.body.dataset.desktopSidebar
     shellElement<HTMLButtonElement>("#toggle-desktop-library-sidebar").setAttribute("aria-pressed", "false")
@@ -1139,7 +1139,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     const restoreLibrary = () => { elements.library.hidden = libraryWasHidden }
     try {
       if (document.body.classList.contains("presenting-work")) await exitPresentation()
-      elements.editorForm.previewController?.finishEditing()
+      elements.editorForm.previewController?.finishEditing?.()
       await Promise.resolve()
       if (activeWorkFolder && hasUnsavedChanges() && !(await flushSave())) { restoreLibrary(); return false }
       delete elements.editorForm.dataset.loadedWorkId
@@ -1269,7 +1269,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       setStatus("Work opened")
       if (viewSetupStartedAt !== null) recordOpenStage("workViewSetup", viewSetupStartedAt)
       elements.editorForm.previewController?.unfreezeForPrint?.({ replayPending: false })
-      await measureOpenStage("previewRefresh", () => elements.editorForm.previewController?.refresh())
+      await measureOpenStage("previewRefresh", () => elements.editorForm.previewController?.refresh?.())
       // The refresh skips its enable event while projection editing is
       // active, and the deferred install waits on a focusout that may never
       // come. Restore the toggle from the installed preview so the awaited
@@ -1646,9 +1646,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // the focusout handler installs any pending projection, and the task
     // boundary lets that microtask land before the refresh below runs.
     preview.unfreezeForPrint?.({ replayPending: false })
-    preview.finishEditing()
+    preview.finishEditing?.()
     await new Promise(resolve => setTimeout(resolve, 0))
-    if (!(await preview.refresh())) {
+    if (!(await preview.refresh?.())) {
       showNotice("Render the presentation before starting presentation mode.", "error")
       return
     }

@@ -35,6 +35,7 @@ import { activeDisplayMathForNodes, mathMatchForSpan } from "../../session/proje
 import { projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
 import { ProjectionEditorCore } from "../../session/projection_editor_core.js"
+import type { ElefPreviewControllerHandle } from "../editor/vendor.js"
 
 export interface EditorSourceRange {
   start: number
@@ -171,8 +172,8 @@ export interface PresentationEditorEnv {
 }
 
 export interface PresentationEditorHost extends HTMLFormElement {
-  previewController?: { projectionFresh?: boolean; refreshNow?: () => void } | null
-  presentationEditorController?: PresentationEditor
+  previewController?: ElefPreviewControllerHandle | null
+  presentationEditorController?: PresentationEditor | null
 }
 
 export interface MountPresentationEditorOptions {

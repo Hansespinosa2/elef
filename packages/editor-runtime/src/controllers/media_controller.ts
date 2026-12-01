@@ -19,6 +19,20 @@ interface SourceRange {
   to: number;
 }
 
+interface PreviewControllerHandle {
+  urlValue: string;
+}
+
+interface AutosaveControllerHandle {
+  workIdValue: string;
+  saveEnabledValue: boolean;
+  updateRevisionTokens(data: unknown): void;
+}
+
+interface SlideOverviewControllerHandle {
+  sourceRanges(source: string): Array<{ start: number; end: number }>;
+}
+
 const IMAGE_TYPES_BY_EXTENSION: Record<string, string> = {
   avif: "image/avif",
   bmp: "image/bmp",
@@ -109,6 +123,19 @@ export function urlFromTransfer(transfer: MediaTransfer | null | undefined): str
 export default class extends Controller<HTMLElement> {
   static targets = ["input", "fit", "status"]
   static values = { uploadUrl: String, enabled: Boolean, workKind: String }
+
+  declare pendingRange: SourceRange | null
+  declare targetSlideIndex: number | null
+  declare unbindEditorActions: (() => void) | undefined
+  declare inputTarget: HTMLInputElement
+  declare enabledValue: boolean
+  declare uploadUrlValue: string
+  declare hasWorkKindValue: boolean
+  declare workKindValue: string
+  declare hasFitTarget: boolean
+  declare fitTarget: HTMLSelectElement
+  declare hasStatusTarget: boolean
+  declare statusTarget: HTMLElement
 
   connect(): void {
     this.pendingRange = null
@@ -484,11 +511,11 @@ export default class extends Controller<HTMLElement> {
         form.prepend(sessionInput)
       }
 
-      const previewController = this.application.getControllerForElementAndIdentifier(this.element, "preview")
+      const previewController = this.application.getControllerForElementAndIdentifier(this.element, "preview") as (Controller & PreviewControllerHandle) | null
       if (previewController) {
         previewController.urlValue = `${workUrl}/preview`
       }
-      const autosaveController = this.application.getControllerForElementAndIdentifier(this.element, "autosave")
+      const autosaveController = this.application.getControllerForElementAndIdentifier(this.element, "autosave") as (Controller & AutosaveControllerHandle) | null
       if (autosaveController) {
         autosaveController.workIdValue = data.id
         autosaveController.saveEnabledValue = true
@@ -522,7 +549,8 @@ export default class extends Controller<HTMLElement> {
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || "Media could not be uploaded.")
 
-      this.application.getControllerForElementAndIdentifier(this.element, "autosave")?.updateRevisionTokens(result)
+      const autosaveController = this.application.getControllerForElementAndIdentifier(this.element, "autosave") as (Controller & AutosaveControllerHandle) | null
+      autosaveController?.updateRevisionTokens(result)
 
       const editor = this.editor
       if (!editor) throw new Error("The Markdown editor is not ready yet.")
@@ -578,6 +606,6 @@ export default class extends Controller<HTMLElement> {
   }
 
   get slideOverview() {
-    return this.application.getControllerForElementAndIdentifier(this.element, "slide-overview")
+    return this.application.getControllerForElementAndIdentifier(this.element, "slide-overview") as (Controller & SlideOverviewControllerHandle) | null
   }
 }

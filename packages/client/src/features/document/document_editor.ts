@@ -14,6 +14,7 @@ import { projectionRangeEdit, projectionWrapSelection } from "../../session/proj
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
 import { appendPageFragment } from "./page_fragments.js"
 import { ProjectionEditorCore } from "../../session/projection_editor_core.js"
+import type { ElefPreviewControllerHandle } from "../editor/vendor.js"
 
 export interface DocumentEditorRange {
   start: number
@@ -150,7 +151,7 @@ export interface DocumentEditorDeps {
 }
 
 export interface DocumentEditorHost extends HTMLElement {
-  previewController?: { projectionFresh?: boolean; refreshNow?: () => void } | null
+  previewController?: ElefPreviewControllerHandle | null
 }
 
 export interface DocumentEditorOptions {

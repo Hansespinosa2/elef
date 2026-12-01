@@ -134,6 +134,10 @@ The editor runtime's `PrintFreezeListeners` owns browser print and interaction
 recovery listeners; preview and pagination controllers retain their separate
 post-unfreeze refresh policies.
 
+Stimulus targets and values are declared on their owning controllers. DOM
+bridges between the editor engine, visual editors, preview, and pagination use
+explicit capability handles in the client and editor-runtime type declarations.
+
 ## Change routing
 
 Ask "which row owns the state or behavior?" and put the change there; add a host adapter only when a concrete platform capability differs.
