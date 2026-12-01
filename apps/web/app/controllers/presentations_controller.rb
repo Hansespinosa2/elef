@@ -177,7 +177,9 @@ class PresentationsController < ApplicationController
   end
 
   def upload_asset
-    upload_work_asset(@presentation, allow_video: true)
+    upload_work_asset(@presentation, allow_video: true) do |presentation|
+      presentation.sync_storage_folder
+    end
   end
 
   def media_asset

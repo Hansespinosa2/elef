@@ -33,8 +33,8 @@ class Presentation < Work
   validate :fork_type_is_supported
 
   after_save :sync_sample_id_to_detail
-  after_save :sync_storage_folder
-  after_destroy :remove_storage_folder
+  after_commit :sync_storage_folder, on: %i[create update]
+  after_commit :remove_storage_folder, on: :destroy
 
   def sync_storage_folder
     Presentations::FolderSync.sync!(self)
