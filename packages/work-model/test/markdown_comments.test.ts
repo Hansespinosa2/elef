@@ -33,10 +33,11 @@ test("projection bounds allocations for a dense run of empty comments", () => {
   assert.deepEqual(comments.at(-1), { from: source.length - 7, to: source.length })
 })
 
-test("projection bounds allocations for dense empty comments followed by a line ending", () => {
-  for (const lineEnding of ["\n", "\r", "\r\n"]) {
+test("projection bounds allocations and preserves line context for dense empty comments", () => {
+  for (const lineEnding of ["", "\n", "\r", "\r\n"]) {
     const source = "<!---->".repeat(100_000) + lineEnding
     const projection = projectMarkdownComments(source)
+    const reference = projectMarkdownComments("<!---->".repeat(9_000) + lineEnding)
 
     assert.equal(projection.text, "")
     assert.deepEqual(projection.removedRanges, [{ from: 0, to: source.length }])
@@ -44,6 +45,8 @@ test("projection bounds allocations for dense empty comments followed by a line 
     assert.equal(projection.originalOffset(0, "after"), source.length)
     assert.equal(projection.projectedOffset(source.length), 0)
     assert.equal(projection.isRemovedOffset(source.length - 1), true)
+    assert.equal(projection.hasOnlyWhitespaceBeforeOnSourceLine(0), reference.hasOnlyWhitespaceBeforeOnSourceLine(0))
+    assert.equal(projection.hasCommentEndingOnSourceLineBefore(0), reference.hasCommentEndingOnSourceLineBefore(0))
   }
 })
 

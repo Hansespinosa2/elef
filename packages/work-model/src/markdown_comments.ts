@@ -1505,9 +1505,11 @@ function projectDenseEmptyCommentSequence(source: string): ReturnType<typeof pro
       return materializeCommentRanges()
     },
     hasCommentEndingOnSourceLineBefore(offset) {
-      return offset === 0 && source.length > 0
+      return offset >= 0 && !atLineStart
     },
-    hasOnlyWhitespaceBeforeOnSourceLine: () => false,
+    hasOnlyWhitespaceBeforeOnSourceLine(offset) {
+      return offset < 0 ? !source.slice(0, offset).trim() : atLineStart
+    },
     isRemovedOffset: offset => offset >= 0 && offset < source.length
   }
 }
