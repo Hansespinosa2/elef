@@ -208,6 +208,20 @@ test("cross-block edits preserve full multiline comment source and repeated note
   assert.equal((repeatedResult.match(/<!-- note -->/g) ?? []).length, 2);
 });
 
+test("completed authored comments stay hidden when an edit also retains crossed comments", () => {
+  const source = "before text <!-- old --> middle <!-- retained --> after";
+  const edit = preserveProjectionComments(source, {
+    from: 7,
+    to: 24,
+    insert: "new <!-- authored -->"
+  });
+  const result = `${source.slice(0, edit.from)}${edit.insert}${source.slice(edit.to)}`;
+
+  assert.match(result, /new <!-- authored -->/);
+  assert.doesNotMatch(result, /new \\<!-- authored -->/);
+  assert.doesNotMatch(projectMarkdownComments(result).text, /authored|old|retained/);
+});
+
 test("an inserted unclosed comment opener stays visible beside a retained note", () => {
   const source = "before <!-- note --> after";
   const inserted = "rewritten <!--";

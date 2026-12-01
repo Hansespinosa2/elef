@@ -279,7 +279,18 @@ export function preserveProjectionComments(source: string, edit: ProjectionRange
     retainedComments += preserved
   }
   let safeFrom = expanded.from
-  const boundary = protectBoundaryCommentOpener(source, safeFrom, expanded.to, insert, retainedComments.includes("<!--"))
+  const retainedCommentOffset = retainedComments.indexOf("<!--")
+  const retainedCommentStart = retainedCommentOffset < 0
+    ? undefined
+    : safeFrom + insert.length + retainedCommentOffset
+  const boundary = protectBoundaryCommentOpener(
+    source,
+    safeFrom,
+    expanded.to,
+    insert,
+    retainedCommentStart !== undefined,
+    retainedCommentStart
+  )
   if (boundary) {
     safeFrom = boundary.from
     insert = boundary.insert
