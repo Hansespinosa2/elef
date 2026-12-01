@@ -132,6 +132,7 @@ class PersistenceServicesTest < ActiveSupport::TestCase
     child.save!
     edge = child.lineage_edge
 
+    assert_instance_of Presentation, child.parent
     assert_equal parent.latest_checkpoint.id, edge.origin_revision_id
     assert_equal "# Origin", child.fork_source
 

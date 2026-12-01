@@ -66,7 +66,8 @@ class Presentation < Work
   def parent
     return @pending_lineage_parent if !persisted? && defined?(@pending_lineage_parent)
 
-    lineage_edge&.parent_work
+    parent_work_id = lineage_edge&.parent_work_id
+    parent_work_id && Presentation.find_by(id: parent_work_id)
   end
 
   def parent=(work)
