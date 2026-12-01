@@ -343,130 +343,27 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_match(/Needle/, context)
   end
 
-  test "oversized comment-bearing sources still search visible fenced code" do
-    source = "<!-- visible note -->\n```text\n<!-- SearchableCodeToken -->\n```\n"
-    work = Document.create!(workspace: @workspace, title: "Large fenced source", source: source)
-    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-    entry = { work: work, title: work.title, alias_contexts: [nil] }
-    matches = []
-
-    search.send(:project_sources, [entry], ["searchablecodetoken"], lambda do |_work, _title, _aliases, _source, source_matches|
-      matches << source_matches
-    end, max_render_bytes: 10, max_batch_bytes: 8, max_source_scan_characters: 7)
-
-    score, matched_in, context = search.send(
-      :score_work,
-      work,
-      ["searchablecodetoken"],
-      work.title,
-      [nil],
-      "",
-      matches.first
-    )
-    assert_equal 40, score
-    assert_equal "content", matched_in
-    assert_match(/SearchableCodeToken/, context)
-  end
-
-  test "fenced code inside a source comment is not searchable by oversized-source scanning" do
-    source = "<!-- hidden note\n```text\nHiddenCodeToken\n```\n-->\n"
+  test "oversized comment-bearing sources fail closed in source search" do
+    source = "<!-- HiddenToken -->\n```text\nVisibleCodeToken\n```\n"
     work = Document.create!(workspace: @workspace, title: "Large commented source", source: source)
     search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-    entry = { work: work, title: work.title, alias_contexts: [nil] }
-    matches = []
+    entry = { work: work, title: work.title, alias_contexts: [nil, nil] }
+    projected = []
 
-    search.send(:project_sources, [entry], ["hiddencodetoken"], lambda do |_work, _title, _aliases, _source, source_matches|
-      matches << source_matches
-    end, max_render_bytes: 10, max_batch_bytes: 8, max_source_scan_characters: 7)
+    search.send(:project_sources, [entry], ["visiblecodetoken", "hiddentoken"], lambda do |_work, _title, _aliases, text, matches = nil|
+      projected << [text, matches]
+    end, max_render_bytes: 10, max_batch_bytes: 8)
 
+    assert_equal [["", nil]], projected
     assert_equal [0, nil, nil], search.send(
       :score_work,
       work,
-      ["hiddencodetoken"],
+      ["visiblecodetoken", "hiddentoken"],
       work.title,
-      [nil],
-      "",
-      matches.first
+      [nil, nil],
+      projected.first&.first,
+      projected.first&.last
     )
-  end
-
-  test "fenced search phrases do not bridge separate code blocks" do
-    work = Document.create!(
-      workspace: @workspace,
-      title: "Separated code blocks",
-      source: "<!-- note -->\n```text\nAlpha\n```\nVisible prose\n```text\nBeta\n```\n"
-    )
-    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-
-    matches = search.send(:stream_fenced_code_matches, work.id, work.source.length, ["alpha beta"], chunk_characters: 7)
-
-    assert_equal [nil], matches[:field_matches]
-    assert_equal [nil], matches[:contexts]
-  end
-
-  test "oversized fenced search recognizes blockquote and list code fences" do
-    source = "<!-- note -->\n> ```text\n> QuotedCodeToken\n> ```\n- ```text\n  ListedCodeToken\n  ```\n"
-    work = Document.create!(workspace: @workspace, title: "Container code", source: source)
-    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-
-    matches = search.send(
-      :stream_fenced_code_matches,
-      work.id,
-      source.length,
-      ["quotedcodetoken", "listedcodetoken"],
-      chunk_characters: 7
-    )
-
-    assert_equal [:content, :content], matches[:field_matches]
-    assert_match(/QuotedCodeToken/, matches[:contexts][0])
-    assert_match(/ListedCodeToken/, matches[:contexts][1])
-  end
-
-  test "oversized fenced search handles lone CR line endings" do
-    source = "<!-- note -->\r```text\rCrOnlyCodeToken\r```\r"
-    work = Document.create!(workspace: @workspace, title: "CR fenced code", source: source)
-    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-
-    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["cronlycodetoken"], chunk_characters: 7)
-
-    assert_equal [:content], matches[:field_matches]
-    assert_match(/CrOnlyCodeToken/, matches[:contexts][0])
-  end
-
-  test "nested list fence closure does not expose a following hidden comment" do
-    source = "<!-- trigger -->\n- outer\n  - ```text\n    CodeToken\n    ```\n  - item\n  <!-- HiddenToken -->\n"
-    work = Document.create!(workspace: @workspace, title: "Nested list code", source: source)
-    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-
-    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["codetoken", "hiddentoken"], chunk_characters: 7)
-
-    assert_equal [:content, nil], matches[:field_matches]
-    assert_match(/CodeToken/, matches[:contexts][0])
-    assert_nil matches[:contexts][1]
-  end
-
-  test "indented fence-like code does not expose a following hidden comment" do
-    source = "<!-- trigger -->\n- outer\n  - inner\n    ```text\n    CodeToken\n    ```\n  <!-- HiddenToken -->\n"
-    work = Document.create!(workspace: @workspace, title: "Indented nested code", source: source)
-    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-
-    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["codetoken", "hiddentoken"], chunk_characters: 7)
-
-    assert_equal [:content, nil], matches[:field_matches]
-    assert_match(/CodeToken/, matches[:contexts][0])
-    assert_nil matches[:contexts][1]
-  end
-
-  test "oversized fenced search recognizes list fences nested in blockquotes" do
-    source = "<!-- trigger -->\n> - outer\n>   - inner\n>     ```text\n>     CodeToken\n>     ```\n>     <!-- HiddenToken -->\n"
-    work = Document.create!(workspace: @workspace, title: "Quoted nested list code", source: source)
-    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
-
-    matches = search.send(:stream_fenced_code_matches, work.id, source.length, ["codetoken", "hiddentoken"], chunk_characters: 7)
-
-    assert_equal [:content, nil], matches[:field_matches]
-    assert_match(/CodeToken/, matches[:contexts][0])
-    assert_nil matches[:contexts][1]
   end
 
   test "oversized commented source is screened before its text is selected" do
@@ -519,6 +416,42 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal 75, score
     assert_equal "heading", matched_in
     assert_includes context, "VisibleSourceAboveLimit"
+  end
+
+  test "streamed source search discards matches after a concurrent source edit" do
+    original = "Needle is visible before a concurrent edit."
+    work = Document.create!(workspace: @workspace, title: "Concurrent source", source: original)
+    version = work.lock_version
+    search = WorkSearch.new("", workspace: @workspace, limit: WorkSearch::DEFAULT_LIMIT, type: nil)
+    updated = false
+    subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      next if updated
+      next unless payload[:sql].to_s.match?(/substring\(source from 1 for 7\)/i)
+
+      updated = true
+      Work.where(id: work.id).update_all(
+        source: "<!-- Needle is now hidden -->",
+        lock_version: version + 1,
+        updated_at: Time.current
+      )
+    end
+
+    begin
+      matches = search.send(
+        :stream_source_matches,
+        work.id,
+        original.length,
+        ["needle"],
+        chunk_characters: 7,
+        lock_version: version
+      )
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscription)
+    end
+
+    assert updated
+    assert_equal [nil], matches[:field_matches]
+    assert_equal [nil], matches[:contexts]
   end
 
   test "a comment projection failure skips only comment-bearing fields" do

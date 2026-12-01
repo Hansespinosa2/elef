@@ -231,11 +231,22 @@ export function withAppearanceValue(source: unknown, key: string, value: string)
   return withFrontMatterValue(source, key, value === "" ? null : value)
 }
 
-function replaceFrontMatterKeepingComments(source: string, start: number, end: number, replacement = ""): string {
+function replaceFrontMatterKeepingComments(
+  source: string,
+  start: number,
+  end: number,
+  replacement = "",
+  additionalNotes: readonly { start: number; text: string }[] = []
+): string {
   const comments = projectFrontMatterComments(source).comments.filter(comment => comment.start < end && start < comment.end)
   if (comments.some(comment => comment.start < start || end < comment.end)) return source
   const lineEnding = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
-  const retained = comments.map(comment => source.slice(comment.start, comment.end) + lineEnding).join("")
+  const retained = [
+    ...comments.map(comment => ({ start: comment.start, text: source.slice(comment.start, comment.end) })),
+    ...additionalNotes.filter(note => start <= note.start && note.start < end)
+  ].sort((left, right) => left.start - right.start)
+    .map(note => note.text + lineEnding)
+    .join("")
   return source.slice(0, start) + retained + replacement + source.slice(end)
 }
 
@@ -252,7 +263,8 @@ function lineContainsOnlyCommentsAndWhitespace(
     if (source.slice(cursor, comment.start).trim()) return false
     cursor = Math.min(contentEnd, Math.max(cursor, comment.end))
   }
-  return !source.slice(cursor, contentEnd).trim()
+  const remaining = source.slice(cursor, contentEnd)
+  return !remaining.trim() || /^\s*#/.test(remaining)
 }
 
 function yamlPropertyEnd(value: string, index: number, limit = value.length): number | null {
@@ -335,6 +347,33 @@ function yamlTrailingComment(value: string): string {
   if (start === null) return ""
   const comment = value.slice(start)
   return start === 0 && comment.startsWith("#") ? ` ${comment}` : comment
+}
+
+function yamlCommentsInLines(
+  source: string,
+  lines: readonly SourceLine[],
+  markdownComments: readonly { start: number; end: number }[]
+): Array<{ start: number; text: string }> {
+  const notes: Array<{ start: number; text: string }> = []
+  for (const line of lines) {
+    const lineEnding = /(?:\r\n|\r|\n)$/.exec(source.slice(line.start, line.end))?.[0] ?? ""
+    const contentEnd = line.end - lineEnding.length
+    let visibleLine = source.slice(line.start, contentEnd)
+    for (const comment of markdownComments) {
+      if (comment.end <= line.start) continue
+      if (comment.start >= contentEnd) break
+      const start = Math.max(line.start, comment.start) - line.start
+      const end = Math.min(contentEnd, comment.end) - line.start
+      visibleLine = visibleLine.slice(0, start) + " ".repeat(end - start) + visibleLine.slice(end)
+    }
+    const commentStart = yamlTrailingCommentStart(visibleLine)
+    if (commentStart === null) continue
+    const hashOffset = visibleLine.indexOf("#", commentStart)
+    if (hashOffset < 0) continue
+    const start = line.start + hashOffset
+    notes.push({ start, text: source.slice(start, contentEnd).trimEnd() })
+  }
+  return notes
 }
 
 interface YamlFlowValueSpan {
@@ -457,6 +496,21 @@ function yamlFlowValueSpan(
   return null
 }
 
+function yamlFlowValueSpanForLine(
+  source: string,
+  line: SourceLine,
+  key: string,
+  metadataEnd: number,
+  markdownComments: readonly { start: number; end: number }[]
+): YamlFlowValueSpan | null {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const keySyntax = `(?:"${escapedKey}"|'${escapedKey}'|${escapedKey})`
+  const valuePrefix = new RegExp(`^\\s*${keySyntax}\\s*:\\s*`).exec(line.text)
+  if (!valuePrefix) return null
+
+  return yamlFlowValueSpan(source, line.start + valuePrefix[0].length, metadataEnd, markdownComments)
+}
+
 function updateFrontMatterLine(
   source: string,
   line: SourceLine,
@@ -487,7 +541,7 @@ function updateFrontMatterLine(
   const contentEnd = line.end - lineEnding.length
   const remove = value === null || value === undefined
   const commentsStayOnLine = lineComments.every(comment => comment.start >= line.start && comment.end <= contentEnd)
-  const flowValue = yamlFlowValueSpan(source, valueStart, metadataEnd, comments)
+  const flowValue = yamlFlowValueSpanForLine(source, line, key, metadataEnd, comments)
   if (flowValue) {
     const indentation = /^[ \t]*/.exec(line.text)?.[0] ?? ""
     const eol = flowValue.lineEnding || lineEnding || "\n"
@@ -496,7 +550,9 @@ function updateFrontMatterLine(
     const retainedNotes = retainedMarkdownComments.map(comment => `${indentation}${source.slice(comment.start, comment.end)}`)
     const movedYamlComments = flowValue.comments.map(comment => `${indentation}${comment}`).join(eol)
     if (remove) {
-      const retainedComments = [...flowValue.comments.map(comment => `${indentation}${comment}`), ...retainedNotes].join(eol)
+      const trailingYamlComment = yamlTrailingComment(flowValue.suffix).trim()
+      const yamlComments = [...flowValue.comments, ...(trailingYamlComment ? [trailingYamlComment] : [])]
+      const retainedComments = [...yamlComments.map(comment => `${indentation}${comment}`), ...retainedNotes].join(eol)
       const replacement = retainedComments ? `${retainedComments}${eol}` : ""
       return source.slice(0, line.start) + replacement + source.slice(flowValue.replaceEnd)
     }
@@ -575,17 +631,22 @@ export function withFrontMatterValue(source: unknown, key: string, value: string
   const matching = front.lines.slice(1, front.closingLine)
     .find(line => topLevelFrontMatterField(source, line, key, comments) !== null)
   if (matching) {
+    const closing = front.lines[front.closingLine]
+    const metadataEnd = closing?.start ?? source.length
+    const flowValue = yamlFlowValueSpanForLine(source, matching, key, metadataEnd, comments)
     const onlyRemovedMetadataRemains = remove && front.lines
       .slice(1, front.closingLine)
-      .every(line => line === matching || !line.text.trim() || lineContainsOnlyCommentsAndWhitespace(source, line, comments))
+      .every(line => line === matching ||
+        (flowValue !== null && line.start < flowValue.replaceEnd && line.end > matching.start) ||
+        !line.text.trim() || lineContainsOnlyCommentsAndWhitespace(source, line, comments))
     if (onlyRemovedMetadataRemains) {
       const delimiterNote = frontMatterComments.find(comment => comment.start < front.bodyStart && comment.end > front.bodyStart)
       const cleanupEnd = delimiterNote?.end ?? front.bodyStart
       const blank = /^(?:\r\n|\r|\n)/.exec(source.slice(cleanupEnd))?.[0].length ?? 0
-      return replaceFrontMatterKeepingComments(source, 0, cleanupEnd + blank)
+      const yamlNotes = yamlCommentsInLines(source, front.lines.slice(1, front.closingLine), comments)
+      return replaceFrontMatterKeepingComments(source, 0, cleanupEnd + blank, "", yamlNotes)
     }
-    const closing = front.lines[front.closingLine]
-    return updateFrontMatterLine(source, matching, key, value, frontMatterComments, closing?.start ?? source.length)
+    return updateFrontMatterLine(source, matching, key, value, frontMatterComments, metadataEnd)
   }
   if (remove) return source
   const closing = front.lines[front.closingLine]

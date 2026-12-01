@@ -88,7 +88,7 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
   )
   assert.equal(
     withFrontMatterValue(flow, "items", null),
-    "---\n# keep this note\n---\n# Body"
+    "# keep this note\n# Body"
   )
   const anchoredFlow = "---\nitems: &items [a, # keep this note\n  b]\n---\n# Body"
   assert.equal(
@@ -107,6 +107,24 @@ test("appearance updates preserve quoted keys and find YAML comments outside sca
   assert.equal(
     withFrontMatterValue(notedAnchoredFlow, "items", null),
     '---\n<!-- keep this note -->\nother: x\n---\n# Body'
+  )
+  const bracketNoteFlow = '---\nitems: [a,\n  <!-- keep ] -->\n  b]\nother: x\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(bracketNoteFlow, "items", "[c]"),
+    '---\nitems: [c] <!-- keep ] -->\nother: x\n---\n# Body'
+  )
+  assert.equal(
+    withFrontMatterValue(bracketNoteFlow, "items", null),
+    '---\n<!-- keep ] -->\nother: x\n---\n# Body'
+  )
+  const lastFieldFlowNote = '---\nitems: [a,\n  # keep this note\n  b]\n---\n# Body'
+  assert.equal(
+    withFrontMatterValue(lastFieldFlowNote, "items", null),
+    '# keep this note\n# Body'
+  )
+  assert.equal(
+    withFrontMatterValue('---\nitems: [a] # rationale\n---\n# Body', "items", null),
+    '# rationale\n# Body'
   )
 })
 

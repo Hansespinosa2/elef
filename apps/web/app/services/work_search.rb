@@ -4,7 +4,6 @@ class WorkSearch
   MAX_WORK_SEARCH_BATCH_COUNT = 64
   MAX_SOURCE_PROJECTION_BATCH_COUNT = 32
   MAX_SOURCE_SCAN_CHARACTERS = 4 * 1024 * 1024
-  MAX_SOURCE_SCAN_LINE_CHARACTERS = 256 * 1024
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -281,7 +280,8 @@ class WorkSearch
       :id,
       Arel.sql("octet_length(source) AS source_bytes"),
       Arel.sql("position('<!--' in source) > 0 AS has_comment_opener"),
-      Arel.sql("char_length(source) AS source_characters")
+      Arel.sql("char_length(source) AS source_characters"),
+      :lock_version
     )
     entries_by_id = entries.index_by { |entry| entry[:work].id }
     fetch_batch = []
@@ -302,19 +302,16 @@ class WorkSearch
       fetch_bytes = 0
     end
 
-    source_metadata.each do |id, byte_count, has_comment_opener, source_characters|
+    source_metadata.each do |id, byte_count, has_comment_opener, source_characters, lock_version|
       entry = entries_by_id[id]
       next unless entry
 
       bytes = byte_count.to_i
       if has_comment_opener && bytes > max_render_bytes
-        source_matches = stream_fenced_code_matches(
-          id,
-          source_characters.to_i,
-          clauses,
-          chunk_characters: max_source_scan_characters
-        )
-        add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "", source_matches)
+        # Comment-bearing sources beyond the shared renderer's projection
+        # bound are skipped rather than reparsed with host-specific Markdown
+        # rules. Titles and aliases remain searchable above this source bound.
+        add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "")
         next
       end
       if !has_comment_opener && bytes > max_batch_bytes
@@ -323,7 +320,8 @@ class WorkSearch
           id,
           source_characters.to_i,
           clauses,
-          chunk_characters: max_source_scan_characters
+          chunk_characters: max_source_scan_characters,
+          lock_version: lock_version.to_i
         )
         add_result.call(entry[:work], entry[:title], entry[:alias_contexts], "", source_matches)
         next
@@ -339,14 +337,19 @@ class WorkSearch
     flush.call
   end
 
-  def stream_source_matches(work_id, source_characters, clauses, chunk_characters: MAX_SOURCE_SCAN_CHARACTERS)
+  def stream_source_matches(work_id, source_characters, clauses,
+    chunk_characters: MAX_SOURCE_SCAN_CHARACTERS, lock_version: nil)
+    version = lock_version || Work.where(id: work_id).pick(:lock_version)
+    return empty_source_matches(clauses) if version.nil?
+
     tail_characters = clauses.map(&:length).max.to_i + 256
     content = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
     headings = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
     line_state = { prefix: "", heading: nil }
     position = 1
     while position <= source_characters
-      chunk = Work.where(id: work_id).pick(Arel.sql("substring(source from #{position} for #{chunk_characters})")).to_s
+      chunk = Work.where(id: work_id, lock_version: version)
+        .pick(Arel.sql("substring(source from #{position} for #{chunk_characters})")).to_s
       break if chunk.empty?
 
       feed_clause_matches(content, chunk, clauses, tail_characters)
@@ -354,6 +357,8 @@ class WorkSearch
       position += chunk.length
     end
     finish_heading_line(line_state, headings, clauses, tail_characters)
+
+    return empty_source_matches(clauses) unless Work.where(id: work_id, lock_version: version).exists?
 
     field_matches = clauses.each_index.map do |index|
       if headings[:contexts][index]
@@ -366,215 +371,8 @@ class WorkSearch
     { field_matches: field_matches, contexts: contexts }
   end
 
-  def stream_fenced_code_matches(work_id, source_characters, clauses, chunk_characters: MAX_SOURCE_SCAN_CHARACTERS)
-    tail_characters = clauses.map(&:length).max.to_i + 256
-    contexts = Array.new(clauses.length)
-    block_state = nil
-    line_buffer = ""
-    fence = nil
-    inside_comment = false
-    stopped = false
-    list_indents_by_quote_depth = Hash.new { |indents, depth| indents[depth] = [] }
-    merge_block = lambda do
-      if block_state
-        block_state[:contexts].each_with_index do |context, index|
-          contexts[index] ||= context
-        end
-      end
-      block_state = nil
-    end
-    process_line = lambda do |raw_line|
-      if fence
-        line = strip_markdown_quote_prefixes(raw_line, fence[:quote_depth])
-        if line.nil?
-          merge_block.call
-          fence = nil
-          process_line.call(raw_line)
-          next
-        end
-        line = strip_markdown_fence_indent(line, fence[:list_indent])
-        if line.nil?
-          merge_block.call
-          fence = nil
-          process_line.call(raw_line)
-          next
-        end
-        marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(line)
-        if marker && marker[1][0] == fence[:character] && marker[1].length >= fence[:length] && marker[2].strip.empty?
-          merge_block.call
-          fence = nil
-        else
-          feed_clause_matches(block_state, "#{line}\n", clauses, tail_characters)
-        end
-      else
-        line = raw_line
-        visible_line = +""
-        cursor = 0
-        while cursor < line.length
-          if inside_comment
-            closer = line.index("-->", cursor)
-            break unless closer
-
-            inside_comment = false
-            cursor = closer + 3
-            next
-          end
-          opener = line.index("<!--", cursor)
-          unless opener
-            visible_line << line.slice(cursor..).to_s
-            break
-          end
-          visible_line << line.slice(cursor...opener).to_s
-          inside_comment = true
-          cursor = opener + 4
-        end
-        list_line, list_quote_depth = strip_markdown_quote_container(visible_line)
-        update_markdown_list_context(list_line, list_indents_by_quote_depth[list_quote_depth])
-        fence_line, quote_depth, list_indent = strip_markdown_fence_prefix(visible_line)
-        if list_indent.zero? && (container_indent = list_indents_by_quote_depth[quote_depth].last)
-          leading_whitespace = /\A[ \t]*/.match(fence_line)&.[](0).to_s
-          leading_columns = markdown_indent_columns(leading_whitespace)
-          if leading_columns >= container_indent && leading_columns <= container_indent + 3
-            fence_line = strip_markdown_fence_indent(fence_line, container_indent).to_s
-            list_indent = container_indent
-          end
-        end
-        marker = /\A {0,3}(`{3,}|~{3,})(.*)\z/.match(fence_line)
-        if marker && !(marker[1].start_with?("`") && marker[2].include?("`"))
-          fence = {
-            character: marker[1][0],
-            length: marker[1].length,
-            quote_depth: quote_depth,
-            list_indent: list_indent
-          }
-          block_state = { raw_tail: "", normalized_tail: "", contexts: Array.new(clauses.length) }
-        end
-      end
-    end
-
-    position = 1
-    while position <= source_characters && !stopped
-      chunk = Work.where(id: work_id).pick(Arel.sql("substring(source from #{position} for #{chunk_characters})")).to_s
-      break if chunk.empty?
-
-      buffer = line_buffer + chunk
-      line_start = 0
-      reached_end = position + chunk.length - 1 >= source_characters
-      index = 0
-      while index < buffer.length
-        character = buffer[index]
-        if character == "\r" || character == "\n"
-          break if character == "\r" && index + 1 == buffer.length && !reached_end
-
-          process_line.call(buffer.slice(line_start...index).to_s)
-          index += 1 if character == "\r" && buffer[index + 1] == "\n"
-          line_start = index + 1
-        end
-        index += 1
-      end
-      line_buffer = buffer.slice(line_start..).to_s
-      stopped = true if line_buffer.length > MAX_SOURCE_SCAN_LINE_CHARACTERS
-      position += chunk.length
-    end
-    process_line.call(line_buffer) if !stopped && !line_buffer.empty?
-    merge_block.call
-
-    {
-      field_matches: contexts.map { |context| context ? :content : nil },
-      contexts: contexts
-    }
-  end
-
-  def strip_markdown_fence_prefix(line)
-    cursor = 0
-    quote_depth = 0
-    list_indent = 0
-    loop do
-      whitespace = /\A[ \t]{0,3}/.match(line.slice(cursor..).to_s)&.[](0).to_s
-      marker_cursor = cursor + whitespace.length
-      if line[marker_cursor] == ">"
-        cursor = marker_cursor
-        quote_depth += 1
-        cursor += 1
-        cursor += 1 if line[cursor] == " " || line[cursor] == "\t"
-        next
-      end
-      list_marker = /\A(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.match(line.slice(marker_cursor..).to_s)
-      if list_marker
-        list_indent += markdown_indent_columns(whitespace) + markdown_indent_columns(list_marker[0])
-        cursor = marker_cursor + list_marker[0].length
-        next
-      end
-      break
-    end
-    [line.slice(cursor..).to_s, quote_depth, list_indent]
-  end
-
-  def strip_markdown_fence_indent(line, columns)
-    return line if columns.zero?
-    return "" if line.strip.empty?
-
-    cursor = 0
-    indentation = 0
-    while cursor < line.length && indentation < columns
-      case line[cursor]
-      when " "
-        indentation += 1
-      when "\t"
-        indentation += 4 - (indentation % 4)
-      else
-        break
-      end
-      cursor += 1
-    end
-    return nil if indentation < columns
-
-    line.slice(cursor..).to_s
-  end
-
-  def markdown_indent_columns(value)
-    value.each_char.sum { |character| character == "\t" ? 4 : 1 }
-  end
-
-  def update_markdown_list_context(line, list_indents)
-    return if line.strip.empty?
-
-    whitespace = /\A[ \t]*/.match(line)&.[](0).to_s
-    indentation = markdown_indent_columns(whitespace)
-    list_indents.pop while list_indents.any? && indentation < list_indents.last
-    marker = /\A(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.match(line.slice(whitespace.length..).to_s)
-    list_indents << indentation + markdown_indent_columns(marker[0]) if marker
-  end
-
-  def strip_markdown_quote_container(line)
-    cursor = 0
-    quote_depth = 0
-    loop do
-      whitespace = /\A[ \t]{0,3}/.match(line.slice(cursor..).to_s)&.[](0).to_s
-      marker_cursor = cursor + whitespace.length
-      break unless line[marker_cursor] == ">"
-
-      cursor = marker_cursor + 1
-      cursor += 1 if line[cursor] == " " || line[cursor] == "\t"
-      quote_depth += 1
-    end
-
-    [quote_depth.zero? ? line : line.slice(cursor..).to_s, quote_depth]
-  end
-
-  def strip_markdown_quote_prefixes(line, quote_depth)
-    return line if quote_depth.zero?
-
-    cursor = 0
-    quote_depth.times do
-      whitespace = /\A[ \t]{0,3}/.match(line.slice(cursor..).to_s)&.[](0).to_s
-      cursor += whitespace.length
-      return nil unless line[cursor] == ">"
-
-      cursor += 1
-      cursor += 1 if line[cursor] == " " || line[cursor] == "\t"
-    end
-    line.slice(cursor..).to_s
+  def empty_source_matches(clauses)
+    { field_matches: Array.new(clauses.length), contexts: Array.new(clauses.length) }
   end
 
   def feed_clause_matches(state, text, clauses, tail_characters, indexes = nil)

@@ -391,7 +391,8 @@ function scanFrontMatterComments(source: string): FrontMatterCommentScan {
           !scalarExpected && plainScalarIndent !== null && (flowClosers.length === 0 || flowRangeEnds.at(-1) !== null)
         const flowEnd = flowRangeEnds.at(-1)
         const startsFlowScalar = flowEnd !== null && flowEnd !== undefined && scalarExpected
-        const literalFlowScalar = startsFlowScalar && !flowCommentStartsAnotherNode(normalized, absoluteStart, flowEnd, commentClosers)
+        const literalFlowScalar = startsFlowScalar && !commentOnlyLine &&
+          !flowCommentStartsAnotherNode(normalized, absoluteStart, flowEnd, commentClosers)
         if (protectCommentDelimitersInPlainScalar || withinPlainScalar || literalFlowScalar) {
           protectedOpeners.push(absoluteStart)
           index += commentOpen.length
