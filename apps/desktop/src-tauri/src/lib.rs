@@ -7,6 +7,7 @@ mod exports;
 mod library;
 mod menus;
 mod printing;
+mod protocol_path;
 mod python_runtime;
 mod remote_images;
 mod single_instance;
