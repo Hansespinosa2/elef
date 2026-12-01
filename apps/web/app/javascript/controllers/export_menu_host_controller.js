@@ -1,6 +1,6 @@
 import { Controller } from "@hotwired/stimulus"
 import { downloadBlob, exportMenuOptionsFor, exportPptxModel, mountExportMenu } from "@elef/client"
-import { downloadRailsPptx } from "../host/rails-pptx-export.js"
+import { downloadRailsPptx } from "host/rails-pptx-export"
 
 // Rails host mount for the shared client Export menu on the work edit page.
 // Labels, option visibility, and dismissal live in @elef/client

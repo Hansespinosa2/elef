@@ -1,6 +1,6 @@
 import { Controller } from "@hotwired/stimulus"
 import { downloadBlob, exportPptxModel } from "@elef/client"
-import { downloadRailsPptx } from "../host/rails-pptx-export.js"
+import { downloadRailsPptx } from "host/rails-pptx-export"
 
 // Rails host mount for the shared client PPTX export feature. The engine
 // (model to PptxGenJS blob) lives in @elef/client features/export; this
