@@ -338,3 +338,13 @@ test("a front matter closing note is not assigned to a body slide delimiter", ()
   const map = buildEditorMap(source)
   assert.ok(map.slides.every(slide => slide.range.start <= slide.range.end))
 })
+
+test("a body note stays attached to its separator after a front matter closing note", () => {
+  const source = "---\ntheme: dark\n--- <!-- closing\n--><!-- body -->---\nB"
+  const map = buildEditorMap(source)
+  const delimiter = map.slides[0]?.delimiter_range
+
+  assert.ok(delimiter)
+  assert.equal(delimiter.start, source.indexOf("<!-- body -->"))
+  assert.equal(source.slice(delimiter.start, delimiter.end), "<!-- body -->---\n")
+})

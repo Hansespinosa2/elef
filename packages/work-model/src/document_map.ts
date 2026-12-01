@@ -240,7 +240,12 @@ export function buildEditorStructure(
     const rawDelimiterStart = range.delimiterStart === null ? null : originalOffset(range.delimiterStart, "after")
     const leadingCommentStart = rawDelimiterStart === null
       ? null
-      : leadingSameLineCommentStart(source, rawDelimiterStart, sourceComments ??= markdownCommentRanges(source))
+      : leadingSameLineCommentStart(
+          source,
+          rawDelimiterStart,
+          sourceComments ??= markdownCommentRanges(source),
+          frontMatter ? originalBodyStart : 0
+        )
     const delimiterRange = range.delimiterStart === null || range.delimiterEnd === null
       ? null
       : {
@@ -336,7 +341,12 @@ export function readStyleOverrides(source: string): { theme: string | null; typo
   }
 }
 
-function leadingSameLineCommentStart(source: string, delimiterStart: number, comments: readonly { start: number; end: number }[]): number {
+function leadingSameLineCommentStart(
+  source: string,
+  delimiterStart: number,
+  comments: readonly { start: number; end: number }[],
+  minimumStart = 0
+): number {
   let result = delimiterStart
   let left = 0
   let right = comments.length
@@ -347,6 +357,7 @@ function leadingSameLineCommentStart(source: string, delimiterStart: number, com
   }
   for (let index = left - 1; index >= 0; index -= 1) {
     const comment = comments[index]!
+    if (comment.start < minimumStart) break
     const gap = source.slice(comment.end, result)
     if (/[\r\n]/.test(gap) || gap.trim()) break
     result = comment.start
