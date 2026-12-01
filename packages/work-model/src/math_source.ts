@@ -38,9 +38,35 @@ export function mathSourceAt(source: string, start = 0): MathSource | null {
   return { start, end: end + close.length, interior, open, close, display }
 }
 
+function matchImageEnd(source: string, start: number): { end: number; failedUntil: number } {
+  let cursor = start + 2
+  while (cursor < source.length) {
+    if (source[cursor] === "\\") {
+      cursor += 2
+      continue
+    }
+    if (source[cursor] === "]") break
+    cursor += 1
+  }
+  if (cursor >= source.length || source[cursor + 1] !== "(") {
+    return { end: -1, failedUntil: cursor }
+  }
+  let dest = cursor + 2
+  while (dest < source.length) {
+    if (source[dest] === "\\") {
+      dest += 2
+      continue
+    }
+    if (source[dest] === ")") return { end: dest + 1, failedUntil: -1 }
+    dest += 1
+  }
+  return { end: -1, failedUntil: source.length }
+}
+
 export function scanMathSource(source: string): MathSource[] {
   const matches: MathSource[] = []
   let index = 0
+  let failedImageUntil = 0
   while (index < source.length) {
     if (index === 0 || source[index - 1] === "\n") {
       const lineEnd = source.indexOf("\n", index)
@@ -73,8 +99,11 @@ export function scanMathSource(source: string): MathSource[] {
       index = close < 0 ? index + run.length : close + run.length
       continue
     }
-    const image = source[index] === "!" ? /^!\[(?:\\[\s\S]|[^\]\\])*\]\((?:\\[\s\S]|[^)\\])*\)/.exec(source.slice(index)) : null
-    if (image) { index += image[0].length; continue }
+    if (source.startsWith("![", index) && index >= failedImageUntil) {
+      const image = matchImageEnd(source, index)
+      if (image.end >= 0) { index = image.end; continue }
+      failedImageUntil = image.failedUntil
+    }
     // Link destinations are metadata; math in a link's label remains prose.
     if (source.startsWith("](", index)) {
       let depth = 1

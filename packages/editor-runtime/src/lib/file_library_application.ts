@@ -1220,7 +1220,6 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         })
       } catch (error) {
         elements.editorInput.disabled = true
-        showLibrary()
         throw error
       }
       // The shared client presentation editor only handles presentation

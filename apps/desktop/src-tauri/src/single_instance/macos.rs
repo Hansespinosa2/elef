@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    fs::{self, Permissions},
+    fs::{self, DirBuilder, Permissions},
     io::{BufWriter, Error, ErrorKind, Read, Write},
     os::fd::AsRawFd,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -20,6 +21,7 @@ use tauri::{
 
 const MAX_SINGLE_INSTANCE_BYTES: usize = 256 * 1024;
 const SINGLE_INSTANCE_READ_TIMEOUT: Duration = Duration::from_secs(2);
+static OWNS_SOCKET: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn geteuid() -> u32;
@@ -90,8 +92,15 @@ pub fn init<R: Runtime>(cb: Box<SingleInstanceCallback<R>>) -> TauriPlugin<R> {
 }
 
 pub fn destroy<R: Runtime, M: Manager<R>>(manager: &M) {
-    let socket = socket_path(manager.config(), manager.package_info());
-    socket_cleanup(&socket);
+    if OWNS_SOCKET.swap(false, Ordering::AcqRel) {
+        let socket = socket_path(manager.config(), manager.package_info());
+        if socket
+            .parent()
+            .is_some_and(|parent| ensure_private_socket_dir(parent).is_ok())
+        {
+            socket_cleanup(&socket);
+        }
+    }
 }
 
 fn socket_path(config: &Config, _package_info: &tauri::PackageInfo) -> PathBuf {
@@ -104,28 +113,20 @@ fn socket_path(config: &Config, _package_info: &tauri::PackageInfo) -> PathBuf {
 
 fn ensure_private_socket_dir(dir: &Path) -> Result<(), Error> {
     let uid = current_uid();
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    "single-instance socket directory has untrusted ownership or type",
-                ));
-            }
-            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-            let meta = fs::symlink_metadata(dir)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    "single-instance socket directory verification failed",
-                ));
-            }
-        }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "single-instance socket directory has untrusted ownership or type",
+        ));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -180,6 +181,7 @@ fn listen_for_other_instances<A: Runtime>(
 ) {
     match UnixListener::bind(socket) {
         Ok(listener) => {
+            OWNS_SOCKET.store(true, Ordering::Release);
             let _ = fs::set_permissions(socket, Permissions::from_mode(0o600));
             let expected_uid = current_uid();
             if let Err(err) = std::thread::Builder::new()
