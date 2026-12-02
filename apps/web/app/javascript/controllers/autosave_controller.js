@@ -13,6 +13,7 @@ const STORE_NAME = "drafts"
 // months later invites submitting stale content as new work.
 const NEW_WORK_DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const NEW_WORK_DRAFT_TOKEN_KEY = "elef.newWorkDraftToken"
+const WINDOW_NAME_DRAFT_TOKEN_PREFIX = "|elef-draft-token:"
 const draftUpdatedAtByKey = new Map()
 const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 
@@ -22,6 +23,23 @@ function draftClockNow() {
   const elapsed = Number(performanceClock?.now?.())
   const preciseTime = timeOrigin + elapsed
   return Number.isFinite(timeOrigin) && Number.isFinite(elapsed) ? preciseTime : Date.now()
+}
+
+function fallbackNewWorkDraftToken() {
+  try {
+    // window.name survives same-tab reloads when browser storage is blocked.
+    const windowName = typeof window.name === "string" ? window.name : ""
+    const tokenStart = windowName.lastIndexOf(WINDOW_NAME_DRAFT_TOKEN_PREFIX)
+    if (tokenStart >= 0) {
+      const existing = windowName.slice(tokenStart + WINDOW_NAME_DRAFT_TOKEN_PREFIX.length)
+      if (/^[A-Za-z0-9-]+$/.test(existing)) return existing
+    }
+    const token = FALLBACK_NEW_WORK_DRAFT_TOKEN
+    window.name = `${windowName}${WINDOW_NAME_DRAFT_TOKEN_PREFIX}${token}`
+    return token
+  } catch (_error) {
+    return FALLBACK_NEW_WORK_DRAFT_TOKEN
+  }
 }
 
 export default class extends Controller {
@@ -78,8 +96,8 @@ export default class extends Controller {
     this.isNewWork = !this.hasWorkIdValue
     // New-work drafts are keyed per browser tab: a single global key would let
     // two tabs' unsent drafts overwrite each other, resurrecting the wrong
-    // tab's content on revisit. If session storage is unavailable, an
-    // in-memory token keeps each page's fallback key isolated.
+    // tab's content on revisit. If session storage is unavailable, a token in
+    // window.name keeps the fallback tab-scoped across reloads.
     this.localDraftKey = this.hasWorkIdValue
       ? `${workKind}:${this.workIdValue}:${this.hasWorkIdentityValue ? this.workIdentityValue : "legacy"}`
       : `${workKind}:new:${window.location.pathname}:${this.newWorkDraftToken()}`
@@ -784,10 +802,13 @@ export default class extends Controller {
       const existing = storage?.getItem?.(NEW_WORK_DRAFT_TOKEN_KEY)
       if (existing) return existing
       const token = window.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      storage?.setItem?.(NEW_WORK_DRAFT_TOKEN_KEY, token)
-      return token
+      if (typeof storage?.setItem === "function") {
+        storage.setItem(NEW_WORK_DRAFT_TOKEN_KEY, token)
+        return token
+      }
+      return fallbackNewWorkDraftToken()
     } catch {
-      return FALLBACK_NEW_WORK_DRAFT_TOKEN
+      return fallbackNewWorkDraftToken()
     }
   }
 
@@ -1110,6 +1131,14 @@ export default class extends Controller {
       // A newer stored version proves this request was delayed. Equal request
       // timestamps are ordered by the cross-tab lock before storage is touched.
       if (existing && existingUpdatedAt > requestedUpdatedAt) return true
+      const laterRequestUpdatedAt = Math.max(
+        Number(this.lastDraftUpdatedAt) || 0,
+        Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
+      )
+      // Do not move an ambiguous pre-submit tie past a cutoff reserved after
+      // this write was requested. Successful Create cleanup can then remove
+      // the tied stored version as older than its cutoff.
+      if (existing && existingUpdatedAt === requestedUpdatedAt && laterRequestUpdatedAt > requestedUpdatedAt) return true
 
       const updatedAt = Math.max(requestedUpdatedAt, existingUpdatedAt + (existing ? 1 : 0))
       this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, updatedAt)

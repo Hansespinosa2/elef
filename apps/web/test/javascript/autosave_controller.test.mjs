@@ -604,6 +604,43 @@ test("equal-timestamp uncoordinated writes preserve the committed snapshot", asy
   }
 })
 
+test("an equal-time pre-submit draft is not promoted across the Create cutoff", async () => {
+  const key = "document:new:/documents/new:cutoff-tie"
+  const storageKey = `elef.draft.${key}`
+  const existing = { key, snapshot: "# Earlier stored draft", values: ["# Earlier stored draft"], updatedAt: 101 }
+  const localRecords = new Map([[storageKey, JSON.stringify(existing)]])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      localStorage: {
+        getItem: storageKey => localRecords.get(storageKey) || null,
+        removeItem: storageKey => localRecords.delete(storageKey),
+        setItem: (storageKey, value) => localRecords.set(storageKey, value)
+      }
+    }
+  })
+  const controller = new autosave.default()
+  Object.assign(controller, { localDraftKey: key, lastDraftUpdatedAt: 102 })
+
+  try {
+    assert.equal(await controller.writeDraftInOrder({
+      ...existing, snapshot: "# Captured pre-submit draft", values: ["# Captured pre-submit draft"]
+    }, Promise.resolve(null)), true)
+    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Earlier stored draft")
+
+    await controller.deleteDraft(key, Promise.resolve(null), () => true, {
+      snapshot: "# Submitted version",
+      updatedAt: 102
+    })
+    assert.equal(localRecords.has(storageKey), false, "the equal-time stored version remains below the successful Create cutoff")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("same-key draft writes from separate contexts serialize before commit", async () => {
   const secondAutosave = await loadAutosaveModule()
   const key = "document:42:identity"
@@ -699,23 +736,35 @@ test("same-key draft writes from separate contexts serialize before commit", asy
   }
 })
 
-test("blocked session storage gives each page its own new-work draft token", async () => {
+test("blocked session storage gives each tab a distinct reload-stable new-work token", async () => {
   const secondAutosave = await loadAutosaveModule()
+  const reloadedAutosave = await loadAutosaveModule()
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const blockedSessionStorage = {
+    getItem() { throw new Error("storage disabled") }
+  }
   Object.defineProperty(globalThis, "window", {
     configurable: true,
     value: {
-      sessionStorage: {
-        getItem() { throw new Error("storage disabled") }
-      }
+      name: "",
+      sessionStorage: blockedSessionStorage
     }
   })
 
   try {
     const firstToken = new autosave.default().newWorkDraftToken()
+    const firstTabName = window.name
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { name: "", sessionStorage: blockedSessionStorage }
+    })
     const secondToken = new secondAutosave.default().newWorkDraftToken()
     assert.notEqual(firstToken, secondToken)
-    assert.equal(new autosave.default().newWorkDraftToken(), firstToken)
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { name: firstTabName, sessionStorage: blockedSessionStorage }
+    })
+    assert.equal(new reloadedAutosave.default().newWorkDraftToken(), firstToken)
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
