@@ -1,0 +1,236 @@
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language"
+import { ChangeSet, countColumn, EditorSelection, Prec } from "@codemirror/state"
+import type { EditorState, Transaction } from "@codemirror/state"
+import { keymap } from "@codemirror/view"
+import type { Command } from "@codemirror/view"
+
+type MarkdownNode = ReturnType<NonNullable<ReturnType<typeof ensureSyntaxTree>>["resolve"]>
+
+function siblingItem(item: MarkdownNode, direction: -1 | 1): MarkdownNode | null {
+  let sibling = direction < 0 ? item.prevSibling : item.nextSibling
+  while (sibling && sibling.name !== "ListItem") {
+    sibling = direction < 0 ? sibling.prevSibling : sibling.nextSibling
+  }
+  return sibling
+}
+
+export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Transaction | null {
+  if (state.readOnly || state.selection.ranges.length !== 1) return null
+
+  const { from, to, anchor, head } = state.selection.main
+  // The parser usually has the visible text ready. Give it a small margin
+  // beyond the selection so a list cut off at the parse boundary stays intact.
+  const parsed = syntaxTree(state)
+  const target = Math.min(state.doc.length, to + 2048)
+  const tree = parsed.length >= target ? parsed : ensureSyntaxTree(state, target)
+  if (!tree) return null
+
+  const itemAt = (position: number, side: -1 | 1) => {
+    const line = state.doc.lineAt(position)
+    if (side > 0) {
+      // Resolve an indentation caret against the marker on its own line.
+      const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
+      position = Math.max(position, line.from + markerStart)
+    }
+    for (let item: MarkdownNode | null = tree.resolve(position, side); item; item = item.parent) {
+      if (item.name === "FencedCode" || item.name === "CodeBlock") return null
+      if (item.name === "ListItem") return item.parent?.name === "OrderedList" ? item : null
+    }
+    return null
+  }
+
+  const first = itemAt(from, 1) ?? itemAt(from, -1)
+  const end = to > from && state.doc.lineAt(to).from === to ? to - 1 : to
+  const last = to === from ? first : itemAt(end, -1)
+  if (!first || !last || first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to) return null
+
+  const before = direction < 0 ? siblingItem(first, -1) : first
+  const after = direction > 0 ? siblingItem(last, 1) : last
+  if (!before || !after || (after.to === tree.length && tree.length < state.doc.length)) return null
+
+  let quoteDepth = 0
+  for (let parent = first.parent?.parent; parent; parent = parent.parent) {
+    if (parent.name === "Blockquote") quoteDepth++
+  }
+
+  const slots = []
+  for (let item: MarkdownNode | null = before; item; item = siblingItem(item, 1)) {
+    const marker = item.getChild("ListMark")
+    if (!marker) return null
+    const line = state.doc.lineAt(marker.from)
+    let end = item.to
+    // Lezer can include an outer quote's blank separator in the item.
+    while (end > line.to) {
+      const lastLine = state.doc.lineAt(end)
+      const quoteEnd = afterQuotes(lastLine.text, quoteDepth)
+      if (quoteEnd === null || lastLine.text.slice(quoteEnd, end - lastLine.from).trim()) break
+      end = lastLine.from - 1
+    }
+    slots.push({ marker, item, line, end })
+    if (item.from === after.from) break
+  }
+
+  const neighbor = direction < 0 ? slots.shift() : slots.pop()
+  if (!neighbor) return null
+  const moved = slots.slice()
+  if (direction < 0) {
+    slots.unshift(neighbor)
+    moved.push(neighbor)
+  } else {
+    slots.push(neighbor)
+    moved.unshift(neighbor)
+  }
+
+  // Keep the marker and container prefix of each position. Reindent
+  // continuation lines when moving to a marker with a different width.
+  const changes = []
+  let shift = 0
+  let mappedAnchor = anchor
+  let mappedHead = head
+  for (const [index, slot] of slots.entries()) {
+    const entry = moved[index]
+    if (!entry) return null
+    const entryMarkerEnd = entry.marker.to - entry.line.from
+    const markerEnd = slot.marker.to - slot.line.from
+    const entryTail = entry.line.text.slice(entryMarkerEnd)
+    const slotPrefix = slot.line.text.slice(0, markerEnd)
+    const indentChanges = []
+    const padding = leadingWhitespace(entryTail)
+    const slotPadding = leadingWhitespace(slot.line.text.slice(markerEnd))
+    const originColumn = countColumn(entry.line.text.slice(0, entryMarkerEnd), 4)
+    const destinationColumn = countColumn(slotPrefix, 4)
+    const paddingWidth = countColumn(entry.line.text.slice(0, entryMarkerEnd + padding.length), 4) - originColumn
+    const slotPaddingWidth = countColumn(slotPrefix + slotPadding, 4) - destinationColumn
+    let newPadding = padding
+    if (entryTail.trim() && paddingWidth <= 4 && slotPaddingWidth <= 4) {
+      // The slot's indent also determines whether following blocks are part
+      // of the list. Keep it when the padding is purely structural.
+      newPadding = slotPadding || " "
+    } else if (padding.includes("\t") && originColumn % 4 !== destinationColumn % 4) {
+      newPadding = " ".repeat(paddingWidth)
+    }
+    if (newPadding !== padding) {
+      indentChanges.push({ from: 0, to: padding.length, insert: newPadding })
+    }
+    const oldStart = contentColumn(entry.line.text, entryMarkerEnd)
+    const newStart = contentColumn(slotPrefix + newPadding + entryTail.slice(padding.length), markerEnd)
+
+    // An empty first item needs a blank line after a paragraph to stay a list.
+    const list = slot.item.parent
+    if (slot.item.from === list?.firstChild?.from && !entryTail.trim()) {
+      let previous = list.prevSibling
+      while (previous?.name === "QuoteMark") previous = previous.prevSibling
+      if (previous?.name === "Paragraph" && state.doc.lineAt(previous.to).number + 1 === slot.line.number) {
+        const quoteEnd = slotPrefix.lastIndexOf(">") + 1
+        const insert = state.toText(slotPrefix.slice(0, quoteEnd) + state.lineBreak)
+        changes.push({ from: slot.line.from, insert })
+        shift += insert.length
+      }
+    }
+
+    if (newStart !== oldStart && entry.line.to < entry.end) {
+      for (let number = entry.line.number + 1; number <= state.doc.lineAt(entry.end).number; number++) {
+        const line = state.doc.line(number)
+        const quoteEnd = afterQuotes(line.text, quoteDepth)
+        const indent = quoteEnd === null ? "" : leadingWhitespace(line.text.slice(quoteEnd))
+        if (quoteEnd !== null && indent) {
+          const end = quoteEnd + indent.length
+          const prefixWidth = countColumn(line.text.slice(0, quoteEnd), 4)
+          const width = countColumn(line.text.slice(0, end), 4) - prefixWidth
+          if (width >= oldStart) {
+            // Replace only the indentation consumed by the container. A code
+            // block can contain significant whitespace after that boundary.
+            let structuralEnd = quoteEnd
+            let structuralWidth = 0
+            while (structuralWidth < oldStart) {
+              structuralEnd++
+              structuralWidth = countColumn(line.text.slice(0, structuralEnd), 4) - prefixWidth
+            }
+            indentChanges.push({
+              from: line.from + quoteEnd - entry.marker.to,
+              to: line.from + structuralEnd - entry.marker.to,
+              insert: " ".repeat(structuralWidth + newStart - oldStart)
+            })
+          } else if (width >= newStart && line.text.slice(end).trim()) {
+            // A lazy paragraph continuation must stay below the indentation
+            // that would let it open a new block inside the item.
+            indentChanges.push({
+              from: line.from + quoteEnd - entry.marker.to,
+              to: line.from + end - entry.marker.to,
+              insert: " ".repeat(newStart - 1)
+            })
+          }
+        }
+      }
+    }
+
+    const body = state.doc.slice(entry.marker.to, entry.end)
+    const indentation = ChangeSet.of(indentChanges, body.length)
+    const insert = indentation.apply(body)
+    const destination = slot.marker.to + shift
+    const mapPosition = (position: number) => {
+      if (position < entry.marker.to) {
+        return Math.max(slot.line.from + shift, destination + position - entry.marker.to)
+      }
+      if (position > entry.end) return destination + insert.length + 1
+      return destination + indentation.mapPos(position - entry.marker.to)
+    }
+    if (entry.item.from === first.from) {
+      if (anchor <= head) mappedAnchor = mapPosition(anchor)
+      else mappedHead = mapPosition(head)
+    }
+    if (entry.item.from === last.from) {
+      if (anchor <= head) mappedHead = mapPosition(head)
+      else mappedAnchor = mapPosition(anchor)
+    }
+    changes.push({ from: slot.marker.to, to: slot.end, insert })
+    shift += insert.length - (slot.end - slot.marker.to)
+  }
+
+  return state.update({
+    changes,
+    selection: EditorSelection.range(
+      Math.min(state.doc.length + shift, mappedAnchor),
+      Math.min(state.doc.length + shift, mappedHead)
+    ),
+    scrollIntoView: true,
+    userEvent: "move.line"
+  })
+}
+
+function contentColumn(line: string, markerEnd: number): number {
+  const padding = leadingWhitespace(line.slice(markerEnd))
+  const markerColumn = countColumn(line.slice(0, markerEnd), 4)
+  const paddingWidth = countColumn(line.slice(0, markerEnd + padding.length), 4) - markerColumn
+  const quote = line.lastIndexOf(">", markerEnd)
+  const quoteEnd = quote < 0 ? 0 : quote + (/^[ \t]/.test(line.slice(quote + 1)) ? 2 : 1)
+  return markerColumn - countColumn(line.slice(0, quoteEnd), 4) + (paddingWidth >= 1 && paddingWidth <= 4 ? paddingWidth : 1)
+}
+
+function leadingWhitespace(text: string): string {
+  return /^[ \t]*/.exec(text)?.[0] ?? ""
+}
+
+function afterQuotes(line: string, depth: number): number | null {
+  let offset = 0
+  for (let index = 0; index < depth; index++) {
+    const quote = /^[ \t]*>[ \t]?/.exec(line.slice(offset))
+    if (!quote) return null
+    offset += quote[0].length
+  }
+  return offset
+}
+
+function move(direction: -1 | 1): Command {
+  return (view) => {
+    const transaction = moveOrderedListItems(view.state, direction)
+    if (!transaction) return false
+    view.dispatch(transaction)
+    return true
+  }
+}
+
+export const orderedListMoveKeymap = Prec.high(keymap.of([
+  { key: "Alt-ArrowUp", run: move(-1) },
+  { key: "Alt-ArrowDown", run: move(1) }
+]))

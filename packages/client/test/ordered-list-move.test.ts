@@ -1,0 +1,106 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { history, undo } from "@codemirror/commands"
+import { markdown } from "@codemirror/lang-markdown"
+import { EditorState } from "@codemirror/state"
+import { moveOrderedListItems } from "../src/features/editor/ordered_list_move.js"
+
+function editor(doc: string, anchor: number, head = anchor) {
+  return EditorState.create({ doc, selection: { anchor, head }, extensions: [markdown(), history()] })
+}
+
+test("moving an ordered item changes its source marker and keeps the caret and undo", () => {
+  const original = editor("1. Alpha\n2. Bravo\n3. Charlie", 14)
+  const move = moveOrderedListItems(original, 1)
+  assert.ok(move)
+  let state = move.state
+  assert.equal(state.doc.toString(), "1. Alpha\n2. Charlie\n3. Bravo")
+  assert.equal(state.selection.main.head, state.doc.toString().indexOf("Bravo") + 2)
+  assert.equal(undo({ state, dispatch(tr) { state = tr.state } }), true)
+  assert.equal(state.doc.toString(), original.doc.toString())
+  assert.equal(state.selection.main.head, 14)
+})
+
+test("moving up keeps a custom starting marker and the delimiter", () => {
+  const state = editor("9) Alpha\n10) Bravo\n11) Charlie", 14)
+  assert.equal(moveOrderedListItems(state, -1)?.newDoc.toString(), "9) Bravo\n10) Alpha\n11) Charlie")
+})
+
+test("a backwards selection of sibling items moves together", () => {
+  const state = editor("1. Alpha\n2. Bravo\n3. Charlie\n4. Delta", 22, 12)
+  const move = moveOrderedListItems(state, -1)
+  assert.ok(move)
+  assert.equal(move.newDoc.toString(), "1. Bravo\n2. Charlie\n3. Alpha\n4. Delta")
+  assert.deepEqual([move.newSelection.main.anchor, move.newSelection.main.head], [13, 3])
+})
+
+test("moving an item carries its nested list and adjusts continuation indentation", () => {
+  const doc = "9. First\n   1. Child\n\n10. Second\n    continued\n\n    More"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
+  assert.equal(move?.newDoc.toString(), "9. Second\n   continued\n\n   More\n\n10. First\n    1. Child")
+})
+
+test("nested ordered items keep their own markers and the enclosing quote", () => {
+  const doc = "> - 1. Alpha\n>   2. Bravo\n> - Tail"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)?.newDoc.toString(),
+    "> - 1. Bravo\n>   2. Alpha\n> - Tail")
+})
+
+test("repeated markers stay repeated and unrelated lists and code use normal line movement", () => {
+  const doc = "1. Alpha\n1. Bravo\n\n1) Charlie"
+  assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(), "1. Bravo\n1. Alpha\n\n1) Charlie")
+  assert.equal(moveOrderedListItems(editor(doc, 12), 1), null)
+  assert.equal(moveOrderedListItems(editor("```\n1. Alpha\n2. Bravo\n```", 8), 1), null)
+})
+
+test("moving an empty item to the start keeps the list separate from the preceding paragraph", () => {
+  const doc = "Intro\n1. Alpha\n2."
+  assert.equal(moveOrderedListItems(editor(doc, 10), 1)?.newDoc.toString(), "Intro\n\n1.\n2. Alpha")
+})
+
+test("the blank line for an empty first item uses the original line separator", () => {
+  const state = EditorState.create({
+    doc: "Intro\r\n1. Alpha\r\n2.",
+    selection: { anchor: 10 },
+    extensions: [markdown(), EditorState.lineSeparator.of("\r\n")]
+  })
+  const move = moveOrderedListItems(state, 1)
+  assert.equal(move?.state.sliceDoc(), "Intro\r\n\r\n1.\r\n2. Alpha")
+  assert.equal(move?.newDoc.lines, 4)
+})
+
+test("literal fenced code whitespace survives a change in marker width", () => {
+  const doc = "9. First\n\n   ```\n    \n   \ttext\n   ```\n10. Second"
+  const move = moveOrderedListItems(editor(doc, 3), 1)
+  assert.equal(move?.newDoc.toString(), "9. Second\n10. First\n\n    ```\n     \n    \ttext\n    ```")
+})
+
+test("a caret in nested indentation moves the nested item", () => {
+  const doc = "1. Parent\n    1. Alpha\n    2. Bravo\n2. Tail"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("\n") + 1), 1)?.newDoc.toString(),
+    "1. Parent\n    1. Bravo\n    2. Alpha\n2. Tail")
+})
+
+test("a quote separator stays in place after moving the last item", () => {
+  const doc = "> 9. Alpha\n>\n>    Paragraph\n> 10. Bravo\n>\n>    Outside"
+  assert.equal(moveOrderedListItems(editor(doc, 5), 1)?.newDoc.toString(),
+    "> 9. Bravo\n> 10. Alpha\n>\n>     Paragraph\n>\n>    Outside")
+})
+
+test("a lazy paragraph continuation stays below the item's content indent", () => {
+  const doc = "> 9. Alpha\n>    - nested\n>   10. Bravo\n>      - paragraph"
+  assert.equal(moveOrderedListItems(editor(doc, 5), 1)?.newDoc.toString(),
+    "> 9. Bravo\n>   - paragraph\n>   10. Alpha\n>       - nested")
+})
+
+test("the destination padding keeps following blocks outside the list", () => {
+  const doc = "1. Alpha\n2.   Bravo\n\n   - Outside"
+  assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(),
+    "1. Bravo\n2.   Alpha\n\n   - Outside")
+})
+
+test("moving a list near the start of a large document uses the parsed list", () => {
+  const trailing = "\n\n" + "Some paragraph content.\n\n".repeat(30000)
+  const state = editor("1. Alpha\n2. Bravo" + trailing, 3)
+  assert.equal(moveOrderedListItems(state, 1)?.newDoc.toString(), "1. Bravo\n2. Alpha" + trailing)
+})

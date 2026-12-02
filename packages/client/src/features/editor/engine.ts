@@ -48,6 +48,7 @@ interface SourceChange extends MediaInsertRange {
 import { snippetStopsField } from "./snippet_stops.js"
 import { editorTabKeymap } from "./tab_keymap.js"
 import { markdownSelectionWrapping } from "./markdown_wrap.js"
+import { orderedListMoveKeymap } from "./ordered_list_move.js"
 import { editorLineNumbers } from "./line_numbers.js"
 import {
   caretAfterInsert,
@@ -180,6 +181,7 @@ export class EditorEngine {
       ...basicSetup.slice(1),
       markdownSelectionWrapping,
       editorTabKeymap,
+      orderedListMoveKeymap,
       markdown({ extensions: [elefMetadata, elefMath] }),
       elefSourceHighlighting,
       livePreviewField,
