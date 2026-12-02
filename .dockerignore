@@ -7,6 +7,7 @@
 backups
 tmp
 target
+**/target
 crates
 tests
 tooling
@@ -15,6 +16,11 @@ scripts
 docs
 reviews
 apps/desktop
+apps/web/test
+packages/*/test
+assets/pr-shots
+apps/web/assets/pr-shots
+desktop-library-ui-parity
 apps/web/log
 apps/web/tmp
 apps/web/storage
@@ -23,3 +29,8 @@ apps/web/public/assets
 apps/web/app/assets/builds
 apps/web/config/*.key
 node_modules
+**/node_modules
+**/dist-e2e
+**/test-results
+**/playwright-report
+**/coverage

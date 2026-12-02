@@ -1,6 +1,38 @@
-import { collectMediaReferences, collectProjectedMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock as renderMarkdownBlockCore, renderProjectedArtBlock as renderProjectedArtBlockCore, renderProjectedMarkdownBlock as renderProjectedMarkdownBlockCore, renderPreviewCore } from "@elef/renderer"
+import {
+  buildEditorMap,
+  buildEditorStructure as buildEditorStructureCore,
+  collectMediaReferences,
+  collectProjectedMediaReferences,
+  commentSplicedPythonFenceOffsets,
+  renderArtBlock,
+  renderMarkdownBlock as renderMarkdownBlockCore,
+  renderProjectedArtBlock as renderProjectedArtBlockCore,
+  renderProjectedMarkdownBlock as renderProjectedMarkdownBlockCore,
+  renderPreviewCore,
+  resolveArtBindings
+} from "@elef/renderer"
 import type { MarkdownBlockOptions, RenderPreviewInput } from "@elef/renderer"
-import { projectMarkdownComments } from "@elef/work-model/document-map"
+import {
+  buildDocumentGraph,
+  extractDocumentLinkTokens,
+  extractFirstMarkdownHeading,
+  frontMatterHasKey,
+  isLinkableDocumentTitle,
+  linkableDocumentTitles,
+  normalizeThemeValue,
+  normalizeTypographyValue,
+  omitMarkdownComments,
+  parsePortableDocumentLinks,
+  projectMarkdownComments,
+  readStyle,
+  readStyleOverrides,
+  replaceFirstHeading,
+  rewriteDocumentLinkTitle,
+  sourceAnchorLines,
+  withAppearanceValue,
+  withFrontMatterValue
+} from "@elef/work-model"
+import { slidePositionLayout } from "@elef/work-model/slide-position-layout"
 import { editorChrome } from "./preview_chrome.js"
 
 // Editor-runtime-owned composition of bare projection with editor chrome,
@@ -103,29 +135,6 @@ const renderProjectedArtBlockBare = (source: string, options?: MarkdownBlockOpti
   bareOptions.isCommentSplicedPythonFenceLine = line => staticLines.has(line)
   return renderProjectedArtBlockCore(source, bareOptions, hostMode)
 }
-import {
-  buildDocumentGraph,
-  buildEditorMap,
-  buildEditorStructure as buildEditorStructureCore,
-  extractDocumentLinkTokens,
-  extractFirstMarkdownHeading,
-  frontMatterHasKey,
-  isLinkableDocumentTitle,
-  linkableDocumentTitles,
-  normalizeThemeValue,
-  normalizeTypographyValue,
-  omitMarkdownComments,
-  parsePortableDocumentLinks,
-  readStyle,
-  readStyleOverrides,
-  replaceFirstHeading,
-  resolveArtBindings,
-  rewriteDocumentLinkTitle,
-  sourceAnchorLines,
-  withAppearanceValue,
-  withFrontMatterValue
-} from "@elef/work-model"
-import { slidePositionLayout } from "@elef/work-model/slide-position-layout"
 
 const omitMarkdownCommentsMany = (sources: string[]) => sources.map(source => {
   try {
@@ -136,7 +145,6 @@ const omitMarkdownCommentsMany = (sources: string[]) => sources.map(source => {
     return ""
   }
 })
-
 declare global {
   // Bundle seam for MiniRacer, workers and importmap consumers: untyped by
   // design, since only JS/Ruby read it. TypeScript consumers import the

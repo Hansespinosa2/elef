@@ -158,6 +158,7 @@ def fetch_timing(repo: str, window_hours: int, limit_per_workflow: int) -> tuple
     )
     payloads: list[dict] = []
     run_count = 0
+    seen_run_ids: set[int] = set()
     for workflow in (*WORKFLOWS, *WORKFLOW_FILES):
         runs = run_gh([
             "run", "list", "--repo", repo, "--workflow", workflow,
@@ -172,13 +173,17 @@ def fetch_timing(repo: str, window_hours: int, limit_per_workflow: int) -> tuple
                 continue
             if run.get("conclusion") in (None, ""):
                 continue
+            run_id = run.get("databaseId")
+            if run_id is None or run_id in seen_run_ids:
+                continue
+            seen_run_ids.add(run_id)
             jobs = run_gh([
-                "api", f"repos/{repo}/actions/runs/{run['databaseId']}/jobs?per_page=100",
+                "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
             ])
             if not isinstance(jobs, dict):
                 continue
             jobs["_workflow"] = run.get("workflowName") or workflow
-            jobs["_run_id"] = run["databaseId"]
+            jobs["_run_id"] = run_id
             payloads.append(jobs)
             run_count += 1
     ledger = aggregate_timings(payloads)
@@ -357,6 +362,49 @@ def self_test() -> int:
     check("iso-parse", parse_iso("not-a-time") is None and parse_iso(None) is None)
     check("step-duration-missing",
           step_duration_s({"started_at": None, "completed_at": None}) is None)
+
+    original_run_gh = globals()["run_gh"]
+    run_list_calls: list[str] = []
+    jobs_calls: list[str] = []
+    duplicate_run = {
+        "databaseId": 731,
+        "conclusion": "failure",
+        "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "workflowName": "CI",
+    }
+    failed_jobs = {
+        "jobs": [{
+            "name": "desktop-fast",
+            "steps": [{
+                "name": "Run tests",
+                "started_at": "2026-12-01T10:00:00Z",
+                "completed_at": "2026-12-01T10:00:05Z",
+                "conclusion": "failure",
+            }],
+        }]
+    }
+
+    def fake_run_gh(args: list[str]) -> object:
+        if args[:2] == ["run", "list"]:
+            workflow = args[args.index("--workflow") + 1]
+            run_list_calls.append(workflow)
+            return [duplicate_run] if workflow in ("CI", "ci.yml") else []
+        if args[:1] == ["api"]:
+            jobs_calls.append(args[1])
+            return json.loads(json.dumps(failed_jobs))
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    globals()["run_gh"] = fake_run_gh
+    try:
+        fetched, fetched_count = fetch_timing("owner/repo", 24, 20)
+    finally:
+        globals()["run_gh"] = original_run_gh
+    fetched_step = next((row for row in fetched["steps"] if row["step"] == "Run tests"), {})
+    check("timing-deduplicates-run-id",
+          len(run_list_calls) == len(WORKFLOWS) + len(WORKFLOW_FILES) and
+          len(jobs_calls) == 1 and fetched_count == 1 and
+          fetched_step.get("runs") == 1 and fetched_step.get("failures") == 1,
+          f"run lists={run_list_calls}, jobs={jobs_calls}, count={fetched_count}, step={fetched_step}")
     if failures:
         return 1
     print("ci_report self-test: aggregation and rendering PASS")

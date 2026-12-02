@@ -38,16 +38,18 @@ jobs:
       enforced: ${{ steps.plan.outputs.enforced }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       - name: Compute the affected-job plan (shadow only, nothing is skipped)
         id: plan
         env:
           ELEF_CI_PLAN_ENFORCE: "0"
+          ELEF_CI_EVENT_NAME: ${{ github.event_name }}
+          ELEF_CI_BASE_REF: ${{ github.base_ref }}
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base_ref="${{ github.base_ref }}"
+          if [[ "$ELEF_CI_EVENT_NAME" == "pull_request" ]]; then
+            base_ref="$ELEF_CI_BASE_REF"
           else
             base_ref="dev"
           fi
@@ -60,7 +62,7 @@ jobs:
             echo "enforced=false"
           } >> "$GITHUB_OUTPUT"
       - name: Preserve the CI plan
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ci-plan-run${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: plan.json
@@ -72,9 +74,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -82,9 +84,11 @@ jobs:
             package-lock.json
             apps/desktop/frontend/package-lock.json
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: . -> target
       - name: Install frontend dependencies
@@ -142,11 +146,12 @@ jobs:
   scan_ruby:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           working-directory: apps/web
           bundler-cache: true
@@ -157,11 +162,12 @@ jobs:
   scan_js:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           working-directory: apps/web
           bundler-cache: true
@@ -172,6 +178,7 @@ jobs:
   test:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17
@@ -183,9 +190,9 @@ jobs:
         options: --health-cmd "pg_isready -U postgres -d elef_test" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           working-directory: apps/web
           bundler-cache: true
@@ -195,7 +202,7 @@ jobs:
       - name: Verify the shared Tailwind artifact is current
         run: git diff --exit-code -- apps/web/app/assets/builds/tailwind.css
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -218,6 +225,7 @@ jobs:
         run: bin/rails db:test:prepare test
       - name: Check repository launchers and deployment files
         run: |
+          ruby apps/web/test/scripts/check_pr_description_test.rb
           bash apps/web/test/scripts/personal_instance_test.sh
           bash apps/web/test/scripts/development_instance_test.sh
           bash apps/web/test/scripts/deployment_ref_monotonicity_test.sh
@@ -228,11 +236,12 @@ jobs:
   sqlite-test:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           working-directory: apps/web
           bundler-cache: true
@@ -240,7 +249,7 @@ jobs:
         working-directory: apps/web
         run: bin/rails tailwindcss:build
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -264,6 +273,7 @@ jobs:
   system-test:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
@@ -275,9 +285,9 @@ jobs:
         options: --health-cmd "pg_isready -U postgres -d elef_test" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           working-directory: apps/web
           bundler-cache: true
@@ -285,7 +295,7 @@ jobs:
         working-directory: apps/web
         run: bin/rails tailwindcss:build
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -327,7 +337,7 @@ jobs:
           node tests/host-conformance/run-node.js rails
           kill "$(cat apps/web/tmp/pids/conformance-server.pid)"
       - name: Keep screenshots from failed system tests
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
         with:
           name: screenshots
@@ -341,9 +351,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -352,17 +362,18 @@ jobs:
             apps/desktop/frontend/package-lock.json
             apps/desktop/e2e/package-lock.json
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           ruby-version: .ruby-version
           working-directory: apps/web
           bundler-cache: true
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: . -> target
       - name: Install Linux desktop build dependencies
@@ -384,37 +395,12 @@ jobs:
       - name: Install shared scenario dependencies
         run: npm ci --prefix apps/desktop/e2e
       - name: Audit desktop JavaScript dependencies
-        # R15 (Andres; review/expiry 2026-12-01): picomatch <= 4.0.7 (GHSA-fc5q-39xc-vjpf,
-        # first_patched_version: null) is pulled into apps/desktop/e2e only via
-        # @wdio/local-runner -> expect-webdriverio -> expect -> jest-util/jest-message-util
-        # and is never shipped in web or desktop artifacts. Remove this exception once
-        # upstream publishes a patched picomatch (> 4.0.7).
         run: |
           npm audit --audit-level=high
           npm audit --prefix apps/desktop/frontend --audit-level=high
-          node -e '
-            const { spawnSync } = require("node:child_process");
-            const res = spawnSync("npm", ["audit", "--prefix", "apps/desktop/e2e", "--audit-level=high", "--json"], { encoding: "utf8" });
-            const report = JSON.parse(res.stdout);
-            if (report.error) { console.error(report.error); process.exit(1); }
-            const vulns = report.vulnerabilities || {};
-            const allowed = new Set(["https://github.com/advisories/GHSA-fc5q-39xc-vjpf"]);
-            const rootAdvisories = (name, seen = new Set()) => {
-              if (seen.has(name) || !vulns[name]) return [];
-              seen.add(name);
-              return (vulns[name].via || []).flatMap(item => typeof item === "string" ? rootAdvisories(item, seen) : [item]);
-            };
-            for (const [name, v] of Object.entries(vulns)) {
-              if (v.severity !== "high" && v.severity !== "critical") continue;
-              const causes = rootAdvisories(name).filter(a => a && (a.severity === "high" || a.severity === "critical"));
-              if (causes.length === 0 || causes.some(a => !allowed.has(a.url))) {
-                console.error("Unapproved high/critical advisory in apps/desktop/e2e:", name, causes);
-                process.exit(1);
-              }
-            }
-          '
+          npm audit --prefix apps/desktop/e2e --audit-level=high
       - name: Cache the pinned Cargo audit binary
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-0.22.2-${{ runner.os }}
@@ -426,14 +412,13 @@ jobs:
             cargo install cargo-audit --version 0.22.2 --locked
           fi
       - name: Audit desktop Rust dependencies
-        # R13 (Andres; review/expiry 2026-12-01): fxhash via Tauri selector (RUSTSEC-2025-0057),
-        # proc-macro-error and glib via GTK 0.18 (RUSTSEC-2024-0370, RUSTSEC-2024-0429),
-        # and rand via Tauri selector (RUSTSEC-2026-0097). Remove each ignore when updated.
-        # R14 (Andres; review/expiry 2026-12-01): chrono (RUSTSEC-2026-0543) remains in
+        # Reviewed 2026-12-01; revisit by 2027-03-01. proc-macro-error and glib
+        # remain through GTK 0.18 (RUSTSEC-2024-0370 and RUSTSEC-2024-0429).
+        # R14 (reviewed 2026-12-01; revisit by 2027-03-01): chrono (RUSTSEC-2026-0543) remains in
         # Cargo.lock only as serde_with's disabled optional compatibility dependency. The active
         # trash backend no longer uses chrono; `cargo tree --target all -i chrono` is empty.
         # Remove this ignore if the locked graph changes or Cargo audit becomes feature-aware.
-        run: cargo audit --file Cargo.lock --deny warnings --ignore RUSTSEC-2025-0057 --ignore RUSTSEC-2024-0370 --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0097 --ignore RUSTSEC-2026-0543
+        run: cargo audit --file Cargo.lock --deny warnings --ignore RUSTSEC-2024-0370 --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0543
       - name: Build Rails Tailwind stylesheet
         working-directory: apps/web
         run: bin/rails tailwindcss:build
@@ -472,7 +457,7 @@ jobs:
         run: bin/rails db:test:prepare
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           # Playwright browsers are pinned by @playwright/test in
           # apps/desktop/e2e/package-lock.json; the lockfile hash is the key.
@@ -537,7 +522,7 @@ jobs:
           fi
       - name: Preserve Linux desktop scenario diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: desktop-e2e-linux-diagnostics
           path: |
@@ -564,9 +549,9 @@ jobs:
         options: --health-cmd "pg_isready -U postgres -d elef_test" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -575,17 +560,18 @@ jobs:
             apps/desktop/frontend/package-lock.json
             apps/desktop/e2e/package-lock.json
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           ruby-version: .ruby-version
           working-directory: apps/web
           bundler-cache: true
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: . -> target
       - name: Install Linux desktop build dependencies
@@ -611,7 +597,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Build and validate the Arch package in an official Arch container
         env:
           ELEF_BUILD_SHA: ${{ github.sha }}
@@ -627,7 +613,7 @@ jobs:
             bash apps/desktop/scripts/arch_package_ci.sh 2>&1 | tee target/arch-package-gate.log
       - name: Preserve Arch package evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: arch-package-gate
           path: |
@@ -640,9 +626,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -651,17 +637,18 @@ jobs:
             apps/desktop/frontend/package-lock.json
             apps/desktop/e2e/package-lock.json
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           ruby-version: .ruby-version
           working-directory: apps/web
           bundler-cache: true
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: . -> target
       - name: Install frontend dependencies
@@ -671,35 +658,24 @@ jobs:
       - name: Install shared scenario dependencies
         run: npm ci --prefix apps/desktop/e2e
       - name: Audit desktop JavaScript dependencies
-        # R15 (Andres; review/expiry 2026-12-01): picomatch <= 4.0.7 (GHSA-fc5q-39xc-vjpf,
-        # first_patched_version: null) is pulled into apps/desktop/e2e only via
-        # @wdio/local-runner -> expect-webdriverio -> expect -> jest-util/jest-message-util
-        # and is never shipped in web or desktop artifacts. Remove this exception once
-        # upstream publishes a patched picomatch (> 4.0.7).
         run: |
           npm audit --audit-level=high
           npm audit --prefix apps/desktop/frontend --audit-level=high
-          node -e '
-            const { spawnSync } = require("node:child_process");
-            const res = spawnSync("npm", ["audit", "--prefix", "apps/desktop/e2e", "--audit-level=high", "--json"], { encoding: "utf8" });
-            const report = JSON.parse(res.stdout);
-            if (report.error) { console.error(report.error); process.exit(1); }
-            const vulns = report.vulnerabilities || {};
-            const allowed = new Set(["https://github.com/advisories/GHSA-fc5q-39xc-vjpf"]);
-            const rootAdvisories = (name, seen = new Set()) => {
-              if (seen.has(name) || !vulns[name]) return [];
-              seen.add(name);
-              return (vulns[name].via || []).flatMap(item => typeof item === "string" ? rootAdvisories(item, seen) : [item]);
-            };
-            for (const [name, v] of Object.entries(vulns)) {
-              if (v.severity !== "high" && v.severity !== "critical") continue;
-              const causes = rootAdvisories(name).filter(a => a && (a.severity === "high" || a.severity === "critical"));
-              if (causes.length === 0 || causes.some(a => !allowed.has(a.url))) {
-                console.error("Unapproved high/critical advisory in apps/desktop/e2e:", name, causes);
-                process.exit(1);
-              }
-            }
-          '
+          npm audit --prefix apps/desktop/e2e --audit-level=high
+      - name: Cache the pinned Cargo audit binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.22.2-${{ runner.os }}
+      - name: Install pinned Cargo audit tool
+        run: |
+          if cargo-audit --version 2>/dev/null | grep -q '0\.22\.2'; then
+            echo "Reusing cached cargo-audit 0.22.2"
+          else
+            cargo install cargo-audit --version 0.22.2 --locked
+          fi
+      - name: Audit desktop Rust dependencies
+        run: cargo audit --file Cargo.lock --deny warnings --ignore RUSTSEC-2024-0370 --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0543
       - name: Build Rails Tailwind stylesheet
         working-directory: apps/web
         run: bin/rails tailwindcss:build
@@ -729,7 +705,7 @@ jobs:
       - name: Lint desktop Rust workspace
         run: cargo clippy --manifest-path Cargo.toml --workspace --all-targets -- -D warnings
       - name: Test desktop Rust workspace
-        run: cargo test --manifest-path Cargo.toml --workspace
+        run: cargo test --manifest-path Cargo.toml --workspace --locked
       - name: Prepare the isolated Rails E2E database
         env:
           RAILS_ENV: test
@@ -738,7 +714,7 @@ jobs:
         run: bin/rails db:test:prepare
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           # Playwright browsers are pinned by @playwright/test in
           # apps/desktop/e2e/package-lock.json; the lockfile hash is the key.
@@ -776,7 +752,7 @@ jobs:
           fi
       - name: Preserve macOS desktop scenario diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: desktop-e2e-macos-diagnostics
           path: |
@@ -787,7 +763,7 @@ jobs:
           if-no-files-found: ignore
       - name: Preserve caret-autofocus evidence shots
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: caret-autofocus-shots
           path: apps/desktop/e2e/test-results/caret-autofocus
@@ -800,15 +776,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Ruby and install the locked bundle
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           ruby-version: .ruby-version
           working-directory: apps/web
           bundler-cache: true
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -836,7 +812,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Validate production Compose configuration
         run: docker compose --project-name elef-ci --env-file ops/.env.personal.example --file ops/compose.personal.yml config --quiet
       - name: Build production image
@@ -869,9 +845,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -906,44 +882,53 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Publish the ran/skipped matrix to the run summary
+        env:
+          CI_NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          {
-            echo "## CI result matrix"
-            echo ""
-            echo "| Job | Result | Shadow suggested skip? |"
-            echo "|---|---|---|"
-            echo "| plan | ${{ needs.plan.result }} | - |"
-            echo "| desktop-fast | ${{ needs.desktop-fast.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"desktop-fast"') }} |"
-            echo "| scan_ruby | ${{ needs.scan_ruby.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"scan_ruby"') }} |"
-            echo "| scan_js | ${{ needs.scan_js.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"scan_js"') }} |"
-            echo "| test | ${{ needs.test.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"test"') }} |"
-            echo "| sqlite-test | ${{ needs.sqlite-test.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"sqlite-test"') }} |"
-            echo "| system-test | ${{ needs.system-test.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"system-test"') }} |"
-            echo "| affected | ${{ needs.affected.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"affected"') }} |"
-            echo "| desktop | ${{ needs.desktop.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"desktop"') }} |"
-            echo "| arch-package | ${{ needs.arch-package.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"arch-package"') }} |"
-            echo "| desktop-macos | ${{ needs.desktop-macos.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"desktop-macos"') }} |"
-            echo "| renderer-macos | ${{ needs.renderer-macos.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"renderer-macos"') }} |"
-            echo "| production-smoke | ${{ needs.production-smoke.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"production-smoke"') }} |"
-            echo "| development-smoke | ${{ needs.development-smoke.result }} | ${{ contains(needs.plan.outputs.suggested_skips, '"development-smoke"') }} |"
-            echo ""
-            echo "Plan enforcement: ${{ needs.plan.outputs.enforced || 'n/a (push event)' }} (v0 shadow: nothing is skipped)"
-            echo "Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+
+          needs = json.loads(os.environ["CI_NEEDS_JSON"])
+          jobs = [
+              "plan", "desktop-fast", "scan_ruby", "scan_js", "test", "sqlite-test",
+              "system-test", "affected", "desktop", "arch-package", "desktop-macos",
+              "renderer-macos", "production-smoke", "development-smoke",
+          ]
+          plan = needs.get("plan", {})
+          outputs = plan.get("outputs", {})
+          try:
+              suggested = set(json.loads(outputs.get("suggested_skips", "[]")))
+          except (TypeError, json.JSONDecodeError):
+              suggested = set()
+
+          print("## CI result matrix\n")
+          print("| Job | Result | Shadow suggested skip? |")
+          print("|---|---|---|")
+          for job in jobs:
+              result = needs.get(job, {}).get("result", "unknown")
+              skipped = "-" if job == "plan" else str(job in suggested).lower()
+              print(f"| {job} | {result} | {skipped} |")
+
+          enforced = outputs.get("enforced") or "n/a (push event)"
+          print(f"\nPlan enforcement: {enforced} (v0 shadow: nothing is skipped)")
+          print(f"Run: {os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+          PY
 
   release-gate:
     name: Desktop release Gate A
     needs: [ desktop-fast, scan_ruby, scan_js, test, sqlite-test, system-test, affected, desktop, arch-package, desktop-macos, renderer-macos, production-smoke, development-smoke ]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Check out the exact gated test candidate
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
       - name: Re-verify the Gate A wiring and record the source SHA
@@ -960,11 +945,12 @@ jobs:
 
   record-ci-attestation:
     if: github.event_name == 'pull_request'
-    needs: [ desktop-fast, scan_ruby, scan_js, test, sqlite-test, system-test, affected, desktop, desktop-macos, renderer-macos, production-smoke, development-smoke ]
+    needs: [ desktop-fast, scan_ruby, scan_js, test, sqlite-test, system-test, affected, desktop, arch-package, desktop-macos, renderer-macos, production-smoke, development-smoke ]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Check out the exact pull request test candidate
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
       - name: Record the tested source tree
@@ -973,10 +959,10 @@ jobs:
           WORKFLOW_RUN_ID: ${{ github.run_id }}
           WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          required_jobs='["desktop-fast","scan_ruby","scan_js","test","sqlite-test","system-test","desktop","desktop-macos","renderer-macos","production-smoke","development-smoke"]'
+          required_jobs='["desktop-fast","scan_ruby","scan_js","test","sqlite-test","system-test","affected","desktop","arch-package","desktop-macos","renderer-macos","production-smoke","development-smoke"]'
           plan='{"mode":"shadow","enforced":false,"planner":"tooling/ci_affected.py"}'
           jq -n \
-            --argjson schema_version 3 \
+            --argjson schema_version 4 \
             --argjson pr_number "$PR_NUMBER" \
             --argjson workflow_run_id "$WORKFLOW_RUN_ID" \
             --argjson run_attempt "$WORKFLOW_RUN_ATTEMPT" \
@@ -988,7 +974,7 @@ jobs:
             '{schema_version: $schema_version, pr_number: $pr_number, workflow_run_id: $workflow_run_id, run_attempt: $run_attempt, required_jobs: $required_jobs, non_gating_measurements: $non_gating_measurements, plan: $plan, tested_sha: $tested_sha, tested_tree: $tested_tree}' \
             > deployment-attestation.json
       - name: Upload the deployment attestation
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ci-attestation-pr${{ github.event.pull_request.number }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: deployment-attestation.json
@@ -1009,12 +995,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout the tested commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: true
-      - name: Verify the merged PR's eleven CI checks and tested tree
+      - name: Verify the merged PR's required CI checks and tested tree
         env:
           DEPLOYMENT_REMOTE: origin
         run: tooling/release/verify-deployment-authorization

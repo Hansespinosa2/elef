@@ -2,10 +2,9 @@
 // markdown-it ships no TypeScript declarations and the campaign adds no new
 // dependencies, so this ambient module declares exactly the constructor
 // options, parse/render entries, rulers, renderer rules, tokens and state
-// fields the work-model parser and the renderer touch. It lives in
-// work-model (the lowest importing package) and every consumer reaches it
-// through a triple-slash reference, so joint compilations see one
-// declaration instead of twin colliding ones. Rule-state `env` stays
+// fields the renderer touches. It lives beside the package that owns
+// markdown-it; work-model receives parsed tokens through ArtMarkdownParser.
+// Rule-state `env` stays
 // unknown: every parse/render call site passes a complete env object,
 // narrowed back at the call site.
 declare module "markdown-it" {

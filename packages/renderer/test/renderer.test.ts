@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { collectMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock, renderPreviewCore, renderProjectedMarkdownBlock } from "../src/index.js"
 import type { RendererChrome } from "../src/index.js"
 import { renderMarkdownBlock as renderProjectionBlock } from "../src/projection.js"
-import { buildEditorMap, buildEditorStructure } from "@elef/work-model"
+import { buildEditorMap, buildEditorStructure } from "../src/index.js"
 
 test("presentation preview builds editable source ranges and ignores slide delimiters in code fences", () => {
   const source = "---\ntheme: dark\n---\n# One\n\nText 😀\n\n```md\n---\n```\n---\n# Two"

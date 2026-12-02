@@ -2,8 +2,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
-  buildEditorMap,
-  buildEditorStructure,
   initialFrontMatter,
   isExecutablePythonFence,
   omitMarkdownComments,
@@ -11,6 +9,7 @@ import {
   POSITION_VOCABULARY,
   readStyle
 } from "../src/index.js"
+import { buildEditorMap, buildEditorStructure } from "./support/markdown.js"
 
 test("structure rejects non-string sources and unknown modes", () => {
   assert.throws(() => buildEditorStructure(null), TypeError)

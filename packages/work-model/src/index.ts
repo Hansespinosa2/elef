@@ -30,6 +30,7 @@ export {
   withFrontMatterValue
 } from "@elef/work-model/document-map"
 export type {
+  EditorMapOptions,
   EditorMap,
   EditorStructure,
   EditorStyle,
@@ -110,6 +111,8 @@ export {
   resolveArtBindings
 } from "@elef/work-model/art-source"
 export type {
+  ArtMarkdownParser,
+  ArtMarkdownToken,
   ArtBinding,
   ArtBindings,
   ArtBoundaryMap,
@@ -121,6 +124,8 @@ export type {
   ArtSourceRange,
   ArtTargetLines
 } from "@elef/work-model/art-source"
+export { mathSourceAt, scanMathSource, sourceIsEscaped } from "@elef/work-model/math-source"
+export type { MathSource } from "@elef/work-model/math-source"
 export {
   NON_TRAILING_BOTTOM_WARNING,
   slidePositionClasses,

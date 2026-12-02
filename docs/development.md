@@ -46,11 +46,11 @@ Tagging and publishing a release (draft → publish, Gate A, emergency block) is
 
 | Tier | Command | Covers |
 |---|---|---|
-| quick | `bin/check quick` | JS/package unit suites, ownership/boundary/spec/CI-planner checkers, local-store tests (~20 s) |
+| quick | `bin/check quick` | Shared bundle build, JS/package unit suites, launcher/PR-description tests, ownership/boundary/spec/CI-planner checkers, local-store tests (~20 s) |
 | affected | `bin/check affected` | quick + bundle rebuilds, Rails unit subset, adapter conformance, frontend build, Tauri arch checker, fmt/clippy, Rust workspace tests (~1 min) |
 | all | `bin/check all` | affected + full Rails unit (PostgreSQL + SQLite) + Rails system + desktop e2e + web e2e + native benchmark (~18 min, ceiling 45 min) |
 
-Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (same as CI). Browser suites need a graphical harness (`dbus-run-session`, `xvfb-run`, `openbox`, all installed in dev/CI) and /tmp headroom: the client and browser suites stage tens of MB under `/tmp/elef-*`; on `ENOSPC` clear stale `elef-*` entries left by killed runs and retry before concluding anything is broken. Keep browser automation headless and run suites one at a time on small machines.
+Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (same as CI). Browser suites need a graphical harness (`dbus-run-session`, `xvfb-run`, `openbox`, all installed in dev/CI) and /tmp headroom: the client and browser suites stage tens of MB under `/tmp/elef-*`; package test runners remove those temporary bundles on normal exit. A force-killed process can still leave stale entries, so on `ENOSPC` clear stale `elef-*` entries and retry before concluding anything is broken. Keep browser automation headless and run suites one at a time on small machines.
 
 ## Fast checks
 
@@ -97,7 +97,7 @@ Rails system tests use Selenium in headless mode. Keep browser automation headle
 
 ## Generated assets and review
 
-JavaScript unit tests transpile TypeScript package modules from source in memory (`apps/web/test/javascript/shared/package_source.mjs`), so they prove the current sources — never the last build. The explicit smoke lane still consumes shipped bundles and needs them built: the `composed_renderer` bundle suites (`renderer_fixtures`, `renderer_alignment_grammar`), any suite importing a package-entry subpath (`@elef/*/test-internals`, `@elef/client`, `@elef/work-model/*`, `@elef/renderer`), and the desktop e2e lane. `dist/` bundles are never committed: build them once after checkout (and again after changing package sources), then run the suite. `bin/check quick` does not rebuild them; `bin/check affected` rebuilds every bundle first, so always run it before handoff:
+JavaScript unit tests transpile TypeScript package modules from source in memory (`apps/web/test/javascript/shared/package_source.mjs`), so they prove the current sources — never the last build. The explicit smoke lane still consumes shipped bundles: the `composed_renderer` bundle suites (`renderer_fixtures`, `renderer_alignment_grammar`), any suite importing a package-entry subpath (`@elef/*/test-internals`, `@elef/client`, `@elef/work-model/*`, `@elef/renderer`), and the desktop e2e lane. `dist/` bundles are never committed. Both `bin/check quick` and `bin/check affected` build every shared package before running consumers, so a clean checkout and stale ignored output have the same reliable behavior:
 
 ~~~sh
 npm run build:packages
@@ -111,7 +111,10 @@ Build order is topological in one pass (`npm run build:packages`: work-model, th
 
 Every pull request must let a reviewer verify the change in one pass: what
 changed and why, before/after screenshots cropped to the specific changed
-parts (or an explicit reason there are none), exact validation commands with
+parts, hosted as GitHub attachments or on the separate `pr-screenshot-assets`
+branch. Never commit PR evidence screenshots into a feature branch destined
+for `dev` or `main`; PR hygiene checks the hosted URLs and changed file paths.
+Exact validation commands with
 results, the full adversarial-review trace until acceptance, parity across
 web/desktop/macOS, and known gaps. The form is
 `.github/pull_request_template.md`; `tooling/check_pr_description.rb` (PR
