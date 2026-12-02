@@ -343,7 +343,7 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
   try {
     const adopted = await controller.adoptLegacyDraft(session)
 
-    assert.deepEqual(adopted, { ...legacy, key: tabKey })
+    assert.deepEqual(adopted, { ...legacy, key: tabKey, requestUpdatedAt: 123 })
     assert.equal(controller.active, false)
     assert.equal(deleteCall.key, legacyKey)
     assert.equal(deleteCall.canDelete, true)
@@ -501,6 +501,7 @@ test("draft cleanup removes submitted and older copies from both backends but ke
           delete(deletedKey) {
             deleted.push(deletedKey)
             current = null
+            queueMicrotask(() => transaction.oncomplete?.())
           }
         }
         transaction.objectStore = () => store
@@ -535,6 +536,12 @@ test("draft cleanup removes submitted and older copies from both backends but ke
     })
     assert.equal(expiredDatabase.current(), null, "the exact expired IndexedDB version is removed")
     assert.equal((await controller.readDraft(key, Promise.resolve(expiredDatabase))).snapshot, "# Newer local draft")
+
+    localRecords.delete(storageKey)
+    const unconditionalDatabase = makeDatabase({ key, snapshot: "# Unconditional delete", updatedAt: 40 })
+    assert.equal(await controller.deleteDraft(key, Promise.resolve(unconditionalDatabase)), true)
+    assert.equal(unconditionalDatabase.current(), null, "unconditional cleanup removes the IndexedDB copy")
+    assert.equal(localRecords.has(storageKey), false, "unconditional cleanup succeeds with no localStorage copy")
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
@@ -622,7 +629,7 @@ test("an equal-time pre-submit draft is not promoted across the Create cutoff", 
     }
   })
   const controller = new autosave.default()
-  Object.assign(controller, { localDraftKey: key, lastDraftUpdatedAt: 102 })
+  Object.assign(controller, { localDraftKey: key, lastDraftUpdatedAt: 102, lastDraftRequestAt: 102 })
 
   try {
     assert.equal(await controller.writeDraftInOrder({
@@ -635,6 +642,43 @@ test("an equal-time pre-submit draft is not promoted across the Create cutoff", 
       updatedAt: 102
     })
     assert.equal(localRecords.has(storageKey), false, "the equal-time stored version remains below the successful Create cutoff")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("a later fractional request wins after an equal-time write gets a storage version", async () => {
+  const key = "document:42:fractional-request"
+  const storageKey = `elef.draft.${key}`
+  const firstWrite = {
+    key, snapshot: "# First request", values: ["# First request"], updatedAt: 1000,
+    requestUpdatedAt: 1000
+  }
+  const localRecords = new Map([[storageKey, JSON.stringify({ ...firstWrite, updatedAt: 1001 })]])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      localStorage: {
+        getItem: storageKey => localRecords.get(storageKey) || null,
+        removeItem: storageKey => localRecords.delete(storageKey),
+        setItem: (storageKey, value) => localRecords.set(storageKey, value)
+      }
+    }
+  })
+  const controller = new autosave.default()
+  Object.assign(controller, { localDraftKey: key, lastDraftRequestAt: 1000.5 })
+
+  try {
+    assert.equal(await controller.writeDraftInOrder({
+      key, snapshot: "# Later fractional request", values: ["# Later fractional request"], updatedAt: 1000.5
+    }, Promise.resolve(null)), true)
+    const committed = JSON.parse(localRecords.get(storageKey))
+    assert.equal(committed.snapshot, "# Later fractional request")
+    assert.equal(committed.requestUpdatedAt, 1000.5, "the persisted request time stays separate from its storage version")
+    assert.ok(committed.updatedAt > 1001, "the storage version remains monotonic")
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window

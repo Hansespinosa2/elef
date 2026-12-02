@@ -15,6 +15,7 @@ const NEW_WORK_DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const NEW_WORK_DRAFT_TOKEN_KEY = "elef.newWorkDraftToken"
 const WINDOW_NAME_DRAFT_TOKEN_PREFIX = "|elef-draft-token:"
 const draftUpdatedAtByKey = new Map()
+const draftRequestUpdatedAtByKey = new Map()
 const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 
 function draftClockNow() {
@@ -23,6 +24,10 @@ function draftClockNow() {
   const elapsed = Number(performanceClock?.now?.())
   const preciseTime = timeOrigin + elapsed
   return Number.isFinite(timeOrigin) && Number.isFinite(elapsed) ? preciseTime : Date.now()
+}
+
+function draftRequestUpdatedAt(record) {
+  return Number(record?.requestUpdatedAt ?? record?.updatedAt) || 0
 }
 
 function fallbackNewWorkDraftToken() {
@@ -105,6 +110,10 @@ export default class extends Controller {
       Number(this.lastDraftUpdatedAt) || 0,
       draftClockNow(),
       Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
+    )
+    this.lastDraftRequestAt = Math.max(
+      Number(this.lastDraftRequestAt) || 0,
+      Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0
     )
     this.legacyLocalDraftKey = this.hasWorkIdValue ? null : `${workKind}:new:${window.location.pathname}`
     this.database = this.openDatabase()
@@ -775,15 +784,17 @@ export default class extends Controller {
   nextDraftUpdatedAt(minimum = 0) {
     // Keep requests ordered within this page; Web Locks orders same-key writes
     // across pages before they reach storage.
-    const sharedLast = Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
+    const sharedLastRequest = Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0
     const updatedAt = Math.max(
       draftClockNow(),
-      (Number(this.lastDraftUpdatedAt) || 0) + 1,
-      sharedLast + 1,
+      (Number(this.lastDraftRequestAt) || 0) + 1,
+      sharedLastRequest + 1,
       Number(minimum) || 0
     )
+    this.lastDraftRequestAt = updatedAt
     this.lastDraftUpdatedAt = updatedAt
     if (this.localDraftKey) draftUpdatedAtByKey.set(this.localDraftKey, updatedAt)
+    if (this.localDraftKey) draftRequestUpdatedAtByKey.set(this.localDraftKey, updatedAt)
     return updatedAt
   }
 
@@ -825,7 +836,11 @@ export default class extends Controller {
     const draftKey = this.localDraftKey
     const database = this.database
     const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
-    const expectedVersion = { snapshot, updatedAt: this.nextDraftUpdatedAt() }
+    const latestStoredVersion = Math.max(
+      Number(this.lastDraftUpdatedAt) || 0,
+      Number(draftUpdatedAtByKey.get(draftKey)) || 0
+    )
+    const expectedVersion = { snapshot, updatedAt: this.nextDraftUpdatedAt(latestStoredVersion + 1) }
     const pendingDraftWrites = Array.from(this.pendingDraftWrites || [])
     if (typeof window.Turbo === "undefined" || !form?.addEventListener) {
       if (pendingDraftWrites.length === 0) {
@@ -1111,10 +1126,15 @@ export default class extends Controller {
       ? localRecord
       : databaseRecord
     this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(record?.updatedAt) || 0)
+    this.lastDraftRequestAt = Math.max(Number(this.lastDraftRequestAt) || 0, draftRequestUpdatedAt(record))
     if (this.localDraftKey) {
       draftUpdatedAtByKey.set(
         this.localDraftKey,
         Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
+      )
+      draftRequestUpdatedAtByKey.set(
+        this.localDraftKey,
+        Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftRequestAt)
       )
     }
     return record
@@ -1127,28 +1147,33 @@ export default class extends Controller {
       if (!canWrite()) return false
 
       const existingUpdatedAt = Number(existing?.updatedAt || 0)
-      const requestedUpdatedAt = Number(record.updatedAt || 0)
-      // A newer stored version proves this request was delayed. Equal request
-      // timestamps are ordered by the cross-tab lock before storage is touched.
-      if (existing && existingUpdatedAt > requestedUpdatedAt) return true
-      const laterRequestUpdatedAt = Math.max(
-        Number(this.lastDraftUpdatedAt) || 0,
-        Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
-      )
-      // Do not move an ambiguous pre-submit tie past a cutoff reserved after
-      // this write was requested. Successful Create cleanup can then remove
-      // the tied stored version as older than its cutoff.
-      if (existing && existingUpdatedAt === requestedUpdatedAt && laterRequestUpdatedAt > requestedUpdatedAt) return true
+      const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
+      const requestedUpdatedAt = draftRequestUpdatedAt(record)
+      // Compare original request times, not storage versions: an equal-time
+      // write may have received a synthetic version increment under the lock.
+      if (existing && existingRequestUpdatedAt > requestedUpdatedAt) return true
 
       const updatedAt = Math.max(requestedUpdatedAt, existingUpdatedAt + (existing ? 1 : 0))
+      const laterRequestUpdatedAt = Math.max(
+        Number(this.lastDraftRequestAt) || 0,
+        Number(draftRequestUpdatedAtByKey.get(record.key)) || 0
+      )
+      // Do not promote an earlier pending write to or beyond a later reserved
+      // request, such as the Create cleanup cutoff.
+      if (existing && laterRequestUpdatedAt > requestedUpdatedAt && updatedAt >= laterRequestUpdatedAt) return true
       this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, updatedAt)
+      this.lastDraftRequestAt = Math.max(Number(this.lastDraftRequestAt) || 0, requestedUpdatedAt)
       if (this.localDraftKey) {
         draftUpdatedAtByKey.set(
           this.localDraftKey,
           Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, updatedAt)
         )
+        draftRequestUpdatedAtByKey.set(
+          this.localDraftKey,
+          Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, requestedUpdatedAt)
+        )
       }
-      return this.writeDraft({ ...record, updatedAt }, databasePromise, canWrite)
+      return this.writeDraft({ ...record, requestUpdatedAt: requestedUpdatedAt, updatedAt }, databasePromise, canWrite)
     })
   }
 
@@ -1179,7 +1204,8 @@ export default class extends Controller {
 
   async writeDraft(record, databasePromise = this.database, canWrite = () => true) {
     let database
-    let writeRecord = record
+    const requestUpdatedAt = draftRequestUpdatedAt(record)
+    let writeRecord = { ...record, requestUpdatedAt }
     try {
       database = await databasePromise
     } catch (_error) {
@@ -1203,15 +1229,25 @@ export default class extends Controller {
             }
             const existing = request.result
             const existingUpdatedAt = Number(existing?.updatedAt || 0)
+            const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
             this.lastDraftUpdatedAt = Math.max(
               Number(this.lastDraftUpdatedAt) || 0,
               existingUpdatedAt,
               Number(writeRecord.updatedAt) || 0
             )
+            this.lastDraftRequestAt = Math.max(
+              Number(this.lastDraftRequestAt) || 0,
+              existingRequestUpdatedAt,
+              requestUpdatedAt
+            )
             if (this.localDraftKey) {
               draftUpdatedAtByKey.set(
                 this.localDraftKey,
                 Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
+              )
+              draftRequestUpdatedAtByKey.set(
+                this.localDraftKey,
+                Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftRequestAt)
               )
             }
             if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return
@@ -1242,15 +1278,25 @@ export default class extends Controller {
         // Replace an unreadable fallback record with the current draft.
       }
       const existingUpdatedAt = Number(existing?.updatedAt || 0)
+      const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
       this.lastDraftUpdatedAt = Math.max(
         Number(this.lastDraftUpdatedAt) || 0,
         existingUpdatedAt,
         Number(writeRecord.updatedAt) || 0
       )
+      this.lastDraftRequestAt = Math.max(
+        Number(this.lastDraftRequestAt) || 0,
+        existingRequestUpdatedAt,
+        requestUpdatedAt
+      )
       if (this.localDraftKey) {
         draftUpdatedAtByKey.set(
           this.localDraftKey,
           Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
+        )
+        draftRequestUpdatedAtByKey.set(
+          this.localDraftKey,
+          Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftRequestAt)
         )
       }
       if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return true
@@ -1350,7 +1396,7 @@ export default class extends Controller {
     try {
       if (!canDelete()) return false
       const localRecord = readLocalRecord()
-      if (localRecord?.snapshot === expected?.snapshot) {
+      if (localRecord && expected && localRecord.snapshot === expected.snapshot) {
         hasExpectedVersion = true
         newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(localRecord.updatedAt || 0))
       }
