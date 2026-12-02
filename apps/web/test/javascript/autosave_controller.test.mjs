@@ -1793,30 +1793,41 @@ test("the shared draft worker orders each key across connected contexts", async 
     value: { addEventListener(type, listener) { if (type === "connect") connect = listener } }
   })
 
-  const workerListeners = new Map()
-  const clientListeners = new Map()
-  const clientPort = {
-    addEventListener(type, listener) { clientListeners.set(type, listener) },
-    start() {},
-    postMessage(data) { workerListeners.get("message")?.({ data }) }
+  const makePortPair = () => {
+    const workerListeners = new Map()
+    const clientListeners = new Map()
+    return {
+      client: {
+        addEventListener(type, listener) { clientListeners.set(type, listener) },
+        start() {},
+        postMessage(data) { workerListeners.get("message")?.({ data }) }
+      },
+      worker: {
+        addEventListener(type, listener) { workerListeners.set(type, listener) },
+        start() {},
+        postMessage(data) { clientListeners.get("message")?.({ data }) }
+      }
+    }
   }
-  const workerPort = {
-    addEventListener(type, listener) { workerListeners.set(type, listener) },
-    start() {},
-    postMessage(data) { clientListeners.get("message")?.({ data }) }
-  }
+  const firstPair = makePortPair()
+  const secondPair = makePortPair()
 
   try {
     await importTestModule(operationOrderWorkerEntry)
-    connect({ ports: [workerPort] })
-    const reserve = operationOrderClient.createDraftOperationOrderClient(() => ({
-      port: clientPort,
+    connect({ ports: [firstPair.worker] })
+    connect({ ports: [secondPair.worker] })
+    const reserveFirst = operationOrderClient.createDraftOperationOrderClient(() => ({
+      port: firstPair.client,
+      addEventListener() {}
+    }))
+    const reserveSecond = operationOrderClient.createDraftOperationOrderClient(() => ({
+      port: secondPair.client,
       addEventListener() {}
     }))
 
-    const first = await reserve("document:one")
-    const otherKey = await reserve("document:two")
-    const second = await reserve("document:one")
+    const first = await reserveFirst("document:one")
+    const otherKey = await reserveSecond("document:two")
+    const second = await reserveSecond("document:one")
 
     assert.equal(first.generation, otherKey.generation)
     assert.equal(first.generation, second.generation)

@@ -64,12 +64,16 @@ export function createDraftOperationOrderClient(createWorker, timeoutMs = REQUES
   }
 }
 
-const reserveWithSharedWorker = createDraftOperationOrderClient(() => {
-  const workerUrl = import.meta.resolve(WORKER_SPECIFIER)
-  return new SharedWorker(workerUrl, { name: "elef-draft-operation-order", type: "module" })
-})
+export function createSharedDraftOperationOrderClient() {
+  if (typeof globalThis.SharedWorker !== "function") return () => Promise.resolve(null)
+  return createDraftOperationOrderClient(() => {
+    const workerUrl = import.meta.resolve(WORKER_SPECIFIER)
+    return new globalThis.SharedWorker(workerUrl, { name: "elef-draft-operation-order", type: "module" })
+  })
+}
+
+const reserveWithSharedWorker = createSharedDraftOperationOrderClient()
 
 export function reserveSharedDraftOperationOrder(key) {
-  if (typeof globalThis.SharedWorker !== "function") return Promise.resolve(null)
   return reserveWithSharedWorker(key)
 }

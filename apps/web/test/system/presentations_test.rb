@@ -562,11 +562,13 @@ class PresentationsTest < ApplicationSystemTestCase
 
     orders = page.evaluate_async_script(<<~JAVASCRIPT)
       const done = arguments[0];
-      import("draft_operation_order_client").then(async ({ reserveSharedDraftOperationOrder }) => {
-        done([
-          await reserveSharedDraftOperationOrder("system-test-work"),
-          await reserveSharedDraftOperationOrder("system-test-work")
-        ]);
+      import("draft_operation_order_client").then(async ({ createSharedDraftOperationOrderClient }) => {
+        const firstClient = createSharedDraftOperationOrderClient();
+        const secondClient = createSharedDraftOperationOrderClient();
+        done(await Promise.all([
+          firstClient("system-test-work"),
+          secondClient("system-test-work")
+        ]));
       }).catch((error) => done({ error: String(error) }));
     JAVASCRIPT
 
