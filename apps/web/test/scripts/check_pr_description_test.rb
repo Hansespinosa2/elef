@@ -144,7 +144,11 @@ class CheckPrDescriptionTest < Minitest::Test
     changed_files = [
       { "filename" => "apps/web/public/icon.png", "status" => "added" },
       { "filename" => "apps/desktop/src-tauri/icons/icon.png", "status" => "added" },
-      { "filename" => "apps/web/test/fixtures/desktop/release/images/release-pixel.png", "status" => "added" }
+      { "filename" => "apps/web/test/fixtures/desktop/release/images/release-pixel.png", "status" => "added" },
+      { "filename" => "apps/web/test/fixtures/performance/assets/perf-1.png", "status" => "added" },
+      { "filename" => "apps/web/test/fixtures/performance/assets/perf-2.png", "status" => "added" },
+      { "filename" => "apps/web/test/fixtures/performance/assets/perf-3.png", "status" => "added" },
+      { "filename" => "apps/web/test/fixtures/performance/assets/perf-4.png", "status" => "added" }
     ]
 
     assert_empty PullRequestDescription.errors(VALID_BODY, changed_files: changed_files)
@@ -153,6 +157,7 @@ class CheckPrDescriptionTest < Minitest::Test
   def test_blocks_arbitrary_raster_files_inside_product_asset_directories
     changed_files = [
       { "filename" => "apps/web/test/fixtures/review/evidence.png", "status" => "added" },
+      { "filename" => "apps/web/test/fixtures/performance/assets/extra.png", "status" => "added" },
       { "filename" => "apps/desktop/src-tauri/icons/evidence.png", "status" => "added" }
     ]
 
@@ -161,6 +166,7 @@ class CheckPrDescriptionTest < Minitest::Test
     end
 
     assert_includes error, "apps/web/test/fixtures/review/evidence.png"
+    assert_includes error, "apps/web/test/fixtures/performance/assets/extra.png"
     assert_includes error, "apps/desktop/src-tauri/icons/evidence.png"
   end
 

@@ -4,7 +4,6 @@ import assert from "node:assert/strict"
 import { extractFirstMarkdownHeading } from "../src/heading.js"
 import {
   frontMatterHasKey,
-  buildEditorMap,
   omitMarkdownComments,
   removeBlock,
   normalizeThemeValue,
@@ -16,6 +15,7 @@ import {
   withAppearanceValue,
   withFrontMatterValue
 } from "../src/index.js"
+import { buildEditorMap } from "./support/markdown.js"
 
 test("style normalization keeps vocabulary values and falls back otherwise", () => {
   assert.equal(normalizeThemeValue("dark"), "dark")

@@ -25,7 +25,8 @@ Rules (constitution section 4, Phase 01 plan section 8):
       package.json (private) and a frozen public entry (types field).
   R6  package dependencies point one way and stay host-free: work-model
       imports only its own barrel subpaths (bare self-reference keeps the
-      browser-loaded barrel free of relative imports); renderer imports
+      browser-loaded barrel free of relative imports) and pure
+      @lezer/markdown (never markdown-it); renderer imports
       only relative sources, @elef/work-model, and its pinned markdown
       vendor modules.
   R7  package sources stay pure: no DOM/host-environment tokens in
@@ -146,6 +147,8 @@ def check_deep_imports() -> list[str]:
     return violations
 
 
+WORK_MODEL_ALLOWED_BARE = ("@lezer/markdown",)
+
 RENDERER_ALLOWED_BARE = (
     "@elef/work-model",
     "markdown-it",
@@ -214,7 +217,7 @@ def check_package_direction() -> list[str]:
                         f"R6 work-model escapes its package: {source.relative_to(ROOT)} -> {specifier}"
                     )
                 continue
-            if specifier.startswith("@elef/work-model/"):
+            if specifier in WORK_MODEL_ALLOWED_BARE or specifier.startswith("@elef/work-model/"):
                 continue
             violations.append(
                 f"R6 work-model imports executable {specifier!r}: {source.relative_to(ROOT)}"
@@ -617,6 +620,13 @@ STAGED_CANARIES = {
         "\n"
         "export const canary = x;\n"
     ),
+    # R6: work-model must not import markdown-it (owned by renderer).
+    "packages/work-model/src/canary-markdown-it.ts": (
+        "// DELIBERATE CANARY (R6): work-model must not import markdown-it.\n"
+        'import MarkdownIt from "markdown-it";\n'
+        "\n"
+        "export const canary = MarkdownIt;\n"
+    ),
     # R13: a JavaScript source under a package src/ directory.
     "packages/client/src/canary-plain.js": (
         "// DELIBERATE CANARY (R13): package sources must be TypeScript.\n"
@@ -667,6 +677,12 @@ def self_test() -> int:
     if missing:
         print(f"canary NOT rejected for: {sorted(missing)}", file=sys.stderr)
         for line in found:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    r6 = [line for line in found if line.startswith("R6")]
+    if not any("canary-markdown-it" in line for line in r6):
+        print("R6 did not reject markdown-it in work-model:", file=sys.stderr)
+        for line in r6:
             print(f"  {line}", file=sys.stderr)
         return 1
     r11 = [line for line in found if line.startswith("R11")]

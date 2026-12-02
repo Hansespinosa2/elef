@@ -20,6 +20,7 @@ export {
   POSITION_VOCABULARY,
   presentationTheme,
   PRESENTATION_THEMES,
+  projectMarkdownComments,
   readStyle,
   readStyleOverrides,
   replaceFirstHeading,

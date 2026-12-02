@@ -25,7 +25,11 @@ module PullRequestDescription
   PRODUCT_RASTER_ASSET_PATHS = [
     "apps/web/public/icon.png",
     "apps/desktop/src-tauri/icons/icon.png",
-    "apps/web/test/fixtures/desktop/release/images/release-pixel.png"
+    "apps/web/test/fixtures/desktop/release/images/release-pixel.png",
+    "apps/web/test/fixtures/performance/assets/perf-1.png",
+    "apps/web/test/fixtures/performance/assets/perf-2.png",
+    "apps/web/test/fixtures/performance/assets/perf-3.png",
+    "apps/web/test/fixtures/performance/assets/perf-4.png"
   ].freeze
 
   def self.errors(body, changed_files: [])
