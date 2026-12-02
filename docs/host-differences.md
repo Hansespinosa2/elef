@@ -205,12 +205,34 @@ Capability keys come from the `HostCapabilities` interface
   `pg_trgm` and `tsvector` indexes plus exact one- and two-character short-gram
   postings; SQLite keeps the same ranking over materialized fields with
   `LIKE` matching. The rare exact scan for a normalized field that exceeds its
-  disposable index budget streams the authoritative source on PostgreSQL.
+  disposable index budget streams the authoritative source in bounded chunks
+  on PostgreSQL and SQLite. PostgreSQL materializes one version-checked source
+  value on the server and emits bounded substring rows through binary `COPY`;
+  Ruby cancels and drains the stream once all targets match, without sorting
+  chunk rows or constructing a Ruby copy of the field. SQLite search keeps the
+  version-checked source lookup inline in its recursive chunk query, avoiding a
+  full candidate copy in temporary storage and allowing early matches to stop
+  later chunks. The
+  migration-only SQLite reader for an unloaded oversized legacy row may stage
+  that one source in temporary storage while returning bounded BLOB rows. The
+  desktop matcher scans bounded source windows with fixed-size matcher state so
+  long whitespace, combining-mark, and case-ignorable runs do not expand a
+  whole source into a normalized buffer.
   Both hosts accept changed/new Markdown sources up to 50 MiB. Legacy sources
   above that write limit remain searchable up to a shared 256 MiB per-source
   search ceiling; larger legacy works are excluded from search on both hosts.
-  PostgreSQL backfill and overflow scans stream source bytes, and derived link
-  postings are rebuilt from Markdown without loading a whole source into Ruby.
+  PostgreSQL backfill and derived link postings are rebuilt from Markdown. For
+  fields beyond the normalized-search limit, PostgreSQL keeps disposable,
+  UTF-8-safe 1 MiB search chunks in `work_search_overflow_chunks`; source saves
+  replace those rows in the same transaction, and `lock_version` prevents a
+  search from reading chunks from an older Work generation. The migration
+  rebuilds the chunks from Markdown, and the overflow scanner streams bounded
+  rows and stops when every query clause has a match; a missing or incomplete
+  chunk generation falls back to Markdown. Normal search uses the indexed
+  normalized fields and does not read the chunk table. SQLite keeps its inline,
+  version-checked source reader and emits bounded BLOB chunks.
+  Derived chunks never replace Markdown work folders as the desktop source of
+  truth.
   The migration bounds one logical link-scanning line to the same 256 MiB
   ceiling; an over-budget legacy line is skipped with a preview warning.
 - Remaining alias gap: portable aliases in Markdown elef_aliases front matter

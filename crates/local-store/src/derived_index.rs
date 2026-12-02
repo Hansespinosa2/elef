@@ -28,7 +28,6 @@ const SEARCH_CACHE_ENTRY_OVERHEAD: usize = 256;
 const SEARCH_SOURCE_OFFSET_STRIDE_BYTES: u64 = 16 * 1024;
 pub(crate) const MAX_NORMALIZED_SEARCH_BYTES: usize = 64 * 1024 * 1024;
 const NORMALIZED_SCAN_CHUNK_BYTES: usize = 1024 * 1024;
-const NORMALIZED_SCAN_OVERLAP_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct FileMetadataKey {
@@ -527,6 +526,10 @@ pub(crate) fn find_normalized_search_context_offset(value: &str, clause: &str) -
     find_normalized_search_offsets(value, clause, 70).map(|offsets| offsets.1)
 }
 
+pub(crate) fn find_normalized_search_match_offset(value: &str, clause: &str) -> Option<usize> {
+    find_normalized_search_offsets(value, clause, 70).map(|offsets| offsets.0)
+}
+
 fn find_normalized_search_offsets(
     value: &str,
     clause: &str,
@@ -548,142 +551,293 @@ pub(crate) fn find_normalized_search_offsets_for_clauses(
         value,
         clauses,
         leading_characters,
-        || {},
+        |_| {},
     )
+}
+
+#[derive(Clone)]
+struct SearchMatcherNode {
+    edges: HashMap<char, usize>,
+    failure: usize,
+    outputs: Vec<(usize, usize)>,
+}
+
+#[derive(Clone)]
+struct SearchMatcherState {
+    node: usize,
+    normalized_offset: usize,
+    offsets: Arc<Vec<Option<(usize, usize)>>>,
+}
+
+struct OverflowSearchScanner {
+    targets: Vec<String>,
+    nodes: Vec<SearchMatcherNode>,
+    states: Vec<SearchMatcherState>,
+    ring: Vec<Option<usize>>,
+    leading_characters: usize,
+    pending_space: bool,
+    pending_sigma: bool,
+    has_cased_before: bool,
+}
+
+impl OverflowSearchScanner {
+    fn new(clauses: &[String], leading_characters: usize) -> Self {
+        let mut targets = Vec::new();
+        for clause in clauses.iter().filter(|clause| !clause.is_empty()) {
+            if !targets.contains(clause) {
+                targets.push(clause.clone());
+            }
+        }
+        let max_target_characters = targets
+            .iter()
+            .map(|target| target.chars().count())
+            .max()
+            .unwrap_or(0);
+        let ring_size = max_target_characters + leading_characters + 1;
+        let mut scanner = Self {
+            states: vec![SearchMatcherState {
+                node: 0,
+                normalized_offset: 0,
+                offsets: Arc::new(vec![None; targets.len()]),
+            }],
+            ring: vec![None; ring_size],
+            targets,
+            nodes: vec![SearchMatcherNode {
+                edges: HashMap::new(),
+                failure: 0,
+                outputs: Vec::new(),
+            }],
+            leading_characters,
+            pending_space: false,
+            pending_sigma: false,
+            has_cased_before: false,
+        };
+        scanner.build_matcher();
+        scanner
+    }
+
+    fn feed_source_chunk(&mut self, source: &str, base_byte_offset: usize) {
+        use unicode_normalization::UnicodeNormalization as _;
+
+        for (byte_offset, character) in source.char_indices() {
+            for compatible in std::iter::once(character).nfkd() {
+                if unicode_normalization::char::is_combining_mark(compatible) {
+                    continue;
+                }
+                self.normalize_character(compatible, base_byte_offset + byte_offset);
+            }
+        }
+    }
+
+    fn finish(mut self) -> HashMap<String, (usize, usize)> {
+        self.resolve_pending_sigma(false);
+        let offsets = self.states.remove(0).offsets;
+        self.targets
+            .into_iter()
+            .zip(offsets.iter().copied())
+            .filter_map(|(target, offsets)| offsets.map(|offsets| (target, offsets)))
+            .collect()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.states
+            .iter()
+            .all(|state| state.offsets.iter().all(Option::is_some))
+    }
+
+    fn normalize_character(&mut self, character: char, source_byte_offset: usize) {
+        let cased = is_cased(character);
+        let ignorable =
+            (self.pending_sigma || self.has_cased_before || cased) && is_case_ignorable(character);
+        if is_ecmascript_whitespace(character) {
+            if !ignorable {
+                self.resolve_pending_sigma(false);
+            }
+            self.pending_space = self.states[0].normalized_offset > 0;
+            if !ignorable {
+                self.has_cased_before = false;
+            }
+            return;
+        }
+
+        if self.pending_sigma && ignorable {
+            self.emit(character, source_byte_offset);
+            return;
+        }
+        if self.pending_sigma {
+            self.resolve_pending_sigma(is_cased(character));
+        }
+        if self.pending_space {
+            self.emit(' ', source_byte_offset);
+            self.pending_space = false;
+        }
+
+        if character == '\u{03a3}' && self.has_cased_before {
+            self.pending_sigma = true;
+            self.begin_pending_sigma(source_byte_offset);
+        } else {
+            for lowered in character.to_lowercase() {
+                self.emit(lowered, source_byte_offset);
+            }
+        }
+        if !ignorable {
+            self.has_cased_before = cased;
+        }
+    }
+
+    fn resolve_pending_sigma(&mut self, next_is_cased: bool) {
+        if self.pending_sigma {
+            let branch = if next_is_cased { 1 } else { 0 };
+            self.states = vec![self.states[branch].clone()];
+            self.pending_sigma = false;
+        }
+    }
+
+    fn begin_pending_sigma(&mut self, source_byte_offset: usize) {
+        let mut final_sigma = self.states[0].clone();
+        let mut medial_sigma = self.states[0].clone();
+        let ring_index = final_sigma.normalized_offset % self.ring.len();
+        self.ring[ring_index] = Some(source_byte_offset);
+        Self::emit_to_state(
+            &self.nodes,
+            &self.ring,
+            &mut final_sigma,
+            'ς',
+            self.leading_characters,
+        );
+        Self::emit_to_state(
+            &self.nodes,
+            &self.ring,
+            &mut medial_sigma,
+            'σ',
+            self.leading_characters,
+        );
+        self.states = vec![final_sigma, medial_sigma];
+    }
+
+    fn emit(&mut self, character: char, source_byte_offset: usize) {
+        let normalized_offset = self.states[0].normalized_offset;
+        let ring_index = normalized_offset % self.ring.len();
+        self.ring[ring_index] = Some(source_byte_offset);
+        for state in &mut self.states {
+            Self::emit_to_state(
+                &self.nodes,
+                &self.ring,
+                state,
+                character,
+                self.leading_characters,
+            );
+        }
+    }
+
+    fn emit_to_state(
+        nodes: &[SearchMatcherNode],
+        ring: &[Option<usize>],
+        state: &mut SearchMatcherState,
+        character: char,
+        leading_characters: usize,
+    ) {
+        while state.node > 0 && !nodes[state.node].edges.contains_key(&character) {
+            state.node = nodes[state.node].failure;
+        }
+        state.node = nodes[state.node]
+            .edges
+            .get(&character)
+            .copied()
+            .unwrap_or(0);
+        for &(target_index, target_length) in &nodes[state.node].outputs {
+            if state.offsets[target_index].is_some() {
+                continue;
+            }
+            let first = state.normalized_offset + 1 - target_length;
+            let context = first.saturating_sub(leading_characters);
+            let match_offset = ring[first % ring.len()];
+            let context_offset = ring[context % ring.len()];
+            if let (Some(match_offset), Some(context_offset)) = (match_offset, context_offset) {
+                Arc::make_mut(&mut state.offsets)[target_index] =
+                    Some((match_offset, context_offset));
+            }
+        }
+        state.normalized_offset += 1;
+    }
+
+    fn build_matcher(&mut self) {
+        for (target_index, target) in self.targets.iter().enumerate() {
+            let mut node_index = 0;
+            for character in target.chars() {
+                let next_index =
+                    if let Some(next_index) = self.nodes[node_index].edges.get(&character) {
+                        *next_index
+                    } else {
+                        let next_index = self.nodes.len();
+                        self.nodes[node_index].edges.insert(character, next_index);
+                        self.nodes.push(SearchMatcherNode {
+                            edges: HashMap::new(),
+                            failure: 0,
+                            outputs: Vec::new(),
+                        });
+                        next_index
+                    };
+                node_index = next_index;
+            }
+            self.nodes[node_index]
+                .outputs
+                .push((target_index, target.chars().count()));
+        }
+
+        let mut queue = self.nodes[0].edges.values().copied().collect::<Vec<_>>();
+        let mut queue_index = 0;
+        while queue_index < queue.len() {
+            let parent = queue[queue_index];
+            queue_index += 1;
+            let children = self.nodes[parent]
+                .edges
+                .iter()
+                .map(|(character, child)| (*character, *child))
+                .collect::<Vec<_>>();
+            for (character, child) in children {
+                let mut fallback = self.nodes[parent].failure;
+                while fallback > 0 && !self.nodes[fallback].edges.contains_key(&character) {
+                    fallback = self.nodes[fallback].failure;
+                }
+                let failure = self.nodes[fallback]
+                    .edges
+                    .get(&character)
+                    .copied()
+                    .unwrap_or(0);
+                let inherited = self.nodes[failure].outputs.clone();
+                self.nodes[child].failure = failure;
+                self.nodes[child].outputs.extend(inherited);
+                queue.push(child);
+            }
+        }
+    }
 }
 
 fn find_normalized_search_offsets_for_clauses_with_observer(
     value: &str,
     clauses: &[String],
     leading_characters: usize,
-    mut on_window: impl FnMut(),
+    mut on_window: impl FnMut(usize),
 ) -> HashMap<String, (usize, usize)> {
-    let targets = clauses
-        .iter()
-        .filter(|clause| !clause.is_empty())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    if targets.is_empty() {
+    if clauses.iter().all(String::is_empty) {
         return HashMap::new();
     }
-    let mut offsets = HashMap::new();
+    let mut scanner = OverflowSearchScanner::new(clauses, leading_characters);
     let mut cursor = 0usize;
     while cursor < value.len() {
-        let mut end =
-            (cursor + NORMALIZED_SCAN_CHUNK_BYTES + NORMALIZED_SCAN_OVERLAP_BYTES).min(value.len());
+        let mut end = (cursor + NORMALIZED_SCAN_CHUNK_BYTES).min(value.len());
         while !value.is_char_boundary(end) {
             end -= 1;
         }
-        end = extend_normalization_window(value, end);
-        let window = &value[cursor..end];
-        let normalized = normalize_search_text(window);
-        on_window();
-        for clause in &targets {
-            if offsets.contains_key(clause.as_str()) {
-                continue;
-            }
-            let Some(match_byte_offset) = normalized.find(clause.as_str()) else {
-                continue;
-            };
-            let normalized_character_offset = normalized[..match_byte_offset].chars().count();
-            let match_source_offset =
-                source_byte_offset_for_normalized_character(window, normalized_character_offset);
-            let context_character_offset =
-                normalized_character_offset.saturating_sub(leading_characters);
-            let context_source_offset =
-                source_byte_offset_for_normalized_character(window, context_character_offset);
-            offsets.insert(
-                clause.to_string(),
-                (cursor + match_source_offset, cursor + context_source_offset),
-            );
-        }
-        if offsets.len() == targets.len() {
-            return offsets;
-        }
-        if end >= value.len() {
-            break;
-        }
-        let target = (cursor + NORMALIZED_SCAN_CHUNK_BYTES)
-            .max(end.saturating_sub(NORMALIZED_SCAN_OVERLAP_BYTES));
-        cursor = target.min(value.len());
-        while !value.is_char_boundary(cursor) {
-            cursor += 1;
-        }
-    }
-    offsets
-}
-
-fn extend_normalization_window(value: &str, end: usize) -> usize {
-    if end >= value.len() {
-        return value.len();
-    }
-    let previous = value[..end].chars().next_back();
-    let mut cursor = end;
-    let mut next = value[cursor..].chars();
-    let Some(next_character) = next.next() else {
-        return value.len();
-    };
-    let extend = is_normalization_transparent(next_character) || previous == Some('\u{03a3}');
-    if !extend {
-        return end;
-    }
-    for character in std::iter::once(next_character).chain(next) {
-        cursor += character.len_utf8();
-        if !is_normalization_transparent(character) {
+        scanner.feed_source_chunk(&value[cursor..end], cursor);
+        on_window(end - cursor);
+        cursor = end;
+        if scanner.is_complete() {
             break;
         }
     }
-    if previous == Some('\u{03a3}')
-        && cursor < value.len()
-        && let Some(following) = value[cursor..].chars().next()
-    {
-        cursor += following.len_utf8();
-    }
-    cursor
-}
-
-fn is_normalization_transparent(character: char) -> bool {
-    is_ecmascript_whitespace(character)
-        || unicode_normalization::char::is_combining_mark(character)
-        || is_case_ignorable(character)
-}
-
-fn source_byte_offset_for_normalized_character(text: &str, target: usize) -> usize {
-    let mut normalized_count = 0usize;
-    let mut pending_space = false;
-    let mut expansion_lengths = HashMap::new();
-    for (byte_offset, character) in text.char_indices() {
-        if is_ecmascript_whitespace(character) {
-            pending_space = normalized_count > 0;
-            continue;
-        }
-        if pending_space {
-            if normalized_count >= target {
-                return byte_offset;
-            }
-            normalized_count += 1;
-            pending_space = false;
-        }
-        let expanded = if character.is_ascii() {
-            1
-        } else if let Some(length) = expansion_lengths.get(&character) {
-            *length
-        } else {
-            let length = normalize_search_text(&character.to_string())
-                .chars()
-                .count();
-            if expansion_lengths.len() < 4_096 {
-                expansion_lengths.insert(character, length);
-            }
-            length
-        };
-        if normalized_count + expanded > target {
-            return byte_offset;
-        }
-        normalized_count += expanded;
-    }
-    text.len()
+    scanner.finish()
 }
 
 pub(crate) fn lowercase_unicode(value: &str) -> String {
@@ -736,35 +890,28 @@ fn is_cased(character: char) -> bool {
 
 pub(crate) fn is_case_ignorable(character: char) -> bool {
     use regex_syntax::hir::{Class, HirKind};
-    use std::cmp::Ordering;
     use std::sync::OnceLock;
 
-    static CASE_IGNORABLE: OnceLock<Class> = OnceLock::new();
-    let class = CASE_IGNORABLE.get_or_init(|| {
+    const CODE_POINT_COUNT: usize = char::MAX as usize + 1;
+    static CASE_IGNORABLE: OnceLock<Box<[u64]>> = OnceLock::new();
+    let bits = CASE_IGNORABLE.get_or_init(|| {
         let expression = regex_syntax::Parser::new()
             .parse(r"\p{Case_Ignorable}")
             .expect("the Unicode Case_Ignorable property is supported");
-        match expression.kind() {
-            HirKind::Class(class) => class.clone(),
-            _ => unreachable!("a Unicode property compiles to a character class"),
-        }
-    });
-    let Class::Unicode(ranges) = class else {
-        return false;
-    };
-    let code_point = character as u32;
-    ranges
-        .ranges()
-        .binary_search_by(|range| {
-            if (range.end() as u32) < code_point {
-                Ordering::Less
-            } else if range.start() as u32 > code_point {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
+        let HirKind::Class(Class::Unicode(ranges)) = expression.kind() else {
+            unreachable!("the Case_Ignorable property compiles to a Unicode character class")
+        };
+        let mut bits = vec![0_u64; CODE_POINT_COUNT.div_ceil(u64::BITS as usize)];
+        for range in ranges.iter() {
+            for code_point in (range.start() as u32)..=(range.end() as u32) {
+                bits[code_point as usize / u64::BITS as usize] |=
+                    1_u64 << (code_point as usize % u64::BITS as usize);
             }
-        })
-        .is_ok()
+        }
+        bits.into_boxed_slice()
+    });
+    let code_point = character as usize;
+    bits[code_point / u64::BITS as usize] & (1_u64 << (code_point % u64::BITS as usize)) != 0
 }
 
 #[derive(Default)]
@@ -1226,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_clause_overflow_scan_normalizes_each_source_window_once() {
+    fn multi_clause_overflow_scan_streams_each_source_window_once() {
         let clauses = (0..16)
             .map(|index| format!("suffixneedle{index:02}"))
             .collect::<Vec<_>>();
@@ -1236,18 +1383,88 @@ mod tests {
             clauses.join(" ")
         );
         let mut scanned_windows = 0;
-        let offsets =
-            find_normalized_search_offsets_for_clauses_with_observer(&source, &clauses, 70, || {
-                scanned_windows += 1
-            });
+        let mut maximum_window_bytes = 0;
+        let offsets = find_normalized_search_offsets_for_clauses_with_observer(
+            &source,
+            &clauses,
+            70,
+            |bytes| {
+                scanned_windows += 1;
+                maximum_window_bytes = maximum_window_bytes.max(bytes);
+            },
+        );
 
         assert_eq!(offsets.len(), clauses.len());
-        assert_eq!(scanned_windows, 2);
+        assert_eq!(
+            scanned_windows,
+            source.len().div_ceil(NORMALIZED_SCAN_CHUNK_BYTES)
+        );
+        assert!(maximum_window_bytes <= NORMALIZED_SCAN_CHUNK_BYTES);
         assert!(
             clauses
                 .iter()
                 .all(|clause| source[offsets[clause].0..].starts_with(clause))
         );
+    }
+
+    #[test]
+    fn overflow_scan_keeps_long_transparent_runs_bounded_and_matches_across_whitespace() {
+        let source = "'".repeat(NORMALIZED_SCAN_CHUNK_BYTES * 3 + 17);
+        let clauses = vec!["not-present".to_owned()];
+        let mut maximum_window_bytes = 0;
+        let offsets = find_normalized_search_offsets_for_clauses_with_observer(
+            &source,
+            &clauses,
+            70,
+            |bytes| maximum_window_bytes = maximum_window_bytes.max(bytes),
+        );
+
+        assert!(offsets.is_empty());
+        assert!(maximum_window_bytes <= NORMALIZED_SCAN_CHUNK_BYTES);
+
+        let ignorables = "'".repeat(NORMALIZED_SCAN_CHUNK_BYTES + 29);
+        let medial_source = format!("AΣ{ignorables}B");
+        let medial_clause = vec!["σ".to_owned(), "ς".to_owned()];
+        let medial_offsets =
+            find_normalized_search_offsets_for_clauses(&medial_source, &medial_clause, 70);
+        assert_eq!(medial_offsets["σ"].0, 1);
+        assert!(!medial_offsets.contains_key("ς"));
+
+        let final_source = format!("AΣ{ignorables}");
+        let final_clause = vec!["σ".to_owned(), "ς".to_owned()];
+        let final_offsets =
+            find_normalized_search_offsets_for_clauses(&final_source, &final_clause, 70);
+        assert_eq!(final_offsets["ς"].0, 1);
+        assert!(!final_offsets.contains_key("σ"));
+
+        let phrase_source = format!("left{}right", " ".repeat(NORMALIZED_SCAN_CHUNK_BYTES * 2));
+        let phrase = vec!["left right".to_owned()];
+        let phrase_offsets =
+            find_normalized_search_offsets_for_clauses(&phrase_source, &phrase, 70);
+
+        assert_eq!(phrase_offsets["left right"].0, 0);
+    }
+
+    #[test]
+    fn repeated_contextual_sigma_shares_one_query_sized_offset_ring() {
+        let sigma_pairs = 2_000;
+        let query = format!("{}b", "aσ".repeat(sigma_pairs));
+        let source = "AΣ".repeat(sigma_pairs);
+        let mut scanner = OverflowSearchScanner::new(std::slice::from_ref(&query), 70);
+
+        scanner.feed_source_chunk(&source, 0);
+
+        assert_eq!(scanner.states.len(), 2);
+        assert!(Arc::ptr_eq(
+            &scanner.states[0].offsets,
+            &scanner.states[1].offsets
+        ));
+        assert_eq!(scanner.ring.len(), query.chars().count() + 71);
+        let source_bytes = source.len();
+        scanner.feed_source_chunk("B", source_bytes);
+        let offsets = scanner.finish();
+
+        assert_eq!(offsets.get(&query), Some(&(0, 0)));
     }
 
     #[test]

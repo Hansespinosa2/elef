@@ -29,6 +29,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     add_column_if_missing :works, :presentation_card_preview, :text, null: false, default: "{}"
     create_document_links
     create_short_gram_table
+    create_search_overflow_chunks if postgresql?
 
     ensure_index :presentation_lineage_edges, :origin_revision_id,
       name: "index_presentation_lineage_edges_on_origin_revision_id"
@@ -57,6 +58,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     remove_index :works, name: "index_works_on_published_release_id", if_exists: true
     drop_table :document_links, if_exists: true
     drop_table :work_search_short_grams, if_exists: true
+    drop_table :work_search_overflow_chunks, if_exists: true
     SEARCH_VECTOR_FIELDS.each do |field|
       remove_index :works, name: "index_works_#{field}", if_exists: true
       remove_column :works, field if postgresql? && column_exists?(:works, field)
@@ -138,6 +140,15 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     ensure_index :works, [:workspace_id, :search_short_gram_overflow_mask], name: "index_works_for_search_short_gram_overflow"
     ensure_index :work_search_short_grams, [:workspace_id, :gram, :field, :work_id], name: "index_work_search_short_grams_lookup"
     ensure_index :work_search_short_grams, :work_id, name: "index_work_search_short_grams_on_work_id"
+    if postgresql?
+      ensure_index :work_search_overflow_chunks,
+        [:work_id, :lock_version, :field, :chunk_index],
+        name: "index_work_search_overflow_chunks_lookup",
+        unique: true
+      ensure_index :work_search_overflow_chunks,
+        [:work_id, :lock_version, :field, :start_byte],
+        name: "index_work_search_overflow_chunks_by_offset"
+    end
     create_search_indexes if postgresql?
   end
 
@@ -158,16 +169,34 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     end
   end
 
+  def create_search_overflow_chunks
+    unless table_exists?(:work_search_overflow_chunks)
+      create_table :work_search_overflow_chunks, id: false do |t|
+        t.bigint :work_id, null: false
+        t.integer :lock_version, null: false
+        t.string :field, null: false
+        t.integer :chunk_index, null: false
+        t.bigint :start_byte, null: false
+        t.text :chunk_text, null: false
+        t.boolean :is_last, null: false
+      end
+    end
+    unless foreign_key_exists?(:work_search_overflow_chunks, :works, column: :work_id)
+      add_foreign_key :work_search_overflow_chunks, :works, column: :work_id, on_delete: :cascade
+    end
+  end
+
   def add_column_if_missing(table, column, type, **options)
     add_column(table, column, type, **options) unless column_exists?(table, column)
   end
 
-  def ensure_index(table, columns, name:)
+  def ensure_index(table, columns, name:, unique: false)
     existing = connection.indexes(table).find { |index| index.columns == Array(columns).map(&:to_s) }
     return if existing && index_valid?(table, existing.name)
 
     drop_invalid_index(table, existing.name) if existing
     options = { name: name }
+    options[:unique] = true if unique
     options[:algorithm] = :concurrently if postgresql?
     add_index(table, columns, **options)
   end
@@ -290,7 +319,8 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       [],
       preview,
       compare_source: false,
-      skip_search_postings: true
+      skip_search_postings: true,
+      skip_overflow_chunks: true
     )
   end
 
@@ -375,7 +405,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   end
 
   def write_derived_metadata(work, search_updates, warnings, tokens, preview,
-    compare_source: true, skip_search_postings: false)
+    compare_source: true, skip_search_postings: false, skip_overflow_chunks: false)
     Work.transaction do
       scope = Work.unscoped.where(
         id: work.id,
@@ -396,6 +426,17 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       next false unless updated == 1
 
       if postgresql?
+        unless skip_overflow_chunks
+          WorkSearchOverflowChunk.replace_for_work!(
+            work_id: work.id,
+            lock_version: work.lock_version,
+            overflow_mask: search_updates.fetch(:search_overflow_mask),
+            source: work.source,
+            headings: search_updates.fetch(:search_headings_raw)
+          )
+        else
+          WorkSearchOverflowChunk.where(work_id: work.id).delete_all
+        end
         vector_updates = SEARCH_FIELDS.map do |field|
           "#{field}_vector = #{WorkSearchText.postgres_tsvector_expression(field)}"
         end
@@ -405,7 +446,11 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       DocumentLink.where(source_work_id: work.id).delete_all
       if work.kind == "document"
         if preview_omits_link_tokens?(preview)
-          links_complete = write_document_links_streaming(work.id, work.workspace_id)
+          links_complete = write_document_links_streaming(
+            work.id,
+            work.workspace_id,
+            source: compare_source ? work.source : nil
+          )
           unless links_complete
             warnings = Array(warnings) + [INCOMPLETE_LINK_INDEX_WARNING]
             Work.unscoped.where(id: work.id, lock_version: work.lock_version).update_all(
@@ -457,9 +502,9 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     DocumentLink.insert_all(rows) if rows.any?
   end
 
-  def write_document_links_streaming(work_id, workspace_id)
+  def write_document_links_streaming(work_id, workspace_id, source: nil)
     rows = []
-    chunks = DocumentLinks::SourceChunks.new(work_id)
+    chunks = DocumentLinks::SourceChunks.new(work_id, source: source)
     complete = DocumentLinks::Parser.each_streaming_chunks(chunks) do |link|
       target = DocumentLinks::Parser.target_token(link.title)
       next if target.empty?

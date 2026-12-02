@@ -8,8 +8,8 @@
 use crate::consts::MAX_SEARCH_SOURCE_BYTES;
 use crate::derived_index::{
     SearchFields, build_search_fields, find_normalized_search_context_offset,
-    find_normalized_search_offsets_for_clauses, is_ecmascript_whitespace, lowercase_unicode,
-    normalize_search_text,
+    find_normalized_search_match_offset, find_normalized_search_offsets_for_clauses,
+    is_ecmascript_whitespace, lowercase_unicode, normalize_search_text,
 };
 use crate::io::read_regular_file_limited;
 use crate::library::Library;
@@ -1094,7 +1094,7 @@ impl Library {
                         context_for_overflow_text(&aliases, &excerpt_clause)
                     }
                     SearchField::Headings if fields.headings_overflow => {
-                        context_for_overflow_text(&fields.headings, &excerpt_clause)
+                        context_for_overflow_match(&fields.headings, &excerpt_clause)
                     }
                     SearchField::Headings => context_for(
                         &fields.headings,
@@ -1102,7 +1102,7 @@ impl Library {
                         &excerpt_clause,
                     ),
                     SearchField::Content if fields.source_overflow => {
-                        context_for_overflow_text(&fields.source, &excerpt_clause)
+                        context_for_overflow_match(&fields.source, &excerpt_clause)
                     }
                     SearchField::Content => {
                         context_for(&fields.source, &fields.normalized_source, &excerpt_clause)
@@ -1423,15 +1423,26 @@ fn context_for_projection_window(
 }
 
 fn context_for_overflow_text(text: &str, clause: &str) -> String {
-    let Some(mut start) = find_normalized_search_context_offset(text, clause) else {
+    let Some(start) = find_normalized_search_context_offset(text, clause) else {
         return String::new();
     };
+    context_for_overflow_source_offset(text, start)
+}
+
+fn context_for_overflow_match(text: &str, clause: &str) -> String {
+    let Some(start) = find_normalized_search_match_offset(text, clause) else {
+        return String::new();
+    };
+    context_for_overflow_source_offset(text, start)
+}
+
+fn context_for_overflow_source_offset(text: &str, mut start: usize) -> String {
     while !text.is_char_boundary(start) {
         start -= 1;
     }
-    let mut end = (start + 2048).min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let mut end = start;
+    for character in text[start..].chars().take(2048) {
+        end += character.len_utf8();
     }
     let snippet_source = &text[start..end];
     let (snippet, has_more) = collapse_excerpt(snippet_source, 0, 180);
@@ -1645,7 +1656,7 @@ fn partial_hit_from_fields(
             context_for_overflow_text(&aliases, &excerpt_clause)
         }
         SearchField::Headings if fields.headings_overflow => {
-            context_for_overflow_text(&fields.headings, &excerpt_clause)
+            context_for_overflow_match(&fields.headings, &excerpt_clause)
         }
         SearchField::Headings => context_for(
             &fields.headings,
@@ -1653,7 +1664,7 @@ fn partial_hit_from_fields(
             &excerpt_clause,
         ),
         SearchField::Content if fields.source_overflow => {
-            context_for_overflow_text(&fields.source, &excerpt_clause)
+            context_for_overflow_match(&fields.source, &excerpt_clause)
         }
         SearchField::Content => {
             context_for(&fields.source, &fields.normalized_source, &excerpt_clause)
@@ -1992,7 +2003,11 @@ mod tests {
         let library = Library::open(root.path()).unwrap();
         // U+FDFA expands elevenfold under compatibility normalization, pushing
         // the derived text beyond its 64 MiB cap while leaving the source small.
-        let source = format!("{}\nOverflowNeedleTail", "ﷺ".repeat(2_100_000));
+        let source = format!(
+            "{}\nOverflowNeedleTail{}Tail",
+            "ﷺ".repeat(2_100_000),
+            "\u{2003}".repeat(700)
+        );
         let id = add_work(&library, "Overflow source", &source);
 
         let results = library
@@ -2001,6 +2016,7 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].work_folder.id, id);
+        assert_eq!(results[0].excerpt, "…OverflowNeedleTail Tail");
         assert!(results[0].excerpt.contains("OverflowNeedleTail"));
         assert!(results[0].excerpt.starts_with('…'));
         assert!(results[0].excerpt.len() < 240);

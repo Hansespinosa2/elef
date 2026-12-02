@@ -91,6 +91,20 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
     t.index ["workspace_id", "gram", "field", "work_id"], name: "index_work_search_short_grams_lookup"
   end
 
+  if ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+    create_table "work_search_overflow_chunks", id: false, force: :cascade do |t|
+      t.bigint "work_id", null: false
+      t.integer "lock_version", null: false
+      t.string "field", null: false
+      t.integer "chunk_index", null: false
+      t.bigint "start_byte", null: false
+      t.text "chunk_text", null: false
+      t.boolean "is_last", null: false
+      t.index ["work_id", "lock_version", "field", "chunk_index"], name: "index_work_search_overflow_chunks_lookup", unique: true
+      t.index ["work_id", "lock_version", "field", "start_byte"], name: "index_work_search_overflow_chunks_by_offset"
+    end
+  end
+
   create_table "math_shortcuts", force: :cascade do |t|
     t.text "aliases", default: "[]", null: false
     t.boolean "built_in", default: false, null: false
@@ -253,6 +267,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
   add_foreign_key "document_links", "workspaces", on_delete: :restrict
   add_foreign_key "work_search_short_grams", "works", on_delete: :cascade
   add_foreign_key "work_search_short_grams", "workspaces", on_delete: :cascade
+  if ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+    add_foreign_key "work_search_overflow_chunks", "works", column: "work_id", on_delete: :cascade
+  end
   add_foreign_key "math_shortcuts", "workspaces"
   add_foreign_key "presentation_details", "works"
   add_foreign_key "presentation_lineage_edges", "work_revisions", column: "origin_revision_id", on_delete: :nullify

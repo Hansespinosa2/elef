@@ -48,10 +48,26 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     work = Document.create!(workspace: @workspace, title: "Large link stream", source: source)
     DocumentLink.where(source_work_id: work.id).delete_all
 
-    complete = @migration.send(:write_document_links_streaming, work.id, work.workspace_id)
+    complete = nil
+    stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 64) do
+      complete = @migration.send(:write_document_links_streaming, work.id, work.workspace_id)
+    end
 
     assert complete
     assert_equal 1_100, DocumentLink.where(source_work_id: work.id).count
+  end
+
+  test "PostgreSQL link source chunks convert once and slice bounded bytea rows" do
+    source_chunks = DocumentLinks::SourceChunks.new(123)
+    sql = source_chunks.send(:postgresql_chunk_copy_sql, '"works"', '"id"', 1024)
+
+    assert_match(/convert_to\(source, 'UTF8'\)/i, sql)
+    assert_match(/substring\(source_value\.value FROM/i, sql)
+    assert_match(/int8send\(chunks\.start\)/i, sql)
+    assert_match(/octet_length\(source_value\.value\)/i, sql)
+    assert_equal 1, sql.scan(/convert_to\(/i).length
+    refute_match(/source_encoded/i, sql)
+    refute_match(/char_length\(|ORDER BY/i, sql)
   end
 
   test "PostgreSQL short gram backfill preserves the Work lock version" do
@@ -103,7 +119,7 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     stub_const(AddLargeLibrarySearchMetadata, :MAX_SEARCH_SOURCE_BYTES, 8) do
       stub_const(AddLargeLibrarySearchMetadata, :OVERSIZED_METADATA_PREFIX_CHARS, 16) do
         stub_const(WorkSearch, :MAX_SEARCH_SOURCE_BYTES, 8) do
-          stub_const(DocumentLinks::SourceChunks, :SQLITE_CHUNK_BYTES, 16) do
+          stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 16) do
             assert @migration.send(:backfill_work_by_id, work.id)
           end
           work.reload
@@ -129,7 +145,7 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     stub_const(AddLargeLibrarySearchMetadata, :MAX_SEARCH_SOURCE_BYTES, 8) do
       stub_const(AddLargeLibrarySearchMetadata, :OVERSIZED_METADATA_PREFIX_CHARS, 16) do
         stub_const(DocumentLinks::Parser, :MAX_STREAMING_LINE_BYTES, 16) do
-          stub_const(DocumentLinks::SourceChunks, :SQLITE_CHUNK_BYTES, 16) do
+          stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 16) do
             assert @migration.send(:backfill_work_by_id, work.id)
           end
         end

@@ -6,6 +6,18 @@ class WorkSearchTest < ActiveSupport::TestCase
     @other_workspace = Workspace.create!(name: "Other", slug: "other-workspace-#{SecureRandom.hex(4)}")
   end
 
+  def replace_postgresql_overflow_chunks(work, source:, mask:, headings: "")
+    return unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    WorkSearchOverflowChunk.replace_for_work!(
+      work_id: work.id,
+      lock_version: work.reload.lock_version,
+      overflow_mask: mask,
+      source: source,
+      headings: headings
+    )
+  end
+
   test "returns empty array for blank or whitespace query" do
     assert_empty WorkSearch.call("", workspace: @workspace)
     assert_empty WorkSearch.call("   ", workspace: @workspace)
@@ -424,9 +436,21 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_operator normalized.bytesize, :<=, limit
   end
 
+  test "PostgreSQL overflow chunk boundaries preserve complete UTF-8 characters" do
+    source = ("x" * (WorkSearchOverflowChunk::CHUNK_BYTES - 1)) + "😀tail"
+
+    chunks = WorkSearchOverflowChunk.each_utf8_chunk(source).to_a
+
+    assert_equal source, chunks.map { |_index, _start, chunk, _last| chunk }.join
+    assert chunks.all? { |_index, _start, chunk, _last| chunk.valid_encoding? }
+    assert_operator chunks.map { |_index, _start, chunk, _last| chunk.bytesize }.max, :<=, WorkSearchOverflowChunk::CHUNK_BYTES
+    assert_equal [0, 1], chunks.map(&:first)
+    assert_equal [false, true], chunks.map(&:last)
+  end
+
   test "overflow content stays searchable after the normalized field cap with mixed clauses" do
     document = Document.create!(workspace: @workspace, title: "Mixed library topic", source: "# Placeholder")
-    source = ("ﷺ" * 2_100_000) + "\nOverflowNeedleTail"
+    source = ("ﷺ" * 2_100_000) + "\nOverflowNeedleTail" + ("\u2003" * 700) + "Tail"
     normalized, overflow = WorkSearchText.normalize_with_limit(source)
 
     assert overflow
@@ -437,14 +461,226 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_overflow_mask: 8,
       search_offsets: "[]"
     )
+    replace_postgresql_overflow_chunks(document, source: source, mask: 8)
 
     content_result = WorkSearch.call("OverflowNeedleTail", workspace: @workspace).sole
     mixed_result = WorkSearch.call("OverflowNeedleTail Mixed", workspace: @workspace).sole
 
     assert_equal "content", content_result[:matched_in]
     assert_includes content_result[:context], "OverflowNeedleTail"
+    assert_equal "…OverflowNeedleTail Tail", content_result[:context]
     assert_equal 160, mixed_result[:score]
     assert_equal document.id, mixed_result[:id]
+  end
+
+  test "SQLite overflow search streams bounded source blobs into the scanner" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "SQLite"
+
+    test_chunk_bytes = 64 * 1024
+    source = ("x" * (test_chunk_bytes - 1)) +
+      "😀" + ("x" * (test_chunk_bytes * 2)) + "LateNeedle"
+    document = Document.create!(workspace: @workspace, title: "SQLite source chunks", source: "# Initial")
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: "",
+      search_overflow_mask: 8
+    )
+    search = WorkSearch.new("LateNeedle", workspace: @workspace, limit: 12, type: nil)
+    chunk_sql = search.send(
+      :sqlite_search_source_chunks_sql,
+      document.id,
+      "source",
+      document.reload.lock_version,
+      chunk_bytes: test_chunk_bytes
+    )
+    query_plan = ActiveRecord::Base.connection
+      .select_rows("EXPLAIN QUERY PLAN #{chunk_sql}")
+      .map(&:last)
+      .join("\n")
+    offsets = search.send(
+      :find_normalized_offsets_for_work_column,
+      document.id,
+      "source",
+      ["lateneedle"],
+      expected_lock_version: document.reload.lock_version
+    )
+    chunk_sizes = []
+    search.send(
+      :each_sqlite_search_source_chunk,
+      document.id,
+      "source",
+      document.lock_version,
+      chunk_bytes: test_chunk_bytes
+    ) { |chunk| chunk_sizes << chunk.bytesize }
+    early_scanner = WorkSearchText::OverflowSearchScanner.new(["x"])
+    chunks_read = search.send(
+      :feed_sqlite_search_source_to_scanner,
+      early_scanner,
+      document.id,
+      "source",
+      document.lock_version,
+      chunk_bytes: test_chunk_bytes
+    )
+
+    assert_equal source.b.index("LateNeedle".b), offsets.fetch("lateneedle").first
+    assert_equal 1, chunks_read
+    assert_equal 0, early_scanner.finish.fetch("x").first
+    assert_match(/substr\(CAST\(value AS BLOB\)/i, chunk_sql)
+    refute_match(/ORDER BY/i, chunk_sql)
+    refute_match(/MATERIALIZE source_value/i, query_plan)
+    assert_match(/CO-ROUTINE chunks/i, query_plan)
+    assert_match(/SEARCH works USING INTEGER PRIMARY KEY/i, query_plan)
+    refute_match(/TEMP B-TREE/i, query_plan)
+    assert_equal source.bytesize, chunk_sizes.sum
+    assert_operator chunk_sizes.length, :>, 1
+    assert_operator chunk_sizes.max, :<=, test_chunk_bytes
+    assert_equal [document.id], WorkSearch.call("LateNeedle", workspace: @workspace).map { |result| result[:id] }
+  end
+
+  test "PostgreSQL overflow COPY query emits version-checked bounded source rows" do
+    search = WorkSearch.new("needle", workspace: @workspace, limit: 12, type: nil)
+    sql = search.send(:postgresql_search_source_copy_sql, 123, "source", 7)
+
+    assert_match(/COPY \(/i, sql)
+    assert_match(/FROM "?work_search_overflow_chunks"?/i, sql)
+    assert_match(/lock_version\s*=\s*7/i, sql)
+    assert_match(/field\s*=\s*'content'/i, sql)
+    assert_match(/int4send\(chunk_index\)/i, sql)
+    assert_match(/is_last/i, sql)
+    assert_match(/ORDER BY chunk_index/i, sql)
+    refute_match(/substring\(|char_length\(|FROM works/i, sql)
+  end
+
+  test "PostgreSQL overflow fallback converts once and slices bounded bytea rows" do
+    search = WorkSearch.new("needle", workspace: @workspace, limit: 12, type: nil)
+    sql = search.send(:postgresql_search_source_fallback_copy_sql, 123, "source", 7)
+
+    assert_match(/convert_to\("?source"?, 'UTF8'\)/i, sql)
+    assert_match(/WITH RECURSIVE/i, sql)
+    assert_match(/substring\(source_value\.value FROM/i, sql)
+    refute_match(/char_length\(/i, sql)
+    assert_equal 1, sql.scan(/convert_to\(/i).length
+  end
+
+  test "PostgreSQL overflow COPY stops early and restores the connection after scanner errors" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    source = "EarlyNeedle" + ("x" * (16 * 1024 * 1024))
+    document = Document.create!(workspace: @workspace, title: "PostgreSQL source cursor", source: "# Initial")
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: "",
+      search_overflow_mask: 8
+    )
+    replace_postgresql_overflow_chunks(document, source: source, mask: 8)
+    search = WorkSearch.new("EarlyNeedle", workspace: @workspace, limit: 12, type: nil)
+    expected_lock_version = document.reload.lock_version
+    scanner = WorkSearchText::OverflowSearchScanner.new(["earlyneedle"])
+
+    bytes_scanned = search.send(
+      :feed_postgresql_search_source_to_scanner,
+      scanner,
+      document.id,
+      "source",
+      expected_lock_version
+    )
+
+    assert_operator bytes_scanned, :<, source.bytesize / 2
+    assert_equal 0, scanner.finish.fetch("earlyneedle").first
+    raw_connection = Work.connection.raw_connection
+    assert_equal "1", raw_connection.exec("SELECT 1").getvalue(0, 0)
+
+    raising_scanner = WorkSearchText::OverflowSearchScanner.new(["never"])
+    raising_scanner.define_singleton_method(:feed_bytes) { |_chunk| raise "scanner failure" }
+    assert_raises(RuntimeError) do
+      search.send(
+        :feed_postgresql_search_source_to_scanner,
+        raising_scanner,
+        document.id,
+        "source",
+        expected_lock_version
+      )
+    end
+    assert_equal "1", raw_connection.exec("SELECT 1").getvalue(0, 0)
+  end
+
+  test "PostgreSQL overflow search falls back when cached chunks are missing" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    source = ("x" * WorkSearchOverflowChunk::CHUNK_BYTES) + "FallbackNeedle"
+    document = Document.create!(workspace: @workspace, title: "Missing overflow chunks", source: "# Initial")
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: "",
+      search_source_bytes: source.bytesize,
+      search_overflow_mask: 8
+    )
+    WorkSearchOverflowChunk.insert_all!([{
+      work_id: document.id,
+      lock_version: document.reload.lock_version,
+      field: "content",
+      chunk_index: 1,
+      start_byte: WorkSearchOverflowChunk::CHUNK_BYTES,
+      chunk_text: "FallbackNeedle",
+      is_last: true
+    }])
+
+    result = WorkSearch.call("FallbackNeedle", workspace: @workspace).sole
+
+    assert_equal document.id, result[:id]
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context], "FallbackNeedle"
+  end
+
+  test "PostgreSQL Work saves replace and carry forward overflow chunk generations" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    document = nil
+    source = "a large overflow body that exceeds its test-only normalization limit"
+    stub_const(WorkSearchText, :MAX_NORMALIZED_SEARCH_BYTES, 16) do
+      document = Document.create!(workspace: @workspace, title: "Overflow generation", source: "small")
+      document.update!(source: source)
+
+      rows = WorkSearchOverflowChunk.where(work_id: document.id, field: "content").order(:chunk_index)
+      assert_equal source, rows.pluck(:chunk_text).join
+      assert rows.where(lock_version: document.lock_version).exists?
+
+      document.update!(title: "Overflow generation renamed")
+      rows = WorkSearchOverflowChunk.where(work_id: document.id, field: "content")
+      assert_equal [document.lock_version], rows.distinct.pluck(:lock_version)
+      assert_equal source, rows.order(:chunk_index).pluck(:chunk_text).join
+
+      document.update!(source: "short")
+      assert_empty WorkSearchOverflowChunk.where(work_id: document.id)
+    end
+  end
+
+  test "metadata saves never promote stale overflow chunks after an out-of-band source update" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    old_source = "OldNeedle"
+    current_source = "CurrentNeedle"
+    document = Document.create!(workspace: @workspace, title: "Stale chunk generation", source: "# Initial")
+    Work.where(id: document.id).update_all(
+      source: old_source,
+      search_content: "",
+      search_source_bytes: old_source.bytesize,
+      search_overflow_mask: 8
+    )
+    replace_postgresql_overflow_chunks(document, source: old_source, mask: 8)
+    old_lock_version = document.reload.lock_version
+    Work.where(id: document.id).update_all(
+      source: current_source,
+      search_source_bytes: current_source.bytesize,
+      lock_version: old_lock_version + 1
+    )
+
+    document.reload.update!(title: "Stale chunk generation renamed")
+
+    assert WorkSearchOverflowChunk.where(work_id: document.id, lock_version: old_lock_version).exists?
+    refute WorkSearchOverflowChunk.where(work_id: document.id, lock_version: document.lock_version).exists?
+    assert_empty WorkSearch.call("OldNeedle", workspace: @workspace)
+    assert_equal document.id, WorkSearch.call("CurrentNeedle", workspace: @workspace).sole[:id]
   end
 
   test "overflow excerpts anchor their bounded read at the match after collapsed whitespace" do
@@ -455,6 +691,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_content: "",
       search_overflow_mask: 8
     )
+    replace_postgresql_overflow_chunks(document, source: source, mask: 8)
 
     result = WorkSearch.call("tail", workspace: @workspace).sole
 
@@ -470,6 +707,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_content: "",
       search_overflow_mask: 8
     )
+    replace_postgresql_overflow_chunks(document, source: source, mask: 8)
 
     result = WorkSearch.call("firstneedle secondneedle", workspace: @workspace).sole
 
@@ -487,6 +725,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_content: "",
       search_overflow_mask: 8
     )
+    replace_postgresql_overflow_chunks(document, source: source, mask: 8)
 
     assert_equal "aσb", WorkSearchText.normalize(source)
     assert_equal "aς", query
@@ -494,6 +733,48 @@ class WorkSearchTest < ActiveSupport::TestCase
     streamed_hit = WorkSearchText.find_normalized_offsets_for_clauses(source, ["aσb"]).fetch("aσb")
     assert_equal 0, streamed_hit.first
     assert_equal 0, streamed_hit.at(2)
+  end
+
+  test "overflow scanner keeps sigma lookahead memory bounded for chunked case-ignorable runs" do
+    scanner = WorkSearchText::OverflowSearchScanner.new(["σ"])
+    scanner.feed_bytes("AΣ".b)
+    chunk = "'" * (64 * 1024)
+    ring_slots = "σ".length + 70 + 1
+
+    2.times do
+      scanner.feed_bytes(chunk)
+      states = scanner.instance_variable_get(:@scan_states)
+
+      assert_equal 2, states.length
+      assert_equal ring_slots, scanner.instance_variable_get(:@ring).length
+      refute states.any? { |state| state.members.include?(:ring) }
+    end
+
+    scanner.feed_bytes("B".b)
+    offsets = scanner.finish
+
+    assert_equal 1, offsets.fetch("σ").first
+    refute scanner.instance_variable_defined?(:@pending_sigma_ignorables)
+  end
+
+  test "repeated contextual sigma shares one query-sized offset ring" do
+    sigma_pairs = 2_000
+    query = ("aσ" * sigma_pairs) + "b"
+    scanner = WorkSearchText::OverflowSearchScanner.new([query])
+    source = "AΣ" * sigma_pairs
+
+    scanner.feed_bytes(source.b)
+    states = scanner.instance_variable_get(:@scan_states)
+
+    assert_equal 2, states.length
+    assert_same states[0].offsets, states[1].offsets
+    assert_equal query.length + 71, scanner.instance_variable_get(:@ring).length
+    refute states.any? { |state| state.members.include?(:ring) }
+
+    scanner.feed_bytes("B".b)
+    offsets = scanner.finish
+
+    assert_equal 0, offsets.fetch(query).first
   end
 
   test "streamed overflow offsets preserve byte and character positions through UTF-8 input" do

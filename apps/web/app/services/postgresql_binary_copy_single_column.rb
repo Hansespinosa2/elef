@@ -1,6 +1,7 @@
-# Decodes one non-null text column from PostgreSQL's binary COPY stream without
-# buffering the complete field in Ruby memory.
-class PostgresqlBinaryCopySingleTextColumn
+# Decodes one non-null column from PostgreSQL's binary COPY stream without
+# buffering the complete field in Ruby memory. Field bytes are yielded as-is;
+# callers may consume text or binary payloads.
+class PostgresqlBinaryCopySingleColumn
   SIGNATURE = "PGCOPY\n\xff\r\n\0".b.freeze
   HEADER_BYTES = SIGNATURE.bytesize + 8
 
@@ -14,10 +15,10 @@ class PostgresqlBinaryCopySingleTextColumn
     @row_count = 0
   end
 
-  def feed(chunk)
+  def feed(chunk, on_row_start: nil, on_row_end: nil)
     @buffer << chunk.b
-    process { |bytes| yield bytes } if block_given?
-    process unless block_given?
+    process(on_row_start: on_row_start, on_row_end: on_row_end) { |bytes| yield bytes } if block_given?
+    process(on_row_start: on_row_start, on_row_end: on_row_end) unless block_given?
   end
 
   def finish
@@ -29,7 +30,7 @@ class PostgresqlBinaryCopySingleTextColumn
 
   private
 
-  def process
+  def process(on_row_start: nil, on_row_end: nil)
     loop do
       case @state
       when :header
@@ -56,6 +57,7 @@ class PostgresqlBinaryCopySingleTextColumn
         end
         raise ArgumentError, "expected one PostgreSQL COPY column" unless count == 1
 
+        on_row_start&.call
         @state = :field_length
       when :field_length
         return if @buffer.bytesize < 4
@@ -63,11 +65,13 @@ class PostgresqlBinaryCopySingleTextColumn
         @remaining = consume(4).unpack1("l>")
         if @remaining == -1
           @row_count += 1
+          on_row_end&.call
           @state = :row_count
         elsif @remaining.negative?
           raise ArgumentError, "invalid PostgreSQL binary COPY field length"
         elsif @remaining.zero?
           @row_count += 1
+          on_row_end&.call
           @state = :row_count
         else
           @row_count += 1
@@ -81,7 +85,10 @@ class PostgresqlBinaryCopySingleTextColumn
         yield bytes if block_given?
         @remaining -= length
         @bytes_written += length
-        @state = :row_count if @remaining.zero?
+        if @remaining.zero?
+          on_row_end&.call
+          @state = :row_count
+        end
       when :done
         raise ArgumentError, "trailing bytes in PostgreSQL binary COPY stream" unless @buffer.empty?
         return

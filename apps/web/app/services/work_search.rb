@@ -4,7 +4,9 @@ class WorkSearch
   MAX_QUERY_CHARS = 2_048
   MAX_QUERY_CLAUSES = 16
   MAX_SEARCH_SOURCE_BYTES = 256 * 1024 * 1024
-  POSTGRES_SOURCE_CHUNK_CHARS = 16_384
+  SQLITE_SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
+  PostgreSQLSearchCopyComplete = Class.new(StandardError)
+  PostgreSQLSearchChunkCacheIncomplete = Class.new(StandardError)
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -223,9 +225,7 @@ class WorkSearch
           context = context_for_overflow_column(
             work.id,
             column,
-            # Anchor the bounded excerpt at the match. The normalized context
-            # point can be thousands of source characters earlier when a
-            # single collapsed whitespace run separates it from the match.
+            offsets&.first,
             offsets&.at(2),
             expected_lock_version: work[:lock_version]
           )
@@ -294,50 +294,279 @@ class WorkSearch
     return {} if clauses.empty?
 
     if postgresql?
-      connection = Work.connection
-      table = connection.quote_table_name(Work.table_name)
-      column_name = connection.quote_column_name(column)
-      id_column = connection.quote_column_name(Work.primary_key)
-      version_column = connection.quote_column_name("lock_version")
-      query = <<~SQL.squish
-        WITH source_value AS MATERIALIZED (
-          SELECT #{column_name} AS value
-          FROM #{table}
-          WHERE #{id_column} = #{connection.quote(work_id)}
-            AND #{version_column} = #{connection.quote(expected_lock_version)}
-        )
-        SELECT substring(source_value.value FROM chunks.start + 1 FOR #{POSTGRES_SOURCE_CHUNK_CHARS})
-        FROM source_value
-        CROSS JOIN LATERAL generate_series(
-          0,
-          char_length(source_value.value) - 1,
-          #{POSTGRES_SOURCE_CHUNK_CHARS}
-        ) AS chunks(start)
-        ORDER BY chunks.start
-      SQL
-      copy_sql = "COPY (#{query}) TO STDOUT WITH (FORMAT binary)"
       scanner = WorkSearchText::OverflowSearchScanner.new(clauses)
-      decoder = PostgresqlBinaryCopySingleTextColumn.new
-      raw_connection = connection.raw_connection
-      raw_connection.copy_data(copy_sql) do
-        while (chunk = raw_connection.get_copy_data)
-          decoder.feed(chunk) { |source_bytes| scanner.feed_bytes(source_bytes) }
-        end
+      outcome = feed_postgresql_search_source_to_scanner(
+        scanner,
+        work_id,
+        column,
+        expected_lock_version
+      )
+      if outcome == :cache_incomplete
+        scanner = WorkSearchText::OverflowSearchScanner.new(clauses)
+        feed_postgresql_source_fallback_to_scanner(
+          scanner,
+          work_id,
+          column,
+          expected_lock_version
+        )
       end
-      rows = decoder.finish
-      return {} unless rows.positive? && decoder.bytes_written.positive?
-
       scanner.finish
     else
-      scope = Work.unscoped.where(id: work_id, lock_version: expected_lock_version)
-      value = scope.pick(Arel.sql(Work.connection.quote_column_name(column))).to_s
-      return {} if value.empty?
-
-      WorkSearchText.find_normalized_offsets_for_clauses(value, clauses)
+      scanner = WorkSearchText::OverflowSearchScanner.new(clauses)
+      feed_sqlite_search_source_to_scanner(scanner, work_id, column, expected_lock_version)
+      scanner.finish
     end
   end
 
-  def context_for_overflow_column(work_id, column, start_character, expected_lock_version:)
+  def feed_postgresql_search_source_to_scanner(
+    scanner,
+    work_id,
+    column,
+    expected_lock_version
+  )
+    connection = Work.connection
+    raw_connection = connection.raw_connection
+    decoder = PostgresqlBinaryCopySingleColumn.new
+    bytes_scanned = 0
+    early_stopped = false
+    cache_incomplete = false
+    expected_chunk_index = 0
+    row_header = +"".b
+    row_header_parsed = false
+    current_row_last = false
+    saw_last_chunk = false
+    copy_sql = postgresql_search_source_copy_sql(work_id, column, expected_lock_version)
+
+    begin
+      # The savepoint contains PostgreSQL's query-cancel state when ruby-pg
+      # stops COPY early; the outer Rails transaction remains usable.
+      connection.transaction(requires_new: true) do
+        raw_connection.copy_data(copy_sql) do
+          while (chunk = raw_connection.get_copy_data)
+            decoder.feed(
+              chunk,
+              on_row_start: lambda {
+                raise PostgreSQLSearchChunkCacheIncomplete if saw_last_chunk
+
+                row_header.clear
+                row_header_parsed = false
+                current_row_last = false
+              },
+              on_row_end: lambda {
+                raise PostgreSQLSearchChunkCacheIncomplete unless row_header_parsed
+
+                saw_last_chunk = current_row_last
+                expected_chunk_index += 1
+              }
+            ) do |field_bytes|
+              if row_header.bytesize < 8
+                header_bytes = [8 - row_header.bytesize, field_bytes.bytesize].min
+                row_header << field_bytes.byteslice(0, header_bytes)
+                field_bytes = field_bytes.byteslice(header_bytes..).to_s.b
+                if row_header.bytesize == 8
+                  chunk_index, last_marker = row_header.unpack("N2")
+                  unless chunk_index == expected_chunk_index && [0, 1].include?(last_marker)
+                    raise PostgreSQLSearchChunkCacheIncomplete
+                  end
+
+                  row_header_parsed = true
+                  current_row_last = last_marker == 1
+                end
+              end
+              next if field_bytes.empty? || !row_header_parsed
+
+              bytes_scanned += field_bytes.bytesize
+              scanner.feed_bytes(field_bytes) unless scanner.complete?
+              raise PostgreSQLSearchCopyComplete if scanner.complete?
+            end
+          end
+        end
+        decoder.finish
+        raise PostgreSQLSearchChunkCacheIncomplete unless expected_chunk_index.positive? && saw_last_chunk
+      end
+    rescue PostgreSQLSearchCopyComplete
+      # ruby-pg cancels COPY OUT and drains the protocol before re-raising.
+      early_stopped = true
+    rescue PostgreSQLSearchChunkCacheIncomplete
+      # Missing, stale, or non-contiguous derived rows fall back to the
+      # authoritative Work source below instead of producing a false negative.
+      cache_incomplete = true
+    end
+
+    return :cache_incomplete if cache_incomplete
+    return bytes_scanned if early_stopped
+
+    bytes_scanned
+  end
+
+  def feed_postgresql_source_fallback_to_scanner(scanner, work_id, column, expected_lock_version)
+    connection = Work.connection
+    raw_connection = connection.raw_connection
+    decoder = PostgresqlBinaryCopySingleColumn.new
+    bytes_scanned = 0
+    copy_sql = postgresql_search_source_fallback_copy_sql(work_id, column, expected_lock_version)
+
+    begin
+      connection.transaction(requires_new: true) do
+        raw_connection.copy_data(copy_sql) do
+          while (chunk = raw_connection.get_copy_data)
+            decoder.feed(chunk) do |source_bytes|
+              bytes_scanned += source_bytes.bytesize
+              scanner.feed_bytes(source_bytes) unless scanner.complete?
+              raise PostgreSQLSearchCopyComplete if scanner.complete?
+            end
+          end
+        end
+        decoder.finish
+      end
+    rescue PostgreSQLSearchCopyComplete
+      # ruby-pg cancels COPY OUT and drains the protocol before re-raising.
+    end
+
+    bytes_scanned
+  end
+
+  def postgresql_search_source_copy_sql(work_id, column, expected_lock_version)
+    connection = Work.connection
+    field = postgresql_overflow_chunk_field(column)
+    table = connection.quote_table_name(WorkSearchOverflowChunk.table_name)
+
+    <<~SQL.squish
+      COPY (
+        SELECT int4send(chunk_index) || int4send(CASE WHEN is_last THEN 1 ELSE 0 END) ||
+          convert_to(chunk_text, 'UTF8') AS payload
+        FROM #{table}
+        WHERE work_id = #{connection.quote(work_id)}
+          AND lock_version = #{connection.quote(expected_lock_version)}
+          AND field = #{connection.quote(field)}
+        ORDER BY chunk_index
+      ) TO STDOUT WITH (FORMAT binary)
+    SQL
+  end
+
+  def postgresql_search_source_fallback_copy_sql(work_id, column, expected_lock_version)
+    connection = Work.connection
+    table = connection.quote_table_name(Work.table_name)
+    raise ArgumentError, "unsupported overflow search column: #{column}" unless %w[source search_headings_raw].include?(column)
+
+    column_name = connection.quote_column_name(column)
+    id_column = connection.quote_column_name(Work.primary_key)
+    version_column = connection.quote_column_name("lock_version")
+    chunk_bytes = WorkSearchOverflowChunk::CHUNK_BYTES
+
+    <<~SQL.squish
+      COPY (
+        WITH RECURSIVE source_value(value) AS MATERIALIZED (
+          SELECT convert_to(#{column_name}, 'UTF8')
+          FROM #{table}
+          WHERE #{id_column} = #{connection.quote(work_id)}
+            AND #{version_column} = #{connection.quote(expected_lock_version)}
+        ), chunks(start, piece) AS (
+          SELECT 0, substring(source_value.value FROM 1 FOR #{chunk_bytes})
+          FROM source_value
+          WHERE octet_length(source_value.value) > 0
+          UNION ALL
+          SELECT chunks.start + #{chunk_bytes},
+            substring(source_value.value FROM chunks.start + #{chunk_bytes + 1} FOR #{chunk_bytes})
+          FROM chunks CROSS JOIN source_value
+          WHERE chunks.start + #{chunk_bytes} < octet_length(source_value.value)
+        )
+        SELECT piece FROM chunks
+      ) TO STDOUT WITH (FORMAT binary)
+    SQL
+  end
+
+  def postgresql_overflow_chunk_field(column)
+    case column
+    when "source" then "content"
+    when "search_headings_raw" then "headings"
+    else raise ArgumentError, "unsupported overflow search column: #{column}"
+    end
+  end
+
+  def feed_sqlite_search_source_to_scanner(
+    scanner,
+    work_id,
+    column,
+    expected_lock_version,
+    chunk_bytes: SQLITE_SOURCE_CHUNK_BYTES
+  )
+    chunks_read = 0
+    each_sqlite_search_source_chunk(
+      work_id,
+      column,
+      expected_lock_version,
+      chunk_bytes: chunk_bytes
+    ) do |chunk|
+      chunks_read += 1
+      scanner.feed_bytes(chunk)
+      :stop if scanner.complete?
+    end
+    chunks_read
+  end
+
+  def each_sqlite_search_source_chunk(
+    work_id,
+    column,
+    expected_lock_version,
+    chunk_bytes: SQLITE_SOURCE_CHUNK_BYTES
+  )
+    sql = sqlite_search_source_chunks_sql(work_id, column, expected_lock_version, chunk_bytes: chunk_bytes)
+    result = Work.connection.raw_connection.prepare(sql).execute
+    result.each do |row|
+      chunk = row.is_a?(Hash) ? row.fetch("piece") : row.first
+      break if yield(chunk.to_s.b) == :stop
+    end
+  ensure
+    result&.close
+  end
+
+  def sqlite_search_source_chunks_sql(
+    work_id,
+    column,
+    expected_lock_version,
+    chunk_bytes: SQLITE_SOURCE_CHUNK_BYTES
+  )
+    connection = Work.connection
+    table = connection.quote_table_name(Work.table_name)
+    column_name = connection.quote_column_name(column)
+    id_column = connection.quote_column_name(Work.primary_key)
+    version_column = connection.quote_column_name("lock_version")
+    source_chunk_bytes = chunk_bytes
+    raise ArgumentError, "SQLite source chunk size must be positive" unless source_chunk_bytes.positive?
+    # Keep SQLite's one-row source lookup inline while the recursive CTE yields
+    # 8 MiB BLOB pieces. MATERIALIZED would copy every overflow candidate to
+    # temporary storage before Ruby can stop after an early match.
+    <<~SQL.squish
+      WITH RECURSIVE source_value(value) AS NOT MATERIALIZED (
+        SELECT #{column_name}
+        FROM #{table}
+        WHERE #{id_column} = #{connection.quote(work_id)}
+          AND #{version_column} = #{connection.quote(expected_lock_version)}
+      ), chunks(start, piece) AS (
+        SELECT 0, substr(CAST(value AS BLOB), 1, #{source_chunk_bytes})
+        FROM source_value
+        WHERE length(CAST(value AS BLOB)) > 0
+        UNION ALL
+        SELECT chunks.start + #{source_chunk_bytes},
+          substr(CAST(source_value.value AS BLOB), chunks.start + #{source_chunk_bytes + 1}, #{source_chunk_bytes})
+        FROM chunks CROSS JOIN source_value
+        WHERE chunks.start + #{source_chunk_bytes} < length(CAST(source_value.value AS BLOB))
+      )
+      SELECT piece FROM chunks
+    SQL
+  end
+
+  def context_for_overflow_column(work_id, column, start_byte, start_character, expected_lock_version:)
+    if postgresql?
+      chunk_context = context_for_postgresql_overflow_chunk(
+        work_id,
+        column,
+        start_byte,
+        expected_lock_version: expected_lock_version
+      )
+      return chunk_context if chunk_context
+    end
     return "" unless start_character
 
     quoted_column = Work.connection.quote_column_name(column)
@@ -349,6 +578,48 @@ class WorkSearch
     total_characters = scope.pick(Arel.sql("#{postgresql? ? 'char_length' : 'length'}(#{quoted_column})")).to_i
     prefix = start_character.positive? ? "…" : ""
     suffix = has_more || start_character + source.length < total_characters ? "…" : ""
+    "#{prefix}#{snippet}#{suffix}"
+  end
+
+  def context_for_postgresql_overflow_chunk(work_id, column, start_byte, expected_lock_version:)
+    return unless start_byte
+
+    field = postgresql_overflow_chunk_field(column)
+    scope = WorkSearchOverflowChunk.where(
+      work_id: work_id,
+      lock_version: expected_lock_version,
+      field: field
+    )
+    starting_chunk = scope.where("start_byte <= ?", start_byte)
+      .order(start_byte: :desc)
+      .pick(:chunk_index, :start_byte, Arel.sql("octet_length(chunk_text)"))
+    return unless starting_chunk
+
+    chunk_index, chunk_start_byte, chunk_bytes = starting_chunk
+    return if start_byte - chunk_start_byte >= chunk_bytes
+
+    chunks = scope.where("chunk_index >= ?", chunk_index)
+      .order(:chunk_index)
+      .limit(2)
+      .pluck(:start_byte, :chunk_text, :is_last)
+    return if chunks.empty?
+    return unless chunks.first.first == chunk_start_byte
+
+    expected_byte = chunk_start_byte
+    chunks.each do |row_start_byte, chunk_text, _is_last|
+      return unless row_start_byte == expected_byte
+
+      expected_byte += chunk_text.bytesize
+    end
+
+    source = chunks.map { |_row_start, chunk_text, _is_last| chunk_text }.join
+    source = source.byteslice(start_byte - chunk_start_byte..).to_s.force_encoding(Encoding::UTF_8)
+    return unless source.valid_encoding?
+
+    snippet, has_more = collapse_context(source, 0, 180)
+    source_complete = chunks.any? { |_row_start, _text, is_last| is_last }
+    prefix = start_byte.positive? ? "…" : ""
+    suffix = has_more || !source_complete ? "…" : ""
     "#{prefix}#{snippet}#{suffix}"
   end
 

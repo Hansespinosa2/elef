@@ -38,6 +38,7 @@ class Work < ApplicationRecord
   after_update :record_document_alias, if: :saved_change_to_title?
   after_save :refresh_search_vectors, if: :search_index_changed?
   after_save :sync_search_short_grams, if: :search_index_changed?
+  after_save :sync_search_overflow_chunks, if: :search_overflow_chunks_need_sync?
   after_save :sync_document_links, if: :document_links_changed?
   before_destroy :clear_published_release_reference, prepend: true
 
@@ -597,6 +598,31 @@ class Work < ApplicationRecord
       lock_version: lock_version
     )
     self[:search_short_gram_overflow_mask] = overflow_mask if updated == 1
+  end
+
+  def sync_search_overflow_chunks
+    if saved_change_to_source? || saved_change_to_kind?
+      WorkSearchOverflowChunk.replace_for_work!(
+        work_id: id,
+        lock_version: lock_version,
+        overflow_mask: self[:search_overflow_mask],
+        source: source,
+        headings: self[:search_headings_raw]
+      )
+    else
+      # lock_version identifies a coherent set of derived chunks. Other Work
+      # updates carry forward only rows from the exact previous generation.
+      # An out-of-band source writer leaves older rows unreachable rather than
+      # accidentally promoting them as current.
+      previous_lock_version = saved_change_to_lock_version&.first
+      WorkSearchOverflowChunk.where(work_id: id, lock_version: previous_lock_version)
+        .update_all(lock_version: lock_version) if previous_lock_version
+    end
+  end
+
+  def search_overflow_chunks_need_sync?
+    Work.connection.adapter_name == "PostgreSQL" &&
+      (saved_change_to_source? || saved_change_to_kind? || saved_change_to_lock_version?)
   end
 
   def materialize_search_fields

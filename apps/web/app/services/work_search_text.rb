@@ -19,22 +19,24 @@ module WorkSearchText
 
   class OverflowSearchScanner
     Node = Struct.new(:edges, :failure, :outputs)
+    ScanState = Struct.new(:state, :normalized_offset, :offsets)
 
     def initialize(clauses, leading_characters: 70)
       @targets = clauses.map(&:to_s).reject(&:empty?).uniq
-      @offsets = {}
-      @normalized_offset = 0
       @leading_characters = leading_characters
-      @ring = Array.new((@targets.map(&:length).max || 0) + leading_characters + 1)
+      ring_size = (@targets.map(&:length).max || 0) + leading_characters + 1
+      # Sigma's final and medial outcomes have the same normalized position
+      # and source offset. Share this bounded history ring between the two
+      # matcher branches so contextual sigma never clones query-sized memory.
+      @ring = Array.new(ring_size)
+      @scan_states = [ScanState.new(0, 0, {}.freeze)]
       @nodes = [Node.new({}, 0, [])]
-      @state = 0
       @source_offset = 0
       @source_character_offset = 0
       @pending_utf8 = +"".b
       @nfkd_character_cache = {}
       @pending_space = false
       @pending_sigma_offset = nil
-      @pending_sigma_ignorables = []
       @has_cased_before = false
       build_matcher
     end
@@ -69,11 +71,24 @@ module WorkSearchText
       @pending_utf8 = input.byteslice(complete_bytes..).to_s.b
     end
 
+    def complete?
+      @scan_states.all? do |scan_state|
+        @targets.all? { |target| scan_state.offsets.key?(target) }
+      end
+    end
+
     def finish
-      raise ArgumentError, "search source ended inside a UTF-8 character" unless @pending_utf8.empty?
+      unless @pending_utf8.empty?
+        raise ArgumentError, "search source ended inside a UTF-8 character" unless complete?
+
+        # A caller may stop reading a bounded source stream once every target
+        # has an exact match. An incomplete trailing character cannot change
+        # any already-complete result.
+        @pending_utf8.clear
+      end
 
       resolve_pending_sigma(nil, next_is_cased: false)
-      @offsets
+      @scan_states.first.offsets
     end
 
     private
@@ -114,13 +129,13 @@ module WorkSearchText
 
       if WHITESPACE_PATTERN.match?(character)
         resolve_pending_sigma(character) unless CASE_IGNORABLE_PATTERN.match?(character)
-        @pending_space = @normalized_offset.positive?
+        @pending_space = @scan_states.first.normalized_offset.positive?
         @has_cased_before = false unless CASE_IGNORABLE_PATTERN.match?(character)
         return
       end
 
       if @pending_sigma_offset && CASE_IGNORABLE_PATTERN.match?(character)
-        @pending_sigma_ignorables << [character, source_offset, source_character_offset]
+        emit(character, source_offset, source_character_offset)
         return
       end
       unless @pending_sigma_offset.nil? || CASE_IGNORABLE_PATTERN.match?(character)
@@ -133,6 +148,7 @@ module WorkSearchText
 
       if character == "Σ" && @has_cased_before
         @pending_sigma_offset = [source_offset, source_character_offset]
+        begin_pending_sigma(source_offset, source_character_offset)
       else
         character.downcase.each_char do |lowercase_character|
           emit(lowercase_character, source_offset, source_character_offset)
@@ -145,7 +161,7 @@ module WorkSearchText
       byte = character.getbyte(0)
       if (byte >= 9 && byte <= 13) || byte == 32
         resolve_pending_sigma(nil, next_is_cased: false)
-        @pending_space = @normalized_offset.positive?
+        @pending_space = @scan_states.first.normalized_offset.positive?
         @has_cased_before = false
         return
       end
@@ -153,7 +169,7 @@ module WorkSearchText
       case_ignorable = CASE_IGNORABLE_PATTERN.match?(character)
       cased = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
       if @pending_sigma_offset && case_ignorable
-        @pending_sigma_ignorables << [character, source_byte_offset, source_character_offset]
+        emit(character, source_byte_offset, source_character_offset)
         return
       end
       resolve_pending_sigma(nil, next_is_cased: cased) if @pending_sigma_offset && !case_ignorable
@@ -171,31 +187,58 @@ module WorkSearchText
       return unless @pending_sigma_offset
 
       next_is_cased = CASED_PATTERN.match?(next_character) if next_is_cased.nil?
-      lowercase_sigma = next_is_cased ? "σ" : "ς"
-      emit(lowercase_sigma, @pending_sigma_offset[0], @pending_sigma_offset[1])
-      @pending_sigma_ignorables.each do |character, byte_offset, char_offset|
-        emit(character, byte_offset, char_offset)
-      end
-      @pending_sigma_ignorables.clear
+      @scan_states = [@scan_states[next_is_cased ? 1 : 0]]
       @pending_sigma_offset = nil
     end
 
-    def emit(character, source_byte_offset, source_character_offset)
-      @ring[@normalized_offset % @ring.length] = [source_byte_offset, source_character_offset]
-      while @state.positive? && !@nodes[@state].edges.key?(character)
-        @state = @nodes[@state].failure
-      end
-      @state = @nodes[@state].edges.fetch(character, 0)
-      @nodes[@state].outputs.each do |target, target_length|
-        next if @offsets.key?(target)
+    # Keep both contextual sigma outcomes alive while case-ignorable
+    # characters stream past. The two fixed-size matcher states replace the
+    # former per-character buffer, which could grow with an arbitrarily long
+    # apostrophe/format-character run.
+    def begin_pending_sigma(source_byte_offset, source_character_offset)
+      base = @scan_states.fetch(0)
+      final_sigma = copy_scan_state(base)
+      medial_sigma = copy_scan_state(base)
+      @scan_states = [final_sigma, medial_sigma]
+      ring_index = base.normalized_offset % @ring.length
+      @ring[ring_index] = [source_byte_offset, source_character_offset]
+      emit_to_state(final_sigma, "ς")
+      emit_to_state(medial_sigma, "σ")
+    end
 
-        first = @normalized_offset - target_length + 1
+    def copy_scan_state(scan_state)
+      ScanState.new(
+        scan_state.state,
+        scan_state.normalized_offset,
+        scan_state.offsets
+      )
+    end
+
+    def emit(character, source_byte_offset, source_character_offset)
+      normalized_offset = @scan_states.fetch(0).normalized_offset
+      @ring[normalized_offset % @ring.length] = [source_byte_offset, source_character_offset]
+      @scan_states.each do |scan_state|
+        emit_to_state(scan_state, character)
+      end
+    end
+
+    def emit_to_state(scan_state, character)
+      while scan_state.state.positive? && !@nodes[scan_state.state].edges.key?(character)
+        scan_state.state = @nodes[scan_state.state].failure
+      end
+      scan_state.state = @nodes[scan_state.state].edges.fetch(character, 0)
+      @nodes[scan_state.state].outputs.each do |target, target_length|
+        next if scan_state.offsets.key?(target)
+
+        first = scan_state.normalized_offset - target_length + 1
         context = [first - @leading_characters, 0].max
         match = @ring[first % @ring.length]
         context_offset = @ring[context % @ring.length]
-        @offsets[target] = [match[0], context_offset[0], match[1], context_offset[1]]
+        scan_state.offsets = scan_state.offsets.merge(
+          target => [match[0], context_offset[0], match[1], context_offset[1]]
+        ).freeze
       end
-      @normalized_offset += 1
+      scan_state.normalized_offset += 1
     end
 
     def build_matcher
