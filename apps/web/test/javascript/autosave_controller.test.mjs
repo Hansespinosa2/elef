@@ -12,6 +12,58 @@ const autosave = await importTestModule(
   },
 )
 
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+function submitEvent(submitter) {
+  return {
+    submitter,
+    preventDefault() {},
+    stopImmediatePropagation() {}
+  }
+}
+
+function submitForm(submitted) {
+  const listeners = new Map()
+  return {
+    inert: false,
+    querySelector: () => null,
+    dispatchEvent() {},
+    requestSubmit(submitter) { submitted.push(submitter) },
+    addEventListener(name, handler) { listeners.set(name, handler) },
+    removeEventListener(name, handler) {
+      if (listeners.get(name) === handler) listeners.delete(name)
+    },
+    submitEnd() { listeners.get("turbo:submit-end")?.() }
+  }
+}
+
+function connectAutosaveForSubmit(form, flow, saveEnabledValue) {
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    saveEnabledValue,
+    hasConflictTarget: false,
+    hasWorkKindValue: false,
+    hasWorkIdValue: false,
+    hasWorkIdentityValue: false,
+    newWorkDraftToken: () => "tab-1",
+    openDatabase: () => null,
+    createSession: () => flow,
+    attachSessionToEditor() {},
+    restoreLocalDraft: () => Promise.resolve()
+  })
+  controller.connect()
+  return controller
+}
+
 test("the Rails transport saves the live editor source without requesting a source commit", async () => {
   const dispatchedEvents = []
   const sourceField = {
@@ -1239,6 +1291,194 @@ test("new-work submit waits for pending editor writes without autosaving", async
     assert.equal(form.inert, true)
     submitEnd()
     assert.equal(form.inert, false)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("a stale flush failure cannot cancel a deferred submit from a reconnected session", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { Turbo: {}, location: { pathname: "/documents/new" } }
+  })
+  const oldFlush = deferred()
+  const newFlush = deferred()
+  const submitted = []
+  const form = submitForm(submitted)
+  const oldFlow = {
+    hasPendingEditorEdits: false,
+    saving: true,
+    dirty: true,
+    pause() {},
+    flush: () => oldFlush.promise,
+    dispose() {}
+  }
+  const newFlow = {
+    hasPendingEditorEdits: true,
+    saving: false,
+    dirty: true,
+    pause() {},
+    flush: () => newFlush.promise,
+    waitForPendingEdits: async () => {},
+    dispose() {},
+    resume() {}
+  }
+
+  try {
+    const controller = connectAutosaveForSubmit(form, oldFlow, true)
+    controller.submit(submitEvent({ name: "old-save" }))
+    controller.disconnect()
+
+    controller.createSession = () => newFlow
+    controller.connect()
+    const newSubmitter = { name: "new-save" }
+    controller.submit(submitEvent(newSubmitter))
+    assert.equal(form.inert, true)
+
+    oldFlush.reject(new Error("stale flush failure"))
+    await oldFlush.promise.catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(controller.pendingSubmit, newSubmitter)
+    assert.equal(controller.pendingSubmitActive, true)
+    assert.equal(form.inert, true)
+    assert.deepEqual(submitted, [])
+
+    newFlow.hasPendingEditorEdits = false
+    newFlow.dirty = false
+    newFlush.resolve({ kind: "saved" })
+    await newFlush.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(submitted, [newSubmitter])
+    form.submitEnd()
+    assert.equal(form.inert, false)
+    controller.disconnect()
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("a stale new-work edit wait cannot release a submit from a reconnected session", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { Turbo: {}, location: { pathname: "/documents/new" } }
+  })
+  const oldEdits = deferred()
+  const newEdits = deferred()
+  const submitted = []
+  const form = submitForm(submitted)
+  const oldFlow = {
+    hasPendingEditorEdits: true,
+    saving: false,
+    dirty: true,
+    pause() {},
+    waitForPendingEdits: () => oldEdits.promise,
+    dispose() {}
+  }
+  const newFlow = {
+    hasPendingEditorEdits: true,
+    saving: false,
+    dirty: true,
+    pause() {},
+    waitForPendingEdits: () => newEdits.promise,
+    dispose() {},
+    resume() {}
+  }
+
+  try {
+    const controller = connectAutosaveForSubmit(form, oldFlow, false)
+    controller.submit(submitEvent({ name: "old-create" }))
+    controller.disconnect()
+
+    controller.createSession = () => newFlow
+    controller.connect()
+    const newSubmitter = { name: "new-create" }
+    controller.submit(submitEvent(newSubmitter))
+    assert.equal(form.inert, true)
+
+    newFlow.hasPendingEditorEdits = false
+    oldEdits.resolve()
+    await oldEdits.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(submitted, [])
+    assert.equal(controller.pendingSubmit, newSubmitter)
+    assert.equal(controller.pendingSubmitActive, true)
+    assert.equal(form.inert, true)
+
+    newEdits.resolve()
+    await newEdits.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(submitted, [newSubmitter])
+    form.submitEnd()
+    assert.equal(form.inert, false)
+    controller.disconnect()
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("a stale release wait cannot release a submit from a reconnected session", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { Turbo: {}, location: { pathname: "/documents/new" } }
+  })
+  const oldEdits = deferred()
+  const newEdits = deferred()
+  const submitted = []
+  const form = submitForm(submitted)
+  const oldFlow = {
+    hasPendingEditorEdits: true,
+    saving: false,
+    dirty: true,
+    pause() {},
+    waitForPendingEdits: () => oldEdits.promise,
+    dispose() {}
+  }
+  const newFlow = {
+    hasPendingEditorEdits: true,
+    saving: false,
+    dirty: true,
+    pause() {},
+    waitForPendingEdits: () => newEdits.promise,
+    dispose() {},
+    resume() {}
+  }
+
+  try {
+    const controller = connectAutosaveForSubmit(form, oldFlow, false)
+    controller.pendingSubmit = { name: "old-create" }
+    controller.pendingSubmitActive = true
+    controller.pendingSubmitWaitsOnly = true
+    controller.holdPendingSubmitInput()
+    controller.releasePendingSubmit()
+    controller.disconnect()
+
+    controller.createSession = () => newFlow
+    controller.connect()
+    const newSubmitter = { name: "new-create" }
+    controller.submit(submitEvent(newSubmitter))
+    assert.equal(form.inert, true)
+
+    newFlow.hasPendingEditorEdits = false
+    oldEdits.resolve()
+    await oldEdits.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(submitted, [])
+    assert.equal(controller.pendingSubmit, newSubmitter)
+    assert.equal(controller.pendingSubmitActive, true)
+
+    newEdits.resolve()
+    await newEdits.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(submitted, [newSubmitter])
+    form.submitEnd()
+    assert.equal(form.inert, false)
+    controller.disconnect()
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window

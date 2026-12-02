@@ -66,6 +66,7 @@ export default class extends Controller {
     this.legacyLocalDraftKey = this.hasWorkIdValue ? null : `${workKind}:new:${window.location.pathname}`
     this.database = this.openDatabase()
     this.flowWorkId = this.hasWorkIdValue ? String(this.workIdValue) : this.localDraftKey
+    this.flow = null
     // The web editor persists through the shared session (constructed
     // activated: one session per edited work, disposed on disconnect).
     this.flow = this.createSession()
@@ -132,8 +133,9 @@ export default class extends Controller {
   // Let an outstanding PATCH finish before the explicit form submission so
   // an older autosave cannot overwrite the manually saved version.
   submit(event) {
+    const session = this.flow
     if (!this.saveEnabledValue) {
-      if (this.flow?.hasPendingEditorEdits) {
+      if (session?.hasPendingEditorEdits) {
         event.preventDefault()
         event.stopImmediatePropagation()
         this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
@@ -141,19 +143,25 @@ export default class extends Controller {
         this.pendingSubmitActive = true
         this.pendingSubmitWaitsOnly = true
         this.holdPendingSubmitInput()
-        this.flow.pause()
-        void this.flow.waitForPendingEdits().then(
-          () => this.releasePendingSubmit(),
-          error => this.cancelPendingSubmit(error)
+        session.pause()
+        void session.waitForPendingEdits().then(
+          () => {
+            if (session !== this.flow) return
+            this.releasePendingSubmit(session)
+          },
+          error => {
+            if (session !== this.flow) return
+            this.cancelPendingSubmit(error, session)
+          }
         )
         return
       }
       this.clearDraftAfterSuccessfulSubmit()
       return
     }
-    this.flow?.pause()
-    const pendingEditorEdits = this.flow?.hasPendingEditorEdits === true
-    if (!this.flow?.saving && !pendingEditorEdits) return
+    session?.pause()
+    const pendingEditorEdits = session?.hasPendingEditorEdits === true
+    if (!session?.saving && !pendingEditorEdits) return
     event.preventDefault()
     event.stopImmediatePropagation()
     if (pendingEditorEdits) this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
@@ -161,11 +169,13 @@ export default class extends Controller {
     this.pendingSubmitActive = true
     this.pendingSubmitWaitsOnly = false
     if (pendingEditorEdits) this.holdPendingSubmitInput()
-    void this.flow.flush({ force: true }).then(result => {
-      if (result && (result.kind === "clean" || result.kind === "saved")) this.releasePendingSubmit()
-      else this.cancelPendingSubmit()
+    void session.flush({ force: true }).then(result => {
+      if (session !== this.flow) return
+      if (result && (result.kind === "clean" || result.kind === "saved")) this.releasePendingSubmit(session)
+      else this.cancelPendingSubmit(undefined, session)
     }, error => {
-      this.cancelPendingSubmit(error)
+      if (session !== this.flow) return
+      this.cancelPendingSubmit(error, session)
     })
   }
 
@@ -230,7 +240,8 @@ export default class extends Controller {
   }
 
   createSession() {
-    return createWorkSession({
+    let session = null
+    session = createWorkSession({
       transport: {
         saveSource: (_id, source, { snapshot }) => this.saveToRails(source, snapshot),
         acceptDiskVersion: (_id, baseline) => {
@@ -254,12 +265,13 @@ export default class extends Controller {
           (details.current?.lock_version === undefined ? null : String(details.current.lock_version)),
         isValidConflictBaseline: value => typeof value === "string" && value.length > 0,
         saveDelay: this.delayValue,
-        onState: (state, details) => this.handleSaveState(state, details),
+        onState: (state, details) => this.handleSaveState(state, details, session),
         onConflict: conflict => this.handleSaveConflict(conflict),
         onError: error => { this.lastSaveError = error },
         materializeEdits: () => this.materializeEditorEdits()
       }
     })
+    return session
   }
 
   currentRevisionBaseline() {
@@ -381,7 +393,8 @@ export default class extends Controller {
     }
   }
 
-  handleSaveState(state, details) {
+  handleSaveState(state, details, session = this.flow) {
+    if (session !== this.flow) return
     const resolvingConflict = Boolean(this.conflictPayload && !details.conflict)
     const failed = state.startsWith("Save failed") || state.startsWith("Save timed out")
     const status = failed && this.lastSaveError?.message ? this.lastSaveError.message : state
@@ -397,24 +410,31 @@ export default class extends Controller {
     }
     if ((this.hasSavedSinceConnect || resolvingConflict) && !details.dirty && state.startsWith("Saved")) this.clearLocalDraft()
     if (this.pendingSubmitActive && !details.dirty && state.startsWith("Saved")) {
-      setTimeout(() => this.releasePendingSubmit(), 0)
+      setTimeout(() => this.releasePendingSubmit(session), 0)
     }
   }
 
-  releasePendingSubmit() {
+  releasePendingSubmit(session = this.flow) {
+    if (session !== this.flow) return
     if (!this.active || !this.pendingSubmitActive) return
-    if (this.flow?.saving) {
-      setTimeout(() => this.releasePendingSubmit(), 10)
+    if (session?.saving) {
+      setTimeout(() => this.releasePendingSubmit(session), 10)
       return
     }
-    if (this.flow?.hasPendingEditorEdits) {
-      void this.flow.waitForPendingEdits().then(
-        () => this.releasePendingSubmit(),
-        error => this.cancelPendingSubmit(error)
+    if (session?.hasPendingEditorEdits) {
+      void session.waitForPendingEdits().then(
+        () => {
+          if (session !== this.flow) return
+          this.releasePendingSubmit(session)
+        },
+        error => {
+          if (session !== this.flow) return
+          this.cancelPendingSubmit(error, session)
+        }
       )
       return
     }
-    if (!this.pendingSubmitWaitsOnly && this.flow?.dirty) return
+    if (!this.pendingSubmitWaitsOnly && session?.dirty) return
     const keepInputBlocked = this.pendingSubmitWasInert !== null
     if (keepInputBlocked) {
       this.restorePendingSubmitInput()
@@ -422,7 +442,7 @@ export default class extends Controller {
         this.pendingSubmit = null
         this.pendingSubmitActive = false
         this.pendingSubmitWaitsOnly = false
-        this.flow?.resume?.()
+        session?.resume?.()
         this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
         return
       }
@@ -440,7 +460,7 @@ export default class extends Controller {
       if (waitsForTurbo) this.pendingSubmitInputCleanup?.()
       else this.restorePendingSubmitInput()
       this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
-      this.flow?.resume?.()
+      session?.resume?.()
       this.lastSaveError = error
       this.setStatus(error.message || "The form could not be submitted.", "error")
     }
@@ -470,13 +490,14 @@ export default class extends Controller {
     return true
   }
 
-  cancelPendingSubmit(error) {
+  cancelPendingSubmit(error, session = this.flow) {
+    if (session !== this.flow) return
     if (!this.pendingSubmitActive) return
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
     this.restorePendingSubmitInput()
-    this.flow?.resume?.()
+    session?.resume?.()
     this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
     if (error) {
       this.lastSaveError = error
