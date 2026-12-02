@@ -83,6 +83,66 @@ test("port session surfaces conflicts to external subscribers", async () => {
   session.dispose();
 });
 
+test("a same-generation flush from a conflict subscriber starts a fresh host check", async () => {
+  const ports = memoryPorts();
+  const originalText = ports.text.current;
+  const originalRevision = ports.revision.current;
+  const originalGet = ports.getWork.bind(ports);
+  let readCount = 0;
+  ports.getWork = async (...args) => {
+    readCount += 1;
+    return originalGet(...args);
+  };
+  const session = await createPortSession(ports, ws("reentrant-conflict-retry"));
+  await session.replaceText("local edit\n");
+  ports.text.current = "external edit\n";
+  ports.revision.current = "rev-external";
+
+  const retries: Promise<FlushResult>[] = [];
+  session.onStatus((status) => {
+    if (status.kind !== "error" || retries.length > 0) return;
+    ports.text.current = originalText;
+    ports.revision.current = originalRevision;
+    retries.push(session.flush());
+  });
+
+  const conflicted = await session.flush();
+  assert.equal(conflicted.kind, "conflict");
+  const retry = retries[0];
+  assert.ok(retry, "the error subscriber requested a retry");
+  assert.equal((await retry).kind, "saved");
+  assert.equal(readCount, 3, "the reentrant retry reads the host again");
+  assert.equal(ports.text.current, "local edit\n");
+  session.dispose();
+});
+
+test("a same-generation flush from a failure subscriber starts a fresh host check", async () => {
+  const ports = memoryPorts();
+  const originalGet = ports.getWork.bind(ports);
+  const session = await createPortSession(ports, ws("reentrant-failure-retry"));
+  let readCount = 0;
+  ports.getWork = async (...args) => {
+    readCount += 1;
+    if (readCount === 1) throw { category: "storage_unavailable", message: "temporary read failure", retryable: true };
+    return originalGet(...args);
+  };
+  await session.replaceText("local edit\n");
+
+  const retries: Promise<FlushResult>[] = [];
+  session.onStatus((status) => {
+    if (status.kind === "error" && retries.length === 0) retries.push(session.flush());
+  });
+
+  const failed = await session.flush();
+  assert.equal(failed.kind, "failed");
+  const retry = retries[0];
+  assert.ok(retry, "the error subscriber requested a retry");
+  assert.equal((await retry).kind, "saved");
+  assert.equal(readCount, 2, "the reentrant retry reads the host again");
+  assert.equal(ports.text.current, "local edit\n");
+  session.dispose();
+});
+
 test("disposed port session fails its flush", async () => {
   const ports = memoryPorts();
   const session = await createPortSession(ports, ws("work-1"));

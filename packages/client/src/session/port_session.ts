@@ -34,7 +34,7 @@ export async function createPortSession(
     promise: Promise<FlushResult>
     resolve: (result: FlushResult) => void
   }
-  type ActiveFlush = FlushRequest & { completed: boolean; waiters: FlushRequest[] }
+  type ActiveFlush = FlushRequest & { completed: boolean; allowRetry: boolean; waiters: FlushRequest[] }
   const pendingFlushes: FlushRequest[] = []
   let inFlight: ActiveFlush | null = null
   let conflictResult: FlushResult | null = null
@@ -131,6 +131,7 @@ export async function createPortSession(
         const result: FlushResult = { kind: "conflict", current: live }
         const previous = conflictResult
         conflictResult = result
+        active.allowRetry = true
         finish(result)
         if (!previous || previous.kind !== "conflict" || !sameSnapshot(previous.current, live)) {
           notifyExternal(live)
@@ -154,6 +155,7 @@ export async function createPortSession(
       }
       const previous = conflictResult
       conflictResult = result
+      active.allowRetry = true
       finish(result)
       if (!previous || previous.kind !== "conflict" || !sameSnapshot(previous.current, result.current)) {
         notifyExternal(result.current)
@@ -162,6 +164,7 @@ export async function createPortSession(
       return result
     } catch (error) {
       const failure = toError(error)
+      active.allowRetry = true
       finish({ kind: "failed", error: failure })
       if (!disposed) emitStatus({ kind: "error", error: failure })
       return { kind: "failed", error: failure }
@@ -186,6 +189,7 @@ export async function createPortSession(
     const active: ActiveFlush = {
       ...latest,
       completed: false,
+      allowRetry: false,
       waiters
     }
     inFlight = active
@@ -214,7 +218,12 @@ export async function createPortSession(
   function flush(): Promise<FlushResult> {
     if (disposed) return Promise.resolve(cancelledFlushResult())
     const requestedGeneration = generation
-    if (inFlight && requestedGeneration <= inFlight.generation) {
+    // Error callbacks can retry the same generation before this promise settles.
+    if (
+      inFlight
+      && requestedGeneration <= inFlight.generation
+      && (!inFlight.completed || !inFlight.allowRetry)
+    ) {
       return inFlight.promise
     }
     const existing = pendingFlushes.find((request) => request.generation === requestedGeneration)

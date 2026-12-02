@@ -146,6 +146,13 @@ already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit
 generation re-reads the host snapshot after a conflict and writes only when the
 stored baseline is compatible.
+Status: `packages/client/test/work-session.test.ts` and
+`packages/client/test/port-session.test.ts` cover editor-write settling and
+queued-conflict retries; Rails submit/disconnect ordering is covered by
+`apps/web/test/javascript/autosave_controller.test.mjs`; desktop close and
+active-work deletion guards are covered by
+`apps/desktop/frontend/tests/close-flow.test.js` and
+`apps/desktop/frontend/tests/delete-active-work.test.ts`.
 The editor runtime's `PrintFreezeListeners` owns browser print and interaction
 recovery listeners; preview and pagination controllers retain their separate
 post-unfreeze refresh policies.
