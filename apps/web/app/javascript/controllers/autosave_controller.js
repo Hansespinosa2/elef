@@ -23,6 +23,7 @@ const DRAFT_WRITE_CONTEXT_ID = globalThis.crypto?.randomUUID?.() ?? `${Date.now(
 const DRAFT_WRITE_LOCK_LEASE_MS = 30_000
 const DRAFT_WRITE_LOCK_RETRY_MS = 20
 const DRAFT_WRITE_LOCK_TIMEOUT_MS = 45_000
+const DRAFT_METADATA_PRUNE_INTERVAL_MS = 60 * 60 * 1000
 const draftUpdatedAtByKey = new Map()
 const draftRequestUpdatedAtByKey = new Map()
 const draftDatabaseUpdatedAtByKey = new Map()
@@ -31,6 +32,7 @@ const draftOperationFenceByKey = new Map()
 const draftWriteQueuesByKey = new Map()
 const pendingDraftWorkByKey = new Map()
 const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+let lastDraftMetadataPruneAt = 0
 
 function draftClockNow() {
   const performanceClock = globalThis.performance
@@ -56,40 +58,23 @@ function draftStorageVersion(record) {
   return Number(record?.updatedAt) || 0
 }
 
+function newWorkDraftExpired(record, now = Date.now()) {
+  return typeof record?.updatedAt === "number" && now - record.updatedAt > NEW_WORK_DRAFT_TTL_MS
+}
+
 function compareDraftOperationOrder(left, right) {
   if (!left || !right) return null
-  const leftStartedAt = Number(left.startedAt)
-  const rightStartedAt = Number(right.startedAt)
-  if (Number.isFinite(leftStartedAt) || Number.isFinite(rightStartedAt)) {
-    if (!Number.isFinite(leftStartedAt) || !Number.isFinite(rightStartedAt)) return 0
-    const difference = leftStartedAt - rightStartedAt
-    if (difference !== 0) return difference
-
-    if (left.kind === "sharedWorker" && right.kind === "sharedWorker" && left.generation === right.generation) {
-      const sequenceDifference = Number(left.sequence) - Number(right.sequence)
-      return Number.isFinite(sequenceDifference) ? sequenceDifference : 0
-    }
-    if (left.kind === "indexedDBLocked" && right.kind === "indexedDBLocked") {
-      const sequenceDifference = Number(left.sequence) - Number(right.sequence)
-      return Number.isFinite(sequenceDifference) ? sequenceDifference : 0
-    }
-    if (left.kind === "localStorage" && right.kind === "localStorage") {
-      const sequenceDifference = Number(left.sequence) - Number(right.sequence)
-      return Number.isFinite(sequenceDifference) ? sequenceDifference : 0
-    }
-    if (left.kind === "localStorageTicket" && right.kind === "localStorageTicket") {
-      const ticketDifference = Number(left.ticket) - Number(right.ticket)
-      if (!Number.isFinite(ticketDifference)) return 0
-      return ticketDifference || String(left.writerId).localeCompare(String(right.writerId))
-    }
-
-    // Equal timer readings do not prove which cross-context operation began
-    // first. Fail closed against cleanup so an older delayed write cannot
-    // recreate a draft after successful submission.
-    return 0
+  if (left.kind === "sharedWorker" && right.kind === "sharedWorker") {
+    if (!left.generation || left.generation !== right.generation) return null
+  } else if (left.kind === "localStorage" && right.kind === "localStorage") {
+    if (!left.generation || left.generation !== right.generation) return null
+  } else if ((left.kind === "indexedDB" || left.kind === "indexedDBLocked") &&
+    (right.kind === "indexedDB" || right.kind === "indexedDBLocked")) {
+    // Both names use the same per-key IndexedDB sequence record.
+  } else if (left.kind !== right.kind) {
+    return null
   }
-  if (left.kind !== right.kind) return null
-  if (left.kind === "localStorage" || left.kind === "indexedDB") {
+  if (left.kind === "localStorage" || left.kind === "indexedDB" || left.kind === "indexedDBLocked" || left.kind === "sharedWorker") {
     const difference = Number(left.sequence) - Number(right.sequence)
     return Number.isFinite(difference) ? difference : null
   }
@@ -106,8 +91,10 @@ function compareDraftOperationOrder(left, right) {
 }
 
 function draftWriteIsFenced(operationOrder, fence) {
+  if (!fence) return false
+  if (!operationOrder) return true
   const comparison = compareDraftOperationOrder(operationOrder, fence)
-  return comparison !== null && comparison <= 0
+  return comparison === null || comparison <= 0
 }
 
 function draftOperationIsAfterFence(operationOrder, fence) {
@@ -120,10 +107,67 @@ function draftDeletionTombstone(key, record, highWater = 0, scope = "all", opera
     key,
     deleted: true,
     scope,
-    updatedAt: Math.max(Number(highWater) || 0, draftStorageVersion(record))
+    updatedAt: Math.max(Number(highWater) || 0, draftStorageVersion(record)),
+    deletedAt: Date.now()
   }
   if (operationFence) tombstone.operationFence = operationFence
   return tombstone
+}
+
+function pruneStoredDraftMetadata(storage, now = Date.now()) {
+  if (typeof storage?.key !== "function" || typeof storage?.getItem !== "function" ||
+    typeof storage?.removeItem !== "function" || !Number.isFinite(Number(storage.length))) return false
+
+  const keys = []
+  const length = Number(storage.length)
+  if (!Number.isInteger(length) || length < 0) return false
+  for (let index = 0; index < length; index += 1) {
+    const key = storage.key(index)
+    if (typeof key === "string") keys.push(key)
+  }
+
+  const read = key => {
+    try { return JSON.parse(storage.getItem(key) || "null") } catch { return null }
+  }
+  const expiredLock = key => {
+    if (!key.startsWith(DRAFT_WRITE_LOCK_PREFIX)) return false
+    const entry = read(key)
+    if (!entry || !Number.isFinite(Number(entry.expiresAt)) || Number(entry.expiresAt) > now) return false
+    try { storage.removeItem(key) } catch {}
+    return true
+  }
+
+  for (const key of keys) {
+    if (key.startsWith(DRAFT_WRITE_LOCK_PREFIX)) {
+      expiredLock(key)
+      continue
+    }
+    if (!key.startsWith("elef.draft.")) continue
+    const record = read(key)
+    const draftKey = record?.key
+    const deletedAt = Number(record?.deletedAt)
+    if (!isDeletedDraftRecord(record) || typeof draftKey !== "string" ||
+      !draftKey.includes(":new:") || !Number.isFinite(deletedAt) ||
+      now - deletedAt <= NEW_WORK_DRAFT_TTL_MS) continue
+
+    const lockPrefix = `${DRAFT_WRITE_LOCK_PREFIX}${encodeURIComponent(draftKey)}.`
+    const hasActiveLock = keys.some(lockKey => {
+      if (!lockKey.startsWith(lockPrefix)) return false
+      const lock = read(lockKey)
+      return Number(lock?.expiresAt) > now
+    })
+    if (hasActiveLock) continue
+
+    // Recheck the tombstone after scanning locks so a newer deletion or write
+    // in another context cannot be removed using this stale key snapshot.
+    const current = read(key)
+    if (!isDeletedDraftRecord(current) || current.key !== draftKey || Number(current.deletedAt) !== deletedAt) continue
+    try {
+      storage.removeItem(key)
+      storage.removeItem(`${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
+    } catch {}
+  }
+  return true
 }
 
 function sameDraftContent(left, right) {
@@ -257,6 +301,7 @@ export default class extends Controller {
     this.legacyLocalDraftKey = this.hasWorkIdValue ? null : `${workKind}:new:${window.location.pathname}`
     this.sharedLegacyLocalDraftKey = this.hasWorkIdValue ? null : `${this.legacyLocalDraftKey}:shared`
     this.database = this.openDatabase()
+    this.pruneLocalDraftMetadata()
     this.flowWorkId = this.hasWorkIdValue ? String(this.workIdValue) : this.localDraftKey
     this.flow = null
     // The web editor persists through the shared session (constructed
@@ -264,6 +309,14 @@ export default class extends Controller {
     this.flow = this.createSession()
     this.attachSessionToEditor()
     this.restorePromise = this.restoreLocalDraft(this.flow)
+  }
+
+  pruneLocalDraftMetadata(force = false) {
+    const now = Date.now()
+    if (!force && now - lastDraftMetadataPruneAt < DRAFT_METADATA_PRUNE_INTERVAL_MS) return
+    try {
+      if (pruneStoredDraftMetadata(window.localStorage, now)) lastDraftMetadataPruneAt = now
+    } catch {}
   }
 
   disconnect() {
@@ -921,16 +974,29 @@ export default class extends Controller {
       key: this.localDraftKey,
       snapshot,
       values: this.fieldTargets.map(field => field.value),
-      updatedAt: this.nextDraftRequestUpdatedAt(),
-      operationStartedAt: draftClockNow()
+      updatedAt: this.nextDraftRequestUpdatedAt()
     }
     const database = this.database
     this.pendingDraftWrites ??= new Set()
     let pendingWrite
+    let storageUnavailable = false
     // The record is an immutable recovery snapshot. Let it finish across a
     // reconnect; request-time ordering prevents it from replacing newer work.
-    pendingWrite = Promise.resolve(this.writeDraftInOrder(record, database))
-      .catch(() => false)
+    pendingWrite = Promise.resolve(this.writeDraftInOrder(record, database, undefined, () => {
+      storageUnavailable = true
+    }))
+      .then(saved => {
+        if (!saved && storageUnavailable && this.active && this.isNewWork) {
+          this.setStatus("Browser recovery is unavailable. Save or copy your changes before leaving.")
+        }
+        return saved
+      })
+      .catch(() => {
+        if (this.active && this.isNewWork) {
+          this.setStatus("Browser recovery is unavailable. Save or copy your changes before leaving.")
+        }
+        return false
+      })
       .finally(() => this.pendingDraftWrites.delete(pendingWrite))
     this.pendingDraftWrites.add(pendingWrite)
     trackPendingDraftWork(record.key, pendingWrite)
@@ -990,10 +1056,10 @@ export default class extends Controller {
     const session = this.flow
     const draftKey = this.localDraftKey
     const database = this.database
-    const operationStartedAt = draftKey ? draftClockNow() : null
     const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
     const expectedVersion = {
       snapshot,
+      successfulSubmit: true,
       updatedAt: this.nextDraftRequestUpdatedAt(),
       storageUpdatedAt: Number(this.lastStoredDraftUpdatedAt) || 0,
       databaseStorageUpdatedAt: draftDatabaseUpdatedAtByKey.has(draftKey)
@@ -1006,7 +1072,7 @@ export default class extends Controller {
     }
     Object.defineProperty(expectedVersion, "operationFence", {
       value: draftKey
-        ? this.reserveDraftOperationOrder(draftKey, database, operationStartedAt).catch(() => null)
+        ? this.reserveDraftOperationOrder(draftKey, database).catch(() => null)
         : Promise.resolve(null)
     })
     const pendingDraftWrites = Array.from(this.pendingDraftWrites || [])
@@ -1133,12 +1199,26 @@ export default class extends Controller {
     draftKey = this.localDraftKey,
     legacyDraftKey = this.legacyLocalDraftKey,
     database = this.database,
-    requireRecoverableDestination = false
+    requireRecoverableDestination = false,
+    rejectExpired = false,
+    onExpired = () => {}
   } = {}) {
     if (!legacyDraftKey || !this.isCurrentSession(session)) return null
     const legacy = await this.readDraft(legacyDraftKey, database)
     if (!this.isCurrentSession(session)) return null
     if (!legacy) return null
+    if (rejectExpired && this.isNewWork && newWorkDraftExpired(legacy)) {
+      const now = Date.now()
+      try {
+        await this.deleteDraft(legacyDraftKey, database, () => this.isCurrentSession(session), {
+          snapshot: legacy.snapshot,
+          updatedAt: legacy.updatedAt,
+          expiresBefore: now - NEW_WORK_DRAFT_TTL_MS
+        })
+      } catch {}
+      onExpired()
+      return null
+    }
     let copied = false
     let adopted = null
     try {
@@ -1156,14 +1236,16 @@ export default class extends Controller {
       // A newer per-tab record may have appeared after the initial miss.
       // Restore that winner rather than replaying and persisting the legacy copy.
       if (copied && sameDraftContent(adopted, legacy)) {
-        try {
-          await this.deleteDraft(legacyDraftKey, database, () => true, {
+        const adoptedCopy = { ...adopted }
+        Object.defineProperty(adoptedCopy, "legacySource", {
+          value: {
+            key: legacyDraftKey,
             snapshot: legacy.snapshot,
-            updatedAt: draftRequestUpdatedAt(legacy)
-          })
-        } catch {
-          // The verified destination remains recoverable if source cleanup fails.
-        }
+            updatedAt: draftRequestUpdatedAt(legacy),
+            requestContextId: legacy.requestContextId
+          }
+        })
+        adopted = adoptedCopy
       }
       if (!requireRecoverableDestination || sameDraftContent(adopted, legacy)) return adopted
     }
@@ -1188,7 +1270,7 @@ export default class extends Controller {
     ])
     if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || current || legacy) return false
     if (typeof shared.snapshot !== "string" || !Array.isArray(shared.values) || shared.snapshot === initialSnapshot) return false
-    if (typeof shared.updatedAt === "number" && Date.now() - shared.updatedAt > NEW_WORK_DRAFT_TTL_MS) {
+    if (newWorkDraftExpired(shared)) {
       await this.deleteDraft(sharedDraftKey, database, () => this.isCurrentSession(session), {
         snapshot: shared.snapshot,
         updatedAt: shared.updatedAt,
@@ -1213,12 +1295,15 @@ export default class extends Controller {
     this.setStatus("Recovering previous draft…")
     const recoveryPromise = (async () => {
       let recovered
+      let expired = false
       try {
         recovered = await this.adoptLegacyDraft(session, {
           draftKey: this.localDraftKey,
           legacyDraftKey: this.sharedLegacyLocalDraftKey,
           database: this.database,
-          requireRecoverableDestination: true
+          requireRecoverableDestination: true,
+          rejectExpired: true,
+          onExpired: () => { expired = true }
         })
       } catch {
         recovered = null
@@ -1226,7 +1311,12 @@ export default class extends Controller {
       if (!this.isCurrentSession(session)) return false
       if (!recovered) {
         target.disabled = false
-        this.setStatus("Draft recovery failed; the saved draft is still available.")
+        if (expired) {
+          target.hidden = true
+          this.setStatus("This shared draft expired and is no longer available.")
+        } else {
+          this.setStatus("Draft recovery failed; the saved draft is still available.")
+        }
         return false
       }
 
@@ -1294,7 +1384,7 @@ export default class extends Controller {
       await this.offerSharedDraftRecovery(session)
       if (!this.isCurrentSession(session)) return
     }
-    if (isNewWork && record && typeof record.updatedAt === "number" && Date.now() - record.updatedAt > NEW_WORK_DRAFT_TTL_MS) {
+    if (isNewWork && newWorkDraftExpired(record)) {
       await this.deleteDraft(draftKey, database, () => this.isCurrentSession(session), {
         snapshot: record.snapshot,
         updatedAt: record.updatedAt,
@@ -1316,7 +1406,7 @@ export default class extends Controller {
       }
       if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || !isLockOwner() ||
         !latest || typeof latest.snapshot !== "string" || !Array.isArray(latest.values) || latest.snapshot === this.snapshot()) return
-      if (isNewWork && typeof latest.updatedAt === "number" && Date.now() - latest.updatedAt > NEW_WORK_DRAFT_TTL_MS) {
+      if (isNewWork && newWorkDraftExpired(latest)) {
         const canDeleteExpired = () => this.isCurrentSession(session) && isLockOwner()
         if (isLockOwner.databaseLock) canDeleteExpired.databaseLock = isLockOwner.databaseLock
         await this.deleteDraftLocked(draftKey, database, canDeleteExpired, {
@@ -1342,6 +1432,16 @@ export default class extends Controller {
         field.dispatchEvent(new Event("input", { bubbles: true }))
       })
       if (!this.isCurrentSession(session) || !isLockOwner()) return
+      const legacySource = record?.legacySource
+      if (legacySource && sameDraftContent(latest, record) && this.snapshot() === latest.snapshot) {
+        const canDeleteSource = () => this.isCurrentSession(session) && isLockOwner() &&
+          this.snapshot() === latest.snapshot
+        await this.deleteDraft(legacySource.key, database, canDeleteSource, {
+          snapshot: legacySource.snapshot,
+          updatedAt: legacySource.updatedAt,
+          requestContextId: legacySource.requestContextId
+        })
+      }
       this.scheduleSave(this.delayValue)
       this.setStatus("Recovered unsent changes", "recovered")
     }, database)
@@ -1512,8 +1612,8 @@ export default class extends Controller {
     }
   }
 
-  async writeDraftInOrder(record, databasePromise = this.database, canWrite = () => true) {
-    const operationStartedAt = Number(record.operationStartedAt) || draftClockNow()
+  async writeDraftInOrder(record, databasePromise = this.database, canWrite = () => true, onStorageUnavailable = () => {}) {
+    const sharedOperationOrder = this.reserveDraftOperationOrder(record.key, databasePromise).catch(() => null)
     return this.withDraftWriteLock(record.key, async (isLockOwner = () => true) => {
       const canWriteLocked = () => canWrite() && isLockOwner()
       if (isLockOwner.databaseLock) canWriteLocked.databaseLock = isLockOwner.databaseLock
@@ -1521,19 +1621,24 @@ export default class extends Controller {
       if (!canWriteLocked()) return false
       const existing = await this.readDraft(record.key, databasePromise)
       if (!canWriteLocked()) return false
-      const operationOrder = isLockOwner.operationOrder
-        ? { ...isLockOwner.operationOrder, startedAt: operationStartedAt }
-        : null
+      const operationOrder = isLockOwner.operationOrder || null
       if (draftWriteIsFenced(operationOrder, draftOperationFenceByKey.get(record.key))) return false
 
       const existingUpdatedAt = Number(existing?.updatedAt || 0)
       const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
       const requestedUpdatedAt = draftRequestUpdatedAt(record)
       const existingOperationOrder = compareDraftOperationOrder(existing?.operationOrder, operationOrder)
+      const requestContextId = record.requestContextId || DRAFT_WRITE_CONTEXT_ID
+      const sameRequestContext = existing?.requestContextId === requestContextId
       if (existingOperationOrder > 0) return sameDraftContent(existing, record)
+      if (existing?.operationOrder && operationOrder && existingOperationOrder === null) return sameDraftContent(existing, record)
       // Compare original request times, not storage versions: an equal-time
       // write may have received a synthetic version increment.
-      if (existing && existingRequestUpdatedAt >= requestedUpdatedAt) return sameDraftContent(existing, record)
+      if (existing && (sameRequestContext || !existing?.operationOrder || !operationOrder ||
+        (existingOperationOrder !== null && existingOperationOrder >= 0)) &&
+        existingRequestUpdatedAt >= requestedUpdatedAt) {
+        return sameDraftContent(existing, record)
+      }
 
       const updatedAt = Math.max(requestedUpdatedAt, existingUpdatedAt + (existing ? 1 : 0))
       this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, updatedAt)
@@ -1553,36 +1658,44 @@ export default class extends Controller {
         operationOrder,
         requestUpdatedAt: requestedUpdatedAt,
         updatedAt
-      }, databasePromise, canWriteLocked)
-    }, databasePromise)
+      }, databasePromise, canWriteLocked, onStorageUnavailable)
+      }, databasePromise, sharedOperationOrder)
   }
 
-  withDraftWriteLock(key, callback, databasePromise = this.database) {
+  withDraftWriteLock(key, callback, databasePromise = this.database, sharedOperationOrder = null) {
     let locks
     try {
       locks = typeof window === "undefined" ? null : window.navigator?.locks
     } catch (_error) {
       locks = null
     }
-    if (typeof locks?.request !== "function") return this.withFallbackDraftWriteLock(key, callback, databasePromise)
+    if (typeof locks?.request !== "function") {
+      return this.withFallbackDraftWriteLock(key, callback, databasePromise, sharedOperationOrder)
+    }
 
     let callbackStarted = false
+    const requestLock = operationOrder => locks.request(`elef-draft:${key}`, () => {
+        callbackStarted = true
+        const run = order => {
+          const isLockOwner = () => true
+          isLockOwner.operationOrder = order
+          return callback(isLockOwner)
+        }
+        if (operationOrder) return run(operationOrder)
+        return Promise.resolve(this.nextDraftOperationOrder(key, databasePromise)).then(run)
+      })
+
     let requested
     try {
-      requested = locks.request(`elef-draft:${key}`, () => {
-        callbackStarted = true
-        return Promise.resolve(this.nextDraftOperationOrder(key, databasePromise)).then(operationOrder => {
-          const isLockOwner = () => true
-          isLockOwner.operationOrder = operationOrder
-          return callback(isLockOwner)
-        })
-      })
+      requested = sharedOperationOrder
+        ? Promise.resolve(sharedOperationOrder).then(operationOrder => requestLock(operationOrder))
+        : requestLock(null)
     } catch (_error) {
-      return this.withFallbackDraftWriteLock(key, callback, databasePromise)
+      return this.withFallbackDraftWriteLock(key, callback, databasePromise, sharedOperationOrder)
     }
     return Promise.resolve(requested).catch(error => {
       if (callbackStarted) throw error
-      return this.withFallbackDraftWriteLock(key, callback, databasePromise)
+      return this.withFallbackDraftWriteLock(key, callback, databasePromise, sharedOperationOrder)
     })
   }
 
@@ -1622,13 +1735,16 @@ export default class extends Controller {
     try {
       const current = JSON.parse(storage.getItem(sequenceKey) || "null")
       sequence = (Number(current?.sequence) || 0) + 1
-      storage.setItem(sequenceKey, JSON.stringify({ sequence }))
+      const generation = typeof current?.generation === "string" && current.generation
+        ? current.generation
+        : globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+      storage.setItem(sequenceKey, JSON.stringify({ generation, sequence }))
+      return { kind: "localStorage", generation, sequence }
     } catch (error) {
       const unavailable = new Error("Could not register localStorage draft operation order.", { cause: error })
       unavailable.code = "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE"
       throw unavailable
     }
-    return { kind: "localStorage", sequence }
   }
 
   async nextDraftOperationOrder(key, databasePromise = this.database) {
@@ -1643,14 +1759,65 @@ export default class extends Controller {
     }
   }
 
-  reserveDraftOperationOrder(key, databasePromise = this.database, operationStartedAt = draftClockNow()) {
-    return this.withDraftWriteLock(key, isLockOwner => {
-      if (!isLockOwner.operationOrder) return null
-      return { ...isLockOwner.operationOrder, startedAt: operationStartedAt }
-    }, databasePromise)
+  async reserveFallbackDraftOperationOrder(key, databasePromise = this.database) {
+    const reserveSequence = async () => {
+      try {
+        return this.nextLocalStorageDraftOperationOrder(key)
+      } catch {
+        let database
+        let settled = false
+        const opening = Promise.resolve(databasePromise).then(
+          value => { database = value; settled = true },
+          () => { settled = true }
+        )
+        await Promise.resolve()
+        if (!settled) return { kind: "unsequenced" }
+        await opening
+        if (!database) return { kind: "unsequenced" }
+        return this.nextIndexedDbDraftOperationOrder(key, database)
+      }
+    }
+
+    let locks
+    try { locks = typeof window === "undefined" ? null : window.navigator?.locks } catch {}
+    if (typeof locks?.request === "function") {
+      try { return await locks.request(`elef-draft-order:${key}`, reserveSequence) } catch {}
+    }
+
+    const reservationKey = `__elef_draft_order_reservation__:${encodeURIComponent(key)}`
+    try {
+      return await this.withFallbackStorageLock(
+        reservationKey,
+        reserveSequence,
+        databasePromise,
+        null,
+        false,
+        false
+      )
+    } catch {
+      // Without a shared worker, writable localStorage, or an already-open
+      // IndexedDB connection, there is no cross-context order to claim.
+      // Mark the operation incomparable so a later cleanup fails closed.
+      let database
+      let settled = false
+      const opening = Promise.resolve(databasePromise).then(
+        value => { database = value; settled = true },
+        () => { settled = true }
+      )
+      await Promise.resolve()
+      if (!settled) return { kind: "unsequenced" }
+      await opening
+      return database ? this.nextIndexedDbDraftOperationOrder(key, database) : { kind: "unsequenced" }
+    }
   }
 
-  async withFallbackDraftWriteLock(key, callback, databasePromise = this.database) {
+  reserveDraftOperationOrder(key, databasePromise = this.database) {
+    return reserveSharedDraftOperationOrder(key)
+      .catch(() => null)
+      .then(sharedOrder => sharedOrder || this.reserveFallbackDraftOperationOrder(key, databasePromise))
+  }
+
+  async withFallbackDraftWriteLock(key, callback, databasePromise = this.database, sharedOperationOrder = null) {
     const queueKey = String(key)
     const previous = draftWriteQueuesByKey.get(queueKey) || Promise.resolve()
     let releaseQueue
@@ -1663,10 +1830,10 @@ export default class extends Controller {
         return await this.withFallbackStorageLock(queueKey, isLockOwner => {
           callbackStarted = true
           return callback(isLockOwner)
-        }, databasePromise)
+        }, databasePromise, sharedOperationOrder)
       } catch (error) {
         if (callbackStarted || error?.code !== "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE") throw error
-        return await this.withIndexedDbDraftLock(queueKey, callback, databasePromise)
+        return await this.withIndexedDbDraftLock(queueKey, callback, databasePromise, sharedOperationOrder)
       }
     } finally {
       releaseQueue()
@@ -1674,10 +1841,8 @@ export default class extends Controller {
     }
   }
 
-  async withIndexedDbDraftLock(key, callback, databasePromise = this.database) {
-    // Reserve the cross-context order before an IndexedDB connection can delay
-    // this operation behind a later submit cleanup.
-    const sharedOperationOrder = await reserveSharedDraftOperationOrder(key).catch(() => null)
+  async withIndexedDbDraftLock(key, callback, databasePromise = this.database, sharedOperationOrder = null) {
+    const requestOrder = await Promise.resolve(sharedOperationOrder).catch(() => null)
     let database
     try {
       database = await databasePromise
@@ -1717,7 +1882,7 @@ export default class extends Controller {
     })
 
     let acquired = false
-    const operationOrder = sharedOperationOrder || await this.nextIndexedDbDraftOperationOrder(key, database)
+    const operationOrder = requestOrder || await this.nextIndexedDbDraftOperationOrder(key, database)
     while (Date.now() < deadline) {
       const requestedExpiry = Date.now() + DRAFT_WRITE_LOCK_LEASE_MS
       acquired = await updateLock((store, current) => {
@@ -1761,7 +1926,14 @@ export default class extends Controller {
     }
   }
 
-  async withFallbackStorageLock(key, callback, databasePromise = this.database) {
+  async withFallbackStorageLock(
+    key,
+    callback,
+    databasePromise = this.database,
+    sharedOperationOrder = null,
+    reserveOperationOrder = true,
+    fallbackToIndexedDb = true
+  ) {
     let storage
     try {
       storage = typeof window === "undefined" ? null : window.localStorage
@@ -1770,7 +1942,12 @@ export default class extends Controller {
     }
     if (typeof storage?.getItem !== "function" || typeof storage?.setItem !== "function" ||
       typeof storage?.key !== "function" || !Number.isFinite(Number(storage.length))) {
-      return this.withIndexedDbDraftLock(key, callback, databasePromise)
+      if (!fallbackToIndexedDb) {
+        const unavailable = new Error("Could not establish localStorage draft ordering.")
+        unavailable.code = "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE"
+        throw unavailable
+      }
+      return this.withIndexedDbDraftLock(key, callback, databasePromise, sharedOperationOrder)
     }
 
     const lockPrefix = `${DRAFT_WRITE_LOCK_PREFIX}${encodeURIComponent(key)}.`
@@ -1803,6 +1980,17 @@ export default class extends Controller {
         return keys
       }
       try {
+        const allKeys = listKeys()
+        if (allKeys && typeof storage.removeItem === "function") {
+          for (const storageKey of allKeys) {
+            if (!storageKey.startsWith(DRAFT_WRITE_LOCK_PREFIX)) continue
+            const entry = readEntry(storageKey)
+            if (!entry || Number(entry.expiresAt) > Date.now()) continue
+            // An expired lease cannot authorize a resumed owner to write; its
+            // ownership check fails before any draft mutation.
+            try { storage.removeItem(storageKey) } catch {}
+          }
+        }
         for (let attempt = 0; attempt < 4; attempt += 1) {
           const before = listKeys()
           if (!before) continue
@@ -1847,9 +2035,8 @@ export default class extends Controller {
     }
 
     try {
-      // Each context owns a stable slot. The choosing flag and bakery ticket
-      // avoid overwriting a competing context's claim during simultaneous entry;
-      // released slots stay inactive so removing one cannot shift a waiting slot.
+      // Each context owns one slot while active. Choosing and bakery tickets
+      // coordinate simultaneous entry; expired leases can be pruned safely.
       writeEntry(initialEntry)
       const maximumTicket = readEntries()
         .filter(entry => Number(entry.ticket) > 0)
@@ -1890,10 +2077,13 @@ export default class extends Controller {
           return Number(entry.ticket) > 0 && comparePriority(entry, { ticket, writerId: DRAFT_WRITE_CONTEXT_ID }) < 0
         })
         if (!blocked) {
-          isLockOwner.operationOrder = await this.nextDraftOperationOrder(key, databasePromise) || {
-            kind: "localStorageTicket",
-            ticket,
-            writerId: DRAFT_WRITE_CONTEXT_ID
+          if (reserveOperationOrder) {
+            isLockOwner.operationOrder = await Promise.resolve(sharedOperationOrder).catch(() => null) ||
+              await this.nextDraftOperationOrder(key, databasePromise) || {
+                kind: "localStorageTicket",
+                ticket,
+                writerId: DRAFT_WRITE_CONTEXT_ID
+              }
           }
           if (!isLockOwner()) throw new Error("Lost the browser draft lock while registering operation order.")
           return await callback(isLockOwner)
@@ -1914,7 +2104,7 @@ export default class extends Controller {
     }
   }
 
-  async writeDraft(record, databasePromise = this.database, canWrite = () => true) {
+  async writeDraft(record, databasePromise = this.database, canWrite = () => true, onStorageUnavailable = () => {}) {
     let database
     const databaseLock = canWrite.databaseLock || null
     const requestUpdatedAt = draftRequestUpdatedAt(record)
@@ -1967,6 +2157,10 @@ export default class extends Controller {
               committedRecord = existingRecord
               return
             }
+            if (existingRecord?.operationOrder && writeRecord.operationOrder && existingOperationOrder === null) {
+              committedRecord = existingRecord
+              return
+            }
             const existingUpdatedAt = draftStorageVersion(existingRecord)
             const existingRetired = isDeletedDraftRecord(existingRecord) || (
               Number(this.lastDeletedDraftUpdatedAt) > 0 && existingUpdatedAt <= Number(this.lastDeletedDraftUpdatedAt) &&
@@ -1974,6 +2168,7 @@ export default class extends Controller {
             )
             const existing = existingRetired ? null : existingRecord
             const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
+            const sameRequestContext = existing?.requestContextId === writeRecord.requestContextId
             this.lastStoredDraftUpdatedAt = Math.max(Number(this.lastStoredDraftUpdatedAt) || 0, existingUpdatedAt)
             this.lastDraftRequestAt = Math.max(
               Number(this.lastDraftRequestAt) || 0,
@@ -1986,7 +2181,9 @@ export default class extends Controller {
                 Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftRequestAt)
               )
             }
-            if (existing && existingRequestUpdatedAt >= requestUpdatedAt) {
+            if (existing && (sameRequestContext || !existing?.operationOrder || !writeRecord.operationOrder ||
+              (existingOperationOrder !== null && existingOperationOrder >= 0)) &&
+              existingRequestUpdatedAt >= requestUpdatedAt) {
               committedRecord = existing
               return
             }
@@ -2058,7 +2255,10 @@ export default class extends Controller {
 
     // An IndexedDB lock cannot fence a localStorage write. If the locked
     // database transaction failed, leave both stores untouched.
-    if (databaseLock) return false
+    if (databaseLock) {
+      onStorageUnavailable()
+      return false
+    }
 
     try {
       if (!canWrite()) return false
@@ -2074,12 +2274,16 @@ export default class extends Controller {
       if (isDeletedDraftRecord(existingStoredRecord) && draftWriteIsFenced(writeRecord.operationOrder, existingFence)) return false
       const existingOperationOrder = compareDraftOperationOrder(existingStoredRecord?.operationOrder, writeRecord.operationOrder)
       if (existingStoredRecord && existingOperationOrder > 0) return sameDraftContent(existingStoredRecord, writeRecord)
+      if (existingStoredRecord?.operationOrder && writeRecord.operationOrder && existingOperationOrder === null) {
+        return sameDraftContent(existingStoredRecord, writeRecord)
+      }
       const existingRetired = isDeletedDraftRecord(existingStoredRecord) || (
         Number(this.lastDeletedDraftUpdatedAt) > 0 && existingUpdatedAt <= Number(this.lastDeletedDraftUpdatedAt) &&
         !draftOperationIsAfterFence(writeRecord.operationOrder, existingFence)
       )
       const existing = existingRetired ? null : existingStoredRecord
       const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
+      const sameRequestContext = existing?.requestContextId === writeRecord.requestContextId
       this.lastStoredDraftUpdatedAt = Math.max(Number(this.lastStoredDraftUpdatedAt) || 0, existingUpdatedAt)
       this.lastDraftRequestAt = Math.max(
         Number(this.lastDraftRequestAt) || 0,
@@ -2096,7 +2300,9 @@ export default class extends Controller {
           Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftRequestAt)
         )
       }
-      if (existing && existingRequestUpdatedAt >= requestUpdatedAt) {
+      if (existing && (sameRequestContext || !existing?.operationOrder || !writeRecord.operationOrder ||
+        (existingOperationOrder !== null && existingOperationOrder >= 0)) &&
+        existingRequestUpdatedAt >= requestUpdatedAt) {
         return sameDraftContent(existing, writeRecord)
       }
       const storageHighWater = Math.max(Number(this.lastStoredDraftUpdatedAt) || 0, existingUpdatedAt)
@@ -2129,6 +2335,7 @@ export default class extends Controller {
       return true
     } catch (_error) {
       // Private browsing, blocked storage, or a full quota should not disable editing.
+      onStorageUnavailable()
       return false
     }
   }
@@ -2169,26 +2376,25 @@ export default class extends Controller {
   }
 
   deleteDraft(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
-    const operationStartedAt = draftClockNow()
+    const sharedOperationOrder = this.reserveDraftOperationOrder(key, databasePromise).catch(() => null)
     return this.withDraftWriteLock(key, (isLockOwner = () => true) => {
       const canDeleteLocked = () => canDelete() && isLockOwner()
       if (isLockOwner.databaseLock) canDeleteLocked.databaseLock = isLockOwner.databaseLock
-      if (isLockOwner.operationOrder) {
-        canDeleteLocked.operationOrder = {
-          ...isLockOwner.operationOrder,
-          startedAt: operationStartedAt
-        }
-      }
+      if (isLockOwner.operationOrder) canDeleteLocked.operationOrder = isLockOwner.operationOrder
       return this.deleteDraftLocked(key, databasePromise, canDeleteLocked, expectedVersion)
-    }, databasePromise)
+    }, databasePromise, sharedOperationOrder)
   }
 
   async deleteDraftLocked(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
     const expected = typeof expectedVersion === "string"
       ? { snapshot: expectedVersion }
       : expectedVersion
-    const operationFence = await Promise.resolve(expected?.operationFence).catch(() => null) ||
-      canDelete.operationOrder || null
+    const requestedOperationFence = await Promise.resolve(expected?.operationFence).catch(() => null)
+    const hasRequestedOperationFence = Boolean(requestedOperationFence)
+    const operationFence = requestedOperationFence?.kind === "unsequenced"
+      ? canDelete.operationOrder || requestedOperationFence
+      : requestedOperationFence || canDelete.operationOrder || null
+    const hasOperationFence = Boolean(operationFence)
     const expiresBefore = typeof expected?.expiresBefore === "number" ? expected.expiresBefore : null
     const requestCutoff = Number(expected?.updatedAt) > 0 ? Number(expected.updatedAt) : null
     const storageCutoff = Number(expected?.storageUpdatedAt) >= 0
@@ -2228,6 +2434,14 @@ export default class extends Controller {
         const updatedAt = Number(record.updatedAt || 0)
         return record.snapshot === expected.snapshot && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
       }
+      if (expected.successfulSubmit === true && record.snapshot === expected.snapshot &&
+        operationOrder !== null && operationOrder < 0) return true
+      // Comparable sequences are authoritative for successful-submit cleanup.
+      // An incomparable record is conservatively pre-submit only when cleanup
+      // captured an explicit submit fence; ordinary migration cleanup can use
+      // its request cutoff instead.
+      if (hasOperationFence && operationOrder !== null) return true
+      if (hasRequestedOperationFence && record.operationOrder && operationOrder === null) return true
       const requestUpdatedAt = draftRequestUpdatedAt(record)
       const fromOtherContext = requestContextId !== null && record.requestContextId !== requestContextId
       const newerStoredVersion = fromOtherContext && backendStorageCutoff !== null &&

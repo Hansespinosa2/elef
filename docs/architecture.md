@@ -143,21 +143,18 @@ result describes the snapshot handled by its persistence attempt; newer edits
 can leave the session dirty.
 Web recovery drafts are browser-local and owned by the Rails autosave host.
 Same-key writes, deletes, and final restore checks use the browser Web Locks
-API when available. Without it, localStorage uses stable per-context ticket
-slots; if localStorage is unavailable or cannot claim a slot, an IndexedDB
-lock is checked in the same transaction as each mutation. IndexedDB-locked
-mutations stay in IndexedDB. Mutations fail closed if no safe storage path can
-be established. Operations reserve a per-key order through the active shared
-lock and retain their start timestamp before awaiting storage. When the
-IndexedDB lock is needed because Web Locks and localStorage coordination are
-unavailable, a Rails-owned SharedWorker assigns that order before the IndexedDB
-connection is awaited. Successful-submit tombstones compare distinct start
-timestamps first and use the shared sequence when timer precision makes starts
-equal and both operations have the same worker generation, so an earlier
-writer stays fenced even when its database open finishes later. If the worker
-is unavailable or has restarted, equal or missing timestamps are treated as
-pre-submit during cleanup; the fallback IndexedDB sequence is allocated after
-the connection opens and cannot prove when a cross-context write began.
+API when available. Without it, localStorage uses per-context ticket slots
+that expire with their leases; if localStorage is unavailable or cannot claim
+a slot, an IndexedDB lock is checked in the same transaction as each mutation.
+IndexedDB-locked mutations stay in IndexedDB. Mutations fail closed if no safe
+storage path can be established. Operations reserve a per-key sequence before waiting for the
+draft mutation lock. A Rails-owned SharedWorker is the preferred source. When
+it is unavailable, the host uses a localStorage sequence under cross-context
+coordination or an IndexedDB sequence when that database is already open. If
+none of those sources can order the request at that point, its order is marked
+incomparable; successful-submit cleanup treats it as pre-submit. Operation
+ordering never compares clocks from separate browsing contexts. A later
+post-submit draft can therefore be discarded in this uncommon fallback case.
 Content-free deletion tombstones preserve the durable per-key storage
 high-water mark across deletion and recreation. Request times are compared
 separately from that storage version, so synthetic version
@@ -166,19 +163,22 @@ per-tab session token, with a `window.name` fallback that keeps the key
 tab-scoped across reloads when session storage is blocked. Drafts under the
 older shared new-work key are offered for explicit recovery into the current
 tab and are never restored automatically. Recovery blocks form input and
-submission until the tab-scoped copy has been restored; disconnect waits for
-the recovery's IndexedDB work to settle. Captured recovery
+submission until the tab-scoped copy has been applied. The legacy source is
+retired only after application under the tab-draft lock; an interrupted or
+skipped restore leaves the source available. Disconnect waits for the
+recovery's IndexedDB work to settle. Captured recovery
 writes finish across reconnects; restoration waits for pending same-key work
 and revalidates the stored record under the cross-context lock after editor
 readiness, using a form snapshot captured before it waits for pending work.
-Successful form cleanup reserves an operation fence at submit time and uses a
-fixed request-time cutoff plus separate per-backend stored-version boundaries.
-This blocks delayed pre-submit writes while preserving post-submit drafts when
-a context's request clock lags, and a tombstone in one backend does not hide a
-surviving draft in the other.
-Ordinary draft deletion also stamps its lock-reserved operation order at
-request time, so a later recovery write passes the fence while earlier delayed
-work remains fenced.
+Successful form cleanup reserves an operation fence at submit time. Comparable
+operation sequences decide whether a write began before or after that fence;
+legacy records without an order use the captured request cutoff and separate
+per-backend stored-version boundaries. A tombstone in one backend does not
+hide a surviving draft in the other. Ordinary draft deletion also reserves its
+operation order before the mutation lock, so delayed earlier work stays fenced.
+Expired lock slots are removed after their lease, and localStorage new-work
+tombstones and their counters are pruned after the seven-day recovery lifetime.
+Persisted-work tombstones remain as deletion fences.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit
