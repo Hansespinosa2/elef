@@ -384,11 +384,7 @@ test("legacy adoption returns a newer target draft that appeared during the copy
   const adopted = await controller.adoptLegacyDraft(session)
 
   assert.equal(adopted, newerTarget)
-  assert.deepEqual(deletedLegacy, {
-    key: legacyKey,
-    canDelete: true,
-    expectedVersion: { snapshot: "# Legacy", updatedAt: 100 }
-  })
+  assert.equal(deletedLegacy, undefined, "a different target draft does not replace the only legacy copy")
 })
 
 test("discarding a conflict clears the captured local draft after accepting disk", async () => {
@@ -597,12 +593,12 @@ test("equal-timestamp uncoordinated writes preserve the committed snapshot", asy
 
   try {
     assert.equal(await writerA.writeDraft(earlier, Promise.resolve(database)), true)
-    assert.equal(await writerB.writeDraft(later, Promise.resolve(database)), true)
+    assert.equal(await writerB.writeDraft(later, Promise.resolve(database)), false)
     assert.equal(databaseRecord.snapshot, "# Earlier controller", "an equal-time write cannot replace an ambiguous committed version")
 
     databaseRecord = earlier
     localRecords.set(storageKey, JSON.stringify(earlier))
-    assert.equal(await writerB.writeDraft(later, Promise.resolve(null)), true)
+    assert.equal(await writerB.writeDraft(later, Promise.resolve(null)), false)
     assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Earlier controller", "an equal-time fallback write preserves the committed version")
     assert.equal((await writerB.readDraft(key, Promise.resolve(database))).snapshot, "# Earlier controller")
   } finally {
@@ -611,7 +607,69 @@ test("equal-timestamp uncoordinated writes preserve the committed snapshot", asy
   }
 })
 
-test("an equal-time pre-submit draft is not promoted across the Create cutoff", async () => {
+test("a committed draft write preserves newer fallback data and reports the winning recovery copy", async () => {
+  const key = "document:42:newer-fallback"
+  const storageKey = `elef.draft.${key}`
+  let databaseRecord = null
+  const localRecords = new Map([[storageKey, JSON.stringify({
+    key, snapshot: "# Same content", values: ["# Same content"], updatedAt: 300, requestUpdatedAt: 300
+  })]])
+  const database = {
+    transaction() {
+      const transaction = {}
+      const store = {
+        get() {
+          const request = {}
+          queueMicrotask(() => {
+            request.result = databaseRecord
+            request.onsuccess()
+          })
+          return request
+        },
+        put(record) {
+          databaseRecord = record
+          queueMicrotask(() => transaction.oncomplete?.())
+        }
+      }
+      transaction.objectStore = () => store
+      return transaction
+    }
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: storageKey => localRecords.get(storageKey) || null,
+        removeItem: storageKey => localRecords.delete(storageKey),
+        setItem: (storageKey, value) => localRecords.set(storageKey, value)
+      }
+    }
+  })
+  const controller = new autosave.default()
+  Object.assign(controller, { localDraftKey: key })
+
+  try {
+    assert.equal(await controller.writeDraft({
+      key, snapshot: "# Same content", values: ["# Same content"], updatedAt: 100, requestUpdatedAt: 100
+    }, Promise.resolve(database)), true)
+    assert.equal(JSON.parse(localRecords.get(storageKey)).updatedAt, 300, "a newer same-snapshot fallback is retained")
+    assert.equal(databaseRecord.updatedAt, 100)
+
+    localRecords.set(storageKey, JSON.stringify({
+      key, snapshot: "# Newer fallback", values: ["# Newer fallback"], updatedAt: 301, requestUpdatedAt: 301
+    }))
+    assert.equal(await controller.writeDraft({
+      key, snapshot: "# Current write", values: ["# Current write"], updatedAt: 200, requestUpdatedAt: 200
+    }, Promise.resolve(database)), false, "a database commit does not claim recovery when the newer fallback wins")
+    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Newer fallback")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("Create cleanup removes a pre-submit draft whose storage version reaches its request cutoff", async () => {
   const key = "document:new:/documents/new:cutoff-tie"
   const storageKey = `elef.draft.${key}`
   const existing = { key, snapshot: "# Earlier stored draft", values: ["# Earlier stored draft"], updatedAt: 101 }
@@ -635,13 +693,17 @@ test("an equal-time pre-submit draft is not promoted across the Create cutoff", 
     assert.equal(await controller.writeDraftInOrder({
       ...existing, snapshot: "# Captured pre-submit draft", values: ["# Captured pre-submit draft"]
     }, Promise.resolve(null)), true)
-    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Earlier stored draft")
+    const preSubmitRecord = JSON.parse(localRecords.get(storageKey))
+    assert.equal(preSubmitRecord.snapshot, "# Captured pre-submit draft")
+    assert.equal(preSubmitRecord.updatedAt, 102, "the synthetic storage version may reach the cutoff")
+    assert.equal(preSubmitRecord.requestUpdatedAt, 101, "the pre-submit request remains below the cutoff")
+    assert.equal(localRecords.has(storageKey), true, "a failed submit leaves the captured recovery draft intact")
 
     await controller.deleteDraft(key, Promise.resolve(null), () => true, {
       snapshot: "# Submitted version",
       updatedAt: 102
     })
-    assert.equal(localRecords.has(storageKey), false, "the equal-time stored version remains below the successful Create cutoff")
+    assert.equal(localRecords.has(storageKey), false, "successful Create cleanup deletes pre-submit requests by their captured request time")
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
@@ -772,7 +834,7 @@ test("same-key draft writes from separate contexts serialize before commit", asy
     const delayedStaleWrite = await firstController.writeDraftInOrder({
       key, snapshot: "# Delayed stale request", values: ["# Delayed stale request"], updatedAt: firstTimestamp
     }, Promise.resolve(database))
-    assert.equal(delayedStaleWrite, true)
+    assert.equal(delayedStaleWrite, false, "a skipped request reports that its different snapshot is not recoverable")
     assert.equal(databaseRecord.snapshot, "# Later request", "a delayed request older than the committed tab write cannot overwrite it")
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
@@ -924,6 +986,12 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
     lastDraftUpdatedAt: 100,
     snapshot() { return field.value }
   })
+  const clearLocalDraft = controller.clearLocalDraft.bind(controller)
+  const cleanupCalls = []
+  controller.clearLocalDraft = (...args) => {
+    cleanupCalls.push(args)
+    return clearLocalDraft(...args)
+  }
 
   try {
     const pendingEarlierWrite = controller.persistLocalDraft()
@@ -933,7 +1001,7 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
     controller.clearDraftAfterSuccessfulSubmit()
     const submitEnd = controller.pendingSubmitEnd
     const submissionCutoff = controller.pendingCreateSubmissions[0].expectedVersion.updatedAt
-    field.value = "# Edit after submitting"
+    field.value = "# Submitted edit"
     const pendingLaterWrite = controller.persistLocalDraft()
     let laterWriteFinished = false
     pendingLaterWrite.then(() => { laterWriteFinished = true })
@@ -947,6 +1015,7 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
     submitEnd.then(() => { submitFinished = true })
     await Promise.resolve()
     assert.equal(submitFinished, false, "submit cleanup waits for the captured pre-submit write")
+    assert.equal(cleanupCalls.length, 0, "draft cleanup has not started while the captured write is blocked")
 
     firstWriteRequest.result = databaseRecord
     firstWriteRequest.onsuccess()
@@ -956,7 +1025,8 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
     assert.ok(delayedWrite.updatedAt < submissionCutoff, "the delayed write keeps its request-time ordering")
     await submitEnd
 
-    assert.equal(databaseRecord.snapshot, "# Edit after submitting", "the later IndexedDB edit survives submit cleanup")
+    assert.equal(cleanupCalls.length, 1, "successful submit cleanup starts after the captured write settles")
+    assert.equal(databaseRecord.snapshot, "# Submitted edit", "a later edit survives even when it matches the submitted snapshot")
     assert.ok(databaseRecord.updatedAt > submissionCutoff)
   } finally {
     Date.now = previousNow
@@ -2091,6 +2161,44 @@ test("submit clears the new-work draft only after a successful create", () => {
     assert.deepEqual(succeeded.deletedKeys, ["document:new:/documents/new:tab-1"])
   } finally {
     globalThis.window = originalWindow
+  }
+})
+
+test("a failed Create keeps its captured recovery write when storage finishes later", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { Turbo: {} }
+  })
+  const fixture = submitFixture()
+  const field = { value: "# Draft for failed Create" }
+  const records = new Map()
+  let releaseWrite
+  const writeGate = new Promise(resolve => { releaseWrite = resolve })
+  Object.assign(fixture.controller, {
+    fieldTargets: [field],
+    flow: {},
+    writeDraftInOrder: async record => {
+      await writeGate
+      records.set(record.key, record)
+      return true
+    }
+  })
+
+  try {
+    const pendingWrite = fixture.controller.persistLocalDraft()
+    fixture.controller.submit({})
+    const submission = {}
+    fixture.form.dispatch("turbo:submit-start", { detail: { formSubmission: submission } })
+    fixture.form.dispatch("turbo:submit-end", { detail: { success: false, formSubmission: submission } })
+
+    releaseWrite()
+    assert.equal(await pendingWrite, true)
+    assert.equal(records.get(fixture.controller.localDraftKey).snapshot, "# Draft for failed Create")
+    assert.deepEqual(fixture.deletedKeys, [], "failed Create leaves the completed recovery write intact")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
   }
 })
 

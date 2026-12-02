@@ -147,7 +147,9 @@ persisted request timestamps are compared separately from monotonic storage
 versions so delayed writes cannot replace newer drafts and version increments
 do not make later requests look stale. New-work drafts use a per-tab session
 token, with a `window.name` fallback that keeps the key tab-scoped across
-reloads when session storage is blocked.
+reloads when session storage is blocked. Successful Create cleanup waits for
+captured writes and uses a fixed request-time cutoff, so post-submit drafts are
+preserved even when their content matches the submitted snapshot.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit

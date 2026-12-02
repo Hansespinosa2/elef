@@ -30,6 +30,14 @@ function draftRequestUpdatedAt(record) {
   return Number(record?.requestUpdatedAt ?? record?.updatedAt) || 0
 }
 
+function sameDraftContent(left, right) {
+  if (!left || !right || left.snapshot !== right.snapshot) return false
+  if (!Array.isArray(left.values) && !Array.isArray(right.values)) return true
+  return Array.isArray(left.values) && Array.isArray(right.values) &&
+    left.values.length === right.values.length &&
+    left.values.every((value, index) => value === right.values[index])
+}
+
 function fallbackNewWorkDraftToken() {
   try {
     // window.name survives same-tab reloads when browser storage is blocked.
@@ -792,9 +800,17 @@ export default class extends Controller {
       Number(minimum) || 0
     )
     this.lastDraftRequestAt = updatedAt
-    this.lastDraftUpdatedAt = updatedAt
-    if (this.localDraftKey) draftUpdatedAtByKey.set(this.localDraftKey, updatedAt)
-    if (this.localDraftKey) draftRequestUpdatedAtByKey.set(this.localDraftKey, updatedAt)
+    this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, updatedAt)
+    if (this.localDraftKey) {
+      draftUpdatedAtByKey.set(
+        this.localDraftKey,
+        Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
+      )
+      draftRequestUpdatedAtByKey.set(
+        this.localDraftKey,
+        Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, updatedAt)
+      )
+    }
     return updatedAt
   }
 
@@ -962,17 +978,17 @@ export default class extends Controller {
     if (!legacy) return null
     try {
       const copied = await this.writeDraftInOrder({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
-      if (copied) {
-        const adopted = await this.readDraft(draftKey, database)
-        if (adopted) {
-          // A newer per-tab record may have appeared after the initial miss.
-          // Restore that winner rather than replaying and persisting the legacy copy.
+      const adopted = await this.readDraft(draftKey, database)
+      if (adopted) {
+        // A newer per-tab record may have appeared after the initial miss.
+        // Restore that winner rather than replaying and persisting the legacy copy.
+        if (copied && sameDraftContent(adopted, legacy)) {
           await this.deleteDraft(legacyDraftKey, database, () => true, {
             snapshot: legacy.snapshot,
-            updatedAt: legacy.updatedAt
+            updatedAt: draftRequestUpdatedAt(legacy)
           })
-          return adopted
         }
+        return adopted
       }
     } catch {
       // Fall through: the legacy record below still restores this visit.
@@ -1151,16 +1167,9 @@ export default class extends Controller {
       const requestedUpdatedAt = draftRequestUpdatedAt(record)
       // Compare original request times, not storage versions: an equal-time
       // write may have received a synthetic version increment under the lock.
-      if (existing && existingRequestUpdatedAt > requestedUpdatedAt) return true
+      if (existing && existingRequestUpdatedAt > requestedUpdatedAt) return sameDraftContent(existing, record)
 
       const updatedAt = Math.max(requestedUpdatedAt, existingUpdatedAt + (existing ? 1 : 0))
-      const laterRequestUpdatedAt = Math.max(
-        Number(this.lastDraftRequestAt) || 0,
-        Number(draftRequestUpdatedAtByKey.get(record.key)) || 0
-      )
-      // Do not promote an earlier pending write to or beyond a later reserved
-      // request, such as the Create cleanup cutoff.
-      if (existing && laterRequestUpdatedAt > requestedUpdatedAt && updatedAt >= laterRequestUpdatedAt) return true
       this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, updatedAt)
       this.lastDraftRequestAt = Math.max(Number(this.lastDraftRequestAt) || 0, requestedUpdatedAt)
       if (this.localDraftKey) {
@@ -1216,6 +1225,7 @@ export default class extends Controller {
     if (database) {
       try {
         if (!canWrite()) return false
+        let committedRecord = null
         const committed = await new Promise((resolve) => {
           const transaction = database.transaction(STORE_NAME, "readwrite")
           transaction.oncomplete = () => resolve(true)
@@ -1250,7 +1260,11 @@ export default class extends Controller {
                 Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftRequestAt)
               )
             }
-            if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return
+            if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) {
+              committedRecord = existing
+              return
+            }
+            committedRecord = writeRecord
             store.put(writeRecord)
           }
           request.onerror = () => {
@@ -1259,9 +1273,18 @@ export default class extends Controller {
         })
         if (committed) {
           this.removeSupersededLocalDraft(writeRecord)
-          // Return storage-commit status separately from owner freshness. A
-          // completed copy may still need its captured legacy key cleaned up.
-          return true
+          let localRecord = null
+          try {
+            localRecord = JSON.parse(window.localStorage.getItem(this.storageKey(record.key)) || "null")
+          } catch (_error) {
+            localRecord = null
+          }
+          const winner = localRecord && Number(localRecord.updatedAt || 0) > Number(committedRecord?.updatedAt || 0)
+            ? localRecord
+            : committedRecord
+          // Report whether restore would choose the requested content: a newer
+          // fallback can win even when the IndexedDB transaction commits.
+          return sameDraftContent(winner, writeRecord)
         }
       } catch (_error) {
         // Fall back to local storage if IndexedDB is blocked or full.
@@ -1299,7 +1322,9 @@ export default class extends Controller {
           Math.max(Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftRequestAt)
         )
       }
-      if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return true
+      if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) {
+        return sameDraftContent(existing, writeRecord)
+      }
       window.localStorage.setItem(localStorageKey, JSON.stringify(writeRecord))
       return true
     } catch (_error) {
@@ -1312,7 +1337,11 @@ export default class extends Controller {
     try {
       const storageKey = this.storageKey(record.key)
       const existing = JSON.parse(window.localStorage.getItem(storageKey) || "null")
-      if (!existing || existing.snapshot === record.snapshot || Number(existing.updatedAt || 0) <= Number(record.updatedAt || 0)) {
+      const existingUpdatedAt = Number(existing?.updatedAt || 0)
+      const recordUpdatedAt = Number(record.updatedAt || 0)
+      if (!existing || existingUpdatedAt < recordUpdatedAt || (
+        existing.snapshot === record.snapshot && existingUpdatedAt === recordUpdatedAt
+      )) {
         window.localStorage.removeItem(storageKey)
       }
     } catch (_error) {
@@ -1329,8 +1358,9 @@ export default class extends Controller {
       ? { snapshot: expectedVersion }
       : expectedVersion
     const expiresBefore = typeof expected?.expiresBefore === "number" ? expected.expiresBefore : null
-    let newestExpectedUpdatedAt = Number(expected?.updatedAt || 0)
-    let hasExpectedVersion = Number(expected?.updatedAt) > 0
+    const requestCutoff = Number(expected?.updatedAt) > 0 ? Number(expected.updatedAt) : null
+    let newestExpectedRequestAt = requestCutoff || 0
+    let hasExpectedVersion = requestCutoff !== null
     let deleted = true
     const localStorageKey = this.storageKey(key)
 
@@ -1347,19 +1377,22 @@ export default class extends Controller {
         const updatedAt = Number(record.updatedAt || 0)
         return record.snapshot === expected.snapshot && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
       }
+      const requestUpdatedAt = draftRequestUpdatedAt(record)
       if (record.snapshot === expected.snapshot) {
+        if (requestCutoff !== null && requestUpdatedAt > requestCutoff) return false
         hasExpectedVersion = true
-        newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(record.updatedAt || 0))
+        if (requestCutoff === null) newestExpectedRequestAt = Math.max(newestExpectedRequestAt, requestUpdatedAt)
         return true
       }
-      const updatedAt = Number(record.updatedAt || 0)
-      return hasExpectedVersion && updatedAt > 0 && updatedAt < newestExpectedUpdatedAt
+      return hasExpectedVersion && requestUpdatedAt > 0 && requestUpdatedAt < newestExpectedRequestAt
     }
 
     const initialLocalRecord = expected ? readLocalRecord() : null
     if (expected && initialLocalRecord?.snapshot === expected.snapshot) {
       hasExpectedVersion = true
-      newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(initialLocalRecord.updatedAt || 0))
+      if (requestCutoff === null) {
+        newestExpectedRequestAt = Math.max(newestExpectedRequestAt, draftRequestUpdatedAt(initialLocalRecord))
+      }
     }
 
     try {
@@ -1380,10 +1413,6 @@ export default class extends Controller {
           request.onsuccess = () => {
             if (!canDelete()) return
             const record = request.result
-            if (record?.snapshot === expected.snapshot) {
-              hasExpectedVersion = true
-              newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(record.updatedAt || 0))
-            }
             if (shouldDelete(record)) store.delete(key)
           }
         }
@@ -1396,9 +1425,9 @@ export default class extends Controller {
     try {
       if (!canDelete()) return false
       const localRecord = readLocalRecord()
-      if (localRecord && expected && localRecord.snapshot === expected.snapshot) {
+      if (localRecord && expected && localRecord.snapshot === expected.snapshot && requestCutoff === null) {
         hasExpectedVersion = true
-        newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(localRecord.updatedAt || 0))
+        newestExpectedRequestAt = Math.max(newestExpectedRequestAt, draftRequestUpdatedAt(localRecord))
       }
       if (shouldDelete(localRecord)) window.localStorage.removeItem(localStorageKey)
     } catch (_error) {
