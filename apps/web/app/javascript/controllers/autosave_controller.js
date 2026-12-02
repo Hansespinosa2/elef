@@ -35,6 +35,7 @@ export default class extends Controller {
     this.pendingSubmitOperation = null
     this.pendingCreateSubmissions ??= []
     this.pendingSubmitEnds ??= new Set()
+    this.pendingDraftWrites ??= new Set()
     this.pendingSubmitWasInert = null
     this.disconnecting = false
     this.restoreSubmitInputBeforeCache = () => {
@@ -110,7 +111,11 @@ export default class extends Controller {
     }
     // Draft adoption and successful new-work submission can each span several
     // IndexedDB operations. Keep the handle available through both sequences.
-    const pendingWork = [this.restorePromise, ...(this.pendingSubmitEnds || [])].filter(Boolean)
+    const pendingWork = [
+      this.restorePromise,
+      ...(this.pendingSubmitEnds || []),
+      ...(this.pendingDraftWrites || [])
+    ].filter(Boolean)
     if (pendingWork.length > 0) {
       void Promise.allSettled(pendingWork).then(closeDatabase)
     } else {
@@ -723,7 +728,15 @@ export default class extends Controller {
     }
     const session = this.flow
     const database = this.database
-    return this.writeDraft(record, database, () => this.isCurrentSession(session))
+    this.pendingDraftWrites ??= new Set()
+    let pendingWrite
+    // A write already requested for this session must survive disconnect, but
+    // a reconnect replaces flow and prevents the old write from starting.
+    pendingWrite = Promise.resolve(this.writeDraft(record, database, () => this.flow === session))
+      .catch(() => false)
+      .finally(() => this.pendingDraftWrites.delete(pendingWrite))
+    this.pendingDraftWrites.add(pendingWrite)
+    return pendingWrite
   }
 
   clearLocalDraft(session = this.flow, key = this.localDraftKey, database = this.database, expectedSnapshot = null, { allowStaleSession = false } = {}) {
@@ -897,7 +910,11 @@ export default class extends Controller {
       if (!this.isCurrentSession(session)) return
     }
     if (isNewWork && record && typeof record.updatedAt === "number" && Date.now() - record.updatedAt > NEW_WORK_DRAFT_TTL_MS) {
-      await this.deleteDraft(draftKey, database, () => this.isCurrentSession(session))
+      await this.deleteDraft(draftKey, database, () => this.isCurrentSession(session), {
+        snapshot: record.snapshot,
+        updatedAt: record.updatedAt,
+        expiresBefore: Date.now() - NEW_WORK_DRAFT_TTL_MS
+      })
       return
     }
     if (!this.isCurrentSession(session) || !record || typeof record.snapshot !== "string" || !Array.isArray(record.values) || record.snapshot === this.snapshot()) return
@@ -1074,6 +1091,7 @@ export default class extends Controller {
     const expected = typeof expectedVersion === "string"
       ? { snapshot: expectedVersion }
       : expectedVersion
+    const expiresBefore = typeof expected?.expiresBefore === "number" ? expected.expiresBefore : null
     let newestExpectedUpdatedAt = Number(expected?.updatedAt || 0)
     let hasExpectedVersion = Number(expected?.updatedAt) > 0
     let deleted = true
@@ -1088,6 +1106,10 @@ export default class extends Controller {
     }
     const shouldDelete = record => {
       if (!record || !expected) return true
+      if (expiresBefore !== null) {
+        const updatedAt = Number(record.updatedAt || 0)
+        return record.snapshot === expected.snapshot && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
+      }
       if (record.snapshot === expected.snapshot) {
         hasExpectedVersion = true
         newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(record.updatedAt || 0))

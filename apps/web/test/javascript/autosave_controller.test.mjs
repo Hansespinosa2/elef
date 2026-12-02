@@ -22,6 +22,28 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
+function editorHostWithReadiness() {
+  const listeners = new Map()
+  return {
+    editorController: null,
+    addEventListener(name, listener) {
+      const handlers = listeners.get(name) || []
+      handlers.push(listener)
+      listeners.set(name, handlers)
+    },
+    removeEventListener(name, listener) {
+      const handlers = listeners.get(name) || []
+      const index = handlers.indexOf(listener)
+      if (index >= 0) handlers.splice(index, 1)
+      if (handlers.length === 0) listeners.delete(name)
+    },
+    setEditorController(controller) {
+      this.editorController = controller
+      for (const listener of listeners.get("elef:editor-ready") || []) listener()
+    }
+  }
+}
+
 function submitEvent(submitter) {
   return {
     submitter,
@@ -151,6 +173,52 @@ test("disconnect closes the IndexedDB connection after its open request settles"
 
   assert.equal(closed, 1)
   assert.equal(controller.database, null)
+})
+
+test("disconnect keeps an already-requested recovery write alive until it commits", async () => {
+  const databaseReady = deferred()
+  const session = { dispose() {} }
+  const field = { value: "# Latest unsaved edit" }
+  let writtenRecord
+  let closed = 0
+  const database = {
+    close() { closed += 1 },
+    transaction() {
+      const transaction = {}
+      transaction.objectStore = () => ({
+        put(record) {
+          writtenRecord = record
+          queueMicrotask(() => transaction.oncomplete())
+        }
+      })
+      return transaction
+    }
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: { querySelector: () => null },
+    active: true,
+    flow: session,
+    database: databaseReady.promise,
+    localDraftKey: "document:1:legacy",
+    fieldTargets: [field],
+    requestTimeout: null,
+    requestController: null,
+    hasConflictTarget: false
+  })
+
+  const pendingWrite = controller.persistLocalDraft()
+  controller.disconnect()
+  await Promise.resolve()
+  assert.equal(closed, 0, "disconnect waits while the requested write is waiting for IndexedDB")
+
+  databaseReady.resolve(database)
+  assert.equal(await pendingWrite, true)
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(writtenRecord.key, "document:1:legacy")
+  assert.equal(writtenRecord.snapshot, "# Latest unsaved edit")
+  assert.equal(closed, 1, "disconnect closes the database after the write commits")
 })
 
 test("disconnect leaves a legacy draft intact when its restore session becomes stale", async () => {
@@ -374,7 +442,7 @@ test("draft cleanup removes submitted and older copies from both backends but ke
             queueMicrotask(() => {
               request.result = current
               request.onsuccess()
-              transaction.oncomplete()
+              transaction.oncomplete?.()
             })
             return request
           },
@@ -395,12 +463,26 @@ test("draft cleanup removes submitted and older copies from both backends but ke
     await controller.deleteDraft(key, Promise.resolve(olderDatabase), () => true, { snapshot: "# Submitted" })
     assert.equal(olderDatabase.current(), null, "the older IndexedDB copy is removed")
     assert.equal(localRecords.has(storageKey), false, "the submitted localStorage copy is removed")
+    assert.equal(await controller.readDraft(key, Promise.resolve(olderDatabase)), null, "neither submitted version can be restored")
 
     localRecords.set(storageKey, JSON.stringify({ key, snapshot: "# Submitted", updatedAt: 20 }))
     const newerDatabase = makeDatabase({ key, snapshot: "# Newer edit", updatedAt: 30 })
     await controller.deleteDraft(key, Promise.resolve(newerDatabase), () => true, { snapshot: "# Submitted" })
     assert.equal(newerDatabase.current().snapshot, "# Newer edit", "a newer IndexedDB edit survives")
     assert.equal(localRecords.has(storageKey), false, "the submitted localStorage version is still removed")
+    assert.equal((await controller.readDraft(key, Promise.resolve(newerDatabase))).snapshot, "# Newer edit")
+
+    const expiresBefore = Date.now() - 7 * 24 * 60 * 60 * 1000
+    const expiredAt = expiresBefore - 1_000
+    localRecords.set(storageKey, JSON.stringify({ key, snapshot: "# Newer local draft", updatedAt: Date.now() }))
+    const expiredDatabase = makeDatabase({ key, snapshot: "# Expired draft", updatedAt: expiredAt })
+    await controller.deleteDraft(key, Promise.resolve(expiredDatabase), () => true, {
+      snapshot: "# Expired draft",
+      updatedAt: expiredAt,
+      expiresBefore
+    })
+    assert.equal(expiredDatabase.current(), null, "the exact expired IndexedDB version is removed")
+    assert.equal((await controller.readDraft(key, Promise.resolve(expiredDatabase))).snapshot, "# Newer local draft")
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
@@ -1127,9 +1209,8 @@ test("stale session conflict and error callbacks leave current controller state 
 })
 
 test("an editor replacement may finish after disconnect while its session still owns the controller", async () => {
-  const editorReady = deferred()
   const sourceField = { name: "presentation[source]", value: "# Original" }
-  const editorHost = { editorController: null, waitForEditorController: () => editorReady.promise }
+  const editorHost = editorHostWithReadiness()
   const form = {
     querySelector: selector => selector === ".source-field" ? editorHost :
       selector === '[name$="[source]"]' ? sourceField : null,
@@ -1150,7 +1231,7 @@ test("an editor replacement may finish after disconnect while its session still 
   await Promise.resolve()
 
   controller.disconnect()
-  editorReady.resolve({ setExternalValue: value => { sourceField.value = value } })
+  editorHost.setEditorController({ editorReady: true, setExternalValue: value => { sourceField.value = value } })
   await replacement
   await new Promise(resolve => setTimeout(resolve, 0))
 
@@ -1159,9 +1240,8 @@ test("an editor replacement may finish after disconnect while its session still 
 })
 
 test("an editor replacement cannot write into a reconnected session", async () => {
-  const editorReady = deferred()
   const sourceField = { name: "presentation[source]", value: "# Original" }
-  const editorHost = { editorController: null, waitForEditorController: () => editorReady.promise }
+  const editorHost = editorHostWithReadiness()
   const form = {
     querySelector: selector => selector === ".source-field" ? editorHost :
       selector === '[name$="[source]"]' ? sourceField : null,
@@ -1184,7 +1264,7 @@ test("an editor replacement cannot write into a reconnected session", async () =
   controller.disconnect()
   controller.flow = {}
   controller.active = true
-  editorReady.resolve({ setExternalValue: value => { sourceField.value = value } })
+  editorHost.setEditorController({ editorReady: true, setExternalValue: value => { sourceField.value = value } })
   await assert.rejects(replacement, /Text replacement was not applied/)
   await new Promise(resolve => setTimeout(resolve, 0))
 
@@ -1345,14 +1425,21 @@ test("new-work drafts older than a week are discarded instead of restored", asyn
       values: ["# Ancient draft"],
       updatedAt: Date.now() - 8 * 24 * 60 * 60 * 1000
     }),
-    deleteDraft: async key => { deletedKeys.push(key); return true },
+    deleteDraft: async (key, database, canDelete, expectedVersion) => {
+      deletedKeys.push({ key, canDelete: canDelete(), expectedVersion })
+      return true
+    },
     scheduleSave() {},
     setStatus: text => status.push(text)
   })
 
   await controller.restoreLocalDraft()
 
-  assert.deepEqual(deletedKeys, ["document:new:/documents/new:tab-1"])
+  assert.equal(deletedKeys.length, 1)
+  assert.equal(deletedKeys[0].key, "document:new:/documents/new:tab-1")
+  assert.equal(deletedKeys[0].canDelete, true)
+  assert.equal(deletedKeys[0].expectedVersion.snapshot, "# Ancient draft")
+  assert.equal(deletedKeys[0].expectedVersion.updatedAt < deletedKeys[0].expectedVersion.expiresBefore, true)
   assert.equal(sourceField.value, "")
   assert.deepEqual(sourceField.dispatched, [])
   assert.deepEqual(status, [])
