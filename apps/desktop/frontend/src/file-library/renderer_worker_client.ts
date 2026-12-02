@@ -3,7 +3,8 @@ const RENDER_TIMEOUT_MS = 4_000
 export interface RendererWorkerLike {
   postMessage(message: unknown): void;
   terminate(): void;
-  addEventListener(...args: any[]): void;
+  addEventListener(type: "message", listener: (event: MessageEvent<WorkerReply>) => void): void;
+  addEventListener(type: "error", listener: (event: ErrorEvent) => void): void;
 }
 
 export interface RendererClientOptions {
@@ -20,7 +21,7 @@ interface RendererRequest {
 
 interface WorkerReply {
   id?: unknown;
-  error?: { message: any; [key: string]: any } | null;
+  error?: { message?: unknown; [key: string]: unknown } | null;
   result?: unknown;
 }
 
@@ -57,7 +58,9 @@ export function createRendererClient({
       pending.delete(data.id)
       clearTimeout(request.timer)
       if (data.error) {
-        request.reject(Object.assign(new Error(data.error.message), data.error))
+        const message = typeof data.error.message === "string" ? data.error.message : "Preview rendering failed."
+        const { message: _message, ...details } = data.error
+        request.reject(Object.assign(new Error(message), details))
       } else {
         request.resolve(data.result)
       }
