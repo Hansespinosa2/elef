@@ -87,10 +87,18 @@ test("a quote separator stays in place after moving the last item", () => {
     "> 9. Bravo\n> 10. Alpha\n>\n>     Paragraph\n>\n>    Outside")
 })
 
-test("a lazy paragraph continuation stays below the item's content indent", () => {
+test("moving an ambiguous lazy continuation leaves the list intact", () => {
   const doc = "> 9. Alpha\n>    - nested\n>   10. Bravo\n>      - paragraph"
-  assert.equal(moveOrderedListItems(editor(doc, 5), 1)?.newDoc.toString(),
-    "> 9. Bravo\n>   - paragraph\n>   10. Alpha\n>       - nested")
+  const move = moveOrderedListItems(editor(doc, 5), 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+})
+
+test("an empty item separated from indented content by a blank line stays in place", () => {
+  const doc = "1. Alpha\n2.\n\n   Outside"
+  const move = moveOrderedListItems(editor(doc, 4), 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
 })
 
 test("the destination padding keeps following blocks outside the list", () => {

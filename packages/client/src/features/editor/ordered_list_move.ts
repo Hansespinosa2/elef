@@ -4,7 +4,7 @@ import type { EditorState, Transaction } from "@codemirror/state"
 import { keymap } from "@codemirror/view"
 import type { Command } from "@codemirror/view"
 
-type MarkdownNode = ReturnType<NonNullable<ReturnType<typeof ensureSyntaxTree>>["resolve"]>
+type MarkdownNode = ReturnType<ReturnType<typeof syntaxTree>["resolve"]>
 
 function siblingItem(item: MarkdownNode, direction: -1 | 1): MarkdownNode | null {
   let sibling = direction < 0 ? item.prevSibling : item.nextSibling
@@ -65,6 +65,13 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       const quoteEnd = afterQuotes(lastLine.text, quoteDepth)
       if (quoteEnd === null || lastLine.text.slice(quoteEnd, end - lastLine.from).trim()) break
       end = lastLine.from - 1
+    }
+    if (end > line.to && !line.text.slice(marker.to - line.from).trim()) {
+      // An empty marker followed by a blank line can end the item in the
+      // renderer even when the editor tree includes a subsequent paragraph.
+      const next = state.doc.line(line.number + 1)
+      const quoteEnd = afterQuotes(next.text, quoteDepth)
+      if (quoteEnd !== null && !next.text.slice(quoteEnd).trim()) return state.update()
     }
     slots.push({ marker, item, line, end })
     if (item.from === after.from) break
@@ -152,13 +159,9 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
               insert: " ".repeat(structuralWidth + newStart - oldStart)
             })
           } else if (width >= newStart && line.text.slice(end).trim()) {
-            // A lazy paragraph continuation must stay below the indentation
-            // that would let it open a new block inside the item.
-            indentChanges.push({
-              from: line.from + quoteEnd - entry.marker.to,
-              to: line.from + end - entry.marker.to,
-              insert: " ".repeat(newStart - 1)
-            })
+            // Reindenting a lazy continuation can turn it into a new block.
+            // Consume the shortcut without changing the document in that case.
+            return state.update()
           }
         }
       }
