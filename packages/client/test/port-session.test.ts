@@ -36,6 +36,13 @@ function memoryPorts(): WorksPort & { text: { current: string }; revision: { cur
   };
 }
 
+test("port sessions expose a settled editor adapter barrier", async () => {
+  const session = await createPortSession(memoryPorts(), ws("work-1"));
+  assert.equal(session.hasPendingEditorEdits, false);
+  await session.waitForPendingEdits();
+  session.dispose();
+});
+
 test("port session opens on the live snapshot and flushes clean", async () => {
   const ports = memoryPorts();
   const session = await createPortSession(ports, ws("work-1"));

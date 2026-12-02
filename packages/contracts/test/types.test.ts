@@ -76,6 +76,9 @@ async function useSession(session: WorkSession, snapshot: WorkSnapshot): Promise
   void sessionKind;
   await session.applyLocalChange({ from: 0, to: 1, insert: "x" });
   await session.replaceText(snapshot.text);
+  const pendingEdits: boolean = session.hasPendingEditorEdits;
+  await session.waitForPendingEdits();
+  void pendingEdits;
   const offExternal = session.onExternalChange((next) => {
     const text: string = next.text;
     void text;

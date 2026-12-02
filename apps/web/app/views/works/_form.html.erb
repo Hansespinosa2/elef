@@ -20,7 +20,7 @@
 <% controllers << "slide-overview" if work.presentation? %>
 <% actions = ["submit->dirty#allowSubmit", "input->dirty#markDirty"] %>
 <% actions += ["input->preview#schedule", "change->preview#schedule"] %>
-<% actions += ["submit->autosave#submit", "input->autosave#schedule", "change->autosave#schedule", "autosave:saving->dirty#markSaving", "autosave:saved->dirty#markSaved"] %>
+<% actions += ["submit->autosave#submit", "input->autosave#schedule", "change->autosave#schedule", "autosave:saving->dirty#markSaving", "autosave:saved->dirty#markSaved", "autosave:submit-cancelled->dirty#cancelSubmit"] %>
 <% actions << "paste->media#paste:capture" %>
 <% actions += ["input->slide-overview#sourceChanged", "change->slide-overview#sourceChanged", "preview:updated->slide-overview#previewUpdated"] if work.presentation? %>
 <% editor_mode = visual_mode ? "visual" : "source" %>

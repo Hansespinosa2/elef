@@ -29,6 +29,10 @@ export default class extends Controller {
   connect() {
     this.active = true
     this.pendingSubmit = null
+    this.pendingSubmitActive = false
+    this.pendingSubmitWaitsOnly = false
+    this.pendingSubmitWasInert = null
+    this.disconnecting = false
     this.hasSavedSinceConnect = false
     this.conflictPayload = null
     this.preventConflictDismiss = (event) => {
@@ -65,6 +69,24 @@ export default class extends Controller {
   }
 
   disconnect() {
+    if (this.disconnecting) return
+    this.disconnecting = true
+    const session = this.flow
+    if (session?.hasPendingEditorEdits) {
+      session.pause()
+      const editorHost = this.element.querySelector(".source-field")
+      const disposeSession = () => {
+        editorFor(editorHost)?.detachSession?.(session)
+        session.dispose()
+      }
+      void session.waitForPendingEdits().then(disposeSession, disposeSession)
+      this.finishDisconnect(session, false)
+      return
+    }
+    this.finishDisconnect(session, true)
+  }
+
+  finishDisconnect(session, disposeSession) {
     this.active = false
     const database = this.database
     const closeDatabase = () => {
@@ -84,8 +106,11 @@ export default class extends Controller {
       this.conflictTarget.removeEventListener("click", this.resolveConflictClick)
     }
     this.editorReadyCleanup?.()
-    editorFor(this.element.querySelector(".source-field"))?.detachSession?.(this.flow)
-    this.flow?.dispose?.()
+    this.pendingSubmitInputCleanup?.()
+    if (disposeSession) {
+      editorFor(this.element.querySelector(".source-field"))?.detachSession?.(session)
+      session?.dispose?.()
+    }
     clearTimeout(this.requestTimeout)
     this.requestTimeout = null
     this.requestController?.abort()
@@ -95,16 +120,39 @@ export default class extends Controller {
   // an older autosave cannot overwrite the manually saved version.
   submit(event) {
     if (!this.saveEnabledValue) {
+      if (this.flow?.hasPendingEditorEdits) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
+        this.pendingSubmit = event.submitter
+        this.pendingSubmitActive = true
+        this.pendingSubmitWaitsOnly = true
+        this.holdPendingSubmitInput()
+        this.flow.pause()
+        void this.flow.waitForPendingEdits().then(
+          () => this.releasePendingSubmit(),
+          error => this.cancelPendingSubmit(error)
+        )
+        return
+      }
       this.clearDraftAfterSuccessfulSubmit()
       return
     }
     this.flow?.pause()
-    if (!this.flow?.saving) return
+    const pendingEditorEdits = this.flow?.hasPendingEditorEdits === true
+    if (!this.flow?.saving && !pendingEditorEdits) return
     event.preventDefault()
     event.stopImmediatePropagation()
+    if (pendingEditorEdits) this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
     this.pendingSubmit = event.submitter
+    this.pendingSubmitActive = true
+    this.pendingSubmitWaitsOnly = false
+    if (pendingEditorEdits) this.holdPendingSubmitInput()
     void this.flow.flush({ force: true }).then(result => {
       if (result && (result.kind === "clean" || result.kind === "saved")) this.releasePendingSubmit()
+      else this.cancelPendingSubmit()
+    }, error => {
+      this.cancelPendingSubmit(error)
     })
   }
 
@@ -335,21 +383,91 @@ export default class extends Controller {
       this.closeConflictDialog()
     }
     if ((this.hasSavedSinceConnect || resolvingConflict) && !details.dirty && state.startsWith("Saved")) this.clearLocalDraft()
-    if (this.pendingSubmit && !details.dirty && state.startsWith("Saved")) {
+    if (this.pendingSubmitActive && !details.dirty && state.startsWith("Saved")) {
       setTimeout(() => this.releasePendingSubmit(), 0)
     }
   }
 
   releasePendingSubmit() {
-    if (!this.active || !this.pendingSubmit) return
+    if (!this.active || !this.pendingSubmitActive) return
     if (this.flow?.saving) {
       setTimeout(() => this.releasePendingSubmit(), 10)
       return
     }
-    if (this.flow?.dirty) return
+    if (this.flow?.hasPendingEditorEdits) {
+      void this.flow.waitForPendingEdits().then(
+        () => this.releasePendingSubmit(),
+        error => this.cancelPendingSubmit(error)
+      )
+      return
+    }
+    if (!this.pendingSubmitWaitsOnly && this.flow?.dirty) return
+    const keepInputBlocked = this.pendingSubmitWasInert !== null
+    if (keepInputBlocked) {
+      this.restorePendingSubmitInput()
+      if (typeof this.element.reportValidity === "function" && !this.element.reportValidity()) {
+        this.pendingSubmit = null
+        this.pendingSubmitActive = false
+        this.pendingSubmitWaitsOnly = false
+        this.flow?.resume?.()
+        this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
+        return
+      }
+      this.holdPendingSubmitInput()
+    }
     const submitter = this.pendingSubmit
     this.pendingSubmit = null
-    this.element.requestSubmit(submitter)
+    this.pendingSubmitActive = false
+    this.pendingSubmitWaitsOnly = false
+    const waitsForTurbo = keepInputBlocked && this.keepPendingSubmitInputUntilEnd()
+    try {
+      if (submitter) this.element.requestSubmit(submitter)
+      else this.element.requestSubmit()
+    } catch (error) {
+      if (waitsForTurbo) this.pendingSubmitInputCleanup?.()
+      else this.restorePendingSubmitInput()
+      this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
+      this.flow?.resume?.()
+      this.lastSaveError = error
+      this.setStatus(error.message || "The form could not be submitted.", "error")
+    }
+    if (keepInputBlocked && !waitsForTurbo) this.restorePendingSubmitInput()
+  }
+
+  holdPendingSubmitInput() {
+    if (this.pendingSubmitWasInert === null) this.pendingSubmitWasInert = this.element.inert
+    this.element.inert = true
+  }
+
+  restorePendingSubmitInput() {
+    if (this.pendingSubmitWasInert === null) return
+    this.element.inert = this.pendingSubmitWasInert
+    this.pendingSubmitWasInert = null
+  }
+
+  keepPendingSubmitInputUntilEnd() {
+    if (typeof window === "undefined" || typeof window.Turbo === "undefined" || typeof this.element.addEventListener !== "function") return false
+    const restore = () => {
+      this.pendingSubmitInputCleanup = null
+      this.restorePendingSubmitInput()
+    }
+    this.pendingSubmitInputCleanup = restore
+    this.element.addEventListener("turbo:submit-end", restore, { once: true })
+    return true
+  }
+
+  cancelPendingSubmit(error) {
+    if (!this.pendingSubmitActive) return
+    this.pendingSubmit = null
+    this.pendingSubmitActive = false
+    this.pendingSubmitWaitsOnly = false
+    this.restorePendingSubmitInput()
+    this.flow?.resume?.()
+    this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
+    if (error) {
+      this.lastSaveError = error
+      this.setStatus(error.message || "The editor change could not be applied.", "error")
+    }
   }
 
   handleSaveConflict(conflict) {

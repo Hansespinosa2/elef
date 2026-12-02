@@ -47,11 +47,15 @@ export type SessionStatus =
 export interface WorkSession {
   readonly workId: WorkId;
   readonly kind: WorkKind;
+  /** True while an asynchronous editor adapter is applying a local edit. */
+  readonly hasPendingEditorEdits: boolean;
   getText(): string;
   /** Apply a local edit; await before flushing when the host editor is asynchronous. */
   applyLocalChange(change: TextChange): Promise<void>;
   /** Replace the editor text; await before flushing when the host editor is asynchronous. */
   replaceText(text: string): Promise<void>;
+  /** Wait until editor adapter writes already started have settled. */
+  waitForPendingEdits(): Promise<void>;
   onExternalChange(h: (snapshot: WorkSnapshot) => void): () => void;
   onStatus(h: (status: SessionStatus) => void): () => void;
   /**

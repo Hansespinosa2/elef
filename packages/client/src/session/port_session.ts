@@ -235,8 +235,12 @@ export async function createPortSession(
   const session: WorkSession = {
     workId,
     kind: snapshot.kind,
+    get hasPendingEditorEdits() { return false },
     getText() {
       return text
+    },
+    waitForPendingEdits() {
+      return Promise.resolve()
     },
     async applyLocalChange(change: TextChange): Promise<void> {
       if (disposed) throw new Error("Session is disposed.")

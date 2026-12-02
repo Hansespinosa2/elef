@@ -82,10 +82,18 @@ test("flush waits for an asynchronous local editor edit", async () => {
   try {
     const edit = session.replaceText("edited")
     await started
+    assert.equal(session.hasPendingEditorEdits, true)
+    assert.equal(session.dirty, true, "an editor replacement remains dirty while its adapter is pending")
+    let editsSettled = false
+    const waitingForEdit = session.waitForPendingEdits().then(() => { editsSettled = true })
     const flushing = session.flush()
     assert.deepEqual(saves, [])
+    assert.equal(editsSettled, false)
     releaseEdit()
     await edit
+    await waitingForEdit
+    assert.equal(session.hasPendingEditorEdits, false)
+    assert.equal(editsSettled, true)
     assert.equal((await flushing).kind, "saved")
     assert.deepEqual(saves, ["edited"])
   } finally {

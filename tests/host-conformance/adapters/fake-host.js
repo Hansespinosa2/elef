@@ -112,6 +112,7 @@ export function createFakeHost() {
       workId,
       kind: work.kind,
       disposed: false,
+      hasPendingEditorEdits: false,
       text: work.text,
       revision: work.revision,
       status: { kind: "clean" },
@@ -128,6 +129,7 @@ export function createFakeHost() {
         this.text = text;
         this.setStatus({ kind: "dirty" });
       },
+      async waitForPendingEdits() {},
       onExternalChange(handler) {
         this.externalHandlers.add(handler);
         return () => this.externalHandlers.delete(handler);

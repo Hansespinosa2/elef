@@ -7,6 +7,7 @@ import { createWorkSession, createTitleSaveFlow, setupAppToolbar, CREATE_WORK_EV
 import type { ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand } from "@elef/client"
 import { createCodeMirrorBinding } from "./editor_binding.js"
 import { followHeadingTitleAfterSave } from "./follow_heading_title.js"
+import { deleteActiveWorkSafely } from "./delete_active_work.js"
 import { createRendererClient } from "./renderer_worker_client.js"
 import { applyDesktopFeatureFlags } from "./feature_flags.js"
 import { executeDesktopPrint } from "./print.js"
@@ -133,16 +134,25 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     presentationStart: document.querySelector("#start-presentation") as HTMLButtonElement
   }
   let editorFormBlockDepth = 0
-  let editorFormWasInertBeforeImport = false
-  async function withEditorInputBlocked<T>(operation: () => Promise<T>): Promise<T> {
-    if (editorFormBlockDepth === 0) editorFormWasInertBeforeImport = elements.editorForm.inert
+  let editorFormWasInertBeforeBlock = false
+  function blockEditorInput(): () => void {
+    if (editorFormBlockDepth === 0) editorFormWasInertBeforeBlock = elements.editorForm.inert
     editorFormBlockDepth += 1
     elements.editorForm.inert = true
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      editorFormBlockDepth -= 1
+      elements.editorForm.inert = editorFormBlockDepth > 0 || editorFormWasInertBeforeBlock
+    }
+  }
+  async function withEditorInputBlocked<T>(operation: () => Promise<T>): Promise<T> {
+    const unblock = blockEditorInput()
     try {
       return await operation()
     } finally {
-      editorFormBlockDepth -= 1
-      elements.editorForm.inert = editorFormBlockDepth > 0 || editorFormWasInertBeforeImport
+      unblock()
     }
   }
 
@@ -732,6 +742,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     const libraryWasHidden = elements.library.hidden
     elements.library.hidden = true
     const restoreLibrary = () => { elements.library.hidden = libraryWasHidden }
+    let unblockEditorTransition: (() => void) | null = null
     try {
       if (document.body.classList.contains("presenting-work")) await exitPresentation()
       elements.editorForm.previewController?.finishEditing?.()
@@ -769,6 +780,15 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       const { work, prepared } = transition
       const { documentTitles } = prepared as { documentTitles: string[] }
       const isDocument = work.source_file === "document.md"
+      // Preparation above may yield to IPC while the current editor is still
+      // active. Block input and perform one final flush before disposing its
+      // session or installing the next work.
+      unblockEditorTransition = blockEditorInput()
+      if (!(await flushSave())) {
+        if (activeWorkFolder) elements.editorForm.dataset.loadedWorkId = activeWorkFolder.id
+        restoreLibrary()
+        return false
+      }
       // Untitled works adopt their H1 as the folder name at open, so a
       // work that already has a heading stops showing Untitled without
       // waiting for an edit. Named works never move implicitly: the editor
@@ -786,9 +806,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         documentGraphCache?.invalidate()
         void shell.refresh()
       }
-      // All asynchronous work is finished. Installing the buffer and changing
-      // save ownership occur in one synchronous turn, with no stale A buffer
-      // able to schedule a write for B during graph/controller preparation.
+      // Input remains blocked through the buffer and save-ownership swap, so
+      // no stale A buffer can schedule a write for B during installation.
       closeSession()
       setActiveWorkFolder(null)
       try {
@@ -824,7 +843,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       } else if (desktopFeatures.presentationEditing && presentationEditorRuntime && !presentationEditorHandle) {
         presentationEditorHandle = presentationEditorRuntime.mount(elements.editorForm)
       }
-    const viewSetupStartedAt = (typeof __ELEF_E2E__ !== "undefined" && __ELEF_E2E__) ? performance.now() : null
+      const viewSetupStartedAt = (typeof __ELEF_E2E__ !== "undefined" && __ELEF_E2E__) ? performance.now() : null
       transport.activateWorkFolder(work, id)
       setActiveWorkFolder(work)
       openSession(work)
@@ -864,6 +883,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       if (microTitle) microTitle.textContent = work.name
       setStatus("Work opened")
       if (viewSetupStartedAt !== null) recordOpenStage("workViewSetup", viewSetupStartedAt)
+      unblockEditorTransition?.()
+      unblockEditorTransition = null
       elements.editorForm.previewController?.unfreezeForPrint?.({ replayPending: false })
       await measureOpenStage("previewRefresh", () => elements.editorForm.previewController?.refresh?.())
       // The refresh skips its enable event while projection editing is
@@ -880,6 +901,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     } catch (error) {
       showError(error)
       return false
+    } finally {
+      unblockEditorTransition?.()
     }
   }
 
@@ -1540,6 +1563,29 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // The desktop writes #library/<filter> hashes on tab switches; boot from
     // the live URL so a reload restores the same filter.
     libraryHost = createLibraryHost(status)
+    const deleteWork = libraryHost.library.deleteWork.bind(libraryHost.library)
+    libraryHost.library.deleteWork = async workId => {
+      const activeSession = activeWorkFolder?.id === workId ? saveFlow : null
+      if (!activeSession) return deleteWork(workId)
+      return deleteActiveWorkSafely({
+        blockInput: () => {
+          const bodyWasInert = document.body.inert
+          const unblockEditor = blockEditorInput()
+          document.body.inert = true
+          return () => {
+            document.body.inert = bodyWasInert
+            unblockEditor()
+          }
+        },
+        flush: flushSave,
+        deleteWork: () => deleteWork(workId),
+        afterDelete: () => {
+          if (activeWorkFolder?.id !== workId || saveFlow !== activeSession) return
+          setActiveWorkFolder(null)
+          closeSession()
+        }
+      })
+    }
     shell = await mountElef(mount, libraryHost, {
       initialUrl: location.href,
       graphEnabled: desktopFeatures.documentGraph,

@@ -463,6 +463,17 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     return pending
   }
 
+  function waitForPendingEdits(): Promise<void> {
+    const pending = editorEditInFlight
+    if (!pending) return Promise.resolve()
+    return pending.then(
+      () => editorEditInFlight && editorEditInFlight !== pending ? waitForPendingEdits() : undefined,
+      (error: unknown) => editorEditInFlight && editorEditInFlight !== pending
+        ? waitForPendingEdits()
+        : Promise.reject(error)
+    )
+  }
+
   async function applyEditorReplacement(text: string, expectedSource: string): Promise<void> {
     if (disposed) throw new Error("Session is disposed.")
     if (typeof setText !== "function") throw new Error("Session policy does not support replaceText.")
@@ -654,11 +665,13 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     get kind() { return kind as WorkKind },
     get epoch() { return epoch },
     get disposed() { return disposed },
-    get dirty() { return flow.dirty },
+    get hasPendingEditorEdits() { return editorEditInFlight !== null },
+    get dirty() { return flow.dirty || editorEditInFlight !== null },
     get conflict() { return flow.conflict },
     getText: () => getText(),
     applyLocalChange,
     replaceText,
+    waitForPendingEdits,
     onExternalChange,
     onStatus,
     flush,

@@ -996,6 +996,194 @@ test("submit without Turbo clears immediately", () => {
   }
 })
 
+test("persisted form submit waits for pending editor writes and a forced flush", async () => {
+  let releaseFlush
+  const flushGate = new Promise(resolve => { releaseFlush = resolve })
+  const submitted = []
+  let submitEnd
+  const form = {
+    inert: false,
+    addEventListener(name, handler) { if (name === "turbo:submit-end") submitEnd = handler },
+    removeEventListener() {},
+    requestSubmit(submitter) { submitted.push(submitter) },
+    dispatchEvent() {}
+  }
+  const submitter = { name: "save" }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    saveEnabledValue: true,
+    pendingSubmitWasInert: null,
+    flow: {
+      hasPendingEditorEdits: true,
+      saving: false,
+      dirty: true,
+      pause() {},
+      flush(options) {
+        assert.deepEqual(options, { force: true })
+        return flushGate
+      }
+    }
+  })
+  let prevented = false
+  let stopped = false
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { Turbo: {} } })
+
+  try {
+    controller.submit({
+      submitter,
+      preventDefault() { prevented = true },
+      stopImmediatePropagation() { stopped = true }
+    })
+
+    assert.equal(prevented, true)
+    assert.equal(stopped, true)
+    assert.equal(form.inert, true)
+    assert.deepEqual(submitted, [])
+    controller.flow.hasPendingEditorEdits = false
+    controller.flow.dirty = false
+    releaseFlush({ kind: "saved" })
+    await flushGate
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    assert.deepEqual(submitted, [submitter])
+    assert.equal(form.inert, true, "editor input remains blocked until Turbo finishes the submit")
+    submitEnd()
+    assert.equal(form.inert, false)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("pending editor submit replays when the original submit has no button", async () => {
+  let releaseFlush
+  const flushGate = new Promise(resolve => { releaseFlush = resolve })
+  const submitCalls = []
+  const form = {
+    inert: false,
+    requestSubmit(...args) { submitCalls.push(args) },
+    dispatchEvent() {}
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    saveEnabledValue: true,
+    pendingSubmitWasInert: null,
+    flow: {
+      hasPendingEditorEdits: true,
+      saving: false,
+      dirty: true,
+      pause() {},
+      flush: () => flushGate
+    }
+  })
+  controller.submit({ preventDefault() {}, stopImmediatePropagation() {} })
+  controller.flow.hasPendingEditorEdits = false
+  controller.flow.dirty = false
+  releaseFlush({ kind: "saved" })
+  await flushGate
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.deepEqual(submitCalls, [[]], "requestSubmit is called without an invalid null submitter")
+})
+
+test("new-work submit waits for pending editor writes without autosaving", async () => {
+  let releaseEdit
+  const editGate = new Promise(resolve => { releaseEdit = resolve })
+  const submitted = []
+  let submitEnd
+  const form = {
+    inert: false,
+    addEventListener(name, handler) { if (name === "turbo:submit-end") submitEnd = handler },
+    removeEventListener() {},
+    requestSubmit(submitter) { submitted.push(submitter) },
+    dispatchEvent() {}
+  }
+  const submitter = { name: "create" }
+  const controller = new autosave.default()
+  let flushCount = 0
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    saveEnabledValue: false,
+    pendingSubmitWasInert: null,
+    flow: {
+      hasPendingEditorEdits: true,
+      saving: false,
+      dirty: true,
+      pause() {},
+      flush() { flushCount += 1 },
+      waitForPendingEdits: () => editGate
+    }
+  })
+  let prevented = false
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { Turbo: {} } })
+
+  try {
+    controller.submit({
+      submitter,
+      preventDefault() { prevented = true },
+      stopImmediatePropagation() {}
+    })
+
+    assert.equal(prevented, true)
+    assert.equal(form.inert, true)
+    assert.deepEqual(submitted, [])
+    controller.flow.hasPendingEditorEdits = false
+    releaseEdit()
+    await editGate
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    assert.deepEqual(submitted, [submitter])
+    assert.equal(flushCount, 0)
+    assert.equal(form.inert, true)
+    submitEnd()
+    assert.equal(form.inert, false)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("disconnect waits for an asynchronous editor replacement before disposing the session", async () => {
+  let releaseEdit
+  const editGate = new Promise(resolve => { releaseEdit = resolve })
+  let disposed = false
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: { querySelector: () => null },
+    active: true,
+    database: null,
+    flow: {
+      hasPendingEditorEdits: true,
+      pause() {},
+      waitForPendingEdits: () => editGate,
+      dispose() { disposed = true }
+    },
+    editorReadyCleanup: null,
+    requestTimeout: null,
+    requestController: null,
+    hasConflictTarget: false
+  })
+
+  controller.disconnect()
+
+  assert.equal(controller.active, false)
+  assert.equal(disposed, false)
+  controller.flow.hasPendingEditorEdits = false
+  releaseEdit()
+  await editGate
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(controller.active, false)
+  assert.equal(disposed, true)
+})
+
 test("autosave delegates merged conflict text to the shared save flow", () => {
   const controller = new autosave.default()
   let merged = null

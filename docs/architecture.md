@@ -136,9 +136,11 @@ editor text remains available for recovery. Session implementations serialize
 flush writes, coalesce requests covered by the same text snapshot, and report
 typed failures while isolating disposed subscribers. Local edit methods return
 promises so editor adapters can apply changes asynchronously; callers await an
-edit before using its resulting text, and a flush waits for edits already in
-flight before selecting its snapshot. A flush result describes the snapshot
-handled by its persistence attempt; newer edits can leave the session dirty.
+edit before using its resulting text. `hasPendingEditorEdits` and
+`waitForPendingEdits()` expose the editor-adapter barrier to hosts; a flush
+also waits for edits already in flight before selecting its snapshot. A flush
+result describes the snapshot handled by its persistence attempt; newer edits
+can leave the session dirty.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit

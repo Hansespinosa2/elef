@@ -149,6 +149,8 @@ export const CASES = [
       });
       const session = await host.createWorkSession(created.id);
       a.equal(session.workId, created.id, "session targets the work");
+      a.equal(session.hasPendingEditorEdits, false, "session starts without pending editor writes");
+      await session.waitForPendingEdits();
       const seen = [];
       const offStatus = session.onStatus((status) => seen.push(status.kind));
       const offExternal = session.onExternalChange(() => {});
