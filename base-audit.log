@@ -1,0 +1,21 @@
+Merge base e4475b9b9db3b0f29ae5b589cc64983868daf141
+
+npm audit --prefix <isolated merge-base>/apps/desktop/e2e --audit-level=high --json (exit 1)
+cross-spawn	critical	https://github.com/advisories/GHSA-ghv9-86vm-4v8m
+
+bundle exec bundle-audit check --database <isolated advisory database> --config config/bundler-audit.yml (exit 1)
+Download ruby-advisory-db ...
+Cloning into '/tmp/elef-ol-evidence.rt6NHp/advisories'...
+ruby-advisory-db:
+  advisories:	1414 advisories
+  last updated:	2026-12-01 19:27:30 +0100
+  commit:	f77eb446ec31d7d1d1a56a1b06f76372d56f628f
+Name: websocket-driver
+Version: 0.8.2
+GHSA: GHSA-pf93-24xc-xgxc
+Criticality: Critical
+URL: https://github.com/faye/websocket-driver-ruby/security/advisories/GHSA-pf93-24xc-xgxc
+Title: Message corruption and denial of service triggered by crafted client message
+Solution: update to '>= 0.9.0'
+
+Vulnerabilities found!
