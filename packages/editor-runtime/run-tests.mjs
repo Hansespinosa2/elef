@@ -1,7 +1,7 @@
 // Bundle editor-runtime tests with the repository-pinned esbuild and run
 // them under plain node:test. Bundling resolves package TypeScript imports
 // directly, so tests exercise current sources without data-URL rewriting.
-import { mkdtempSync, readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,7 @@ if (files.length === 0) {
 }
 
 const outdir = mkdtempSync(join(tmpdir(), "elef-editor-runtime-tests-"));
+process.on("exit", () => rmSync(outdir, { recursive: true, force: true }));
 await esbuild.build({
   entryPoints: files.map((name) => join(tests, name)),
   outdir,
