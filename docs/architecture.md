@@ -142,13 +142,14 @@ also waits for edits already in flight before selecting its snapshot. A flush
 result describes the snapshot handled by its persistence attempt; newer edits
 can leave the session dirty.
 Web recovery drafts are browser-local and owned by the Rails autosave host.
-Same-key writes and deletes use the browser Web Locks API when available;
-persisted request timestamps are compared separately from monotonic storage
-versions so delayed writes cannot replace newer drafts and version increments
-do not make later requests look stale. New-work drafts use a per-tab session
-token, with a `window.name` fallback that keeps the key tab-scoped across
-reloads when session storage is blocked. Successful Create cleanup waits for
-captured writes and uses a fixed request-time cutoff, so post-submit drafts are
+Same-key writes and deletes use the browser Web Locks API when available and a
+localStorage lease when Web Locks are unavailable. Request timestamps are
+compared separately from monotonic storage versions, so synthetic version
+increments do not make a later request look stale. New-work drafts use a
+per-tab session token, with a `window.name` fallback that keeps the key
+tab-scoped across reloads when session storage is blocked. Successful form
+cleanup waits for captured writes, uses a fixed request-time cutoff, and blocks
+reconnect restoration until cleanup completes, so post-submit drafts are
 preserved even when their content matches the submitted snapshot.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
