@@ -329,7 +329,9 @@ test("structural source operations commit through the bound session", async () =
   assert.match(application, /attachSession\?\. *\(session\)/)
   assert.match(application, /detachSession\?\. *\(saveFlow\)/)
   assert.match(autosaveController, /attachSessionToEditor\(\)/)
-  assert.match(autosaveController, /detachSession\?\. *\(this\.flow\)/)
+  assert.match(autosaveController, /if \(session\?\.hasPendingEditorEdits\)/)
+  assert.match(autosaveController, /session\.waitForPendingEdits\(\)\.then\(disposeSession, disposeSession\)/)
+  assert.match(autosaveController, /detachSession\?\. *\(session\)/)
   // The session carries identity so commits can refuse stale sessions.
   assert.match(workSession, /get epoch\(\)/)
   assert.match(workSession, /get disposed\(\)/)
