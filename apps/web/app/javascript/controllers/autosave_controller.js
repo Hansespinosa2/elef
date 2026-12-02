@@ -2042,10 +2042,16 @@ export default class extends Controller {
   }
 
   deleteDraft(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
+    const operationStartedAt = draftClockNow()
     return this.withDraftWriteLock(key, (isLockOwner = () => true) => {
       const canDeleteLocked = () => canDelete() && isLockOwner()
       if (isLockOwner.databaseLock) canDeleteLocked.databaseLock = isLockOwner.databaseLock
-      if (isLockOwner.operationOrder) canDeleteLocked.operationOrder = isLockOwner.operationOrder
+      if (isLockOwner.operationOrder) {
+        canDeleteLocked.operationOrder = {
+          ...isLockOwner.operationOrder,
+          startedAt: operationStartedAt
+        }
+      }
       return this.deleteDraftLocked(key, databasePromise, canDeleteLocked, expectedVersion)
     }, databasePromise)
   }

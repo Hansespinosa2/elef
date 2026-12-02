@@ -800,6 +800,81 @@ test("draft cleanup removes submitted and older copies from both backends but ke
   }
 })
 
+test("ordinary draft cleanup timestamps its fence so later recovery writes succeed", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
+  let elapsed = 100
+
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { timeOrigin: 1000, now: () => elapsed }
+  })
+
+  try {
+    for (const useWebLocks of [false, true]) {
+      const key = `document:42:ordinary-cleanup-recovery-${useWebLocks}`
+      const storageKey = `elef.draft.${key}`
+      const savedRecord = {
+        key,
+        snapshot: "# Saved",
+        values: ["# Saved"],
+        updatedAt: 1090,
+        requestUpdatedAt: 1090,
+        requestContextId: "saved-tab"
+      }
+      const databaseRecords = new Map([[key, savedRecord]])
+      const localRecords = new Map([[storageKey, JSON.stringify(savedRecord)]])
+      const windowValue = { localStorage: localStorageFor(localRecords) }
+      if (useWebLocks) {
+        let queue = Promise.resolve()
+        windowValue.navigator = {
+          locks: {
+            request(_name, callback) {
+              const operation = queue.then(callback)
+              queue = operation.then(() => undefined, () => undefined)
+              return operation
+            }
+          }
+        }
+      }
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: windowValue
+      })
+
+      const session = {}
+      const database = indexedDbFor(databaseRecords)
+      const controller = new autosave.default()
+      const source = { name: "document[source]", value: "# Saved" }
+      Object.assign(controller, {
+        flow: session,
+        localDraftKey: key,
+        database: Promise.resolve(database),
+        fieldTargets: [source],
+        snapshot: () => source.value
+      })
+
+      assert.equal(await controller.clearLocalDraft(session, key, Promise.resolve(database), {
+        snapshot: "# Saved"
+      }), true)
+      const fence = databaseRecords.get(key).operationFence
+      assert.equal(fence.startedAt, 1100, "ordinary cleanup records its operation start time")
+
+      elapsed = 101
+      source.value = "# Later edit"
+      assert.equal(await controller.persistLocalDraft(), true, "a later recovery write passes the cleanup fence")
+      assert.equal((await controller.readDraft(key, Promise.resolve(database))).snapshot, "# Later edit")
+      elapsed = 100
+    }
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
+    else delete globalThis.performance
+  }
+})
+
 test("equal-timestamp uncoordinated writes preserve the committed snapshot", async () => {
   const key = "document:new:/documents/new:shared"
   const storageKey = `elef.draft.${key}`
