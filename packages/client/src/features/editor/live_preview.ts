@@ -4,7 +4,7 @@ import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language"
 import { Decoration, EditorView, WidgetType } from "@codemirror/view"
 import type { DecorationSet } from "@codemirror/view"
 import { MERMAID_ERROR_CLASS, renderMermaidSvg } from "./mermaid_runtime.js"
-import { mountPythonExecutionResult, normalizePythonCode, runPythonCode } from "./python_runtime.js"
+import { mountPythonExecutionResult, mountPythonRunButton, normalizePythonCode, runPythonCode } from "./python_runtime.js"
 import { parsePythonFenceInfo, projectMarkdownComments } from "@elef/work-model/document-map"
 
 export const livePreviewMode = StateEffect.define<boolean>()
@@ -164,9 +164,7 @@ class PreviewWidget extends WidgetType {
       const output = document.createElement("div")
       output.className = "elef-python-output"
       block.appendChild(output)
-      runPythonCode(this.value, block).then((result) => {
-        if (block.isConnected) mountPythonExecutionResult(block, result)
-      })
+      mountPythonRunButton(block, this.value)
       return block
     }
 
@@ -201,11 +199,6 @@ class PreviewWidget extends WidgetType {
       runBtn.addEventListener("click", triggerRun)
       toolbar.append(runBtn, hint)
       panel.append(toolbar, output)
-      if (this.attributes.autorun === "true") {
-        runPythonCode(this.value, panel).then((result) => {
-          if (panel.isConnected) mountPythonExecutionResult(panel, result)
-        })
-      }
       return panel
     }
 

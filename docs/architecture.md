@@ -46,6 +46,12 @@ Web-only pages, host adapters, and shared styles belong under `apps/web/app/`; h
 
 Markdown is the authored source. Rendered HTML, editor projections, library cards, and graph views are derived. Desktop has no database server and does not require Rails to run.
 
+## Web trust boundaries
+
+Imported work packages, media uploads, and Python code blocks are untrusted input. The Rails importer checks archive size, entry count, expansion ratio, central-directory metadata, JSON input sizes, and manifest collection limits before writes, then extracts through bounded chunks. Imported media types come from file bytes; manifest MIME values are ignored. Only allowlisted raster images and MP4 video may be served inline through scoped work routes; generic Active Storage routes stay disabled. Every work-media response uses `nosniff` and a sandbox policy, and non-allowlisted media is an octet-stream attachment.
+
+Rails responses use a nonce-based Content Security Policy. Propshaft exposes built package `dist/` output only; package source, tests, and build scripts are not web assets. Untrusted Python blocks remain idle when a work is rendered; execution requires an explicit Run action. On the web, Python runs in a sandboxed opaque-origin frame that brokers work to a dedicated worker through validated messages; the worker must confirm it inherited the opaque origin. Web Python input is limited to 1 MB and execution to 10 seconds. Captured Python output is limited to 20,000 characters per frame and 600,000 characters per result before it leaves the worker. The browser host does not impose a hard Python memory quota, so explicitly run code can allocate memory before the execution timeout or output limits apply. Python SVG figures are displayed as image blobs so they cannot become active document markup. If browser worker isolation cannot start, the host reports an execution error instead of running Python on the page thread.
+
 ## Code map
 
 | Path | Owns |

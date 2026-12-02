@@ -152,7 +152,7 @@ test("Rails and desktop consume the same client-owned save state machine", () =>
 
 test("Rails and desktop share one sanitized preview insertion path", () => {
   assert.match(editorView, /import \{ sanitizePreview as installSanitizedPreview \} from "@elef\/client\/sanitize"/)
-  assert.match(importmap, /pin "@elef\/client\/sanitize", to: "client\/dist\/sanitize\.js"/)
+  assert.match(importmap, /pin "@elef\/client\/sanitize", to: "sanitize\.js"/)
   assert.doesNotMatch(importmap, /preview-sanitizer/)
   assert.equal((rootPackage.imports || {})["#elef/preview-sanitizer"], undefined)
   assert.doesNotMatch(build, /preview-sanitizer/)
@@ -342,7 +342,7 @@ test("Rails and desktop resolve the same Art source semantics", async () => {
     read("packages/work-model/package.json")
   ])
   assert.match(documentMap, /from "\.\/art_source\.js"/)
-  assert.match(importmap, /pin "@elef\/work-model\/art-source", to: "work-model\/dist\/art-source\.js"/)
+  assert.match(importmap, /pin "@elef\/work-model\/art-source", to: "art-source\.js"/)
   assert.equal(JSON.parse(workModelManifest).exports["./art-source"].default, "./dist/art-source.js")
   assert.ok(build.includes("workspaceMatch"), "desktop build resolves workspace @elef subpaths")
   assert.ok(build.includes("manifest.exports?.[subpath]"), "desktop build follows package export maps")

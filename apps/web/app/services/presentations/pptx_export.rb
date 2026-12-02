@@ -131,7 +131,7 @@ module Presentations
         release_id: @release_id,
         script_name: Rails.application.config.relative_url_root
       )
-      [path, blob.content_type]
+      [path, WorkAssets.safe_content_type(blob.content_type)]
     end
 
     def remote_image_url?(source)

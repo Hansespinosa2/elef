@@ -4,6 +4,7 @@
   <head>
     <title><%= content_for(:title) || "Elef" %></title>
     <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="elef-python-sandbox" content="required">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
     <%= csrf_meta_tags %>
@@ -137,55 +138,7 @@
       <%= yield %>
     </main>
     <% if %w[presentations documents].include?(controller_name) && %w[edit update new create].include?(action_name) %>
-      <aside id="editor-library-drawer" class="editor-library-drawer" hidden aria-label="Library sidebar" data-base-path="<%= client_base_path %>"></aside>
-      <script type="module">
-        (() => {
-          const drawer = document.getElementById("editor-library-drawer");
-          const btn = document.getElementById("toggle-editor-library-sidebar");
-          if (!drawer) return;
-          let mounted = false;
-          const cleanup = new AbortController();
-          const placeDrawer = () => {
-            const main = document.querySelector("main.app-shell");
-            const header = document.querySelector("header.app-header");
-            const top = Math.max(main?.getBoundingClientRect().top || 0, header?.getBoundingClientRect().bottom || 0);
-            drawer.style.top = `${top}px`;
-            drawer.style.height = `calc(100dvh - ${top}px)`;
-          };
-          const observer = new ResizeObserver(placeDrawer);
-          observer.observe(document.querySelector("header.app-header"));
-          const disclosure = document.querySelector(".bug-report-disclosure");
-          if (disclosure) observer.observe(disclosure);
-          window.addEventListener("resize", placeDrawer, { signal: cleanup.signal });
-          window.addEventListener("scroll", placeDrawer, { passive: true, signal: cleanup.signal });
-          document.addEventListener("turbo:before-cache", () => { observer.disconnect(); cleanup.abort(); }, { once: true });
-          const toggle = () => {
-            placeDrawer();
-            drawer.hidden = !drawer.hidden;
-            btn?.setAttribute("aria-pressed", String(!drawer.hidden));
-            document.body.classList.toggle("has-editor-library-drawer", !drawer.hidden);
-            if (!drawer.hidden && !mounted) {
-              mounted = true;
-              drawer.setAttribute("data-controller", "client-shell");
-              drawer.setAttribute("data-client-shell-initial-url-value", "/");
-              drawer.setAttribute("data-client-shell-base-path-value", drawer.dataset.basePath || "");
-            }
-          };
-          btn?.addEventListener("click", toggle, { signal: cleanup.signal });
-          window.addEventListener("keydown", (event) => {
-            if (
-              !document.querySelector("dialog[open]") &&
-              (event.metaKey || event.ctrlKey) &&
-              !event.shiftKey &&
-              !event.altKey &&
-              event.key.toLowerCase() === "b"
-            ) {
-              event.preventDefault();
-              toggle();
-            }
-          }, { signal: cleanup.signal });
-        })();
-      </script>
+      <aside id="editor-library-drawer" class="editor-library-drawer" hidden aria-label="Library sidebar" data-controller="editor-library-drawer" data-base-path="<%= client_base_path %>"></aside>
     <% end %>
   </body>
 </html>

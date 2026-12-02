@@ -1719,6 +1719,37 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
     })
   }
 
+  async runPythonBlock(index) {
+    await browser.waitUntil(async () => {
+      const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+      return buttons.length > index
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not expose a Run control` })
+    const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+    await buttons[index].click()
+    await browser.waitUntil(async () => {
+      const state = await browser.execute((blockIndex) => {
+        const block = document.querySelectorAll("#desktop-preview .elef-python-block")[blockIndex]
+        return block ? {
+          hasFrame: Boolean(block.querySelector(".elef-python-frame")),
+          processed: block.dataset.processed,
+          error: block.querySelector(".elef-python-traceback")?.textContent || ""
+        } : null
+      }, index)
+      return state?.hasFrame || state?.processed === "true"
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not finish running` })
+    const state = await browser.execute((blockIndex) => {
+      const block = document.querySelectorAll("#desktop-preview .elef-python-block")[blockIndex]
+      return block ? {
+        hasFrame: Boolean(block.querySelector(".elef-python-frame")),
+        processed: block.dataset.processed,
+        error: block.querySelector(".elef-python-traceback")?.textContent || ""
+      } : null
+    }, index)
+    if (!state?.hasFrame) {
+      throw new Error(`Python block ${index} failed to execute: ${state?.error || `processed=${state?.processed || "missing"}`}`)
+    }
+  }
+
   async readPythonBlockSemantics() {
     return browser.execute(() => [...document.querySelectorAll("#desktop-preview .elef-python-block")].map(block => {
       const activeFrame = block.querySelector(".elef-python-frame:not([hidden])") || block
@@ -1727,10 +1758,16 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
         mode: block.classList.contains("elef-python-show-code") ? "run-show-code" : "run",
         processed: block.dataset.processed,
         hasCode: Boolean(block.querySelector(":scope > pre.elef-python-code")),
-        svgCount: activeFrame.querySelectorAll(".elef-python-figures svg").length,
+        svgCount: activeFrame.querySelectorAll(".elef-python-figures img.elef-python-svg").length,
         tableCount: activeFrame.querySelectorAll(".elef-python-dataframe-wrap table").length,
         stdout: activeFrame.querySelector(".elef-python-stdout")?.textContent || "",
-        sliderValue: sliderValue?.textContent || null
+        sliderValue: sliderValue?.textContent || null,
+        frames: [...block.querySelectorAll(".elef-python-frame")].map(frame => ({
+          index: frame.dataset.frameIndex,
+          value: frame.dataset.sliderValue || null,
+          hidden: frame.hidden,
+          stdout: frame.querySelector(".elef-python-stdout")?.textContent || ""
+        }))
       }
     }))
   }
