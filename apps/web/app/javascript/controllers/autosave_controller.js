@@ -34,6 +34,10 @@ export default class extends Controller {
     this.pendingSubmitWaitsOnly = false
     this.pendingSubmitWasInert = null
     this.disconnecting = false
+    this.restoreSubmitInputBeforeCache = () => this.restorePendingSubmitInput()
+    if (typeof document !== "undefined") {
+      document.addEventListener("turbo:before-cache", this.restoreSubmitInputBeforeCache)
+    }
     this.hasSavedSinceConnect = false
     this.conflictPayload = null
     this.preventConflictDismiss = (event) => {
@@ -106,6 +110,10 @@ export default class extends Controller {
       this.conflictTarget.removeEventListener("cancel", this.preventConflictDismiss)
       this.conflictTarget.removeEventListener("click", this.resolveConflictClick)
     }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("turbo:before-cache", this.restoreSubmitInputBeforeCache)
+    }
+    this.restoreSubmitInputBeforeCache = null
     this.editorReadyCleanup?.()
     this.pendingSubmitInputCleanup?.()
     this.restorePendingSubmitInput()

@@ -1124,6 +1124,68 @@ test("reconnect restores pending submit input before resetting its saved inert s
   }
 })
 
+test("Turbo caches deferred-submit forms after restoring their input state", () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document")
+  const documentListeners = new Map()
+  const document = {
+    addEventListener(name, handler) { documentListeners.set(name, handler) },
+    removeEventListener(name, handler) {
+      if (documentListeners.get(name) === handler) documentListeners.delete(name)
+    }
+  }
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { location: { pathname: "/documents/new" } }
+  })
+  Object.defineProperty(globalThis, "document", { configurable: true, value: document })
+  const controllerFor = form => {
+    const controller = new autosave.default()
+    Object.assign(controller, {
+      element: form,
+      hasConflictTarget: false,
+      hasWorkKindValue: false,
+      hasWorkIdValue: false,
+      hasWorkIdentityValue: false,
+      newWorkDraftToken: () => "tab-1",
+      openDatabase: () => null,
+      createSession: () => ({ dispose() {} }),
+      attachSessionToEditor() {},
+      restoreLocalDraft: () => Promise.resolve()
+    })
+    return controller
+  }
+
+  try {
+    const form = {
+      inert: false,
+      querySelector: () => null,
+      cloneNode() { return { inert: this.inert, querySelector: () => null } }
+    }
+    const controller = controllerFor(form)
+    controller.connect()
+    controller.holdPendingSubmitInput()
+    assert.equal(form.inert, true)
+
+    documentListeners.get("turbo:before-cache")()
+    const cachedForm = form.cloneNode()
+    assert.equal(cachedForm.inert, false)
+
+    controller.disconnect()
+    assert.equal(documentListeners.has("turbo:before-cache"), false)
+
+    const restoredController = controllerFor(cachedForm)
+    restoredController.connect()
+    assert.equal(cachedForm.inert, false, "a fresh controller sees the state cloned by Turbo")
+    restoredController.disconnect()
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument)
+    else delete globalThis.document
+  }
+})
+
 test("new-work submit waits for pending editor writes without autosaving", async () => {
   let releaseEdit
   const editGate = new Promise(resolve => { releaseEdit = resolve })
