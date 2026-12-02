@@ -14,6 +14,15 @@ const STORE_NAME = "drafts"
 const NEW_WORK_DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const NEW_WORK_DRAFT_TOKEN_KEY = "elef.newWorkDraftToken"
 const draftUpdatedAtByKey = new Map()
+const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+function draftClockNow() {
+  const performanceClock = globalThis.performance
+  const timeOrigin = Number(performanceClock?.timeOrigin)
+  const elapsed = Number(performanceClock?.now?.())
+  const preciseTime = timeOrigin + elapsed
+  return Number.isFinite(timeOrigin) && Number.isFinite(elapsed) ? preciseTime : Date.now()
+}
 
 export default class extends Controller {
   static targets = ["field", "status", "retry", "conflict", "conflictMessage", "localSource", "serverSource", "mergeSource"]
@@ -69,14 +78,14 @@ export default class extends Controller {
     this.isNewWork = !this.hasWorkIdValue
     // New-work drafts are keyed per browser tab: a single global key would let
     // two tabs' unsent drafts overwrite each other, resurrecting the wrong
-    // tab's content on revisit. Falls back to a shared key when session
-    // storage is unavailable.
+    // tab's content on revisit. If session storage is unavailable, an
+    // in-memory token keeps each page's fallback key isolated.
     this.localDraftKey = this.hasWorkIdValue
       ? `${workKind}:${this.workIdValue}:${this.hasWorkIdentityValue ? this.workIdentityValue : "legacy"}`
       : `${workKind}:new:${window.location.pathname}:${this.newWorkDraftToken()}`
     this.lastDraftUpdatedAt = Math.max(
       Number(this.lastDraftUpdatedAt) || 0,
-      Date.now(),
+      draftClockNow(),
       Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
     )
     this.legacyLocalDraftKey = this.hasWorkIdValue ? null : `${workKind}:new:${window.location.pathname}`
@@ -738,7 +747,7 @@ export default class extends Controller {
     let pendingWrite
     // A write already requested for this session must survive disconnect, but
     // a reconnect replaces flow and prevents the old write from starting.
-    pendingWrite = Promise.resolve(this.writeDraft(record, database, () => this.flow === session))
+    pendingWrite = Promise.resolve(this.writeDraftInOrder(record, database, () => this.flow === session))
       .catch(() => false)
       .finally(() => this.pendingDraftWrites.delete(pendingWrite))
     this.pendingDraftWrites.add(pendingWrite)
@@ -746,10 +755,11 @@ export default class extends Controller {
   }
 
   nextDraftUpdatedAt(minimum = 0) {
-    // Date.now has millisecond resolution; keep same-turn writes ordered too.
+    // Keep requests ordered within this page; Web Locks orders same-key writes
+    // across pages before they reach storage.
     const sharedLast = Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
     const updatedAt = Math.max(
-      Date.now(),
+      draftClockNow(),
       (Number(this.lastDraftUpdatedAt) || 0) + 1,
       sharedLast + 1,
       Number(minimum) || 0
@@ -777,7 +787,7 @@ export default class extends Controller {
       storage?.setItem?.(NEW_WORK_DRAFT_TOKEN_KEY, token)
       return token
     } catch {
-      return "shared"
+      return FALLBACK_NEW_WORK_DRAFT_TOKEN
     }
   }
 
@@ -915,7 +925,7 @@ export default class extends Controller {
     if (!this.isCurrentSession(session)) return null
     if (!legacy) return null
     try {
-      const copied = await this.writeDraft({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
+      const copied = await this.writeDraftInOrder({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
       if (copied) {
         const adopted = await this.readDraft(draftKey, database)
         if (adopted) {
@@ -1076,7 +1086,7 @@ export default class extends Controller {
     let record
     if (!databaseRecord) record = localRecord
     else if (!localRecord) record = databaseRecord
-    else record = Number(localRecord.updatedAt || 0) >= Number(databaseRecord.updatedAt || 0)
+    else record = Number(localRecord.updatedAt || 0) > Number(databaseRecord.updatedAt || 0)
       ? localRecord
       : databaseRecord
     this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(record?.updatedAt) || 0)
@@ -1087,6 +1097,55 @@ export default class extends Controller {
       )
     }
     return record
+  }
+
+  async writeDraftInOrder(record, databasePromise = this.database, canWrite = () => true) {
+    return this.withDraftWriteLock(record.key, async () => {
+      if (!canWrite()) return false
+      const existing = await this.readDraft(record.key, databasePromise)
+      if (!canWrite()) return false
+
+      const existingUpdatedAt = Number(existing?.updatedAt || 0)
+      const requestedUpdatedAt = Number(record.updatedAt || 0)
+      // A newer stored version proves this request was delayed. Equal request
+      // timestamps are ordered by the cross-tab lock before storage is touched.
+      if (existing && existingUpdatedAt > requestedUpdatedAt) return true
+
+      const updatedAt = Math.max(requestedUpdatedAt, existingUpdatedAt + (existing ? 1 : 0))
+      this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, updatedAt)
+      if (this.localDraftKey) {
+        draftUpdatedAtByKey.set(
+          this.localDraftKey,
+          Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, updatedAt)
+        )
+      }
+      return this.writeDraft({ ...record, updatedAt }, databasePromise, canWrite)
+    })
+  }
+
+  withDraftWriteLock(key, callback) {
+    let locks
+    try {
+      locks = typeof window === "undefined" ? null : window.navigator?.locks
+    } catch (_error) {
+      locks = null
+    }
+    if (typeof locks?.request !== "function") return Promise.resolve().then(callback)
+
+    let callbackStarted = false
+    let requested
+    try {
+      requested = locks.request(`elef-draft:${key}`, () => {
+        callbackStarted = true
+        return callback()
+      })
+    } catch (_error) {
+      return Promise.resolve().then(callback)
+    }
+    return Promise.resolve(requested).catch(error => {
+      if (callbackStarted) throw error
+      return callback()
+    })
   }
 
   async writeDraft(record, databasePromise = this.database, canWrite = () => true) {
@@ -1126,7 +1185,7 @@ export default class extends Controller {
                 Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
               )
             }
-            if (existing && existingUpdatedAt > Number(writeRecord.updatedAt || 0)) return
+            if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return
             store.put(writeRecord)
           }
           request.onerror = () => {
@@ -1165,7 +1224,7 @@ export default class extends Controller {
           Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
         )
       }
-      if (existing && existingUpdatedAt > Number(writeRecord.updatedAt || 0)) return true
+      if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return true
       window.localStorage.setItem(localStorageKey, JSON.stringify(writeRecord))
       return true
     } catch (_error) {
@@ -1186,7 +1245,11 @@ export default class extends Controller {
     }
   }
 
-  async deleteDraft(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
+  deleteDraft(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
+    return this.withDraftWriteLock(key, () => this.deleteDraftLocked(key, databasePromise, canDelete, expectedVersion))
+  }
+
+  async deleteDraftLocked(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
     const expected = typeof expectedVersion === "string"
       ? { snapshot: expectedVersion }
       : expectedVersion

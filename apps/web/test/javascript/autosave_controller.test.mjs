@@ -2,15 +2,13 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { importTestModule } from "./shared/test_module_loader.mjs"
 
-const autosave = await importTestModule(
-  new URL("../../app/javascript/controllers/autosave_controller.js", import.meta.url),
-  {
-    aliases: {
-      "@hotwired/stimulus": { path: new URL("./shared/fixtures/stimulus.mjs", import.meta.url) },
-      "@elef/editor-runtime": { path: new URL("./shared/fixtures/autosave_editor_runtime.ts", import.meta.url) },
-    },
-  },
-)
+const autosaveEntry = new URL("../../app/javascript/controllers/autosave_controller.js", import.meta.url)
+const autosaveAliases = {
+  "@hotwired/stimulus": { path: new URL("./shared/fixtures/stimulus.mjs", import.meta.url) },
+  "@elef/editor-runtime": { path: new URL("./shared/fixtures/autosave_editor_runtime.ts", import.meta.url) },
+}
+const loadAutosaveModule = () => importTestModule(autosaveEntry, { aliases: autosaveAliases })
+const autosave = await loadAutosaveModule()
 
 function deferred() {
   let resolve
@@ -543,7 +541,7 @@ test("draft cleanup removes submitted and older copies from both backends but ke
   }
 })
 
-test("equal timestamp writes from separate controllers preserve the last stored snapshot", async () => {
+test("equal-timestamp uncoordinated writes preserve the committed snapshot", async () => {
   const key = "document:new:/documents/new:shared"
   const storageKey = `elef.draft.${key}`
   const localRecords = new Map()
@@ -551,16 +549,19 @@ test("equal timestamp writes from separate controllers preserve the last stored 
   const database = {
     transaction() {
       const transaction = {}
+      let wrote = false
       const store = {
         get() {
           const request = {}
           queueMicrotask(() => {
             request.result = databaseRecord
             request.onsuccess()
+            if (!wrote) queueMicrotask(() => transaction.oncomplete?.())
           })
           return request
         },
         put(record) {
+          wrote = true
           databaseRecord = record
           queueMicrotask(() => transaction.oncomplete())
         }
@@ -590,13 +591,131 @@ test("equal timestamp writes from separate controllers preserve the last stored 
   try {
     assert.equal(await writerA.writeDraft(earlier, Promise.resolve(database)), true)
     assert.equal(await writerB.writeDraft(later, Promise.resolve(database)), true)
-    assert.equal(databaseRecord.snapshot, "# Later controller", "equal timestamps do not reject the second IndexedDB write")
+    assert.equal(databaseRecord.snapshot, "# Earlier controller", "an equal-time write cannot replace an ambiguous committed version")
 
     databaseRecord = earlier
     localRecords.set(storageKey, JSON.stringify(earlier))
     assert.equal(await writerB.writeDraft(later, Promise.resolve(null)), true)
-    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Later controller", "equal timestamps do not reject the fallback write")
-    assert.equal((await writerB.readDraft(key, Promise.resolve(database))).snapshot, "# Later controller")
+    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Earlier controller", "an equal-time fallback write preserves the committed version")
+    assert.equal((await writerB.readDraft(key, Promise.resolve(database))).snapshot, "# Earlier controller")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("same-key draft writes from separate contexts serialize before commit", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const key = "document:42:identity"
+  let databaseRecord = null
+  let releaseFirstRead
+  let markFirstReadStarted
+  const firstReadStarted = new Promise(resolve => { markFirstReadStarted = resolve })
+  const firstReadGate = new Promise(resolve => { releaseFirstRead = resolve })
+  let readCount = 0
+  let lockQueue = Promise.resolve()
+  const locks = {
+    request(_name, callback) {
+      const current = lockQueue.then(callback)
+      lockQueue = current.then(() => undefined, () => undefined)
+      return current
+    }
+  }
+  const localRecords = new Map()
+  const storageKey = `elef.draft.${key}`
+  const database = {
+    transaction(_storeName, mode) {
+      const transaction = {}
+      let wrote = false
+      const store = {
+        get() {
+          const request = {}
+          const completeRead = () => {
+            request.result = databaseRecord
+            request.onsuccess()
+            if (mode === "readwrite" && !wrote) queueMicrotask(() => transaction.oncomplete?.())
+          }
+          if (mode === "readonly" && ++readCount === 1) {
+            markFirstReadStarted()
+            firstReadGate.then(completeRead)
+          } else {
+            queueMicrotask(completeRead)
+          }
+          return request
+        },
+        put(record) {
+          wrote = true
+          databaseRecord = record
+          queueMicrotask(() => transaction.oncomplete?.())
+        }
+      }
+      transaction.objectStore = () => store
+      return transaction
+    }
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks },
+      localStorage: {
+        getItem: storageKey => localRecords.get(storageKey) || null,
+        removeItem: storageKey => localRecords.delete(storageKey),
+        setItem: (storageKey, value) => localRecords.set(storageKey, value)
+      }
+    }
+  })
+  const firstController = new autosave.default()
+  const secondController = new secondAutosave.default()
+  Object.assign(firstController, {
+    flow: {}, fieldTargets: [{ value: "# Earlier request" }], localDraftKey: key,
+    database: Promise.resolve(database), lastDraftUpdatedAt: 100
+  })
+  Object.assign(secondController, {
+    flow: {}, fieldTargets: [{ value: "# Later request" }], localDraftKey: key,
+    database: Promise.resolve(database), lastDraftUpdatedAt: 100
+  })
+
+  try {
+    const firstWrite = firstController.persistLocalDraft()
+    await firstReadStarted
+    const secondWrite = secondController.persistLocalDraft()
+    releaseFirstRead()
+
+    assert.equal(await firstWrite, true)
+    const firstTimestamp = databaseRecord.updatedAt
+    assert.equal(await secondWrite, true)
+    assert.equal(databaseRecord.snapshot, "# Later request")
+    assert.ok(databaseRecord.updatedAt > firstTimestamp)
+
+    const delayedStaleWrite = await firstController.writeDraftInOrder({
+      key, snapshot: "# Delayed stale request", values: ["# Delayed stale request"], updatedAt: firstTimestamp
+    }, Promise.resolve(database))
+    assert.equal(delayedStaleWrite, true)
+    assert.equal(databaseRecord.snapshot, "# Later request", "a delayed request older than the committed tab write cannot overwrite it")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("blocked session storage gives each page its own new-work draft token", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      sessionStorage: {
+        getItem() { throw new Error("storage disabled") }
+      }
+    }
+  })
+
+  try {
+    const firstToken = new autosave.default().newWorkDraftToken()
+    const secondToken = new secondAutosave.default().newWorkDraftToken()
+    assert.notEqual(firstToken, secondToken)
+    assert.equal(new autosave.default().newWorkDraftToken(), firstToken)
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
@@ -630,37 +749,42 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
   let markFirstReadStarted
   const firstReadStarted = new Promise(resolve => { markFirstReadStarted = resolve })
   const attemptedWrites = []
-  let transactionCount = 0
+  let firstReadPending = true
+  let lockQueue = Promise.resolve()
   const listeners = new Map()
   const database = {
-    transaction() {
-      const index = ++transactionCount
+    transaction(_storeName, mode) {
       const transaction = {}
+      let wrote = false
+      let deleted = false
       const store = {
         get() {
           const request = {}
-          if (index === 1) {
+          const completeRead = () => {
+            request.result = databaseRecord
+            request.onsuccess()
+            if (mode === "readwrite" && !wrote && !deleted) queueMicrotask(() => transaction.oncomplete?.())
+          }
+          if (mode === "readonly" && firstReadPending) {
+            firstReadPending = false
             firstWriteRequest = request
             markFirstReadStarted()
           } else {
-            queueMicrotask(() => {
-              request.result = databaseRecord
-              request.onsuccess()
-              if (index === 3) queueMicrotask(() => transaction.oncomplete?.())
-            })
+            queueMicrotask(completeRead)
           }
           return request
         },
         put(record) {
+          wrote = true
           attemptedWrites.push(record)
-          if (index === 1) {
-            databaseRecord = record
-            queueMicrotask(() => transaction.oncomplete?.())
-          } else {
-            queueMicrotask(() => transaction.onabort?.())
-          }
+          databaseRecord = record
+          queueMicrotask(() => transaction.oncomplete?.())
         },
-        delete() { databaseRecord = null }
+        delete() {
+          deleted = true
+          databaseRecord = null
+          queueMicrotask(() => transaction.oncomplete?.())
+        },
       }
       transaction.objectStore = () => store
       return transaction
@@ -673,6 +797,15 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
     configurable: true,
     value: {
       Turbo: {},
+      navigator: {
+        locks: {
+          request(_name, callback) {
+            const current = lockQueue.then(callback)
+            lockQueue = current.then(() => undefined, () => undefined)
+            return current
+          }
+        }
+      },
       localStorage: {
         getItem: storageKey => localRecords.get(storageKey) || null,
         removeItem: storageKey => localRecords.delete(storageKey),
@@ -709,10 +842,10 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
     const submissionCutoff = controller.pendingCreateSubmissions[0].expectedVersion.updatedAt
     field.value = "# Edit after submitting"
     const pendingLaterWrite = controller.persistLocalDraft()
-    assert.equal(await pendingLaterWrite, true)
-    const laterRecord = JSON.parse(localRecords.get(storageKey))
-    assert.equal(laterRecord.snapshot, "# Edit after submitting")
-    assert.ok(laterRecord.updatedAt > submissionCutoff)
+    let laterWriteFinished = false
+    pendingLaterWrite.then(() => { laterWriteFinished = true })
+    await Promise.resolve()
+    assert.equal(laterWriteFinished, false, "same-key writes wait for the in-flight storage transaction")
 
     const formSubmission = {}
     listeners.get("turbo:submit-start")({ detail: { formSubmission } })
@@ -725,12 +858,13 @@ test("successful Create cleanup waits for captured writes and preserves post-sub
     firstWriteRequest.result = databaseRecord
     firstWriteRequest.onsuccess()
     assert.equal(await pendingEarlierWrite, true)
+    assert.equal(await pendingLaterWrite, true)
     const delayedWrite = attemptedWrites.find(record => record.snapshot === "# Earlier in-flight edit")
     assert.ok(delayedWrite.updatedAt < submissionCutoff, "the delayed write keeps its request-time ordering")
     await submitEnd
 
-    assert.equal(databaseRecord, null, "the captured pre-submit IndexedDB version is removed")
-    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Edit after submitting", "the later fallback edit survives")
+    assert.equal(databaseRecord.snapshot, "# Edit after submitting", "the later IndexedDB edit survives submit cleanup")
+    assert.ok(databaseRecord.updatedAt > submissionCutoff)
   } finally {
     Date.now = previousNow
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
@@ -1724,7 +1858,7 @@ test("new-work restore adopts a legacy global draft once", async () => {
       if (key === sessionKey) return adoptedTarget
       return legacyRecord
     },
-    writeDraft: async record => {
+    writeDraftInOrder: async record => {
       written.push(record)
       adoptedTarget = record
       return true
@@ -1783,7 +1917,7 @@ test("new-work draft keys are scoped per browser tab", () => {
   }
 })
 
-test("new-work drafts fall back to a shared key when session storage throws", () => {
+test("new-work drafts use an isolated page key when session storage throws", () => {
   const controller = new autosave.default()
   Object.assign(controller, {
     element: { querySelector: () => null },
@@ -1809,7 +1943,7 @@ test("new-work drafts fall back to a shared key when session storage throws", ()
 
   try {
     controller.connect()
-    assert.equal(controller.localDraftKey, "document:new:/documents/new:shared")
+    assert.match(controller.localDraftKey, /^document:new:\/documents\/new:(?!shared$).+/)
   } finally {
     globalThis.window = originalWindow
   }

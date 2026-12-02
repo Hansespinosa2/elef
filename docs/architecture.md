@@ -141,6 +141,11 @@ edit before using its resulting text. `hasPendingEditorEdits` and
 also waits for edits already in flight before selecting its snapshot. A flush
 result describes the snapshot handled by its persistence attempt; newer edits
 can leave the session dirty.
+Web recovery drafts are browser-local and owned by the Rails autosave host.
+Same-key writes and deletes use the browser Web Locks API when available;
+request timestamps and stored-version checks keep delayed writes from replacing
+newer drafts. New-work drafts use a per-tab session token, with a page-scoped
+fallback when session storage is blocked so separate tabs do not share a key.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit
