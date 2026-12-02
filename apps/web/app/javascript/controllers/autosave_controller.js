@@ -30,6 +30,7 @@ const draftDatabaseUpdatedAtByKey = new Map()
 const draftLocalStorageUpdatedAtByKey = new Map()
 const draftOperationFenceByKey = new Map()
 const draftWriteQueuesByKey = new Map()
+const draftOperationReservationQueuesByKey = new Map()
 const pendingDraftWorkByKey = new Map()
 const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 let lastDraftMetadataPruneAt = 0
@@ -118,10 +119,17 @@ function draftDeletionTombstone(key, record, highWater = 0, scope = "all", opera
   return tombstone
 }
 
-function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteLock) {
+function pruneStoredDraftMetadata(
+  storage,
+  now,
+  databasePromise,
+  withDraftWriteLock,
+  withDraftOperationReservationLock
+) {
   if (typeof storage?.key !== "function" || typeof storage?.getItem !== "function" ||
     typeof storage?.removeItem !== "function" || !Number.isFinite(Number(storage.length)) ||
-    typeof withDraftWriteLock !== "function") return Promise.resolve(false)
+    typeof withDraftWriteLock !== "function" ||
+    typeof withDraftOperationReservationLock !== "function") return Promise.resolve(false)
 
   const keys = []
   const length = Number(storage.length)
@@ -163,8 +171,10 @@ function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteL
     let transaction
     let recordRead = false
     let lockRead = !databaseLock
+    let sequenceRead = false
     let record = null
     let lockRecord = null
+    let sequenceRecord = null
     let removable = false
     let settled = false
     const finish = result => {
@@ -173,7 +183,7 @@ function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteL
       resolve(result)
     }
     const deleteIfAuthorized = () => {
-      if (!recordRead || !lockRead) return
+      if (!recordRead || !lockRead || !sequenceRead) return
       if (databaseLock && (lockRecord?.token !== databaseLock.token ||
         Number(lockRecord.expiresAt) <= Date.now())) {
         try { transaction.abort() } catch {}
@@ -183,7 +193,17 @@ function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteL
         !isExpiredDraftTombstone(record, now))) return
       removable = true
       if (record) transaction.objectStore(STORE_NAME).delete(draftKey)
-      transaction.objectStore(STORE_NAME).delete(`${DRAFT_DATABASE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
+      if (sequenceRecord) {
+        const updatedAt = Number(sequenceRecord.updatedAt)
+        if (!Number.isFinite(updatedAt)) {
+          // A sequence written before timestamps were introduced gets one
+          // recovery lifetime to age out. It may belong to a writer that
+          // already reserved an order and is waiting for this mutation lock.
+          transaction.objectStore(STORE_NAME).put({ ...sequenceRecord, updatedAt: now })
+        } else if (now - updatedAt > NEW_WORK_DRAFT_TTL_MS) {
+          transaction.objectStore(STORE_NAME).delete(sequenceRecord.key)
+        }
+      }
     }
     try {
       transaction = database.transaction(STORE_NAME, "readwrite")
@@ -209,6 +229,15 @@ function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteL
         lockRequest.onerror = () => {
           try { transaction.abort() } catch { finish(false) }
         }
+      }
+      const sequenceRequest = store.get(`${DRAFT_DATABASE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
+      sequenceRequest.onsuccess = () => {
+        sequenceRecord = sequenceRequest.result || null
+        sequenceRead = true
+        deleteIfAuthorized()
+      }
+      sequenceRequest.onerror = () => {
+        try { transaction.abort() } catch { finish(false) }
       }
     } catch {
       finish(false)
@@ -237,6 +266,31 @@ function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteL
     }
   })
 
+  const pruneLocalStorageSequence = draftKey => {
+    const sequenceKey = `${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`
+    const sequence = read(sequenceKey)
+    if (!sequence) {
+      try {
+        storage.removeItem(sequenceKey)
+        return true
+      } catch {
+        return false
+      }
+    }
+    const updatedAt = Number(sequence.updatedAt)
+    try {
+      if (!Number.isFinite(updatedAt)) {
+        // Keep legacy counters until a full idle recovery lifetime has passed.
+        storage.setItem(sequenceKey, JSON.stringify({ ...sequence, updatedAt: now }))
+      } else if (now - updatedAt > NEW_WORK_DRAFT_TTL_MS) {
+        storage.removeItem(sequenceKey)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
   return (async () => {
     let complete = true
     for (const candidate of candidates) {
@@ -247,46 +301,55 @@ function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteL
             complete = false
             return
           }
-          const current = read(candidate.key)
-          if (!isExpiredNewWorkTombstone(current, candidate.draftKey, now)) return
-          const currentDeletedAt = Number(current.deletedAt ?? current.updatedAt)
-          if (currentDeletedAt !== candidate.deletedAt) return
-
-          let database
-          try {
-            database = await databasePromise
-          } catch {
-            complete = false
-            return
-          }
-          if (!database) {
-            let indexedDBAvailable = true
-            try { indexedDBAvailable = Boolean(window.indexedDB) } catch {}
-            if (indexedDBAvailable) {
+          await withDraftOperationReservationLock(candidate.draftKey, async isReservationLockOwner => {
+            if (!isLockOwner() || !isReservationLockOwner()) {
               complete = false
               return
             }
-          } else if (!await deleteExpiredDatabaseMetadata(database, candidate.draftKey, isLockOwner.databaseLock)) {
-            complete = false
-            return
-          }
+            const current = read(candidate.key)
+            if (!isExpiredNewWorkTombstone(current, candidate.draftKey, now)) return
+            const currentDeletedAt = Number(current.deletedAt ?? current.updatedAt)
+            if (currentDeletedAt !== candidate.deletedAt) return
 
-          if (!isLockOwner()) {
-            complete = false
-            return
-          }
-          const latest = read(candidate.key)
-          if (!isExpiredNewWorkTombstone(latest, candidate.draftKey, now) ||
-            Number(latest.deletedAt ?? latest.updatedAt) !== candidate.deletedAt) return
-          storage.removeItem(candidate.key)
-          storage.removeItem(`${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(candidate.draftKey)}`)
-          draftUpdatedAtByKey.delete(candidate.draftKey)
-          draftRequestUpdatedAtByKey.delete(candidate.draftKey)
-          draftDatabaseUpdatedAtByKey.delete(candidate.draftKey)
-          draftLocalStorageUpdatedAtByKey.delete(candidate.draftKey)
-          draftOperationFenceByKey.delete(candidate.draftKey)
-          candidateHandled = true
-        }, databasePromise)
+            let database
+            try {
+              database = await databasePromise
+            } catch {
+              complete = false
+              return
+            }
+            if (!database) {
+              let indexedDBAvailable = true
+              try { indexedDBAvailable = Boolean(window.indexedDB) } catch {}
+              if (indexedDBAvailable) {
+                complete = false
+                return
+              }
+            } else if (!await deleteExpiredDatabaseMetadata(database, candidate.draftKey, isLockOwner.databaseLock)) {
+              complete = false
+              return
+            }
+
+            if (!isLockOwner() || !isReservationLockOwner()) {
+              complete = false
+              return
+            }
+            const latest = read(candidate.key)
+            if (!isExpiredNewWorkTombstone(latest, candidate.draftKey, now) ||
+              Number(latest.deletedAt ?? latest.updatedAt) !== candidate.deletedAt) return
+            if (!pruneLocalStorageSequence(candidate.draftKey)) {
+              complete = false
+              return
+            }
+            storage.removeItem(candidate.key)
+            draftUpdatedAtByKey.delete(candidate.draftKey)
+            draftRequestUpdatedAtByKey.delete(candidate.draftKey)
+            draftDatabaseUpdatedAtByKey.delete(candidate.draftKey)
+            draftLocalStorageUpdatedAtByKey.delete(candidate.draftKey)
+            draftOperationFenceByKey.delete(candidate.draftKey)
+            candidateHandled = true
+          }, databasePromise)
+        }, databasePromise, null, false)
       } catch {
         complete = false
       }
@@ -313,27 +376,36 @@ function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteL
                 complete = false
                 return
               }
-              if (!await deleteExpiredDatabaseMetadata(database, draftKey, isLockOwner.databaseLock)) {
-                complete = false
-                return
-              }
-              if (!isLockOwner()) {
-                complete = false
-                return
-              }
-              const localKey = `elef.draft.${draftKey}`
-              const localRecord = read(localKey)
-              if (!localRecord || isExpiredNewWorkTombstone(localRecord, draftKey, now)) {
-                if (localRecord) storage.removeItem(localKey)
-                storage.removeItem(`${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
-                draftUpdatedAtByKey.delete(draftKey)
-                draftRequestUpdatedAtByKey.delete(draftKey)
-                draftDatabaseUpdatedAtByKey.delete(draftKey)
-                draftLocalStorageUpdatedAtByKey.delete(draftKey)
-                draftOperationFenceByKey.delete(draftKey)
-              }
-              candidateHandled = true
-            }, databasePromise)
+              await withDraftOperationReservationLock(draftKey, async isReservationLockOwner => {
+                if (!isLockOwner() || !isReservationLockOwner()) {
+                  complete = false
+                  return
+                }
+                if (!await deleteExpiredDatabaseMetadata(database, draftKey, isLockOwner.databaseLock)) {
+                  complete = false
+                  return
+                }
+                if (!isLockOwner() || !isReservationLockOwner()) {
+                  complete = false
+                  return
+                }
+                const localKey = `elef.draft.${draftKey}`
+                const localRecord = read(localKey)
+                if (!localRecord || isExpiredNewWorkTombstone(localRecord, draftKey, now)) {
+                  if (!pruneLocalStorageSequence(draftKey)) {
+                    complete = false
+                    return
+                  }
+                  if (localRecord) storage.removeItem(localKey)
+                  draftUpdatedAtByKey.delete(draftKey)
+                  draftRequestUpdatedAtByKey.delete(draftKey)
+                  draftDatabaseUpdatedAtByKey.delete(draftKey)
+                  draftLocalStorageUpdatedAtByKey.delete(draftKey)
+                  draftOperationFenceByKey.delete(draftKey)
+                }
+                candidateHandled = true
+              }, databasePromise)
+            }, databasePromise, null, false)
           } catch {
             complete = false
           }
@@ -506,7 +578,8 @@ export default class extends Controller {
         window.localStorage,
         now,
         this.database,
-        this.withDraftWriteLock.bind(this)
+        this.withDraftWriteLock.bind(this),
+        this.withDraftOperationReservationLock.bind(this)
       )).then(complete => {
         if (complete) lastDraftMetadataPruneAt = now
         return complete
@@ -1903,7 +1976,13 @@ export default class extends Controller {
       }, databasePromise, sharedOperationOrder)
   }
 
-  withDraftWriteLock(key, callback, databasePromise = this.database, sharedOperationOrder = null) {
+  withDraftWriteLock(
+    key,
+    callback,
+    databasePromise = this.database,
+    sharedOperationOrder = null,
+    reserveOperationOrder = true
+  ) {
     let locks
     try {
       locks = typeof window === "undefined" ? null : window.navigator?.locks
@@ -1911,7 +1990,13 @@ export default class extends Controller {
       locks = null
     }
     if (typeof locks?.request !== "function") {
-      return this.withFallbackDraftWriteLock(key, callback, databasePromise, sharedOperationOrder)
+      return this.withFallbackDraftWriteLock(
+        key,
+        callback,
+        databasePromise,
+        sharedOperationOrder,
+        reserveOperationOrder
+      )
     }
 
     let callbackStarted = false
@@ -1922,7 +2007,7 @@ export default class extends Controller {
           isLockOwner.operationOrder = order
           return callback(isLockOwner)
         }
-        if (operationOrder) return run(operationOrder)
+        if (operationOrder || !reserveOperationOrder) return run(operationOrder)
         return Promise.resolve(this.nextDraftOperationOrder(key, databasePromise)).then(run)
       })
 
@@ -1932,12 +2017,63 @@ export default class extends Controller {
         ? Promise.resolve(sharedOperationOrder).then(operationOrder => requestLock(operationOrder))
         : requestLock(null)
     } catch (_error) {
-      return this.withFallbackDraftWriteLock(key, callback, databasePromise, sharedOperationOrder)
+      return this.withFallbackDraftWriteLock(
+        key,
+        callback,
+        databasePromise,
+        sharedOperationOrder,
+        reserveOperationOrder
+      )
     }
     return Promise.resolve(requested).catch(error => {
       if (callbackStarted) throw error
-      return this.withFallbackDraftWriteLock(key, callback, databasePromise, sharedOperationOrder)
+      return this.withFallbackDraftWriteLock(
+        key,
+        callback,
+        databasePromise,
+        sharedOperationOrder,
+        reserveOperationOrder
+      )
     })
+  }
+
+  async withDraftOperationReservationLock(key, callback, databasePromise = this.database) {
+    const queueKey = String(key)
+    const previous = draftOperationReservationQueuesByKey.get(queueKey) || Promise.resolve()
+    let releaseQueue
+    const current = new Promise(resolve => { releaseQueue = resolve })
+    draftOperationReservationQueuesByKey.set(queueKey, current)
+    await previous.catch(() => {})
+    try {
+      let locks
+      try { locks = typeof window === "undefined" ? null : window.navigator?.locks } catch {}
+      if (typeof locks?.request === "function") {
+        let callbackStarted = false
+        try {
+          return await locks.request(`elef-draft-order:${key}`, () => {
+            callbackStarted = true
+            return callback(() => true)
+          })
+        } catch (error) {
+          if (callbackStarted) throw error
+        }
+      }
+
+      const reservationKey = `__elef_draft_order_reservation__:${encodeURIComponent(key)}`
+      return await this.withFallbackStorageLock(
+        reservationKey,
+        callback,
+        databasePromise,
+        null,
+        false,
+        false
+      )
+    } finally {
+      releaseQueue()
+      if (draftOperationReservationQueuesByKey.get(queueKey) === current) {
+        draftOperationReservationQueuesByKey.delete(queueKey)
+      }
+    }
   }
 
   async nextIndexedDbDraftOperationOrder(key, database) {
@@ -1957,7 +2093,7 @@ export default class extends Controller {
       const request = store.get(sequenceKey)
       request.onsuccess = () => {
         sequence = (Number(request.result?.sequence) || 0) + 1
-        store.put({ key: sequenceKey, sequence })
+        store.put({ key: sequenceKey, sequence, updatedAt: Date.now() })
       }
       request.onerror = () => {
         try { transaction.abort() } catch {}
@@ -1979,7 +2115,7 @@ export default class extends Controller {
       const generation = typeof current?.generation === "string" && current.generation
         ? current.generation
         : globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      storage.setItem(sequenceKey, JSON.stringify({ generation, sequence }))
+      storage.setItem(sequenceKey, JSON.stringify({ generation, sequence, updatedAt: Date.now() }))
       return { kind: "localStorage", generation, sequence }
     } catch (error) {
       const unavailable = new Error("Could not register localStorage draft operation order.", { cause: error })
@@ -2019,22 +2155,8 @@ export default class extends Controller {
       }
     }
 
-    let locks
-    try { locks = typeof window === "undefined" ? null : window.navigator?.locks } catch {}
-    if (typeof locks?.request === "function") {
-      try { return await locks.request(`elef-draft-order:${key}`, reserveSequence) } catch {}
-    }
-
-    const reservationKey = `__elef_draft_order_reservation__:${encodeURIComponent(key)}`
     try {
-      return await this.withFallbackStorageLock(
-        reservationKey,
-        reserveSequence,
-        databasePromise,
-        null,
-        false,
-        false
-      )
+      return await this.withDraftOperationReservationLock(key, reserveSequence, databasePromise)
     } catch {
       // Without a shared worker, writable localStorage, or an already-open
       // IndexedDB connection, there is no cross-context order to claim.
@@ -2058,7 +2180,13 @@ export default class extends Controller {
       .then(sharedOrder => sharedOrder || this.reserveFallbackDraftOperationOrder(key, databasePromise))
   }
 
-  async withFallbackDraftWriteLock(key, callback, databasePromise = this.database, sharedOperationOrder = null) {
+  async withFallbackDraftWriteLock(
+    key,
+    callback,
+    databasePromise = this.database,
+    sharedOperationOrder = null,
+    reserveOperationOrder = true
+  ) {
     const queueKey = String(key)
     const previous = draftWriteQueuesByKey.get(queueKey) || Promise.resolve()
     let releaseQueue
@@ -2071,10 +2199,16 @@ export default class extends Controller {
         return await this.withFallbackStorageLock(queueKey, isLockOwner => {
           callbackStarted = true
           return callback(isLockOwner)
-        }, databasePromise, sharedOperationOrder)
+        }, databasePromise, sharedOperationOrder, reserveOperationOrder)
       } catch (error) {
         if (callbackStarted || error?.code !== "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE") throw error
-        return await this.withIndexedDbDraftLock(queueKey, callback, databasePromise, sharedOperationOrder)
+        return await this.withIndexedDbDraftLock(
+          queueKey,
+          callback,
+          databasePromise,
+          sharedOperationOrder,
+          reserveOperationOrder
+        )
       }
     } finally {
       releaseQueue()
@@ -2082,7 +2216,13 @@ export default class extends Controller {
     }
   }
 
-  async withIndexedDbDraftLock(key, callback, databasePromise = this.database, sharedOperationOrder = null) {
+  async withIndexedDbDraftLock(
+    key,
+    callback,
+    databasePromise = this.database,
+    sharedOperationOrder = null,
+    reserveOperationOrder = true
+  ) {
     const requestOrder = await Promise.resolve(sharedOperationOrder).catch(() => null)
     let database
     try {
@@ -2123,7 +2263,9 @@ export default class extends Controller {
     })
 
     let acquired = false
-    const operationOrder = requestOrder || await this.nextIndexedDbDraftOperationOrder(key, database)
+    const operationOrder = requestOrder || (reserveOperationOrder
+      ? await this.nextIndexedDbDraftOperationOrder(key, database)
+      : null)
     while (Date.now() < deadline) {
       const requestedExpiry = Date.now() + DRAFT_WRITE_LOCK_LEASE_MS
       acquired = await updateLock((store, current) => {

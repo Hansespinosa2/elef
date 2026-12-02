@@ -1829,6 +1829,7 @@ test("metadata pruning expires new-work tombstones and counters across both stor
   const now = Date.now()
   const expiredKey = "document:new:/documents/new:expired-metadata"
   const databaseOnlyExpiredKey = "document:new:/documents/new:database-only-expired-metadata"
+  const databaseReservedKey = "document:new:/documents/new:database-reserved-before-prune"
   const recentDatabaseFenceKey = "document:new:/documents/new:recent-database-fence"
   const retainedKey = "document:42:retained-tombstone"
   const recentKey = "document:new:/documents/new:recent-metadata"
@@ -1849,8 +1850,16 @@ test("metadata pruning expires new-work tombstones and counters across both stor
       deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
       operationFence: { kind: "localStorage", generation: "expired-generation", sequence: 4 }
     })],
-    [expiredSequenceKey, JSON.stringify({ generation: "expired-generation", sequence: 4 })],
-    [databaseOnlySequenceKey, JSON.stringify({ generation: "database-only-generation", sequence: 5 })],
+    [expiredSequenceKey, JSON.stringify({
+      generation: "expired-generation",
+      sequence: 4,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    })],
+    [databaseOnlySequenceKey, JSON.stringify({
+      generation: "database-only-generation",
+      sequence: 5,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    })],
     [`elef.draft.${legacyExpiredKey}`, JSON.stringify({
       key: legacyExpiredKey,
       deleted: true,
@@ -1884,7 +1893,11 @@ test("metadata pruning expires new-work tombstones and counters across both stor
       deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
       operationFence: { kind: "localStorage", generation: "expired-generation", sequence: 4 }
     }],
-    [databaseSequenceKey(expiredKey), { key: databaseSequenceKey(expiredKey), sequence: 4 }],
+    [databaseSequenceKey(expiredKey), {
+      key: databaseSequenceKey(expiredKey),
+      sequence: 4,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    }],
     [databaseOnlyExpiredKey, {
       key: databaseOnlyExpiredKey,
       deleted: true,
@@ -1892,7 +1905,22 @@ test("metadata pruning expires new-work tombstones and counters across both stor
       deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
       operationFence: { kind: "indexedDB", sequence: 5 }
     }],
-    [databaseSequenceKey(databaseOnlyExpiredKey), { key: databaseSequenceKey(databaseOnlyExpiredKey), sequence: 5 }],
+    [databaseSequenceKey(databaseOnlyExpiredKey), {
+      key: databaseSequenceKey(databaseOnlyExpiredKey),
+      sequence: 5,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    }],
+    [databaseReservedKey, {
+      key: databaseReservedKey,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    }],
+    [databaseSequenceKey(databaseReservedKey), {
+      key: databaseSequenceKey(databaseReservedKey),
+      sequence: 8,
+      updatedAt: now
+    }],
     [recentDatabaseFenceKey, {
       key: recentDatabaseFenceKey,
       deleted: true,
@@ -1926,9 +1954,15 @@ test("metadata pruning expires new-work tombstones and counters across both stor
     assert.equal(databaseRecords.has(databaseSequenceKey(expiredKey)), false)
     assert.equal(databaseRecords.has(databaseOnlyExpiredKey), false, "expired IndexedDB-only fences are also removed")
     assert.equal(databaseRecords.has(databaseSequenceKey(databaseOnlyExpiredKey)), false)
+    assert.equal(databaseRecords.has(databaseReservedKey), false)
+    assert.equal(databaseRecords.get(databaseSequenceKey(databaseReservedKey)).sequence, 8,
+      "a recently reserved IndexedDB order remains after its tombstone is pruned")
+    const laterDatabaseOrder = await controller.nextIndexedDbDraftOperationOrder(databaseReservedKey, database)
+    assert.equal(laterDatabaseOrder.sequence, 9)
     assert.equal(records.has(databaseOnlySequenceKey), false)
     assert.equal(records.has(`elef.draft.${legacyExpiredKey}`), false)
-    assert.equal(records.has(legacyExpiredSequenceKey), false)
+    assert.equal(records.has(legacyExpiredSequenceKey), true, "legacy sequence counters get one recovery lifetime before pruning")
+    assert.ok(JSON.parse(records.get(legacyExpiredSequenceKey)).updatedAt >= now)
     assert.equal(records.has(`elef.draft.${recentDatabaseFenceKey}`), true, "a newer IndexedDB fence keeps local ordering metadata")
     assert.equal(records.has(`elef.draft-operation.${encodeURIComponent(recentDatabaseFenceKey)}`), true)
     assert.equal(databaseRecords.has(recentDatabaseFenceKey), true)
@@ -1944,6 +1978,130 @@ test("metadata pruning expires new-work tombstones and counters across both stor
     assert.notEqual(restartedOrder.generation, "expired-generation")
     assert.equal(restartedOrder.sequence, 1)
   } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("metadata pruning retains a recently reserved order until its delayed write commits", async () => {
+  const now = Date.now()
+  const key = "document:new:/documents/new:reserved-before-prune"
+  const storageKey = `elef.draft.${key}`
+  const sequenceKey = `elef.draft-operation.${encodeURIComponent(key)}`
+  const records = new Map([
+    [storageKey, JSON.stringify({
+      key,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    })]
+  ])
+  const databaseRecords = new Map()
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: localStorageFor(records), indexedDB: {} }
+  })
+  const controller = new autosave.default()
+  controller.database = Promise.resolve(database)
+  const reservedOrder = controller.nextLocalStorageDraftOperationOrder(key)
+  controller.reserveDraftOperationOrder = async () => reservedOrder
+
+  try {
+    await controller.pruneLocalDraftMetadata(true)
+
+    assert.equal(records.has(storageKey), false, "the expired tombstone is removed")
+    const retainedSequence = JSON.parse(records.get(sequenceKey))
+    assert.equal(retainedSequence.generation, reservedOrder.generation)
+    assert.equal(retainedSequence.sequence, reservedOrder.sequence)
+
+    const pendingWrite = controller.writeDraftInOrder({
+      key,
+      snapshot: "# Delayed but already ordered",
+      values: ["# Delayed but already ordered"],
+      updatedAt: now,
+      requestUpdatedAt: now,
+      requestContextId: "reserved-before-prune"
+    }, Promise.resolve(database))
+    assert.equal(await pendingWrite, true)
+    const laterOrder = controller.nextLocalStorageDraftOperationOrder(key)
+    assert.equal(laterOrder.generation, reservedOrder.generation)
+    assert.equal(laterOrder.sequence, reservedOrder.sequence + 1)
+    assert.equal(databaseRecords.get(key).snapshot, "# Delayed but already ordered")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("metadata pruning waits for an in-flight localStorage order reservation", async () => {
+  const now = Date.now()
+  const key = "document:new:/documents/new:reservation-lock-race"
+  const storageKey = `elef.draft.${key}`
+  const sequenceKey = `elef.draft-operation.${encodeURIComponent(key)}`
+  const records = new Map([
+    [storageKey, JSON.stringify({
+      key,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    })]
+  ])
+  const database = indexedDbFor(new Map())
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: localStorageFor(records), indexedDB: {} }
+  })
+  const controller = new autosave.default()
+  controller.database = Promise.resolve(database)
+  const nextLocalOrder = controller.nextLocalStorageDraftOperationOrder.bind(controller)
+  const orderReservationEntered = deferred()
+  const releaseOrderReservation = deferred()
+  const pruneReachedReservationLock = deferred()
+  const withReservationLock = controller.withDraftOperationReservationLock.bind(controller)
+  let reservationLockCalls = 0
+  controller.nextLocalStorageDraftOperationOrder = async (...args) => {
+    orderReservationEntered.resolve()
+    await releaseOrderReservation.promise
+    return nextLocalOrder(...args)
+  }
+  controller.withDraftOperationReservationLock = (...args) => {
+    reservationLockCalls += 1
+    if (reservationLockCalls === 2) pruneReachedReservationLock.resolve()
+    return withReservationLock(...args)
+  }
+
+  try {
+    const pendingOrder = controller.reserveFallbackDraftOperationOrder(key, Promise.resolve(database))
+    await orderReservationEntered.promise
+    const pruning = controller.pruneLocalDraftMetadata(true)
+    await pruneReachedReservationLock.promise
+    assert.equal(records.has(storageKey), true, "pruning waits while another reservation owns the ordering lock")
+
+    releaseOrderReservation.resolve()
+    const reservedOrder = await pendingOrder
+    await pruning
+    assert.equal(records.has(storageKey), false, "the expired tombstone is removed after reservation completes")
+    const retainedSequence = JSON.parse(records.get(sequenceKey))
+    assert.equal(retainedSequence.generation, reservedOrder.generation)
+    assert.equal(retainedSequence.sequence, reservedOrder.sequence)
+
+    controller.reserveDraftOperationOrder = async () => reservedOrder
+    assert.equal(await controller.writeDraftInOrder({
+      key,
+      snapshot: "# Reserved before pruning",
+      values: ["# Reserved before pruning"],
+      updatedAt: now,
+      requestUpdatedAt: now,
+      requestContextId: "reservation-lock-race"
+    }, Promise.resolve(database)), true)
+    const laterOrder = nextLocalOrder(key)
+    assert.equal(laterOrder.generation, reservedOrder.generation)
+    assert.equal(laterOrder.sequence, reservedOrder.sequence + 1)
+  } finally {
+    releaseOrderReservation.resolve()
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
   }

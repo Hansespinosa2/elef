@@ -183,11 +183,16 @@ hide a surviving draft in the other. Ordinary draft deletion also reserves its
 operation order before the mutation lock, so delayed earlier work stays fenced.
 Expired lock slots are removed after their lease. Tab-scoped new-work
 tombstones and their per-backend sequence counters are pruned after the
-seven-day recovery lifetime under the per-key lock. A newer tombstone or live
-record in either backend keeps the local ordering metadata; expired tombstones
-and counters are removed together across localStorage and IndexedDB. Older
-tombstones without `deletedAt` use their stored update version for that age
-check. Pruning is retried when either store cannot be checked safely.
+seven-day idle lifetime under the per-key lock. Sequence reservations carry
+their own update time, and pruning also takes the per-key reservation lock
+before removing localStorage counters. This preserves an order already
+reserved by a writer waiting for the mutation lock. IndexedDB counters are
+checked and removed in the same transaction as their tombstone. Legacy
+counters without update times receive one full recovery lifetime before they
+can be removed. A newer tombstone or live record in either backend keeps the
+local ordering metadata. Older tombstones without `deletedAt` use their stored
+update version for that age check. Pruning is retried when either store cannot
+be checked safely.
 Persisted-work tombstones and their sequence counters remain as durable
 deletion fences.
 Before a destructive final flush, hosts block new editor edits, await edits
