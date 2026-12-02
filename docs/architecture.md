@@ -172,6 +172,9 @@ fixed request-time cutoff plus separate per-backend stored-version boundaries.
 This blocks delayed pre-submit writes while preserving post-submit drafts when
 a context's request clock lags, and a tombstone in one backend does not hide a
 surviving draft in the other.
+Ordinary draft deletion also stamps its lock-reserved operation order at
+request time, so a later recovery write passes the fence while earlier delayed
+work remains fenced.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit
