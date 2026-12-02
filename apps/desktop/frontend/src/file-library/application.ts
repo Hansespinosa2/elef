@@ -5,6 +5,7 @@ import { measurePaintedAction } from "./performance_measurement.js"
 import { createRequestGuard } from "./request_identity.js"
 import { createWorkSession, createTitleSaveFlow, setupAppToolbar, CREATE_WORK_EVENT, chordDisplay, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, shortcutById } from "@elef/client"
 import type { ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand } from "@elef/client"
+import type { WorkId } from "@elef/contracts"
 import { createCodeMirrorBinding } from "./editor_binding.js"
 import { followHeadingTitleAfterSave } from "./follow_heading_title.js"
 import { deleteActiveWorkSafely } from "./delete_active_work.js"
@@ -1564,7 +1565,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // the live URL so a reload restores the same filter.
     libraryHost = createLibraryHost(status)
     const deleteWork = libraryHost.library.deleteWork.bind(libraryHost.library)
-    libraryHost.library.deleteWork = async workId => {
+    libraryHost.library.deleteWork = async (workId: WorkId) => {
       const activeSession = activeWorkFolder?.id === workId ? saveFlow : null
       if (!activeSession) return deleteWork(workId)
       return deleteActiveWorkSafely({
