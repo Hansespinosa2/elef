@@ -32,17 +32,28 @@ function submitEvent(submitter) {
 
 function submitForm(submitted) {
   const listeners = new Map()
-  return {
+  const form = {
     inert: false,
     querySelector: () => null,
     dispatchEvent() {},
     requestSubmit(submitter) { submitted.push(submitter) },
-    addEventListener(name, handler) { listeners.set(name, handler) },
-    removeEventListener(name, handler) {
-      if (listeners.get(name) === handler) listeners.delete(name)
+    addEventListener(name, handler) {
+      const handlers = listeners.get(name) || []
+      handlers.push(handler)
+      listeners.set(name, handlers)
     },
-    submitEnd() { listeners.get("turbo:submit-end")?.() }
+    removeEventListener(name, handler) {
+      const handlers = listeners.get(name) || []
+      const index = handlers.indexOf(handler)
+      if (index >= 0) handlers.splice(index, 1)
+      if (handlers.length === 0) listeners.delete(name)
+    },
+    dispatch(name, event) { for (const handler of listeners.get(name) || []) handler(event) },
+    submitEnd(detail, formSubmission) {
+      form.dispatch("turbo:submit-end", { detail: { ...detail, formSubmission } })
+    }
   }
+  return form
 }
 
 function connectAutosaveForSubmit(form, flow, saveEnabledValue) {
@@ -394,7 +405,9 @@ test("disconnect keeps IndexedDB open until a successful new-work submission cle
     controller.disconnect()
     assert.equal(closed, 0)
 
-    listeners.get("turbo:submit-end")({ detail: { success: true } })
+    const formSubmission = {}
+    listeners.get("turbo:submit-start")({ detail: { formSubmission } })
+    listeners.get("turbo:submit-end")({ detail: { success: true, formSubmission } })
     await deleteStarted
     assert.notEqual(controller.database, null)
     assert.equal(closed, 0)
@@ -1416,9 +1429,22 @@ test("new-work drafts fall back to a shared key when session storage throws", ()
 })
 
 function submitFixture() {
-  const listeners = {}
+  const listeners = new Map()
   const deletedKeys = []
-  const form = { addEventListener: (type, listener) => { listeners[type] = listener } }
+  const form = {
+    addEventListener(type, listener) {
+      const handlers = listeners.get(type) || []
+      handlers.push(listener)
+      listeners.set(type, handlers)
+    },
+    removeEventListener(type, listener) {
+      const handlers = listeners.get(type) || []
+      const index = handlers.indexOf(listener)
+      if (index >= 0) handlers.splice(index, 1)
+      if (handlers.length === 0) listeners.delete(type)
+    },
+    dispatch(type, event) { for (const listener of listeners.get(type) || []) listener(event) }
+  }
   const controller = new autosave.default()
   Object.assign(controller, {
     element: form,
@@ -1426,7 +1452,7 @@ function submitFixture() {
     localDraftKey: "document:new:/documents/new:tab-1",
     deleteDraft: async key => { deletedKeys.push(key); return true }
   })
-  return { controller, listeners, deletedKeys }
+  return { controller, form, listeners, deletedKeys }
 }
 
 test("submit clears the new-work draft only after a successful create", () => {
@@ -1437,14 +1463,52 @@ test("submit clears the new-work draft only after a successful create", () => {
     const failed = submitFixture()
     failed.controller.submit({})
     assert.deepEqual(failed.deletedKeys, [])
-    assert.equal(typeof failed.listeners["turbo:submit-end"], "function")
-    failed.listeners["turbo:submit-end"]({ detail: { success: false } })
+    assert.equal(failed.listeners.get("turbo:submit-end").length, 1)
+    const failedSubmission = {}
+    failed.form.dispatch("turbo:submit-start", { detail: { formSubmission: failedSubmission } })
+    failed.form.dispatch("turbo:submit-end", { detail: { success: false, formSubmission: failedSubmission } })
     assert.deepEqual(failed.deletedKeys, [])
 
     const succeeded = submitFixture()
     succeeded.controller.submit({})
-    succeeded.listeners["turbo:submit-end"]({ detail: { success: true } })
+    const successfulSubmission = {}
+    succeeded.form.dispatch("turbo:submit-start", { detail: { formSubmission: successfulSubmission } })
+    succeeded.form.dispatch("turbo:submit-end", { detail: { success: true, formSubmission: successfulSubmission } })
     assert.deepEqual(succeeded.deletedKeys, ["document:new:/documents/new:tab-1"])
+  } finally {
+    globalThis.window = originalWindow
+  }
+})
+
+test("a failed superseded create attempt does not consume the later cleanup listener", async () => {
+  const originalWindow = globalThis.window
+  globalThis.window = { Turbo: {} }
+
+  try {
+    const fixture = submitFixture()
+    const firstSubmission = {}
+    const secondSubmission = {}
+    const field = { value: "# First draft" }
+    fixture.controller.fieldTargets = [field]
+    fixture.controller.deleteDraft = async (key, database, canDelete, expectedVersion) => {
+      fixture.deletedKeys.push({ key, expectedVersion })
+      return true
+    }
+
+    fixture.controller.submit({})
+    fixture.form.dispatch("turbo:submit-start", { detail: { formSubmission: firstSubmission } })
+    field.value = "# Second draft"
+    fixture.controller.submit({})
+    fixture.form.dispatch("turbo:submit-start", { detail: { formSubmission: secondSubmission } })
+    assert.equal(fixture.listeners.get("turbo:submit-end").length, 1)
+
+    fixture.form.dispatch("turbo:submit-end", { detail: { success: false, formSubmission: firstSubmission } })
+    await Promise.resolve()
+    assert.deepEqual(fixture.deletedKeys, [])
+
+    fixture.form.dispatch("turbo:submit-end", { detail: { success: true, formSubmission: secondSubmission } })
+    await Promise.resolve()
+    assert.deepEqual(fixture.deletedKeys, [{ key: "document:new:/documents/new:tab-1", expectedVersion: "# Second draft" }])
   } finally {
     globalThis.window = originalWindow
   }
@@ -1545,7 +1609,9 @@ test("a delayed successful submit cleanup cannot delete a reconnected draft", as
     controller.localDraftKey = "document:new:/documents/new:tab-1"
     sourceField.value = "# New draft"
     controller.database = Promise.resolve({ id: "new database" })
-    listeners.get("turbo:submit-end")({ detail: { success: true } })
+    const formSubmission = {}
+    listeners.get("turbo:submit-start")({ detail: { formSubmission } })
+    listeners.get("turbo:submit-end")({ detail: { success: true, formSubmission } })
     const started = await removalStarted
     removal.resolve()
     await pendingSubmitEnd

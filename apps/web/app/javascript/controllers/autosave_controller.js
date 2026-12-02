@@ -33,6 +33,8 @@ export default class extends Controller {
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
     this.pendingSubmitOperation = null
+    this.pendingCreateSubmissions ??= []
+    this.pendingSubmitEnds ??= new Set()
     this.pendingSubmitWasInert = null
     this.disconnecting = false
     this.restoreSubmitInputBeforeCache = () => {
@@ -108,7 +110,7 @@ export default class extends Controller {
     }
     // Draft adoption and successful new-work submission can each span several
     // IndexedDB operations. Keep the handle available through both sequences.
-    const pendingWork = [this.restorePromise, this.pendingSubmitEnd].filter(Boolean)
+    const pendingWork = [this.restorePromise, ...(this.pendingSubmitEnds || [])].filter(Boolean)
     if (pendingWork.length > 0) {
       void Promise.allSettled(pendingWork).then(closeDatabase)
     } else {
@@ -751,6 +753,8 @@ export default class extends Controller {
   // would strand the work when a 422 re-render is followed by a crash before
   // the next keystroke.
   clearDraftAfterSuccessfulSubmit() {
+    this.pendingCreateSubmissions ??= []
+    this.pendingSubmitEnds ??= new Set()
     const form = this.element
     const session = this.flow
     const draftKey = this.localDraftKey
@@ -760,20 +764,87 @@ export default class extends Controller {
       this.clearLocalDraft(session, draftKey, database, snapshot)
       return
     }
+    const attempt = {
+      session,
+      draftKey,
+      database,
+      snapshot,
+      formSubmission: null,
+      finish: null,
+      startTimeout: null
+    }
     let finishSubmitEnd
     const pendingSubmitEnd = new Promise(resolve => { finishSubmitEnd = resolve })
+    attempt.finish = finishSubmitEnd
+    this.pendingCreateSubmissions.push(attempt)
+    this.pendingSubmitEnds.add(pendingSubmitEnd)
     this.pendingSubmitEnd = pendingSubmitEnd
-    form.addEventListener("turbo:submit-end", (submitEnd) => {
-      const finish = () => {
-        if (this.pendingSubmitEnd === pendingSubmitEnd) this.pendingSubmitEnd = null
-        finishSubmitEnd()
+    this.ensureCreateSubmitListeners(form)
+
+    // Turbo emits submit-start synchronously while handling the native submit
+    // event. Drop an attempt that another handler prevented before Turbo saw it.
+    attempt.startTimeout = setTimeout(() => {
+      if (!attempt.formSubmission) this.finishCreateSubmitAttempt(attempt, false)
+    }, 0)
+    pendingSubmitEnd.then(() => {
+      this.pendingSubmitEnds.delete(pendingSubmitEnd)
+      if (this.pendingSubmitEnd === pendingSubmitEnd) {
+        this.pendingSubmitEnd = Array.from(this.pendingSubmitEnds).pop() || null
       }
-      if (submitEnd?.detail?.success) {
-        void this.clearLocalDraft(session, draftKey, database, snapshot).then(finish, finish)
-      } else {
-        finish()
-      }
-    }, { once: true })
+    })
+  }
+
+  ensureCreateSubmitListeners(form) {
+    if (this.createSubmitListeners?.form === form) return
+    this.createSubmitListeners?.form.removeEventListener?.("turbo:submit-start", this.createSubmitListeners.onStart)
+    this.createSubmitListeners?.form.removeEventListener?.("turbo:submit-end", this.createSubmitListeners.onEnd)
+    const onStart = event => {
+      const formSubmission = event?.detail?.formSubmission
+      if (!formSubmission) return
+      const attempt = this.pendingCreateSubmissions.find(candidate => !candidate.formSubmission)
+      if (!attempt) return
+      attempt.formSubmission = formSubmission
+      clearTimeout(attempt.startTimeout)
+      attempt.startTimeout = null
+    }
+    const onEnd = event => {
+      const formSubmission = event?.detail?.formSubmission
+      const attempt = formSubmission
+        ? this.pendingCreateSubmissions.find(candidate => candidate.formSubmission === formSubmission)
+        : this.pendingCreateSubmissions.find(candidate => candidate.formSubmission)
+      if (!attempt) return
+      this.finishCreateSubmitAttempt(attempt, event?.detail?.success === true)
+    }
+    this.createSubmitListeners = { form, onStart, onEnd }
+    form.addEventListener("turbo:submit-start", onStart)
+    form.addEventListener("turbo:submit-end", onEnd)
+  }
+
+  finishCreateSubmitAttempt(attempt, success) {
+    const attempts = this.pendingCreateSubmissions || []
+    const index = attempts.indexOf(attempt)
+    if (index < 0) return
+    attempts.splice(index, 1)
+    clearTimeout(attempt.startTimeout)
+    attempt.startTimeout = null
+
+    if (attempts.length === 0 && this.createSubmitListeners) {
+      const { form, onStart, onEnd } = this.createSubmitListeners
+      form.removeEventListener?.("turbo:submit-start", onStart)
+      form.removeEventListener?.("turbo:submit-end", onEnd)
+      this.createSubmitListeners = null
+    }
+
+    const finish = () => attempt.finish?.()
+    if (!success) {
+      finish()
+      return
+    }
+    try {
+      Promise.resolve(this.clearLocalDraft(attempt.session, attempt.draftKey, attempt.database, attempt.snapshot)).then(finish, finish)
+    } catch {
+      finish()
+    }
   }
 
   // One-time migration from the pre-tab-scoping global new-work key. Returns
