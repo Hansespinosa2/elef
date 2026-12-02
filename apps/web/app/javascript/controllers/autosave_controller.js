@@ -167,7 +167,7 @@ function pruneStoredDraftMetadata(
     candidates.push({ key, draftKey, deletedAt })
   }
 
-  const deleteExpiredDatabaseMetadata = (database, draftKey, databaseLock) => new Promise(resolve => {
+  const pruneExpiredDatabaseMetadata = (database, draftKey, databaseLock) => new Promise(resolve => {
     let transaction
     let recordRead = false
     let lockRead = !databaseLock
@@ -175,7 +175,7 @@ function pruneStoredDraftMetadata(
     let record = null
     let lockRecord = null
     let sequenceRecord = null
-    let removable = false
+    let result = "error"
     let settled = false
     const finish = result => {
       if (settled) return
@@ -190,9 +190,10 @@ function pruneStoredDraftMetadata(
         return
       }
       if (record && (!isDeletedDraftRecord(record) || record.key !== draftKey ||
-        !isExpiredDraftTombstone(record, now))) return
-      removable = true
-      if (record) transaction.objectStore(STORE_NAME).delete(draftKey)
+        !isExpiredDraftTombstone(record, now))) {
+        result = "retained"
+        return
+      }
       if (sequenceRecord) {
         const updatedAt = Number(sequenceRecord.updatedAt)
         if (!Number.isFinite(updatedAt)) {
@@ -200,15 +201,22 @@ function pruneStoredDraftMetadata(
           // recovery lifetime to age out. It may belong to a writer that
           // already reserved an order and is waiting for this mutation lock.
           transaction.objectStore(STORE_NAME).put({ ...sequenceRecord, updatedAt: now })
+          result = "retained"
         } else if (now - updatedAt > NEW_WORK_DRAFT_TTL_MS) {
           transaction.objectStore(STORE_NAME).delete(sequenceRecord.key)
+        } else {
+          result = "retained"
         }
+      }
+      if (result !== "retained") {
+        if (record) transaction.objectStore(STORE_NAME).delete(draftKey)
+        result = "pruned"
       }
     }
     try {
       transaction = database.transaction(STORE_NAME, "readwrite")
-      transaction.oncomplete = () => finish(removable)
-      transaction.onabort = transaction.onerror = () => finish(false)
+      transaction.oncomplete = () => finish(result)
+      transaction.onabort = transaction.onerror = () => finish("error")
       const store = transaction.objectStore(STORE_NAME)
       const request = store.get(draftKey)
       request.onsuccess = () => {
@@ -217,7 +225,7 @@ function pruneStoredDraftMetadata(
         deleteIfAuthorized()
       }
       request.onerror = () => {
-        try { transaction.abort() } catch { finish(false) }
+        try { transaction.abort() } catch { finish("error") }
       }
       if (databaseLock) {
         const lockRequest = store.get(databaseLock.key)
@@ -227,7 +235,7 @@ function pruneStoredDraftMetadata(
           deleteIfAuthorized()
         }
         lockRequest.onerror = () => {
-          try { transaction.abort() } catch { finish(false) }
+          try { transaction.abort() } catch { finish("error") }
         }
       }
       const sequenceRequest = store.get(`${DRAFT_DATABASE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
@@ -237,10 +245,10 @@ function pruneStoredDraftMetadata(
         deleteIfAuthorized()
       }
       sequenceRequest.onerror = () => {
-        try { transaction.abort() } catch { finish(false) }
+        try { transaction.abort() } catch { finish("error") }
       }
     } catch {
-      finish(false)
+      finish("error")
     }
   })
 
@@ -266,25 +274,28 @@ function pruneStoredDraftMetadata(
     }
   })
 
-  const pruneLocalStorageSequence = draftKey => {
+  const inspectLocalStorageSequence = draftKey => {
     const sequenceKey = `${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`
     const sequence = read(sequenceKey)
-    if (!sequence) {
-      try {
-        storage.removeItem(sequenceKey)
-        return true
-      } catch {
-        return false
-      }
-    }
+    if (!sequence) return "stale"
     const updatedAt = Number(sequence.updatedAt)
     try {
       if (!Number.isFinite(updatedAt)) {
         // Keep legacy counters until a full idle recovery lifetime has passed.
         storage.setItem(sequenceKey, JSON.stringify({ ...sequence, updatedAt: now }))
+        return "recent"
       } else if (now - updatedAt > NEW_WORK_DRAFT_TTL_MS) {
-        storage.removeItem(sequenceKey)
+        return "stale"
       }
+      return "recent"
+    } catch {
+      return "error"
+    }
+  }
+
+  const removeLocalStorageSequence = draftKey => {
+    try {
+      storage.removeItem(`${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
       return true
     } catch {
       return false
@@ -311,6 +322,16 @@ function pruneStoredDraftMetadata(
             const currentDeletedAt = Number(current.deletedAt ?? current.updatedAt)
             if (currentDeletedAt !== candidate.deletedAt) return
 
+            const localSequenceStatus = inspectLocalStorageSequence(candidate.draftKey)
+            if (localSequenceStatus === "error") {
+              complete = false
+              return
+            }
+            if (localSequenceStatus === "recent") {
+              candidateHandled = true
+              return
+            }
+
             let database
             try {
               database = await databasePromise
@@ -325,9 +346,20 @@ function pruneStoredDraftMetadata(
                 complete = false
                 return
               }
-            } else if (!await deleteExpiredDatabaseMetadata(database, candidate.draftKey, isLockOwner.databaseLock)) {
-              complete = false
-              return
+            } else {
+              const databaseResult = await pruneExpiredDatabaseMetadata(
+                database,
+                candidate.draftKey,
+                isLockOwner.databaseLock
+              )
+              if (databaseResult === "error") {
+                complete = false
+                return
+              }
+              if (databaseResult === "retained") {
+                candidateHandled = true
+                return
+              }
             }
 
             if (!isLockOwner() || !isReservationLockOwner()) {
@@ -337,7 +369,7 @@ function pruneStoredDraftMetadata(
             const latest = read(candidate.key)
             if (!isExpiredNewWorkTombstone(latest, candidate.draftKey, now) ||
               Number(latest.deletedAt ?? latest.updatedAt) !== candidate.deletedAt) return
-            if (!pruneLocalStorageSequence(candidate.draftKey)) {
+            if (!removeLocalStorageSequence(candidate.draftKey)) {
               complete = false
               return
             }
@@ -381,18 +413,42 @@ function pruneStoredDraftMetadata(
                   complete = false
                   return
                 }
-                if (!await deleteExpiredDatabaseMetadata(database, draftKey, isLockOwner.databaseLock)) {
+
+                const localKey = `elef.draft.${draftKey}`
+                const localRecord = read(localKey)
+                if (localRecord && !isExpiredNewWorkTombstone(localRecord, draftKey, now)) {
+                  candidateHandled = true
+                  return
+                }
+                const localSequenceStatus = inspectLocalStorageSequence(draftKey)
+                if (localSequenceStatus === "error") {
                   complete = false
+                  return
+                }
+                if (localSequenceStatus === "recent") {
+                  candidateHandled = true
+                  return
+                }
+
+                const databaseResult = await pruneExpiredDatabaseMetadata(
+                  database,
+                  draftKey,
+                  isLockOwner.databaseLock
+                )
+                if (databaseResult === "error") {
+                  complete = false
+                  return
+                }
+                if (databaseResult === "retained") {
+                  candidateHandled = true
                   return
                 }
                 if (!isLockOwner() || !isReservationLockOwner()) {
                   complete = false
                   return
                 }
-                const localKey = `elef.draft.${draftKey}`
-                const localRecord = read(localKey)
                 if (!localRecord || isExpiredNewWorkTombstone(localRecord, draftKey, now)) {
-                  if (!pruneLocalStorageSequence(draftKey)) {
+                  if (!removeLocalStorageSequence(draftKey)) {
                     complete = false
                     return
                   }

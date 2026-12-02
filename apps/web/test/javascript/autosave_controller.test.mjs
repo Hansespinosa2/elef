@@ -1954,13 +1954,15 @@ test("metadata pruning expires new-work tombstones and counters across both stor
     assert.equal(databaseRecords.has(databaseSequenceKey(expiredKey)), false)
     assert.equal(databaseRecords.has(databaseOnlyExpiredKey), false, "expired IndexedDB-only fences are also removed")
     assert.equal(databaseRecords.has(databaseSequenceKey(databaseOnlyExpiredKey)), false)
-    assert.equal(databaseRecords.has(databaseReservedKey), false)
+    assert.equal(databaseRecords.get(databaseReservedKey).deleted, true,
+      "the tombstone stays paired with its recently reserved IndexedDB order")
     assert.equal(databaseRecords.get(databaseSequenceKey(databaseReservedKey)).sequence, 8,
-      "a recently reserved IndexedDB order remains after its tombstone is pruned")
+      "a recently reserved IndexedDB order remains with its tombstone")
     const laterDatabaseOrder = await controller.nextIndexedDbDraftOperationOrder(databaseReservedKey, database)
     assert.equal(laterDatabaseOrder.sequence, 9)
     assert.equal(records.has(databaseOnlySequenceKey), false)
-    assert.equal(records.has(`elef.draft.${legacyExpiredKey}`), false)
+    assert.equal(records.has(`elef.draft.${legacyExpiredKey}`), true,
+      "legacy counters keep their tombstone for one recovery lifetime")
     assert.equal(records.has(legacyExpiredSequenceKey), true, "legacy sequence counters get one recovery lifetime before pruning")
     assert.ok(JSON.parse(records.get(legacyExpiredSequenceKey)).updatedAt >= now)
     assert.equal(records.has(`elef.draft.${recentDatabaseFenceKey}`), true, "a newer IndexedDB fence keeps local ordering metadata")
@@ -2011,7 +2013,8 @@ test("metadata pruning retains a recently reserved order until its delayed write
   try {
     await controller.pruneLocalDraftMetadata(true)
 
-    assert.equal(records.has(storageKey), false, "the expired tombstone is removed")
+    assert.equal(JSON.parse(records.get(storageKey)).deleted, true,
+      "the expired tombstone stays paired with the reserved order")
     const retainedSequence = JSON.parse(records.get(sequenceKey))
     assert.equal(retainedSequence.generation, reservedOrder.generation)
     assert.equal(retainedSequence.sequence, reservedOrder.sequence)
@@ -2083,7 +2086,8 @@ test("metadata pruning waits for an in-flight localStorage order reservation", a
     releaseOrderReservation.resolve()
     const reservedOrder = await pendingOrder
     await pruning
-    assert.equal(records.has(storageKey), false, "the expired tombstone is removed after reservation completes")
+    assert.equal(JSON.parse(records.get(storageKey)).deleted, true,
+      "the tombstone remains until the reserved order finishes and idles out")
     const retainedSequence = JSON.parse(records.get(sequenceKey))
     assert.equal(retainedSequence.generation, reservedOrder.generation)
     assert.equal(retainedSequence.sequence, reservedOrder.sequence)
@@ -2097,11 +2101,53 @@ test("metadata pruning waits for an in-flight localStorage order reservation", a
       requestUpdatedAt: now,
       requestContextId: "reservation-lock-race"
     }, Promise.resolve(database)), true)
+    assert.equal(JSON.parse(records.get(storageKey)).scope, "fallback",
+      "the committed database write retires its local tombstone as fallback metadata")
     const laterOrder = nextLocalOrder(key)
     assert.equal(laterOrder.generation, reservedOrder.generation)
     assert.equal(laterOrder.sequence, reservedOrder.sequence + 1)
   } finally {
     releaseOrderReservation.resolve()
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("metadata pruning keeps both records when IndexedDB cannot be checked", async () => {
+  const now = Date.now()
+  const key = "document:new:/documents/new:unavailable-metadata-prune"
+  const storageKey = `elef.draft.${key}`
+  const sequenceKey = `elef.draft-operation.${encodeURIComponent(key)}`
+  const records = new Map([
+    [storageKey, JSON.stringify({
+      key,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+    })],
+    [sequenceKey, JSON.stringify({
+      generation: "unavailable-prune",
+      sequence: 4,
+      updatedAt: now - 8 * 24 * 60 * 60 * 1000
+    })]
+  ])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: localStorageFor(records),
+      indexedDB: {},
+      navigator: {}
+    }
+  })
+  const controller = new autosave.default()
+  controller.database = Promise.resolve({ transaction() { throw new Error("IndexedDB unavailable") } })
+
+  try {
+    assert.equal(await controller.pruneLocalDraftMetadata(true), false)
+    assert.equal(records.has(storageKey), true)
+    assert.equal(records.has(sequenceKey), true)
+  } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
   }
