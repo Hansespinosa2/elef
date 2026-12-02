@@ -787,6 +787,10 @@ class WebEditorUi {
     )).toContain(text)
   }
 
+  async assertNoPreviewText(text) {
+    await expect(this.page.locator(".editor-projection.preview-pane")).not.toContainText(text)
+  }
+
   async waitForArtRoots(count) {
     await expect.poll(() => this.page.locator(".editor-projection [data-elef-art-root]").count()).toBe(count)
   }

@@ -5,6 +5,7 @@ module Source
     MAX_MEDIA_REFERENCES = 10_000
     CONTEXT_TIMEOUT_MS = 4_000
     CONTEXT_MAX_MEMORY = 256_000_000
+    MAX_COMMENT_PROJECTION_BATCH_BYTES = CONTEXT_MAX_MEMORY / 8
     CONTEXT_KEY = :elef_javascript_renderer_context
     CONTEXT_PID_KEY = :elef_javascript_renderer_context_pid
 
@@ -13,6 +14,53 @@ module Source
     def document_graph(documents)
       context.call("ElefRenderer.buildDocumentGraph", documents).deep_symbolize_keys
     end
+
+    def rewrite_document_link_title(source, old_title, new_title)
+      context.call("ElefRenderer.rewriteDocumentLinkTitle", source.to_s, old_title.to_s, new_title.to_s)
+    end
+
+    def omit_markdown_comments_many(sources)
+      markdown_sources = Array(sources).map(&:to_s)
+      indexes = markdown_sources.each_index.select { |index| markdown_sources[index].include?("<!--") }
+      return markdown_sources if indexes.empty?
+
+      if indexes.any? { |index| markdown_sources[index].bytesize > MAX_RENDER_BYTES }
+        raise ArgumentError, "Markdown source exceeds the renderer limit"
+      end
+
+      renderer = context
+      each_comment_projection_batch(indexes, markdown_sources) do |batch|
+        projected = renderer.call(
+          "ElefRenderer.omitMarkdownCommentsMany",
+          batch.map { |index| markdown_sources[index] }
+        )
+        batch.each_with_index { |index, position| markdown_sources[index] = projected[position] }
+      end
+      markdown_sources
+    end
+
+    def each_comment_projection_batch(indexes, sources, max_bytes: MAX_COMMENT_PROJECTION_BATCH_BYTES)
+      batch = []
+      batch_bytes = 0
+      indexes.each do |index|
+        source_bytes = sources[index].bytesize
+        if !batch.empty? && batch_bytes + source_bytes > max_bytes
+          yield batch
+          batch = []
+          batch_bytes = 0
+        end
+
+        batch << index
+        batch_bytes += source_bytes
+        if source_bytes > max_bytes
+          yield batch
+          batch = []
+          batch_bytes = 0
+        end
+      end
+      yield batch unless batch.empty?
+    end
+    private_class_method :each_comment_projection_batch
 
     def document_link_tokens(source)
       context.call("ElefRenderer.extractDocumentLinkTokens", source.to_s)
@@ -27,36 +75,42 @@ module Source
       context.call("ElefRenderer.linkableDocumentTitles", Array(titles).map(&:to_s))
     end
 
-    def render(markdown, media_resolver: nil, document_nodes: [], allow_remote_media: true, bare: false)
+    def render(markdown, media_resolver: nil, document_nodes: [], allow_remote_media: true, bare: false, static_python_fence_lines: [], projected: false)
       source = markdown.to_s
       raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
 
       renderer = context
-      media_map = resolved_media(renderer, source, media_resolver)
+      media_map = resolved_media(renderer, source, media_resolver, projected: projected)
       renderer.call(
-        bare ? "ElefRenderer.renderMarkdownBlockBare" : "ElefRenderer.renderMarkdownBlock",
+        if projected
+          bare ? "ElefRenderer.renderProjectedMarkdownBlockBare" : "ElefRenderer.renderProjectedMarkdownBlock"
+        else
+          bare ? "ElefRenderer.renderMarkdownBlockBare" : "ElefRenderer.renderMarkdownBlock"
+        end,
         source,
         {
           mediaMap: media_map,
           allowRemoteMedia: allow_remote_media,
-          documentNodes: document_nodes
+          documentNodes: document_nodes,
+          staticPythonFenceLines: Array(static_python_fence_lines).map(&:to_i)
         }
       )
     end
 
-    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true)
+    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true, static_python_fence_lines: [], projected: false)
       source = markdown.to_s
       raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
 
       renderer = context
-      media_map = resolved_media(renderer, source, media_resolver)
+      media_map = resolved_media(renderer, source, media_resolver, projected: projected)
       renderer.call(
-        "ElefRenderer.renderArtBlock",
+        projected ? "ElefRenderer.renderProjectedArtBlockBare" : "ElefRenderer.renderArtBlock",
         source,
         {
           mediaMap: media_map,
           allowRemoteMedia: allow_remote_media,
-          documentNodes: document_nodes
+          documentNodes: document_nodes,
+          staticPythonFenceLines: Array(static_python_fence_lines).map(&:to_i)
         },
         host_mode.to_s
       )
@@ -167,10 +221,10 @@ module Source
       ).deep_symbolize_keys
     end
 
-    def resolved_media(renderer, source, media_resolver)
+    def resolved_media(renderer, source, media_resolver, projected: false)
       return {} unless media_resolver && source.include?("!")
 
-      renderer.call("ElefRenderer.collectMediaReferences", source)
+      renderer.call(projected ? "ElefRenderer.collectProjectedMediaReferences" : "ElefRenderer.collectMediaReferences", source)
         .first(MAX_MEDIA_REFERENCES)
         .each_with_object({}) do |reference, entries|
           identifier = reference.match?(/\Aelef-asset:[0-9a-f]{64}\z/i) ? reference.delete_prefix("elef-asset:") : reference

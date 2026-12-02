@@ -32,9 +32,7 @@ module DocumentLinks
       end
 
       def rewrite(source, old_title, new_title)
-        replace(source) do |token|
-          token.title == old_title ? "[[#{new_title}]]" : "[[#{token.title}]]"
-        end
+        Source::JavascriptRenderer.rewrite_document_link_title(source, old_title, new_title)
       end
 
       private

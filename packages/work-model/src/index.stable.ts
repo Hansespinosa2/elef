@@ -10,6 +10,7 @@ export {
   buildNewWorkSource,
   frontMatterHasKey,
   initialFrontMatter,
+  omitMarkdownComments,
   isExecutablePythonFence,
   MARGIN_SETTING_KEYS,
   METADATA_BOOLEAN_VALUES,

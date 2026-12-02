@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { collectMediaReferences, renderMarkdownBlock, renderPreviewCore } from "../src/index.js"
+import { collectMediaReferences, commentSplicedPythonFenceOffsets, renderArtBlock, renderMarkdownBlock, renderPreviewCore, renderProjectedMarkdownBlock } from "../src/index.js"
 import type { RendererChrome } from "../src/index.js"
 import { renderMarkdownBlock as renderProjectionBlock } from "../src/projection.js"
 import { buildEditorMap, buildEditorStructure } from "@elef/work-model"
@@ -215,6 +215,30 @@ test("shared Markdown block renderer supports both KaTeX delimiter families and 
   assert.match(html, /href="https:\/\/example\.com"/)
 })
 
+test("Markdown comments inside inline and display math do not reach KaTeX", () => {
+  const inline = renderMarkdownBlock("Before $x <!-- draft --> + y$ after")
+  const display = renderMarkdownBlock("$$\nx <!-- draft --> + y\n$$")
+
+  assert.match(inline, /class="katex"/)
+  assert.doesNotMatch(inline, /draft|math-error/)
+  assert.match(display, /class="katex-display"/)
+  assert.doesNotMatch(display, /draft|math-error/)
+})
+
+test("paragraph-spanning comments are omitted from preview output", () => {
+  const html = renderMarkdownBlock("before <!-- note\n\ncontinued --> after")
+
+  assert.equal(html, "<p>before  after</p>\n")
+  assert.doesNotMatch(html, /note|continued|<!--|-->/)
+})
+
+test("comments closed inside a later heading stay hidden in previews", () => {
+  const html = renderMarkdownBlock("before <!-- hidden\n\n# Secret --> after\n\n# Visible")
+
+  assert.doesNotMatch(html, /hidden|Secret|<!--|-->/)
+  assert.match(html, /<h1>Visible<\/h1>/)
+})
+
 test("bare projection carries no editor chrome, Stimulus hooks or controls", () => {
   const documentHtml = renderPreviewCore({
     kind: "document",
@@ -291,6 +315,15 @@ test("CRLF sources keep multi-line blocks editable in visual mode", () => {
   seen.length = 0
   renderPreviewCore({ source, title: "CRLF" }, { chrome })
   assert.deepEqual(seen, [true, true, true])
+
+  seen.length = 0
+  const commentedSource = "Before <!-- reviewer note --> after"
+  renderPreviewCore({ kind: "document", source: commentedSource }, { chrome })
+  assert.deepEqual(seen, [true])
+
+  seen.length = 0
+  renderPreviewCore({ source: commentedSource }, { chrome })
+  assert.deepEqual(seen, [true])
 })
 
 test("ART-SRC-INVALID-PARITY: invalid Art is consumed with only its stable Art diagnostic", () => {
@@ -394,4 +427,256 @@ test("executable python fences render output-first and show-code containers whil
   const showCodeHtml = renderMarkdownBlock("```python run show-code\nx = 1 + 2\nprint(x)\n```")
   assert.match(showCodeHtml, /^<div class="elef-python-block elef-python-show-code"><pre class="elef-python-code"><code class="highlight python">/)
   assert.match(showCodeHtml, /<pre class="elef-python-source">x = 1 \+ 2\nprint\(x\)\n<\/pre><div class="elef-python-output"><\/div><\/div>\n$/)
+})
+
+test("Python run fence info accepts Unicode parser line separators", () => {
+  for (const separator of ["\u2028", "\u2029"]) {
+    const html = renderMarkdownBlock(`\`\`\`python${separator}run\nprint(1)\n\`\`\``)
+    assert.match(html, /elef-python-block/)
+  }
+})
+
+test("removing a same-line comment does not activate a Python run fence", () => {
+  const html = renderMarkdownBlock("<!-- draft note -->```python run\nprint(1)\n```")
+  assert.doesNotMatch(html, /elef-python-block/)
+  assert.match(html, /<pre><code class="highlight python">/)
+})
+
+test("comment-spliced Python fence provenance survives structure projection", () => {
+  const source = "<!-- draft note -->```python run\nprint(1)\n```"
+  const markerOffset = source.indexOf("```python")
+  assert.deepEqual(commentSplicedPythonFenceOffsets(source), [markerOffset])
+  assert.doesNotMatch(renderMarkdownBlock("```python run\nprint(1)\n```", { staticPythonFenceLines: [0] }), /elef-python-block/)
+  assert.match(renderMarkdownBlock("```python run\nprint(2)\n```", { staticPythonFenceLines: [] }), /elef-python-block/)
+})
+
+test("full previews keep Python fences static when comments splice their source line", () => {
+  for (const kind of ["document", "presentation"]) {
+    for (const source of [
+      "<!-- draft note -->```python run\nprint(1)\n```",
+      "``<!-- seam -->`python run\nprint(1)\n```",
+      "```python<!-- seam --> run\nprint(1)\n```",
+      "```python run<!-- seam -->\nprint(1)\n```",
+      "> <!-- draft note -->```python run\n> print(1)\n> ```"
+    ]) {
+      const html = renderPreviewCore({ source, kind }).html
+      assert.doesNotMatch(html, /elef-python-block/, `${kind} preview must not activate ${JSON.stringify(source)}`)
+      assert.doesNotMatch(html, /draft note|seam/, `${kind} preview must omit the comment text`)
+    }
+  }
+  for (const kind of ["document", "presentation"]) {
+    for (const source of ["```python run\nprint(1)\n```", "<!-- draft note -->\n```python run\nprint(1)\n```"]) {
+      const html = renderPreviewCore({ source, kind }).html
+      assert.match(html, /elef-python-block/)
+    }
+  }
+})
+
+test("comments cannot splice an executable Python fence opener or info string", () => {
+  for (const source of [
+    "``<!-- seam -->`python run\nprint(1)\n```",
+    "```python<!-- seam --> run\nprint(1)\n```",
+    "```python run<!-- seam -->\nprint(1)\n```"
+  ]) {
+    const html = renderMarkdownBlock(source)
+    assert.doesNotMatch(html, /elef-python-block/)
+  }
+})
+
+test("same-line and multiline comment splices cannot activate a quoted Python run fence", () => {
+  for (const source of [
+    "> <!-- draft -->```python run\n> print(1)\n> ```",
+    "> <!-- draft\n> note -->```python run\n> print(1)\n> ```"
+  ]) {
+    const html = renderMarkdownBlock(source)
+    assert.doesNotMatch(html, /elef-python-block/)
+    assert.match(html, /<pre><code class="highlight python">/)
+  }
+})
+
+test("nested list continuation indentation before a quoted Python fence is recognized", () => {
+  const fence = String.fromCharCode(96).repeat(3);
+  const source = ["- outer", "  - inner", "    > " + fence + "python run", "    > print(1)", "    > " + fence].join("\n");
+  assert.match(renderMarkdownBlock(source), /elef-python-block/);
+});
+
+test("an unquoted nested-list continuation Python run fence remains executable", () => {
+  const fence = "`".repeat(3)
+  const source = ["- outer", "  - inner", `    ${fence}python run`, "    print(1)", `    ${fence}`].join("\n")
+  assert.match(renderMarkdownBlock(source), /elef-python-block/)
+})
+
+test("Python run fences after nested list markers remain executable", () => {
+  const fence = "`".repeat(3)
+  const source = ["- outer", "  - inner", `    - ${fence}python run`, "      print(1)", `      ${fence}`].join("\n")
+
+  assert.match(renderMarkdownBlock(source), /elef-python-block/)
+})
+
+test("document links can resolve a renamed title containing comment syntax", () => {
+  const title = "New <!-- literal --> title"
+  const html = renderPreviewCore({
+    kind: "document",
+    source: "[[New <![elef-comment-open]!--v2 literal <![elef-comment-close]!--v2 title]]",
+    documentNodes: [{ id: "target", title }]
+  }).html
+
+  assert.match(html, /class="document-link"/)
+  assert.match(html, /New &lt;!-- literal --&gt; title/)
+})
+
+test("a comment-spliced unquoted nested-list Python fence stays static", () => {
+  const fence = "`".repeat(3)
+  const source = ["- outer", "  - inner", `    <!-- draft -->${fence}python run`, "    print(1)", `    ${fence}`].join("\n")
+  const html = renderMarkdownBlock(source)
+
+  assert.doesNotMatch(html, /elef-python-block/)
+  assert.doesNotMatch(html, /draft/)
+  assert.match(html, /<pre><code class="highlight python">/)
+})
+
+test("an existing Python run fence inside a blockquote keeps its execution behavior", () => {
+  const html = renderMarkdownBlock("> ```python run\n> print(1)\n> ```")
+  assert.match(html, /elef-python-block/)
+})
+
+test("a multiline comment cannot activate a Python run fence in a list continuation", () => {
+  const html = renderMarkdownBlock("- <!-- draft\n  note -->```python run\n  print(1)\n  ```")
+  assert.doesNotMatch(html, /elef-python-block/)
+  assert.match(html, /<pre><code class="highlight python">/)
+})
+
+test("source comments are omitted before work structure and Markdown rendering", () => {
+  const source = [
+    "# Visible heading",
+    "",
+    "<!--",
+    "# Hidden heading",
+    "",
+    "---",
+    ":::step",
+    ":::position{bottom}",
+    ":::art",
+    "- Hidden item",
+    "![hidden](hidden.png)",
+    "-->",
+    "",
+    "Keep **bold** <!-- hidden inline --> next.",
+    "",
+    "---",
+    "",
+    "# Second slide"
+  ].join("\r\n")
+
+  for (const kind of ["document", "presentation"]) {
+    const result = renderPreviewCore({ source, kind })
+    assert.doesNotMatch(result.html, /Hidden|hidden inline|&lt;!--|<!--/)
+    assert.match(result.html, /Visible heading/)
+    assert.match(result.html, /<strong>bold<\/strong> +next/)
+    assert.match(result.html, /Second slide/)
+    assert.deepEqual(result.warnings, [])
+    assert.equal(result.editor_map.slides.length, kind === "document" ? 1 : 2)
+    assert.deepEqual(result.editor_map.directives, [])
+    const region = result.editor_map.editable_regions.find(region => region.text.includes("hidden inline"))
+    assert.ok(region)
+    assert.equal(region.editable, true)
+    assert.equal(source.slice(region.range.start, region.range.end), region.text)
+    assert.equal(result.editor_map.editable_regions.at(-1)?.text, "Second slide")
+  }
+  assert.deepEqual(collectMediaReferences(source), [])
+})
+
+test("already-projected presentation blocks are not projected a second time", () => {
+  const source = "<<!-- seam -->!--visible-->"
+  const block = buildEditorStructure(source, { mode: "presentation" }).slides[0]?.blocks[0]?.markdown
+  assert.equal(block, "<!--visible-->")
+  assert.match(renderProjectedMarkdownBlock(block ?? ""), /&lt;!--visible--&gt;/)
+  assert.match(renderPreviewCore({ source }).html, /&lt;!--visible--&gt;/)
+})
+
+test("direct Art rendering classifies the same comment-free list that it renders", () => {
+  const html = renderArtBlock("- First <!-- ![hidden](hidden.png) -->\n- Second")
+  assert.match(html, /data-art-status="ready"/)
+  assert.doesNotMatch(html, /hidden|<!--/)
+})
+
+test("comments exposed inside a projected code fence render as literal code", () => {
+  const html = renderMarkdownBlock("<!-- label --> ```text\n<!-- literal -->\n```\n")
+  assert.match(html, /&lt;!-- literal --&gt;/)
+  assert.doesNotMatch(html, /<!-- literal -->/)
+})
+
+test("comment delimiters remain literal in Markdown code and escaped prose", () => {
+  const source = [
+    "`<!-- inline -->`",
+    "",
+    "    <!-- indented -->",
+    "",
+    "```html",
+    "<!-- fenced -->",
+    "```",
+    "",
+    "\\<!-- escaped -->",
+    "",
+    "<!-- hidden --><!-- also hidden --> **visible**",
+    "",
+    "<!-- unfinished"
+  ].join("\n")
+  const html = renderMarkdownBlock(source)
+  for (const word of ["inline", "indented", "fenced", "escaped"]) assert.match(html, new RegExp(word))
+  assert.doesNotMatch(html, /hidden|unfinished|<code>\s*<strong>/)
+  assert.match(html, /<strong>visible<\/strong>/)
+  assert.match(renderMarkdownBlock("<script>script text</script>"), /&lt;script&gt;/)
+})
+
+test("keeps a multiline inline comment inside a single source block", () => {
+  const source = "Before <!-- hidden\r\nworking note --> after.\r\n\r\nFollowing"
+  const { html, editor_map: map } = renderPreviewCore({ source, kind: "document" })
+  const blocks = map.slides[0]?.blocks
+  assert.equal(blocks?.length, 2)
+  assert.equal(blocks?.[0]?.markdown, "Before <!-- hidden\r\nworking note --> after.")
+  assert.equal(blocks?.[1]?.range.start, source.indexOf("Following"))
+  assert.match(html, /<p>Before +after\.<\/p>/)
+  assert.doesNotMatch(html, /working note/)
+})
+
+test("preview blocks are not projected a second time after source projection", () => {
+  const source = "<<!-- seam -->!--visible-->"
+  const direct = renderMarkdownBlock(source)
+  assert.match(direct, /&lt;!--visible--&gt;/)
+
+  for (const kind of ["document", "presentation"]) {
+    const preview = renderPreviewCore({ source, kind }).html
+    assert.match(preview, /&lt;!--visible--&gt;/)
+  }
+})
+
+test("comment parsing respects Markdown and math context around the comment", () => {
+  assert.equal(renderMarkdownBlock("<!-- hidden -->    **visible**"), "<p><strong>visible</strong></p>\n")
+  assert.equal(renderMarkdownBlock("> <!--\n> hidden\n> --> visible"), "<blockquote>\n<p>visible</p>\n</blockquote>\n")
+  assert.match(renderMarkdownBlock("<span>\n<!-- hidden -->"), /&lt;span&gt;/)
+  assert.doesNotMatch(renderMarkdownBlock("<span>\n<!-- hidden -->"), /hidden/)
+  assert.doesNotMatch(renderMarkdownBlock("a <!----> <!-- x--y --> b"), /!--|x--y/)
+  assert.doesNotMatch(renderMarkdownBlock("\\(a\n\n<!-- hidden -->\n\nb\\)"), /hidden/)
+  assert.match(renderMarkdownBlock("$$\n<!-- math -->\n$$"), /katex-display/)
+})
+
+test("multiline comments preserve surrounding list content", () => {
+  const html = renderMarkdownBlock("- <!-- draft\n  hidden --> visible\n- next")
+  assert.match(html, /<li>visible<\/li>\s*<li>next<\/li>/)
+  assert.doesNotMatch(html, /hidden/)
+})
+
+test("standalone comments leave list and reveal adjacency intact", () => {
+  assert.equal(renderMarkdownBlock("<!-- a -->    <!-- b -->    visible"), "<p>visible</p>\n")
+  assert.equal(
+    renderMarkdownBlock("- a\n  <!-- hidden\n  -->\n- b"),
+    "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n"
+  )
+  const preview = renderPreviewCore({ source: ":::step\n<!-- draft -->\nReveal me" })
+  assert.deepEqual(preview.warnings, [])
+  assert.equal(preview.editor_map.slides[0]?.reveal_event_count, 1)
+  assert.doesNotMatch(renderMarkdownBlock("> $$\n> <!-- math -->\n> $$"), /&lt;!-- math --&gt;/)
+  assert.doesNotMatch(renderMarkdownBlock("> $$\n\n<!-- hidden -->\n\n> $$"), /hidden/)
+  assert.doesNotMatch(renderMarkdownBlock("paragraph\n$$\n<!-- math -->\n$$"), /&lt;!-- math --&gt;/)
 })

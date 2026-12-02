@@ -27,6 +27,62 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     assert_nil unmapped["data-action"]
   end
 
+  test "comment-spliced Python fences stay static through the Rails document model" do
+    source = "<!-- draft note -->```python run\nprint(1)\n```\n\n```python run\nprint(2)\n```"
+    parsed = Source::Document.parse(source, source_name: "Commented Python", mode: :document)
+    first, second = parsed.slides.first.blocks
+
+    assert_equal [0], first.static_python_fence_lines
+    assert_empty second.static_python_fence_lines
+
+    html = Source::BlockRenderer.render(
+      source,
+      parsed: parsed,
+      documents: [],
+      workspace: Object.new
+    )
+
+    assert_equal 1, Nokogiri::HTML.fragment(html).css(".elef-python-block").length
+  end
+
+  test "reader renders projected Markdown without projecting comment splices twice" do
+    source = "<!<!-- draft -->--visible-->"
+    parsed = Source::Document.parse(source, source_name: "Comment splice", mode: :document)
+
+    assert_equal "<!--visible-->", parsed.slides.first.blocks.first.markdown
+
+    html = Source::BlockRenderer.render(
+      source,
+      parsed: parsed,
+      documents: [],
+      workspace: Object.new
+    )
+
+    assert_includes html, "&lt;!--visible--&gt;"
+    refute_includes html, "draft"
+  end
+
+  test "commented visible blocks remain editable in the visual document reader" do
+    source = "# Heading\n\nVisible<!-- draft note --> text"
+    parsed = Source::Document.parse(source, source_name: "Commented block", mode: :document)
+    editor_map = Source::Document.editor_map(source, mode: :document)
+
+    html = Source::BlockRenderer.render(
+      source,
+      parsed: parsed,
+      editable: true,
+      editor_map: editor_map,
+      documents: [],
+      workspace: Workspace.default
+    )
+    blocks = Nokogiri::HTML.fragment(html).css(".document-editor-block")
+    visible_block = blocks.find { |block| block.text.include?("Visible text") }
+
+    assert visible_block
+    assert_equal "true", visible_block["contenteditable"]
+    refute_includes html, "draft note"
+  end
+
   test "keeps an empty first heading editable and maps a trailing blank paragraph" do
     empty_title_source = "# "
     empty_title_map = Source::Document.editor_map(empty_title_source, mode: :document)
@@ -147,6 +203,15 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     assert_equal "position-left position-top", Source::BlockRenderer.position_classes(nil)
   end
 
+  test "maps projected positioned blocks to their original source ranges" do
+    source = "First 😀 paragraph\ncontinued\n\n:::align{center}\n\nSecond<!-- draft --> paragraph"
+    html = Source::BlockRenderer.render(source, documents: [], workspace: Object.new)
+    second_block = Nokogiri::HTML.fragment(html).css(".document-block").last
+
+    assert_equal "6", second_block["data-source-line"]
+    assert_equal "line-6", second_block["data-source-anchor"]
+  end
+
   test "maps document position metadata to its content block in the editable preview" do
     source = "# Alignment\n\nLeft block\n\n:::align{center}\n\nCentered block\n\n:::align{right}\n\nRight block"
     editor_map = Source::Document.editor_map(source, mode: :document)
@@ -184,26 +249,27 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     region = { id: 1, block_id: "b1", editable: true, content_range: { start: 0, end: 10 } }
     mapped = { id: "b1", markdown: "hello", editable_region_id: 1 }
 
-    assert renderer.valid_editable_mapping?(mapped, region, "hello", 15)
+    assert renderer.valid_editable_mapping?(mapped, region, "hello", "hello", 15)
 
     # Markdown mismatch
-    refute renderer.valid_editable_mapping?(mapped, region, "different", 15)
+    refute renderer.valid_editable_mapping?(mapped, region, "different", "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region, "hello", "different", 15)
 
     # Region not editable
-    refute renderer.valid_editable_mapping?(mapped, region.merge(editable: false), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(editable: false), "hello", "hello", 15)
 
     # Mismatched ids
-    refute renderer.valid_editable_mapping?(mapped.merge(editable_region_id: 2), region, "hello", 15)
-    refute renderer.valid_editable_mapping?(mapped, region.merge(block_id: "b2"), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped.merge(editable_region_id: 2), region, "hello", "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(block_id: "b2"), "hello", "hello", 15)
 
     # Out of bounds range
-    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 5, end: 20 }), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 5, end: 20 }), "hello", "hello", 15)
 
     # Inverted range
-    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 10, end: 5 }), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: 10, end: 5 }), "hello", "hello", 15)
 
     # Negative start
-    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: -1, end: 5 }), "hello", 15)
+    refute renderer.valid_editable_mapping?(mapped, region.merge(content_range: { start: -1, end: 5 }), "hello", "hello", 15)
   end
 
   test "wraps editable media in figure and caption" do

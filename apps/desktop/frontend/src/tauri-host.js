@@ -6,7 +6,7 @@
 // deleteProgrammatic: false. Exported bytes come from the e2e harness export
 // file; import takes archive bytes through import_elef_bytes.
 import { createPortSession } from "@elef/client/port-session";
-import { extractFirstMarkdownHeading } from "@elef/work-model";
+import { extractFirstMarkdownHeading, omitMarkdownComments } from "@elef/work-model";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 const DEFAULT_ZOOM = 100
@@ -403,17 +403,43 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
     return match ? Number.parseInt(match[0], 10) : 0;
   }
 
+  function exceedsUtf8ByteLimit(source, maxBytes) {
+    if (source.length > maxBytes) return true;
+    if (source.length <= maxBytes / 3 || !/[\u0080-\uFFFF]/.test(source)) return false;
+
+    const encoder = new TextEncoder();
+    const chunkSize = 4096;
+    const encodedChunk = new Uint8Array(chunkSize * 3);
+    let bytes = 0;
+    for (let offset = 0; offset < source.length;) {
+      let end = Math.min(offset + chunkSize, source.length);
+      const last = source.charCodeAt(end - 1);
+      const next = source.charCodeAt(end);
+      if (end < source.length && last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+      const encoded = encoder.encodeInto(source.slice(offset, end), encodedChunk);
+      bytes += encoded.written;
+      if (bytes > maxBytes) return true;
+      offset += encoded.read;
+    }
+    return false;
+  }
+
   function rankSearchEntries(entries, clauses) {
     const ranked = [];
     for (const entry of entries) {
+      const searchableTitle = omitMarkdownComments(String(entry.title ?? "")).trim();
+      const source = String(entry.source ?? "");
+      const searchableSource = exceedsUtf8ByteLimit(source, 50 * 1024 * 1024) && source.includes("<!--")
+        ? ""
+        : omitMarkdownComments(source);
       const fields = {
-        title: entry.title,
+        title: searchableTitle,
         aliases: "",
-        headings: String(entry.source ?? "")
+        headings: searchableSource
           .split("\n")
           .filter((line) => SEARCH_HEADING_LINE.test(line))
           .join("\n"),
-        content: entry.source ?? "",
+        content: searchableSource,
       };
       const normalized = {
         title: normalizeSearchText(fields.title),
@@ -450,11 +476,11 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
       const contextClause =
         clauses.find((clause) => normalized[matchedField].includes(clause)) ?? clauses[0];
       ranked.push({
-        work: entry.work,
+        work: { ...entry.work, title: searchableTitle },
         excerpt: searchContextFor(fields[matchedField], contextClause),
         score,
         updatedMs: entry.updatedMs,
-        titleLower: entry.title.toLowerCase(),
+        titleLower: searchableTitle.toLowerCase(),
         idNumber: entry.idNumber,
       });
     }

@@ -1,3 +1,6 @@
+import { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
+import { initialFrontMatter } from "./style_vocab.js"
+
 // First-h1 extraction shared by every host. This lives outside the document
 // link/graph slices on purpose: the desktop Stable profile excludes those
 // modules from its bundle (OQ-A4), but host code such as the Tauri title
@@ -9,19 +12,16 @@ interface CodeFence {
 
 export function extractFirstMarkdownHeading(source: string = ""): string | null {
   if (typeof source !== "string") return null
-  const lines = source.split(/\r\n?|\n/)
-  let firstBodyLine = 0
-
-  if (lines[0]?.replace(/^\uFEFF/, "").trimEnd() === "---") {
-    const closingLine = lines.findIndex((line, index) => index > 0 && line.trimEnd() === "---")
-    if (closingLine > 0 && lines.slice(1, closingLine).some(line => /^[A-Za-z_][\w-]*\s*:/.test(line))) {
-      firstBodyLine = closingLine + 1
-    }
-  }
+  const frontMatter = initialFrontMatter(source)
+  const projection = frontMatter ? projectMarkdownComments(source) : null
+  const visibleSource = projection?.text ?? omitMarkdownComments(source)
+  const bodyStart = frontMatter && projection ? projection.projectedOffset(frontMatter.bodyStart) : 0
+  const lines = visibleSource.slice(bodyStart).split(/\r\n?|\n/)
 
   let fence: CodeFence | null = null
-  for (const line of lines.slice(firstBodyLine)) {
-    const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/)
+  for (const line of lines) {
+    let marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (marker?.[1]?.startsWith("`") && (marker[2] ?? "").includes("`")) marker = null
     if (marker) {
       const run = marker[1] ?? ""
       const rest = marker[2] ?? ""
@@ -31,8 +31,9 @@ export function extractFirstMarkdownHeading(source: string = ""): string | null 
     }
     if (fence) continue
 
-    const heading = line.match(/^\s{0,3}#(?!#)\s+(.+?)\s*#*\s*$/)
-    if (heading) return (heading[1] ?? "").trim()
+    const heading = line.match(/^\s{0,3}#(?!#)(?:[ \t]+(.*?))?[ \t]*$/)
+    const title = heading?.[1]?.replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trim()
+    if (title) return title
   }
   return null
 }

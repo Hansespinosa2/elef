@@ -8,6 +8,7 @@ export {
   buildNewWorkSource,
   frontMatterHasKey,
   initialFrontMatter,
+  omitMarkdownComments,
   isExecutablePythonFence,
   MARGIN_SETTING_KEYS,
   METADATA_BOOLEAN_VALUES,
@@ -89,7 +90,8 @@ export {
   isLinkableDocumentTitle,
   linkableDocumentTitles,
   parseDocumentLinkAt,
-  parsePortableDocumentLinks
+  parsePortableDocumentLinks,
+  rewriteDocumentLinkTitle
 } from "@elef/work-model/document-links"
 export { extractFirstMarkdownHeading } from "@elef/work-model/heading"
 export type {

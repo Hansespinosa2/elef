@@ -13,6 +13,8 @@
 // splits and joins, word operations), compositions, rich transfers, and
 // history intents return null and stay on the structure-aware legacy path,
 // which also owns any batch once legacy pending edits exist.
+import { projectMarkdownComments } from "@elef/work-model/markdown-comments"
+
 export interface ProjectionInputIntent {
   readonly inputType: string
   readonly data: string | null
@@ -27,6 +29,11 @@ export interface TranslatedProjectionEdit {
   readonly fromVisible: number
   readonly toVisible: number
   readonly insert: string
+}
+
+export interface ProjectionCommentRange {
+  readonly from: number
+  readonly to: number
 }
 
 function previousGraphemeBoundary(text: string, offset: number): number {
@@ -190,7 +197,12 @@ function touchesEdgeWhitespace(visibleText: string, edit: TranslatedProjectionEd
 // express which side); anything else unrecognized declines so callers
 // fall back to the position map. DOM-end gets end-of-source affinity
 // past an invisible tail; interior carets hug the preceding character.
-export function alignVisibleOffset(slice: string, blockText: string, domOffset: number): number | null {
+export function alignVisibleOffset(
+  slice: string,
+  blockText: string,
+  domOffset: number,
+  projectedCommentRanges = hiddenCommentRanges(slice)
+): number | null {
   // Contenteditable stores typed edge whitespace as non-breaking spaces
   // while the engine commits regular spaces; normalize both sides before
   // comparing. The substitution is one-to-one, so offsets still index the
@@ -198,15 +210,28 @@ export function alignVisibleOffset(slice: string, blockText: string, domOffset: 
   slice = slice.replace(/\u00a0/g, " ")
   blockText = blockText.replace(/\u00a0/g, " ")
   if (domOffset < 0 || domOffset > blockText.length) return null
+  const commentRanges = projectedCommentRanges
+  let sourceIndex = 0
+  let leadingComment = commentRangeAt(commentRanges, sourceIndex)
+  while (leadingComment) {
+    // A comment prefix has no rendered caret position of its own. Place the
+    // visible start after it so a first-character edit preserves the note.
+    sourceIndex = leadingComment.to
+    leadingComment = commentRangeAt(commentRanges, sourceIndex)
+  }
   // Offset zero with a hidden prefix (concealed markers, stripped leading
   // whitespace) has no unambiguous source: committing at zero would place
   // the edit outside formatting the DOM caret sits inside, so decline to
   // the structure-aware legacy path. Empty blocks map zero to zero.
-  if (domOffset === 0 && slice.length > 0 && slice[0] !== blockText[0]) return null
-  let sourceIndex = 0
+  if (domOffset === 0 && sourceIndex < slice.length && slice[sourceIndex] !== blockText[0]) return null
   let domIndex = 0
   while (domIndex < domOffset) {
     if (sourceIndex >= slice.length) return null
+    const comment = commentRangeAt(commentRanges, sourceIndex)
+    if (comment) {
+      sourceIndex = comment.to
+      continue
+    }
     if ((sourceIndex === 0 || slice[sourceIndex - 1] === "\n") && /^[ \t]/.test(slice[sourceIndex] ?? "")) {
       const prefix = slice.slice(sourceIndex).match(ALIGN_LINE_PREFIX)?.[0]
       if (prefix && !blockText.startsWith(prefix, domIndex)) {
@@ -241,7 +266,12 @@ export function alignVisibleOffset(slice: string, blockText: string, domOffset: 
     return null
   }
   if (domOffset === blockText.length) {
-    while (sourceIndex < slice.length && isAlignSkippable(slice[sourceIndex])) sourceIndex += 1
+    while (sourceIndex < slice.length) {
+      const comment = commentRangeAt(commentRanges, sourceIndex)
+      if (comment) sourceIndex = comment.to
+      else if (isAlignSkippable(slice[sourceIndex])) sourceIndex += 1
+      else break
+    }
     return sourceIndex === slice.length ? sourceIndex : null
   }
   return sourceIndex
@@ -396,15 +426,31 @@ function skipAlignSyntax(
   return null
 }
 
-export function alignSourceOffset(slice: string, blockText: string, sourceOffset: number): number | null {
+export function alignSourceOffset(
+  slice: string,
+  blockText: string,
+  sourceOffset: number,
+  projectedCommentRanges = hiddenCommentRanges(slice)
+): number | null {
   slice = slice.replace(/\u00a0/g, " ")
   blockText = blockText.replace(/\u00a0/g, " ")
   if (sourceOffset < 0 || sourceOffset > slice.length) return null
+  const commentRanges = projectedCommentRanges
   let sourceIndex = 0
   let domIndex = 0
   while (sourceIndex < sourceOffset) {
+    const comment = commentRangeAt(commentRanges, sourceIndex)
+    if (comment) {
+      sourceIndex = Math.min(sourceOffset, comment.to)
+      continue
+    }
     if (domIndex >= blockText.length) {
-      while (sourceIndex < sourceOffset && isAlignSkippable(slice[sourceIndex])) sourceIndex += 1
+      while (sourceIndex < sourceOffset) {
+        const trailingComment = commentRangeAt(commentRanges, sourceIndex)
+        if (trailingComment) sourceIndex = Math.min(sourceOffset, trailingComment.to)
+        else if (isAlignSkippable(slice[sourceIndex])) sourceIndex += 1
+        else break
+      }
       return sourceIndex === sourceOffset ? domIndex : null
     }
     if (slice[sourceIndex] === blockText[domIndex]) {
@@ -434,6 +480,29 @@ export function alignSourceOffset(slice: string, blockText: string, sourceOffset
     return null
   }
   return domIndex
+}
+
+export function projectionCommentRanges(source: string): ProjectionCommentRange[] {
+  return hiddenCommentRanges(source)
+}
+
+function hiddenCommentRanges(source: string): ProjectionCommentRange[] {
+  if (!source.includes("<!--") || !source.includes("-->")) return []
+  return projectMarkdownComments(source).removedRanges
+}
+
+function commentRangeAt(ranges: readonly { from: number; to: number }[], offset: number): { from: number; to: number } | null {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    const candidate = ranges[middle]
+    if (!candidate) break
+    if (candidate.to <= offset) left = middle + 1
+    else right = middle
+  }
+  const range = ranges[left]
+  return range && range.from <= offset && offset < range.to ? range : null
 }
 
 // A visible offset touches concealed syntax when the source map jumps

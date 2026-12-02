@@ -57,7 +57,7 @@ test("document leaves assist-consumed keys out of block handling", () => {
   assert.equal(mathKeys, 0);
 });
 
-test("document cross-block beforeinput commits one source edit and releases stale projection focus", () => {
+test("document cross-block beforeinput replaces visible text while retaining hidden notes", () => {
   const { editor, projection } = mountDocument();
   const blocks = [...projection.querySelectorAll<HTMLElement>("[data-editor-block-id]")];
   const first = blocks[0]; const second = blocks[1];
@@ -65,7 +65,8 @@ test("document cross-block beforeinput commits one source edit and releases stal
   for (const block of blocks) block.setAttribute("contenteditable", "true");
   Object.defineProperty(first, "contentEditable", { value: "true" });
   let blurred = 0; first.blur = () => { blurred++; };
-  let value = "One\n\nTwo";
+  let value = "One\n\n<!-- note -->\n\nTwo";
+  const secondStart = value.indexOf("Two");
   let flushed = false;
   const changes: unknown[] = [];
   editor.readyEditor = {
@@ -77,7 +78,7 @@ test("document cross-block beforeinput commits one source edit and releases stal
   } as unknown as NonNullable<typeof editor.editorController>;
   editor.map = { editable_regions: [
     { id: "r1", block_id: "b1", kind: "paragraph", editable: true, content_range: { start: 0, end: 3 } },
-    { id: "r2", block_id: "b2", kind: "paragraph", editable: true, content_range: { start: 5, end: 8 } },
+    { id: "r2", block_id: "b2", kind: "paragraph", editable: true, content_range: { start: secondStart, end: secondStart + 3 } },
   ] };
   editor.pendingProjectionEdits = new Map([["r1", {
     from: 0, to: 3, source: "One", kind: "paragraph", blockId: "b1", blockElement: first,
@@ -95,8 +96,11 @@ test("document cross-block beforeinput commits one source edit and releases stal
       target: first, inputType: "deleteContentBackward", preventDefault() { prevented = true; },
     }));
     assert.equal(prevented, true);
-    assert.equal(value, "Oo");
-    assert.deepEqual(changes, [{ insert: "", from: 1, to: 7 }]);
+    assert.equal(value, "O<!-- note -->o");
+    assert.equal(changes.length, 1);
+    assert.equal((changes[0] as { from: number }).from, 1);
+    assert.equal((changes[0] as { to: number }).to, secondStart + 2);
+    assert.equal((changes[0] as { insert: string }).insert, "<!-- note -->");
     assert.deepEqual(editor.pendingCaretRestore, { sourceOffset: 1, preferredBlockId: null });
     assert.equal(blurred, 1);
   } finally {
@@ -634,16 +638,20 @@ test("document visual wrapping declines code blocks and active display math span
     `<div id="host" data-editor-mode="visual"><div id="projection">` +
       `<div class="document-editor-block" data-editor-block-id="c1" contenteditable="true">const x = 1</div>` +
       `<div class="document-editor-block" data-editor-block-id="m1" contenteditable="true"><span class="editor-math-active editor-live-math-display" data-editor-math-active="true" data-editor-math-source="x + y">$$x + y$$</span></div>` +
+      `<div class="document-editor-block" data-editor-block-id="n1" contenteditable="true">before after</div>` +
     `</div></div>`,
   );
   const host = document.querySelector("#host") as unknown as HTMLElement;
   const projection = document.querySelector("#projection") as unknown as Element;
   const codeBlock = projection.querySelector<HTMLElement>("[data-editor-block-id='c1']")!;
   const mathBlock = projection.querySelector<HTMLElement>("[data-editor-block-id='m1']")!;
+  const commentBlock = projection.querySelector<HTMLElement>("[data-editor-block-id='n1']");
+  assert.ok(commentBlock);
   const mathSpan = mathBlock.querySelector(".editor-math-active")!;
   Object.defineProperty(codeBlock, "contentEditable", { value: "true" });
   Object.defineProperty(mathBlock, "contentEditable", { value: "true" });
-  let value = "```js\nconst x = 1\n```\n\n$$x + y$$";
+  Object.defineProperty(commentBlock, "contentEditable", { value: "true" });
+  let value = "```js\nconst x = 1\n```\n\n$$x + y$$\n\nbefore <!-- note --> after";
   let wrapCalls = 0;
   let blurred = 0;
   codeBlock.blur = () => { blurred += 1; };
@@ -664,9 +672,10 @@ test("document visual wrapping declines code blocks and active display math span
   editor.map = { editable_regions: [
     { id: "r1", block_id: "c1", kind: "code", editable: true, content_range: { start: 0, end: 21 } },
     { id: "r2", block_id: "m1", kind: "paragraph", editable: true, content_range: { start: 23, end: 32 } },
+    { id: "r3", block_id: "n1", kind: "paragraph", editable: true, content_range: { start: value.indexOf("before"), end: value.length } },
   ] };
   editor.visibleOffsetInBlockGroup = (_block, _node, offset) => offset;
-  editor.combinedBlockForId = (id) => (id === "c1" ? codeBlock : mathBlock);
+  editor.combinedBlockForId = (id) => id === "c1" ? codeBlock : id === "m1" ? mathBlock : commentBlock;
 
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const previousNode = Object.getOwnPropertyDescriptor(globalThis, "Node");
@@ -696,6 +705,76 @@ test("document visual wrapping declines code blocks and active display math span
     assert.equal(wrapCalls, 0);
     assert.equal(blurred, 0);
     assert.equal(editor.pendingCaretRestore, undefined);
+
+    currentSelection = {
+      anchorNode: commentBlock.firstChild, anchorOffset: 0, focusNode: commentBlock.firstChild, focusOffset: 12,
+    };
+    let prevented = false;
+    withActiveElement(commentBlock, () => editor.projectionBeforeinput({
+      target: commentBlock, inputType: "insertText", data: "`", preventDefault() { prevented = true; },
+    }));
+    assert.equal(prevented, true);
+    assert.equal(wrapCalls, 0);
+    assert.equal(value.includes("<!-- note -->"), true);
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+    if (previousNode) Object.defineProperty(globalThis, "Node", previousNode);
+    else delete (globalThis as Record<string, unknown>).Node;
+    if (previousCss) Object.defineProperty(globalThis, "CSS", previousCss);
+    else delete (globalThis as Record<string, unknown>).CSS;
+  }
+});
+
+test("document visual backtick wrapping excludes a hidden note touched at the selection start", () => {
+  const { document } = parseHTML(
+    `<div id="host" data-editor-mode="visual"><div id="projection">` +
+      `<div class="document-editor-block" data-editor-block-id="b1" contenteditable="true">abc</div>` +
+    `</div></div>`,
+  );
+  const host = document.querySelector("#host") as unknown as HTMLElement;
+  const projection = document.querySelector("#projection") as unknown as Element;
+  const block = projection.querySelector<HTMLElement>("[data-editor-block-id='b1']");
+  assert.ok(block);
+  Object.defineProperty(block, "contentEditable", { value: "true" });
+  let value = "a<!--n-->bc";
+  let prevented = false;
+  const editor = new DocumentEditor({
+    element: host,
+    projection,
+    deps: {
+      sourceOffsetForVisibleOffset: (_slice: string, offset: number) => offset,
+      visibleOffsetAtPoint: (_block: Element, _node: Node | null, offset: number) => offset,
+    } as unknown as DocumentEditorDeps,
+  });
+  editor.readyEditor = {
+    get value() { return value; },
+    replaceRange() {},
+    replaceRangeWithSelection(insert: string, from: number, to: number) {
+      value = value.slice(0, from) + insert + value.slice(to);
+    },
+  } as unknown as NonNullable<typeof editor.editorController>;
+  editor.map = { editable_regions: [
+    { id: "r1", block_id: "b1", kind: "paragraph", editable: true, content_range: { start: 0, end: value.length } },
+  ] };
+  editor.visibleOffsetInBlockGroup = (_block, _node, offset) => offset;
+  editor.combinedBlockForId = () => block;
+
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const previousNode = Object.getOwnPropertyDescriptor(globalThis, "Node");
+  const previousCss = Object.getOwnPropertyDescriptor(globalThis, "CSS");
+  Object.defineProperty(globalThis, "Node", { configurable: true, writable: true, value: { ELEMENT_NODE: 1, TEXT_NODE: 3 } });
+  Object.defineProperty(globalThis, "CSS", { configurable: true, writable: true, value: { escape: (candidate: string) => candidate } });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { getSelection: () => ({
+    isCollapsed: false, anchorNode: block.firstChild, anchorOffset: 1, focusNode: block.firstChild, focusOffset: 3,
+  }) } });
+  try {
+    withActiveElement(block, () => editor.projectionBeforeinput({
+      target: block, inputType: "insertText", data: "`", preventDefault() { prevented = true; },
+    }));
+
+    assert.equal(prevented, true);
+    assert.equal(value, "a<!--n-->`bc`");
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
     else delete (globalThis as Record<string, unknown>).window;

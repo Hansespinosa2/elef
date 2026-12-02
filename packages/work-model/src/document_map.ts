@@ -1,3 +1,5 @@
+import { markdownCommentRanges, omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments, type SourceOffsetAffinity } from "./markdown_comments.js"
+export { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
 import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
@@ -119,6 +121,7 @@ export interface ParsedBlock {
   position: SourcePosition | null;
   art?: { directive_id: string } & Partial<ArtListAnalysis>;
   reveal_event?: number;
+  static_python_fence_lines?: number[];
 }
 
 export interface SlideMetadata {
@@ -185,16 +188,25 @@ export function buildEditorMap(
 
 export function buildEditorStructure(
   source: unknown,
-  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {}
+  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {},
+  // Internal renderer reuse; a supplied projection must come from this source.
+  existingProjection?: ReturnType<typeof projectMarkdownComments>
 ): EditorStructure {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   if (mode !== "presentation" && mode !== "document") throw new TypeError("Unsupported document mode")
 
+  const projection = existingProjection ?? projectMarkdownComments(source)
+  const projectedSource = projection.text
+  const originalOffset = projection.originalOffset
+  let sourceComments: ReturnType<typeof markdownCommentRanges> | null = null
   const frontMatter = initialFrontMatter(source)
-  const bodyStart = frontMatter?.bodyStart ?? 0
+  const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
+  const beforeNextLine = (offset: number): SourceOffsetAffinity =>
+    offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
+  const originalBodyStart = frontMatter ? Math.max(frontMatter.bodyStart, originalOffset(bodyStart, "before")) : 0
   const ranges: SlideSourceRange[] = mode === "document"
-    ? [{ start: bodyStart, end: source.length, delimiterStart: null, delimiterEnd: null }]
-    : slideSourceRanges(source, bodyStart)
+    ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
+    : slideSourceRanges(projectedSource, bodyStart, projection)
   const context: MarginContext = { section: null, subsection: null }
   const map: EditorMap = {
     version: 1,
@@ -202,8 +214,8 @@ export function buildEditorStructure(
     mode,
     source_length: source.length,
     front_matter: frontMatter ? {
-      range: { start: 0, end: frontMatter.bodyStart },
-      body_start: frontMatter.bodyStart
+      range: { start: 0, end: originalBodyStart },
+      body_start: originalBodyStart
     } : null,
     slides: [],
     directives: [],
@@ -213,37 +225,57 @@ export function buildEditorStructure(
   const warnings: string[] = []
 
   ranges.forEach((range, index) => {
-    const sectionSource = source.slice(range.start, range.end)
+    const sectionSource = projectedSource.slice(range.start, range.end)
     const normalizedSection = sectionSource.replace(/\r\n?/g, "\n")
     const idPrefix = `slide-${index + 1}-art`
     const artResolution = resolveArtBindings(sectionSource, { idPrefix })
     const boundaryMap = artResolution.boundary_map
     const metadata = slideMetadata(normalizedSection, context, mode, artResolution, boundaryMap)
-    const result = editorBlocks(source, range.start, range.end, metadata, index, mode, artResolution, boundaryMap)
+    const result = editorBlocks(source, projectedSource, originalOffset, range.start, range.end, metadata, index, mode, artResolution, boundaryMap)
     let blocks = result.blocks
     let regions = result.regions
     // Both modes edit empty paragraphs (Enter opens one): placeholders
     // carry empty_placeholder so read-only surfaces can skip them.
-    const empty = emptyEditorBlocks(source, index, blocks)
+    const empty = emptyEditorBlocks(source, index, blocks, projectedSource, originalOffset)
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
+    const rawDelimiterStart = range.delimiterStart === null ? null : originalOffset(range.delimiterStart, "after")
+    const leadingCommentStart = rawDelimiterStart === null
+      ? null
+      : leadingSameLineCommentStart(
+          source,
+          rawDelimiterStart,
+          sourceComments ??= markdownCommentRanges(source),
+          frontMatter ? originalBodyStart : 0
+        )
+    const delimiterRange = range.delimiterStart === null || range.delimiterEnd === null
+      ? null
+      : {
+          start: index === 0 && frontMatter && leadingCommentStart !== null && leadingCommentStart < originalBodyStart
+            ? rawDelimiterStart ?? originalOffset(range.delimiterStart, "after")
+            : leadingCommentStart ?? originalOffset(range.delimiterStart, "after"),
+          end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd))
+        }
+    const projectedRangeEnd = range.delimiterStart === null ? source.length : originalOffset(range.end, "start")
+    const sourceRange = {
+      start: index === 0 && frontMatter ? originalBodyStart : originalOffset(range.start, index > 0 ? beforeNextLine(range.start) : "before"),
+      end: delimiterRange && delimiterRange.start < projectedRangeEnd ? delimiterRange.start : projectedRangeEnd
+    }
     const slideMap: MapSlide = {
       id: `slide-${index + 1}`,
       index,
       layout: metadata.layout,
-      range: { start: range.start, end: range.end },
-      source_range: { start: range.start, end: range.end },
-      delimiter_range: range.delimiterStart === null || range.delimiterEnd === null
-        ? null
-        : { start: range.delimiterStart, end: range.delimiterEnd },
+      range: sourceRange,
+      source_range: { ...sourceRange },
+      delimiter_range: delimiterRange,
       blocks,
       directives: result.directives,
       art_diagnostics: artResolution.diagnostics.map((diagnostic): MapArtDiagnostic => ({
         ...diagnostic,
         slide_id: `slide-${index + 1}`,
         source_range: {
-          start: range.start + diagnostic.source_range.start,
-          end: range.start + diagnostic.source_range.end
+          start: originalOffset(range.start + diagnostic.source_range.start, "start"),
+          end: originalOffset(range.start + diagnostic.source_range.end)
         }
       })),
       editable_regions: regions
@@ -309,14 +341,40 @@ export function readStyleOverrides(source: string): { theme: string | null; typo
   }
 }
 
+function leadingSameLineCommentStart(
+  source: string,
+  delimiterStart: number,
+  comments: readonly { start: number; end: number }[],
+  minimumStart = 0
+): number {
+  let result = delimiterStart
+  let left = 0
+  let right = comments.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (comments[middle]!.end <= result) left = middle + 1
+    else right = middle
+  }
+  for (let index = left - 1; index >= 0; index -= 1) {
+    const comment = comments[index]!
+    if (comment.start < minimumStart) break
+    const gap = source.slice(comment.end, result)
+    if (/[\r\n]/.test(gap) || gap.trim()) break
+    result = comment.start
+  }
+  return result
+}
+
 export function replaceFirstHeading(source: unknown, title: unknown): string {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
+  const projection = projectMarkdownComments(source)
   const front = initialFrontMatter(source)
-  const bodyStart = front?.bodyStart ?? 0
+  const projectedBodyStart = front ? projection.projectedOffset(front.bodyStart) : 0
+  const bodyStart = front ? Math.max(front.bodyStart, projection.originalOffset(projectedBodyStart, "after")) : 0
+  const comments = markdownCommentRanges(source)
   let fence: FenceState | null = null
-  for (const line of sourceLines(source)) {
-    if (line.end <= bodyStart) continue
+  for (const line of sourceLines(projection.text, projectedBodyStart)) {
     const incoming = fenceMarker(line.text)
     if (fence) {
       if (incoming) fence = toggleFence(fence, incoming)
@@ -328,28 +386,60 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     }
     const heading = /^([ \t]{0,3}#)(?:[ \t]+|$)/.exec(line.text)
     if (!heading) continue
-    const marker = heading[1] ?? ""
-    const ending = source.slice(line.start + line.text.length, line.end)
-    return source.slice(0, line.start) + `${marker} ${normalizedTitle}${ending}` + source.slice(line.end)
+    const start = projection.originalOffset(line.start, "start")
+    const contentEnd = projection.originalOffset(line.start + line.text.length, "after")
+    const visibleTitle = line.text.slice(heading[0].length).replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trim()
+    if (!visibleTitle && comments.some(comment => comment.start < contentEnd && start < comment.end)) continue
+    const headingComments = comments
+      .filter(comment => comment.start >= start && comment.end <= contentEnd)
+      .map(comment => source.slice(comment.start, comment.end))
+    const eol = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
+    const preceding = headingComments.filter(comment => /[\r\n]/.test(comment)).map(comment => comment + eol).join("")
+    const inline = headingComments.filter(comment => !/[\r\n]/.test(comment))
+    const suffix = inline.join("")
+    const replacement = prepareMarkdownCommentInsertion(`${heading[1]} ${normalizedTitle}`, suffix, "", source.slice(0, start))
+    return source.slice(0, start) + `${preceding}${replacement}${inline.length ? ` ${suffix}` : ""}` + source.slice(contentEnd)
   }
   const body = source.slice(bodyStart)
   const prefix = source.slice(0, bodyStart)
   const eol = source.includes("\r\n") ? "\r\n" : source.includes("\r") ? "\r" : "\n"
   const separator = body.trim() ? eol + eol : ""
-  return `${prefix}# ${normalizedTitle}${separator}${body}`
+  const afterFrontMatter = prefix && !/[\r\n]$/.test(prefix) ? eol : ""
+  const heading = prepareMarkdownCommentInsertion(`# ${normalizedTitle}`, "", body, prefix + afterFrontMatter)
+  return `${prefix}${afterFrontMatter}${heading}${separator}${body}`
 }
 
 export function sourceAnchorLines(source: unknown): number[] {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
-  const front = initialFrontMatter(source)
-  const bodyLine = front ? source.slice(0, front.bodyStart).split("\n").length : 1
-  const rawLines = source.match(/[^\n]*\n?/g) ?? []
+  const frontMatter = initialFrontMatter(source)
+  let bodyStart = frontMatter?.bodyStart ?? 0
+  const projection = projectMarkdownComments(source)
+  const { text, originalOffset, sourceCommentRanges } = projection
+  if (bodyStart) {
+    for (const comment of sourceCommentRanges) {
+      if (comment.from < bodyStart && bodyStart < comment.to) bodyStart = comment.to
+    }
+  }
+  const rawLines = sourceLines(source)
   const anchors: number[] = []
-  rawLines.filter(part => part !== "").forEach((raw, index) => {
-    const text = raw.replace(/[\r\n]+$/, "")
-    if (index + 1 < bodyLine || !text.trim() || /^\s*:::/.test(raw)) return
-    anchors.push(index + 1)
-  })
+  let rawIndex = 0
+  let bodyLine = 1
+  const projectedBodyStart = frontMatter ? projection.projectedOffset(bodyStart) : 0
+  for (const line of sourceLines(text, projectedBodyStart)) {
+    if (!line.text.trim() || /^\s*:::/.test(line.text)) continue
+    const firstVisible = line.text.search(/\S/)
+    const offset = originalOffset(line.start + firstVisible, "after")
+    if (offset < bodyStart) continue
+    while (rawLines[rawIndex] && rawLines[rawIndex]!.end <= offset) rawIndex += 1
+    anchors.push(rawIndex + 1)
+  }
+  if (bodyStart) {
+    const boundaryLine = rawLines.findIndex(line => line.end >= bodyStart)
+    const line = rawLines[boundaryLine]
+    bodyLine = boundaryLine < 0
+      ? rawLines.length + 2
+      : boundaryLine + (line && bodyStart < line.end ? 1 : 2)
+  }
   return anchors.length ? anchors : [bodyLine]
 }
 
@@ -378,8 +468,19 @@ function marginSettings(source: string): MarginSettings {
   return settings
 }
 
-function slideSourceRanges(source: string, bodyStart: number): SlideSourceRange[] {
+function slideSourceRanges(
+  source: string,
+  bodyStart: number,
+  projection: ReturnType<typeof projectMarkdownComments>
+): SlideSourceRange[] {
   const ranges: SlideSourceRange[] = []
+  const commentsByLineStart = new Map<number, typeof projection.sourceCommentRanges>()
+  for (const comment of projection.sourceCommentRanges) {
+    const lineStart = comment.lineStart ?? projection.originalOffset(comment.from, "before")
+    const comments = commentsByLineStart.get(lineStart) ?? []
+    comments.push(comment)
+    commentsByLineStart.set(lineStart, comments)
+  }
   let start = bodyStart
   let fence: FenceState | null = null
   let mathFence: string | null = null
@@ -402,7 +503,17 @@ function slideSourceRanges(source: string, bodyStart: number): SlideSourceRange[
       mathFence = openingMathFence
       continue
     }
-    if (/^---[ \t]*$/.test(line.text)) {
+    // CommonMark accepts up to three leading spaces before a thematic break.
+    // Comment projection can leave source whitespace in front of a separator.
+    const delimiter = /^( {0,3})---[ \t]*$/.exec(line.text)
+    const indentation = delimiter?.[1]?.length ?? 0
+    const originalLineStart = projection.originalOffset(line.start, "before")
+    const originalDelimiterStart = projection.originalOffset(line.start + indentation, "after")
+    const commentExposedIndentation = indentation > 0 && (commentsByLineStart.get(originalLineStart) ?? []).some(comment =>
+      comment.from < originalDelimiterStart && comment.to <= originalDelimiterStart &&
+      comment.to > originalLineStart && comment.listItemEnd === undefined
+    )
+    if (delimiter && (indentation === 0 || commentExposedIndentation)) {
       ranges.push({ start, end: line.start, delimiterStart: line.start, delimiterEnd: line.end })
       start = line.end
     }
@@ -418,6 +529,8 @@ interface PendingPosition {
 
 function editorBlocks(
   source: string,
+  projectedSource: string,
+  originalOffset: (offset: number, affinity?: SourceOffsetAffinity) => number,
   start: number,
   end: number,
   slide: SlideMetadata,
@@ -426,7 +539,7 @@ function editorBlocks(
   artResolution: ArtBindings,
   sourceBoundaryMap: ArtBoundaryMap
 ): { blocks: MapBlock[]; directives: MapDirective[]; regions: MapRegion[] } {
-  const lines = sourceLines(source, start, end)
+  const lines = sourceLines(projectedSource, start, end)
   const artBindings = indexArtBindings(artResolution.bindings, lines.length, start)
   const artDirectivesByLine = new Map(artResolution.directives.map((directive) => [directive.line, directive]))
   const boundaryMap = toBoundarySets(sourceBoundaryMap)
@@ -450,12 +563,13 @@ function editorBlocks(
     const first = current[0]
     const last = current.at(-1)
     if (!first || !last) return
-    const blockStart = first.start
-    const blockEnd = last.end
+    const blockStart = originalOffset(first.start, "after")
+    const blockEnd = originalOffset(last.end, last.end === end && !/[\r\n]/.test(projectedSource[last.end - 1] ?? "") ? "after" : "before")
     const markdown = source.slice(blockStart, blockEnd).replace(/(?:\r\n|\r|\n)$/, "")
+    const projectedMarkdown = projectedSource.slice(first.start, last.end).replace(/(?:\r\n|\r|\n)$/, "")
     const blockIndex = blocks.length
     const id = `slide-${slideIndex + 1}-block-${blockIndex + 1}`
-    const kind = editableBlockKind(markdown, currentMultiConstruct)
+    const kind = editableBlockKind(projectedMarkdown, currentMultiConstruct)
     const range: SourceRange = { start: blockStart, end: blockEnd }
     const contentRange: SourceRange = { start: blockStart, end: blockStart + markdown.length }
     const block: MapBlock = {
@@ -471,17 +585,23 @@ function editorBlocks(
     }
     const revealEvent = slide.blocks[blockIndex]?.reveal_event
     if (revealEvent !== undefined) block.reveal_event = revealEvent
-    const artBinding = artBindings.byTargetStart.get(blockStart)
+    const artBinding = artBindings.byTargetStart.get(first.start)
     if (artBinding) {
       block.art = {
         directive_id: artBinding.directive_id,
         source_range: {
-          start: start + artBinding.directive_range.start,
-          end: start + artBinding.directive_range.end
+          start: originalOffset(start + artBinding.directive_range.start, "start"),
+          end: originalOffset(start + artBinding.directive_range.end)
         }
       }
     }
-    const region = editableRegion(markdown, blockStart, id, slideIndex, blockIndex, kind, slide, mode, currentMultiConstruct)
+    const commentsOnlyDifference = markdown !== projectedMarkdown && omitMarkdownComments(markdown) === projectedMarkdown
+    const roundTripMarkdown = commentsOnlyDifference && kind === "paragraph" ? projectedMarkdown : markdown
+    const region = editableRegion(markdown, blockStart, id, slideIndex, blockIndex, kind, slide, mode, currentMultiConstruct, roundTripMarkdown)
+    if (markdown !== projectedMarkdown && !commentsOnlyDifference) {
+      region.editable = false
+      delete region.empty_heading
+    }
     block.editable_region_id = region.id
     blocks.push(block)
     regions.push(region)
@@ -528,7 +648,11 @@ function editorBlocks(
       flush()
       const text = line.text.trim()
       const artDirective = artDirectivesByLine.get(lineIndex)
-      const directive = editorDirective(line, text, slideIndex, directives.length, mode)
+      const directiveLine = { ...line, start: originalOffset(line.start, "after"), end: originalOffset(line.end) }
+      const directive = editorDirective(directiveLine, text, slideIndex, directives.length, mode)
+      if (projectedSource.slice(line.start, line.end) !== source.slice(directiveLine.start, directiveLine.end)) {
+        directive.editable = false
+      }
       if (artDirective) {
         directive.id = artDirective.id
         directive.type = artDirective.type === "art" ? "art" : "art_invalid"
@@ -635,10 +759,11 @@ function editableRegion(
   kind: string,
   slide: SlideMetadata,
   mode: string,
-  multiConstruct = false
+  multiConstruct = false,
+  roundTripMarkdown = markdown
 ): MapRegion {
   const id = `slide-${slideIndex + 1}-region-${blockIndex + 1}`
-  const editable = !multiConstruct && clientCanRoundTrip(markdown, kind)
+  const editable = !multiConstruct && clientCanRoundTrip(roundTripMarkdown, kind)
   const heading = !multiConstruct && sourceLines(markdown).length === 1
     ? /^(\s{0,3})(#+)(\s+)(.+?)(\s*#*\s*)$/.exec(markdown)
     : null
@@ -689,7 +814,13 @@ function editableRegion(
   }
 }
 
-function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[]): Array<[MapBlock, MapRegion]> {
+function emptyEditorBlocks(
+  source: string,
+  slideIndex: number,
+  blocks: MapBlock[],
+  projectedSource: string,
+  originalOffset: (offset: number, affinity?: SourceOffsetAffinity) => number
+): Array<[MapBlock, MapRegion]> {
   const placeholders: Array<[MapBlock, MapRegion]> = []
   let sequence = 0
   for (const [index, previous] of blocks.slice(0, -1).entries()) {
@@ -708,12 +839,13 @@ function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[
       placeholders.push(emptyEditorBlock(slideIndex, sequence, offset))
     }
   }
-  const trailing = source.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
+  const trailing = projectedSource.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
   const endings = trailing.match(/\r\n|\r|\n/g) || []
   const trailingCount = Math.floor(endings.length / 2)
-  const trailingStart = source.length - trailing.length
+  const trailingStart = projectedSource.length - trailing.length
   for (let emptyIndex = 1; emptyIndex <= trailingCount; emptyIndex += 1) {
-    const offset = trailingStart + endings.slice(0, emptyIndex * 2).join("").length
+    const projectedOffset = trailingStart + endings.slice(0, emptyIndex * 2).join("").length
+    const offset = originalOffset(projectedOffset, "before")
     sequence += 1
     placeholders.push(emptyEditorBlock(slideIndex, sequence, offset))
   }
