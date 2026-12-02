@@ -153,8 +153,10 @@ it is unavailable, the host uses a localStorage sequence under cross-context
 coordination or an IndexedDB sequence when that database is already open. If
 none of those sources can order the request at that point, its order is marked
 incomparable; successful-submit cleanup treats it as pre-submit. Operation
-ordering never compares clocks from separate browsing contexts. A later
-post-submit draft can therefore be discarded in this uncommon fallback case.
+ordering never compares clocks from separate browsing contexts. A post-submit
+write with no comparable sequence can therefore be discarded in this uncommon
+fallback case; a later edit with a comparable sequence after the submit fence
+is retained.
 Content-free deletion tombstones preserve the durable per-key storage
 high-water mark across deletion and recreation. Request times are compared
 separately from that storage version, so synthetic version
@@ -162,23 +164,32 @@ increments do not make a later request look stale. New-work drafts use a
 per-tab session token, with a `window.name` fallback that keeps the key
 tab-scoped across reloads when session storage is blocked. Drafts under the
 older shared new-work key are offered for explicit recovery into the current
-tab and are never restored automatically. Recovery blocks form input and
-submission until the tab-scoped copy has been applied. The legacy source is
+tab and are never restored automatically. An explicit recovery attempt blocks
+form input and submission while it is in progress; failure restores input. A
+failed or skipped copy leaves the shared source available, while expired
+records are retired by version-checked TTL cleanup. The legacy source is
 retired only after application under the tab-draft lock; an interrupted or
-skipped restore leaves the source available. Disconnect waits for the
-recovery's IndexedDB work to settle. Captured recovery
-writes finish across reconnects; restoration waits for pending same-key work
-and revalidates the stored record under the cross-context lock after editor
-readiness, using a form snapshot captured before it waits for pending work.
+skipped restore leaves the source available. Disconnect cleanup returns while
+pending recovery work settles, and IndexedDB closure is deferred until that
+work finishes. Captured recovery writes finish across reconnects; restoration
+waits for pending same-key work and revalidates the stored record under the
+cross-context lock after editor readiness, using a form snapshot captured
+before it waits for pending work.
 Successful form cleanup reserves an operation fence at submit time. Comparable
 operation sequences decide whether a write began before or after that fence;
 legacy records without an order use the captured request cutoff and separate
 per-backend stored-version boundaries. A tombstone in one backend does not
 hide a surviving draft in the other. Ordinary draft deletion also reserves its
 operation order before the mutation lock, so delayed earlier work stays fenced.
-Expired lock slots are removed after their lease, and localStorage new-work
-tombstones and their counters are pruned after the seven-day recovery lifetime.
-Persisted-work tombstones remain as deletion fences.
+Expired lock slots are removed after their lease. Tab-scoped new-work
+tombstones and their per-backend sequence counters are pruned after the
+seven-day recovery lifetime under the per-key lock. A newer tombstone or live
+record in either backend keeps the local ordering metadata; expired tombstones
+and counters are removed together across localStorage and IndexedDB. Older
+tombstones without `deletedAt` use their stored update version for that age
+check. Pruning is retried when either store cannot be checked safely.
+Persisted-work tombstones and their sequence counters remain as durable
+deletion fences.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit

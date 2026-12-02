@@ -58,6 +58,10 @@ function draftStorageVersion(record) {
   return Number(record?.updatedAt) || 0
 }
 
+function draftBackendStorageVersion(versions, key, record) {
+  return versions.has(key) ? Number(versions.get(key)) || 0 : draftStorageVersion(record)
+}
+
 function newWorkDraftExpired(record, now = Date.now()) {
   return typeof record?.updatedAt === "number" && now - record.updatedAt > NEW_WORK_DRAFT_TTL_MS
 }
@@ -114,13 +118,14 @@ function draftDeletionTombstone(key, record, highWater = 0, scope = "all", opera
   return tombstone
 }
 
-function pruneStoredDraftMetadata(storage, now = Date.now()) {
+function pruneStoredDraftMetadata(storage, now, databasePromise, withDraftWriteLock) {
   if (typeof storage?.key !== "function" || typeof storage?.getItem !== "function" ||
-    typeof storage?.removeItem !== "function" || !Number.isFinite(Number(storage.length))) return false
+    typeof storage?.removeItem !== "function" || !Number.isFinite(Number(storage.length)) ||
+    typeof withDraftWriteLock !== "function") return Promise.resolve(false)
 
   const keys = []
   const length = Number(storage.length)
-  if (!Number.isInteger(length) || length < 0) return false
+  if (!Number.isInteger(length) || length < 0) return Promise.resolve(false)
   for (let index = 0; index < length; index += 1) {
     const key = storage.key(index)
     if (typeof key === "string") keys.push(key)
@@ -137,6 +142,7 @@ function pruneStoredDraftMetadata(storage, now = Date.now()) {
     return true
   }
 
+  const candidates = []
   for (const key of keys) {
     if (key.startsWith(DRAFT_WRITE_LOCK_PREFIX)) {
       expiredLock(key)
@@ -145,29 +151,208 @@ function pruneStoredDraftMetadata(storage, now = Date.now()) {
     if (!key.startsWith("elef.draft.")) continue
     const record = read(key)
     const draftKey = record?.key
-    const deletedAt = Number(record?.deletedAt)
+    const deletedAt = Number(record?.deletedAt ?? record?.updatedAt)
     if (!isDeletedDraftRecord(record) || typeof draftKey !== "string" ||
       !draftKey.includes(":new:") || !Number.isFinite(deletedAt) ||
       now - deletedAt <= NEW_WORK_DRAFT_TTL_MS) continue
 
-    const lockPrefix = `${DRAFT_WRITE_LOCK_PREFIX}${encodeURIComponent(draftKey)}.`
-    const hasActiveLock = keys.some(lockKey => {
-      if (!lockKey.startsWith(lockPrefix)) return false
-      const lock = read(lockKey)
-      return Number(lock?.expiresAt) > now
-    })
-    if (hasActiveLock) continue
-
-    // Recheck the tombstone after scanning locks so a newer deletion or write
-    // in another context cannot be removed using this stale key snapshot.
-    const current = read(key)
-    if (!isDeletedDraftRecord(current) || current.key !== draftKey || Number(current.deletedAt) !== deletedAt) continue
-    try {
-      storage.removeItem(key)
-      storage.removeItem(`${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
-    } catch {}
+    candidates.push({ key, draftKey, deletedAt })
   }
-  return true
+
+  const deleteExpiredDatabaseMetadata = (database, draftKey, databaseLock) => new Promise(resolve => {
+    let transaction
+    let recordRead = false
+    let lockRead = !databaseLock
+    let record = null
+    let lockRecord = null
+    let removable = false
+    let settled = false
+    const finish = result => {
+      if (settled) return
+      settled = true
+      resolve(result)
+    }
+    const deleteIfAuthorized = () => {
+      if (!recordRead || !lockRead) return
+      if (databaseLock && (lockRecord?.token !== databaseLock.token ||
+        Number(lockRecord.expiresAt) <= Date.now())) {
+        try { transaction.abort() } catch {}
+        return
+      }
+      if (record && (!isDeletedDraftRecord(record) || record.key !== draftKey ||
+        !isExpiredDraftTombstone(record, now))) return
+      removable = true
+      if (record) transaction.objectStore(STORE_NAME).delete(draftKey)
+      transaction.objectStore(STORE_NAME).delete(`${DRAFT_DATABASE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
+    }
+    try {
+      transaction = database.transaction(STORE_NAME, "readwrite")
+      transaction.oncomplete = () => finish(removable)
+      transaction.onabort = transaction.onerror = () => finish(false)
+      const store = transaction.objectStore(STORE_NAME)
+      const request = store.get(draftKey)
+      request.onsuccess = () => {
+        record = request.result || null
+        recordRead = true
+        deleteIfAuthorized()
+      }
+      request.onerror = () => {
+        try { transaction.abort() } catch { finish(false) }
+      }
+      if (databaseLock) {
+        const lockRequest = store.get(databaseLock.key)
+        lockRequest.onsuccess = () => {
+          lockRecord = lockRequest.result || null
+          lockRead = true
+          deleteIfAuthorized()
+        }
+        lockRequest.onerror = () => {
+          try { transaction.abort() } catch { finish(false) }
+        }
+      }
+    } catch {
+      finish(false)
+    }
+  })
+
+  const readExpiredDatabaseDraftKeys = database => new Promise(resolve => {
+    const draftKeys = []
+    try {
+      const transaction = database.transaction(STORE_NAME, "readonly")
+      transaction.oncomplete = () => resolve(draftKeys)
+      transaction.onabort = transaction.onerror = () => resolve(null)
+      const request = transaction.objectStore(STORE_NAME).openCursor()
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (!cursor) return
+        const record = cursor.value
+        if (isExpiredNewWorkTombstone(record, record?.key, now)) draftKeys.push(record.key)
+        cursor.continue()
+      }
+      request.onerror = () => {
+        try { transaction.abort() } catch { resolve(null) }
+      }
+    } catch {
+      resolve(null)
+    }
+  })
+
+  return (async () => {
+    let complete = true
+    for (const candidate of candidates) {
+      let candidateHandled = false
+      try {
+        await withDraftWriteLock(candidate.draftKey, async isLockOwner => {
+          if (!isLockOwner()) {
+            complete = false
+            return
+          }
+          const current = read(candidate.key)
+          if (!isExpiredNewWorkTombstone(current, candidate.draftKey, now)) return
+          const currentDeletedAt = Number(current.deletedAt ?? current.updatedAt)
+          if (currentDeletedAt !== candidate.deletedAt) return
+
+          let database
+          try {
+            database = await databasePromise
+          } catch {
+            complete = false
+            return
+          }
+          if (!database) {
+            let indexedDBAvailable = true
+            try { indexedDBAvailable = Boolean(window.indexedDB) } catch {}
+            if (indexedDBAvailable) {
+              complete = false
+              return
+            }
+          } else if (!await deleteExpiredDatabaseMetadata(database, candidate.draftKey, isLockOwner.databaseLock)) {
+            complete = false
+            return
+          }
+
+          if (!isLockOwner()) {
+            complete = false
+            return
+          }
+          const latest = read(candidate.key)
+          if (!isExpiredNewWorkTombstone(latest, candidate.draftKey, now) ||
+            Number(latest.deletedAt ?? latest.updatedAt) !== candidate.deletedAt) return
+          storage.removeItem(candidate.key)
+          storage.removeItem(`${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(candidate.draftKey)}`)
+          draftUpdatedAtByKey.delete(candidate.draftKey)
+          draftRequestUpdatedAtByKey.delete(candidate.draftKey)
+          draftDatabaseUpdatedAtByKey.delete(candidate.draftKey)
+          draftLocalStorageUpdatedAtByKey.delete(candidate.draftKey)
+          draftOperationFenceByKey.delete(candidate.draftKey)
+          candidateHandled = true
+        }, databasePromise)
+      } catch {
+        complete = false
+      }
+      if (!candidateHandled && read(candidate.key) &&
+        isExpiredNewWorkTombstone(read(candidate.key), candidate.draftKey, now)) complete = false
+    }
+
+    let database
+    try {
+      database = await databasePromise
+    } catch {
+      complete = false
+    }
+    if (database) {
+      const expiredDatabaseDraftKeys = await readExpiredDatabaseDraftKeys(database)
+      if (!expiredDatabaseDraftKeys) {
+        complete = false
+      } else {
+        for (const draftKey of expiredDatabaseDraftKeys) {
+          let candidateHandled = false
+          try {
+            await withDraftWriteLock(draftKey, async isLockOwner => {
+              if (!isLockOwner()) {
+                complete = false
+                return
+              }
+              if (!await deleteExpiredDatabaseMetadata(database, draftKey, isLockOwner.databaseLock)) {
+                complete = false
+                return
+              }
+              if (!isLockOwner()) {
+                complete = false
+                return
+              }
+              const localKey = `elef.draft.${draftKey}`
+              const localRecord = read(localKey)
+              if (!localRecord || isExpiredNewWorkTombstone(localRecord, draftKey, now)) {
+                if (localRecord) storage.removeItem(localKey)
+                storage.removeItem(`${DRAFT_STORAGE_SEQUENCE_PREFIX}${encodeURIComponent(draftKey)}`)
+                draftUpdatedAtByKey.delete(draftKey)
+                draftRequestUpdatedAtByKey.delete(draftKey)
+                draftDatabaseUpdatedAtByKey.delete(draftKey)
+                draftLocalStorageUpdatedAtByKey.delete(draftKey)
+                draftOperationFenceByKey.delete(draftKey)
+              }
+              candidateHandled = true
+            }, databasePromise)
+          } catch {
+            complete = false
+          }
+          if (!candidateHandled) complete = false
+        }
+      }
+    }
+    return complete
+  })()
+}
+
+function isExpiredDraftTombstone(record, now) {
+  const deletedAt = Number(record?.deletedAt ?? record?.updatedAt)
+  return Number.isFinite(deletedAt) && now - deletedAt > NEW_WORK_DRAFT_TTL_MS
+}
+
+function isExpiredNewWorkTombstone(record, draftKey, now) {
+  return isDeletedDraftRecord(record) && record.key === draftKey &&
+    draftKey.includes(":new:") && isExpiredDraftTombstone(record, now)
 }
 
 function sameDraftContent(left, right) {
@@ -313,10 +498,23 @@ export default class extends Controller {
 
   pruneLocalDraftMetadata(force = false) {
     const now = Date.now()
-    if (!force && now - lastDraftMetadataPruneAt < DRAFT_METADATA_PRUNE_INTERVAL_MS) return
+    if (!force && now - lastDraftMetadataPruneAt < DRAFT_METADATA_PRUNE_INTERVAL_MS) {
+      return this.metadataPrunePromise || Promise.resolve(false)
+    }
     try {
-      if (pruneStoredDraftMetadata(window.localStorage, now)) lastDraftMetadataPruneAt = now
-    } catch {}
+      this.metadataPrunePromise = Promise.resolve(pruneStoredDraftMetadata(
+        window.localStorage,
+        now,
+        this.database,
+        this.withDraftWriteLock.bind(this)
+      )).then(complete => {
+        if (complete) lastDraftMetadataPruneAt = now
+        return complete
+      }).catch(() => false)
+      return this.metadataPrunePromise
+    } catch {
+      return Promise.resolve(false)
+    }
   }
 
   disconnect() {
@@ -1204,7 +1402,7 @@ export default class extends Controller {
     onExpired = () => {}
   } = {}) {
     if (!legacyDraftKey || !this.isCurrentSession(session)) return null
-    const legacy = await this.readDraft(legacyDraftKey, database)
+    let legacy = await this.readDraft(legacyDraftKey, database)
     if (!this.isCurrentSession(session)) return null
     if (!legacy) return null
     if (rejectExpired && this.isNewWork && newWorkDraftExpired(legacy)) {
@@ -1212,12 +1410,22 @@ export default class extends Controller {
       try {
         await this.deleteDraft(legacyDraftKey, database, () => this.isCurrentSession(session), {
           snapshot: legacy.snapshot,
+          values: legacy.values,
           updatedAt: legacy.updatedAt,
+          requestContextId: legacy.requestContextId,
+          storageUpdatedAt: draftStorageVersion(legacy),
+          databaseStorageUpdatedAt: draftBackendStorageVersion(draftDatabaseUpdatedAtByKey, legacyDraftKey, legacy),
+          localStorageUpdatedAt: draftBackendStorageVersion(draftLocalStorageUpdatedAtByKey, legacyDraftKey, legacy),
           expiresBefore: now - NEW_WORK_DRAFT_TTL_MS
         })
       } catch {}
-      onExpired()
-      return null
+      const currentLegacy = await this.readDraft(legacyDraftKey, database).catch(() => null)
+      if (!this.isCurrentSession(session)) return null
+      if (!currentLegacy || newWorkDraftExpired(currentLegacy)) {
+        onExpired()
+        return null
+      }
+      legacy = currentLegacy
     }
     let copied = false
     let adopted = null
@@ -1242,7 +1450,11 @@ export default class extends Controller {
             key: legacyDraftKey,
             snapshot: legacy.snapshot,
             updatedAt: draftRequestUpdatedAt(legacy),
-            requestContextId: legacy.requestContextId
+            requestContextId: legacy.requestContextId,
+            values: legacy.values,
+            storageUpdatedAt: draftStorageVersion(legacy),
+            databaseStorageUpdatedAt: draftBackendStorageVersion(draftDatabaseUpdatedAtByKey, legacyDraftKey, legacy),
+            localStorageUpdatedAt: draftBackendStorageVersion(draftLocalStorageUpdatedAtByKey, legacyDraftKey, legacy)
           }
         })
         adopted = adoptedCopy
@@ -1258,7 +1470,7 @@ export default class extends Controller {
     if (!target || !sharedDraftKey || !this.isNewWork || !this.isCurrentSession(session)) return false
     const initialSnapshot = this.snapshot()
     const database = this.database
-    const shared = await this.readDraft(sharedDraftKey, database)
+    let shared = await this.readDraft(sharedDraftKey, database)
     if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || !shared) return false
 
     // Recheck both destinations after reading the shared key. Another form may
@@ -1273,10 +1485,24 @@ export default class extends Controller {
     if (newWorkDraftExpired(shared)) {
       await this.deleteDraft(sharedDraftKey, database, () => this.isCurrentSession(session), {
         snapshot: shared.snapshot,
+        values: shared.values,
         updatedAt: shared.updatedAt,
+        requestContextId: shared.requestContextId,
+        storageUpdatedAt: draftStorageVersion(shared),
+        databaseStorageUpdatedAt: draftBackendStorageVersion(draftDatabaseUpdatedAtByKey, sharedDraftKey, shared),
+        localStorageUpdatedAt: draftBackendStorageVersion(draftLocalStorageUpdatedAtByKey, sharedDraftKey, shared),
         expiresBefore: Date.now() - NEW_WORK_DRAFT_TTL_MS
       })
-      return false
+      shared = await this.readDraft(sharedDraftKey, database).catch(() => null)
+      if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || !shared ||
+        newWorkDraftExpired(shared) || typeof shared.snapshot !== "string" ||
+        !Array.isArray(shared.values) || shared.snapshot === initialSnapshot) return false
+      const [currentAfterCleanup, legacyAfterCleanup] = await Promise.all([
+        this.readDraft(this.localDraftKey, database),
+        this.legacyLocalDraftKey ? this.readDraft(this.legacyLocalDraftKey, database) : null
+      ])
+      if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot ||
+        currentAfterCleanup || legacyAfterCleanup) return false
     }
     target.hidden = false
     return true
@@ -1353,6 +1579,7 @@ export default class extends Controller {
   }
 
   async restoreLocalDraft(session = this.flow, recordOverride = undefined, initialSnapshotOverride = undefined) {
+    if (this.metadataPrunePromise) await this.metadataPrunePromise
     if (!this.localDraftKey || !this.isCurrentSession(session)) return
     const draftKey = this.localDraftKey
     const initialSnapshot = initialSnapshotOverride === undefined ? this.snapshot() : initialSnapshotOverride
@@ -1387,7 +1614,12 @@ export default class extends Controller {
     if (isNewWork && newWorkDraftExpired(record)) {
       await this.deleteDraft(draftKey, database, () => this.isCurrentSession(session), {
         snapshot: record.snapshot,
+        values: record.values,
         updatedAt: record.updatedAt,
+        requestContextId: record.requestContextId,
+        storageUpdatedAt: draftStorageVersion(record),
+        databaseStorageUpdatedAt: draftBackendStorageVersion(draftDatabaseUpdatedAtByKey, draftKey, record),
+        localStorageUpdatedAt: draftBackendStorageVersion(draftLocalStorageUpdatedAtByKey, draftKey, record),
         expiresBefore: Date.now() - NEW_WORK_DRAFT_TTL_MS
       })
       return
@@ -1411,7 +1643,12 @@ export default class extends Controller {
         if (isLockOwner.databaseLock) canDeleteExpired.databaseLock = isLockOwner.databaseLock
         await this.deleteDraftLocked(draftKey, database, canDeleteExpired, {
           snapshot: latest.snapshot,
+          values: latest.values,
           updatedAt: latest.updatedAt,
+          requestContextId: latest.requestContextId,
+          storageUpdatedAt: draftStorageVersion(latest),
+          databaseStorageUpdatedAt: draftBackendStorageVersion(draftDatabaseUpdatedAtByKey, draftKey, latest),
+          localStorageUpdatedAt: draftBackendStorageVersion(draftLocalStorageUpdatedAtByKey, draftKey, latest),
           expiresBefore: Date.now() - NEW_WORK_DRAFT_TTL_MS
         })
         return
@@ -1438,8 +1675,12 @@ export default class extends Controller {
           this.snapshot() === latest.snapshot
         await this.deleteDraft(legacySource.key, database, canDeleteSource, {
           snapshot: legacySource.snapshot,
+          values: legacySource.values,
           updatedAt: legacySource.updatedAt,
-          requestContextId: legacySource.requestContextId
+          requestContextId: legacySource.requestContextId,
+          storageUpdatedAt: legacySource.storageUpdatedAt,
+          databaseStorageUpdatedAt: legacySource.databaseStorageUpdatedAt,
+          localStorageUpdatedAt: legacySource.localStorageUpdatedAt
         })
       }
       this.scheduleSave(this.delayValue)
@@ -2394,7 +2635,6 @@ export default class extends Controller {
     const operationFence = requestedOperationFence?.kind === "unsequenced"
       ? canDelete.operationOrder || requestedOperationFence
       : requestedOperationFence || canDelete.operationOrder || null
-    const hasOperationFence = Boolean(operationFence)
     const expiresBefore = typeof expected?.expiresBefore === "number" ? expected.expiresBefore : null
     const requestCutoff = Number(expected?.updatedAt) > 0 ? Number(expected.updatedAt) : null
     const storageCutoff = Number(expected?.storageUpdatedAt) >= 0
@@ -2406,7 +2646,6 @@ export default class extends Controller {
     const localStorageCutoff = Number(expected?.localStorageUpdatedAt) >= 0
       ? Number(expected.localStorageUpdatedAt)
       : storageCutoff
-    const requestContextId = typeof expected?.requestContextId === "string" ? expected.requestContextId : null
     let newestExpectedRequestAt = requestCutoff || 0
     let hasExpectedVersion = requestCutoff !== null
     let deleted = true
@@ -2432,7 +2671,7 @@ export default class extends Controller {
       if (operationOrder !== null && operationOrder > 0) return false
       if (expiresBefore !== null) {
         const updatedAt = Number(record.updatedAt || 0)
-        return record.snapshot === expected.snapshot && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
+        return sameDraftContent(record, expected) && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
       }
       if (expected.successfulSubmit === true && record.snapshot === expected.snapshot &&
         operationOrder !== null && operationOrder < 0) return true
@@ -2440,14 +2679,14 @@ export default class extends Controller {
       // An incomparable record is conservatively pre-submit only when cleanup
       // captured an explicit submit fence; ordinary migration cleanup can use
       // its request cutoff instead.
-      if (hasOperationFence && operationOrder !== null) return true
+      if (hasRequestedOperationFence && operationOrder !== null) return true
       if (hasRequestedOperationFence && record.operationOrder && operationOrder === null) return true
+      const newerStoredVersion = backendStorageCutoff !== null &&
+        draftStorageVersion(record) > backendStorageCutoff
+      if (newerStoredVersion) return false
       const requestUpdatedAt = draftRequestUpdatedAt(record)
-      const fromOtherContext = requestContextId !== null && record.requestContextId !== requestContextId
-      const newerStoredVersion = fromOtherContext && backendStorageCutoff !== null &&
-        Number(record.updatedAt || 0) > backendStorageCutoff
       if (record.snapshot === expected.snapshot) {
-        if ((requestCutoff !== null && requestUpdatedAt > requestCutoff) || newerStoredVersion) return false
+        if (requestCutoff !== null && requestUpdatedAt > requestCutoff) return false
         hasExpectedVersion = true
         if (requestCutoff === null) newestExpectedRequestAt = Math.max(newestExpectedRequestAt, requestUpdatedAt)
         return true

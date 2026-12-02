@@ -76,6 +76,32 @@ function indexedDbFor(records = new Map(), beforeGet = async () => {}) {
           schedule()
           return request
         },
+        openCursor() {
+          const request = {}
+          const entries = [...records.entries()]
+          let index = 0
+          const dispatchCursor = () => {
+            if (index >= entries.length) {
+              request.result = null
+              request.onsuccess?.()
+              return
+            }
+            const [key, value] = entries[index]
+            request.result = {
+              key,
+              value,
+              continue() {
+                index += 1
+                operations.push(dispatchCursor)
+                schedule()
+              }
+            }
+            request.onsuccess?.()
+          }
+          operations.push(dispatchCursor)
+          schedule()
+          return request
+        },
         put(record) {
           operations.push(() => { records.set(record.key, record) })
           schedule()
@@ -370,7 +396,7 @@ test("disconnect leaves a legacy draft intact when its restore session becomes s
 
 test("legacy adoption keeps its source until the copied version is applied", async () => {
   const session = {}
-  const legacyKey = "document:new:/documents/new"
+  const legacyKey = `document:new:/documents/new:${Date.now()}:adoption-source`
   const tabKey = `${legacyKey}:tab-1`
   const legacy = { key: legacyKey, snapshot: "# Legacy", values: ["# Legacy"], updatedAt: 123 }
   const removedFallback = []
@@ -447,12 +473,58 @@ test("legacy adoption keeps its source until the copied version is applied", asy
       key: legacyKey,
       snapshot: "# Legacy",
       updatedAt: 123,
-      requestContextId: undefined
+      requestContextId: undefined,
+      values: ["# Legacy"],
+      storageUpdatedAt: 123,
+      databaseStorageUpdatedAt: 123,
+      localStorageUpdatedAt: 123
     })
     assert.deepEqual(removedFallback.filter(key => key.startsWith("elef.draft.")), [])
     const retiredFallbackCopy = JSON.parse(storage.get(`elef.draft.${tabKey}`))
     assert.equal(retiredFallbackCopy.deleted, true, "the fallback copy keeps only ordering metadata")
     assert.equal(retiredFallbackCopy.snapshot, undefined)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("legacy source cleanup preserves a newer write ordered before cleanup", async () => {
+  const suffix = Date.now().toString(36)
+  const key = `document:new:/documents/new:${suffix}:shared-source`
+  const storageKey = `elef.draft.${key}`
+  const generation = `source-cleanup-${suffix}`
+  const newerSource = {
+    key,
+    snapshot: "# New source version",
+    values: ["# New source version", "new metadata"],
+    updatedAt: 101,
+    requestUpdatedAt: 99,
+    requestContextId: "another-context",
+    operationOrder: { kind: "localStorage", generation, sequence: 2 }
+  }
+  const records = new Map([[storageKey, JSON.stringify(newerSource)]])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: localStorageFor(records) }
+  })
+  const controller = new autosave.default()
+  const canDelete = () => true
+  canDelete.operationOrder = { kind: "localStorage", generation, sequence: 3 }
+
+  try {
+    await controller.deleteDraftLocked(key, Promise.resolve(null), canDelete, {
+      snapshot: "# Captured source version",
+      values: ["# Captured source version", "old metadata"],
+      updatedAt: 100,
+      requestContextId: "source-context",
+      storageUpdatedAt: 100,
+      databaseStorageUpdatedAt: 0,
+      localStorageUpdatedAt: 100
+    })
+
+    assert.deepEqual(JSON.parse(records.get(storageKey)), newerSource)
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
@@ -1753,14 +1825,20 @@ test("fallback draft tickets serialize simultaneous lock selection", async () =>
   }
 })
 
-test("metadata pruning expires new-work tombstones, counters, and inactive lock slots", () => {
+test("metadata pruning expires new-work tombstones and counters across both stores", async () => {
   const now = Date.now()
   const expiredKey = "document:new:/documents/new:expired-metadata"
+  const databaseOnlyExpiredKey = "document:new:/documents/new:database-only-expired-metadata"
+  const recentDatabaseFenceKey = "document:new:/documents/new:recent-database-fence"
   const retainedKey = "document:42:retained-tombstone"
   const recentKey = "document:new:/documents/new:recent-metadata"
+  const legacyExpiredKey = "document:new:/documents/new:legacy-expired-metadata"
   const expiredStorageKey = `elef.draft.${expiredKey}`
   const recentStorageKey = `elef.draft.${recentKey}`
   const expiredSequenceKey = `elef.draft-operation.${encodeURIComponent(expiredKey)}`
+  const databaseOnlySequenceKey = `elef.draft-operation.${encodeURIComponent(databaseOnlyExpiredKey)}`
+  const legacyExpiredSequenceKey = `elef.draft-operation.${encodeURIComponent(legacyExpiredKey)}`
+  const databaseSequenceKey = key => `__elef_draft_sequence__:${encodeURIComponent(key)}`
   const expiredLockKey = "elef.draft-write-lock.expired-context"
   const activeLockKey = "elef.draft-write-lock.active-context"
   const records = new Map([
@@ -1772,26 +1850,94 @@ test("metadata pruning expires new-work tombstones, counters, and inactive lock 
       operationFence: { kind: "localStorage", generation: "expired-generation", sequence: 4 }
     })],
     [expiredSequenceKey, JSON.stringify({ generation: "expired-generation", sequence: 4 })],
+    [databaseOnlySequenceKey, JSON.stringify({ generation: "database-only-generation", sequence: 5 })],
+    [`elef.draft.${legacyExpiredKey}`, JSON.stringify({
+      key: legacyExpiredKey,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      operationFence: { kind: "localStorage", generation: "legacy-expired-generation", sequence: 2 }
+    })],
+    [legacyExpiredSequenceKey, JSON.stringify({ generation: "legacy-expired-generation", sequence: 2 })],
+    [`elef.draft.${recentDatabaseFenceKey}`, JSON.stringify({
+      key: recentDatabaseFenceKey,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      operationFence: { kind: "localStorage", generation: "recent-db-generation", sequence: 3 }
+    })],
+    [`elef.draft-operation.${encodeURIComponent(recentDatabaseFenceKey)}`, JSON.stringify({
+      generation: "recent-db-generation",
+      sequence: 3
+    })],
     [recentStorageKey, JSON.stringify({ key: recentKey, deleted: true, deletedAt: now })],
     [`elef.draft.${retainedKey}`, JSON.stringify({ key: retainedKey, deleted: true, deletedAt: now - 8 * 24 * 60 * 60 * 1000 })],
+    [`elef.draft-operation.${encodeURIComponent(retainedKey)}`, JSON.stringify({ generation: "persisted-generation", sequence: 7 })],
     [expiredLockKey, JSON.stringify({ token: "old", writerId: "old", ticket: 1, expiresAt: now - 1 })],
     [activeLockKey, JSON.stringify({ token: "active", writerId: "active", ticket: 2, expiresAt: now + 30_000 })]
   ])
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const databaseRecords = new Map([
+    [expiredKey, {
+      key: expiredKey,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      operationFence: { kind: "localStorage", generation: "expired-generation", sequence: 4 }
+    }],
+    [databaseSequenceKey(expiredKey), { key: databaseSequenceKey(expiredKey), sequence: 4 }],
+    [databaseOnlyExpiredKey, {
+      key: databaseOnlyExpiredKey,
+      deleted: true,
+      updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      deletedAt: now - 7 * 24 * 60 * 60 * 1000 - 1,
+      operationFence: { kind: "indexedDB", sequence: 5 }
+    }],
+    [databaseSequenceKey(databaseOnlyExpiredKey), { key: databaseSequenceKey(databaseOnlyExpiredKey), sequence: 5 }],
+    [recentDatabaseFenceKey, {
+      key: recentDatabaseFenceKey,
+      deleted: true,
+      updatedAt: now,
+      deletedAt: now,
+      operationFence: { kind: "localStorage", generation: "recent-db-generation", sequence: 3 }
+    }],
+    [databaseSequenceKey(recentDatabaseFenceKey), { key: databaseSequenceKey(recentDatabaseFenceKey), sequence: 3 }],
+    [retainedKey, {
+      key: retainedKey,
+      deleted: true,
+      updatedAt: now - 8 * 24 * 60 * 60 * 1000,
+      deletedAt: now - 8 * 24 * 60 * 60 * 1000
+    }],
+    [databaseSequenceKey(retainedKey), { key: databaseSequenceKey(retainedKey), sequence: 7 }]
+  ])
+  const database = indexedDbFor(databaseRecords)
   Object.defineProperty(globalThis, "window", {
     configurable: true,
-    value: { localStorage: localStorageFor(records) }
+    value: { localStorage: localStorageFor(records), indexedDB: {} }
   })
   const controller = new autosave.default()
+  controller.database = Promise.resolve(database)
 
   try {
-    controller.pruneLocalDraftMetadata(true)
+    await controller.pruneLocalDraftMetadata(true)
 
     assert.equal(records.has(expiredStorageKey), false)
     assert.equal(records.has(expiredSequenceKey), false)
+    assert.equal(databaseRecords.has(expiredKey), false, "the expired IndexedDB fence is removed with its localStorage copy")
+    assert.equal(databaseRecords.has(databaseSequenceKey(expiredKey)), false)
+    assert.equal(databaseRecords.has(databaseOnlyExpiredKey), false, "expired IndexedDB-only fences are also removed")
+    assert.equal(databaseRecords.has(databaseSequenceKey(databaseOnlyExpiredKey)), false)
+    assert.equal(records.has(databaseOnlySequenceKey), false)
+    assert.equal(records.has(`elef.draft.${legacyExpiredKey}`), false)
+    assert.equal(records.has(legacyExpiredSequenceKey), false)
+    assert.equal(records.has(`elef.draft.${recentDatabaseFenceKey}`), true, "a newer IndexedDB fence keeps local ordering metadata")
+    assert.equal(records.has(`elef.draft-operation.${encodeURIComponent(recentDatabaseFenceKey)}`), true)
+    assert.equal(databaseRecords.has(recentDatabaseFenceKey), true)
     assert.equal(records.has(expiredLockKey), false)
     assert.equal(records.has(recentStorageKey), true)
     assert.equal(records.has(`elef.draft.${retainedKey}`), true, "persisted-work tombstones remain as deletion fences")
+    assert.equal(records.has(`elef.draft-operation.${encodeURIComponent(retainedKey)}`), true, "persisted-work sequence counters remain with their tombstones")
+    assert.equal(databaseRecords.has(retainedKey), true, "persisted-work IndexedDB tombstones remain as deletion fences")
+    assert.equal(databaseRecords.has(databaseSequenceKey(retainedKey)), true)
     assert.equal(records.has(activeLockKey), true, "active lock leases are retained")
 
     const restartedOrder = controller.nextLocalStorageDraftOperationOrder(expiredKey)
@@ -3662,10 +3808,54 @@ test("new-work drafts older than a week are discarded instead of restored", asyn
   assert.equal(deletedKeys[0].key, "document:new:/documents/new:tab-1")
   assert.equal(deletedKeys[0].canDelete, true)
   assert.equal(deletedKeys[0].expectedVersion.snapshot, "# Ancient draft")
+  assert.deepEqual(deletedKeys[0].expectedVersion.values, ["# Ancient draft"])
   assert.equal(deletedKeys[0].expectedVersion.updatedAt < deletedKeys[0].expectedVersion.expiresBefore, true)
   assert.equal(sourceField.value, "")
   assert.deepEqual(sourceField.dispatched, [])
   assert.deepEqual(status, [])
+})
+
+test("locked new-work restore expiry cleanup compares the complete stored draft", async () => {
+  const session = {}
+  const key = `document:new:/documents/new:${Date.now()}:expiry-after-read`
+  const initialRecord = { key, snapshot: "# Fresh on read", values: ["# Fresh on read"], updatedAt: Date.now() }
+  const expiredRecord = {
+    key,
+    snapshot: "# Expired while waiting",
+    values: ["# Expired while waiting", "metadata"],
+    updatedAt: Date.now() - 8 * 24 * 60 * 60 * 1000
+  }
+  const sourceField = { name: "document[source]", value: "", dispatchEvent() {} }
+  const editorHost = { editorController: {} }
+  let readCount = 0
+  let deleteExpected
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    localDraftKey: key,
+    legacyLocalDraftKey: null,
+    database: Promise.resolve(null),
+    element: { querySelector: () => editorHost },
+    fieldTargets: [sourceField],
+    snapshot: () => sourceField.value,
+    readDraft: async () => (++readCount === 1 ? initialRecord : expiredRecord),
+    withDraftWriteLock: async (draftKey, callback) => callback(() => true),
+    deleteDraftLocked: async (draftKey, database, canDelete, expectedVersion) => {
+      assert.equal(draftKey, key)
+      assert.equal(canDelete(), true)
+      deleteExpected = expectedVersion
+      return true
+    }
+  })
+
+  await controller.restoreLocalDraft(session)
+
+  assert.equal(readCount, 2)
+  assert.deepEqual(deleteExpected.values, expiredRecord.values)
+  assert.equal(deleteExpected.snapshot, expiredRecord.snapshot)
+  assert.equal(sourceField.value, "")
 })
 
 test("new-work restore adopts a legacy global draft once", async () => {
@@ -3823,6 +4013,49 @@ test("shared-draft recovery reports a record that expires after the action is of
   } finally {
     Date.now = previousNow
   }
+})
+
+test("offering shared-draft recovery rechecks a fresh replacement after expiry cleanup", async () => {
+  const session = {}
+  const sharedKey = "document:new:/documents/new:shared-expired-replaced"
+  const now = Date.now()
+  const expiredRecord = {
+    key: sharedKey,
+    snapshot: "# Expired shared draft",
+    values: ["# Expired shared draft"],
+    updatedAt: now - 7 * 24 * 60 * 60 * 1000 - 1
+  }
+  const freshRecord = {
+    key: sharedKey,
+    snapshot: "# Fresh shared draft",
+    values: ["# Fresh shared draft"],
+    updatedAt: now
+  }
+  const records = new Map([[sharedKey, expiredRecord]])
+  const target = { hidden: true, disabled: false }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    localDraftKey: `${sharedKey}:tab-1`,
+    legacyLocalDraftKey: "document:new:/documents/new:legacy",
+    sharedLegacyLocalDraftKey: sharedKey,
+    database: Promise.resolve(null),
+    hasSharedDraftRecoveryTarget: true,
+    sharedDraftRecoveryTarget: target,
+    snapshot: () => "",
+    readDraft: async key => records.get(key) || null,
+    deleteDraft: async (key, database, canDelete, expectedVersion) => {
+      assert.equal(canDelete(), true)
+      assert.equal(expectedVersion.expiresBefore > expiredRecord.updatedAt, true)
+      records.set(key, freshRecord)
+      return false
+    }
+  })
+
+  assert.equal(await controller.offerSharedDraftRecovery(session), true)
+  assert.equal(target.hidden, false)
 })
 
 test("explicit shared-draft recovery applies and verifies the tab draft before deleting the shared source", async () => {
@@ -4074,7 +4307,7 @@ test("disconnect keeps the database open until explicit shared-draft recovery se
   assert.equal(closed, 1)
 })
 
-test("new-work draft keys are scoped per browser tab", () => {
+test("new-work draft keys are scoped per browser tab", async () => {
   const connectWithToken = (token) => {
     const readKeys = []
     const controller = new autosave.default()
@@ -4107,8 +4340,14 @@ test("new-work draft keys are scoped per browser tab", () => {
     assert.equal(first.controller.localDraftKey, "document:new:/documents/new:tab-1")
     assert.equal(second.controller.localDraftKey, "document:new:/documents/new:tab-2")
     assert.equal(again.controller.localDraftKey, "document:new:/documents/new:tab-1")
-    assert.deepEqual(first.readKeys, ["document:new:/documents/new:tab-1"])
-    assert.deepEqual(second.readKeys, ["document:new:/documents/new:tab-2"])
+    await Promise.all([
+      first.controller.restorePromise,
+      second.controller.restorePromise,
+      again.controller.restorePromise
+    ])
+    assert.deepEqual(first.readKeys, ["document:new:/documents/new:tab-1", "document:new:/documents/new"])
+    assert.deepEqual(second.readKeys, ["document:new:/documents/new:tab-2", "document:new:/documents/new"])
+    assert.deepEqual(again.readKeys, ["document:new:/documents/new:tab-1", "document:new:/documents/new"])
   } finally {
     globalThis.window = originalWindow
   }
