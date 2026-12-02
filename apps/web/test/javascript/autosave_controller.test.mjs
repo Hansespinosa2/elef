@@ -543,6 +543,84 @@ test("draft cleanup removes submitted and older copies from both backends but ke
   }
 })
 
+test("equal timestamp writes from separate controllers preserve the last stored snapshot", async () => {
+  const key = "document:new:/documents/new:shared"
+  const storageKey = `elef.draft.${key}`
+  const localRecords = new Map()
+  let databaseRecord = null
+  const database = {
+    transaction() {
+      const transaction = {}
+      const store = {
+        get() {
+          const request = {}
+          queueMicrotask(() => {
+            request.result = databaseRecord
+            request.onsuccess()
+          })
+          return request
+        },
+        put(record) {
+          databaseRecord = record
+          queueMicrotask(() => transaction.oncomplete())
+        }
+      }
+      transaction.objectStore = () => store
+      return transaction
+    }
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: storageKey => localRecords.get(storageKey) || null,
+        removeItem: storageKey => localRecords.delete(storageKey),
+        setItem: (storageKey, value) => localRecords.set(storageKey, value)
+      }
+    }
+  })
+  const writerA = new autosave.default()
+  const writerB = new autosave.default()
+  Object.assign(writerA, { lastDraftUpdatedAt: 100 })
+  Object.assign(writerB, { lastDraftUpdatedAt: 100 })
+  const earlier = { key, snapshot: "# Earlier controller", values: ["# Earlier controller"], updatedAt: 101 }
+  const later = { key, snapshot: "# Later controller", values: ["# Later controller"], updatedAt: 101 }
+
+  try {
+    assert.equal(await writerA.writeDraft(earlier, Promise.resolve(database)), true)
+    assert.equal(await writerB.writeDraft(later, Promise.resolve(database)), true)
+    assert.equal(databaseRecord.snapshot, "# Later controller", "equal timestamps do not reject the second IndexedDB write")
+
+    databaseRecord = earlier
+    localRecords.set(storageKey, JSON.stringify(earlier))
+    assert.equal(await writerB.writeDraft(later, Promise.resolve(null)), true)
+    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Later controller", "equal timestamps do not reject the fallback write")
+    assert.equal((await writerB.readDraft(key, Promise.resolve(database))).snapshot, "# Later controller")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("draft timestamps stay ordered across controller instances for the same key", () => {
+  const previousNow = Date.now
+  Date.now = () => 100
+  const key = "document:new:/documents/new:controller-ordering-test"
+  const firstController = new autosave.default()
+  const reconnectedController = new autosave.default()
+  Object.assign(firstController, { localDraftKey: key, lastDraftUpdatedAt: 100 })
+  Object.assign(reconnectedController, { localDraftKey: key, lastDraftUpdatedAt: 100 })
+
+  try {
+    const firstWrite = firstController.nextDraftUpdatedAt()
+    const reconnectedWrite = reconnectedController.nextDraftUpdatedAt()
+    assert.ok(reconnectedWrite > firstWrite)
+  } finally {
+    Date.now = previousNow
+  }
+})
+
 test("successful Create cleanup waits for captured writes and preserves post-submit edits", async () => {
   const key = "document:new:/documents/new:tab-1"
   const storageKey = `elef.draft.${key}`

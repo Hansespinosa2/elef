@@ -13,6 +13,7 @@ const STORE_NAME = "drafts"
 // months later invites submitting stale content as new work.
 const NEW_WORK_DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const NEW_WORK_DRAFT_TOKEN_KEY = "elef.newWorkDraftToken"
+const draftUpdatedAtByKey = new Map()
 
 export default class extends Controller {
   static targets = ["field", "status", "retry", "conflict", "conflictMessage", "localSource", "serverSource", "mergeSource"]
@@ -29,7 +30,6 @@ export default class extends Controller {
   connect() {
     if (typeof this.pendingSubmitWasInert === "boolean") this.restorePendingSubmitInput()
     this.active = true
-    this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Date.now())
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
@@ -74,6 +74,11 @@ export default class extends Controller {
     this.localDraftKey = this.hasWorkIdValue
       ? `${workKind}:${this.workIdValue}:${this.hasWorkIdentityValue ? this.workIdentityValue : "legacy"}`
       : `${workKind}:new:${window.location.pathname}:${this.newWorkDraftToken()}`
+    this.lastDraftUpdatedAt = Math.max(
+      Number(this.lastDraftUpdatedAt) || 0,
+      Date.now(),
+      Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
+    )
     this.legacyLocalDraftKey = this.hasWorkIdValue ? null : `${workKind}:new:${window.location.pathname}`
     this.database = this.openDatabase()
     this.flowWorkId = this.hasWorkIdValue ? String(this.workIdValue) : this.localDraftKey
@@ -742,12 +747,15 @@ export default class extends Controller {
 
   nextDraftUpdatedAt(minimum = 0) {
     // Date.now has millisecond resolution; keep same-turn writes ordered too.
+    const sharedLast = Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0
     const updatedAt = Math.max(
       Date.now(),
       (Number(this.lastDraftUpdatedAt) || 0) + 1,
+      sharedLast + 1,
       Number(minimum) || 0
     )
     this.lastDraftUpdatedAt = updatedAt
+    if (this.localDraftKey) draftUpdatedAtByKey.set(this.localDraftKey, updatedAt)
     return updatedAt
   }
 
@@ -1068,10 +1076,16 @@ export default class extends Controller {
     let record
     if (!databaseRecord) record = localRecord
     else if (!localRecord) record = databaseRecord
-    else record = Number(localRecord.updatedAt || 0) > Number(databaseRecord.updatedAt || 0)
+    else record = Number(localRecord.updatedAt || 0) >= Number(databaseRecord.updatedAt || 0)
       ? localRecord
       : databaseRecord
     this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(record?.updatedAt) || 0)
+    if (this.localDraftKey) {
+      draftUpdatedAtByKey.set(
+        this.localDraftKey,
+        Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
+      )
+    }
     return record
   }
 
@@ -1106,7 +1120,13 @@ export default class extends Controller {
               existingUpdatedAt,
               Number(writeRecord.updatedAt) || 0
             )
-            if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return
+            if (this.localDraftKey) {
+              draftUpdatedAtByKey.set(
+                this.localDraftKey,
+                Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
+              )
+            }
+            if (existing && existingUpdatedAt > Number(writeRecord.updatedAt || 0)) return
             store.put(writeRecord)
           }
           request.onerror = () => {
@@ -1139,7 +1159,13 @@ export default class extends Controller {
         existingUpdatedAt,
         Number(writeRecord.updatedAt) || 0
       )
-      if (existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return true
+      if (this.localDraftKey) {
+        draftUpdatedAtByKey.set(
+          this.localDraftKey,
+          Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
+        )
+      }
+      if (existing && existingUpdatedAt > Number(writeRecord.updatedAt || 0)) return true
       window.localStorage.setItem(localStorageKey, JSON.stringify(writeRecord))
       return true
     } catch (_error) {
@@ -1152,7 +1178,7 @@ export default class extends Controller {
     try {
       const storageKey = this.storageKey(record.key)
       const existing = JSON.parse(window.localStorage.getItem(storageKey) || "null")
-      if (!existing || existing.snapshot === record.snapshot || Number(existing.updatedAt || 0) < Number(record.updatedAt || 0)) {
+      if (!existing || existing.snapshot === record.snapshot || Number(existing.updatedAt || 0) <= Number(record.updatedAt || 0)) {
         window.localStorage.removeItem(storageKey)
       }
     } catch (_error) {
