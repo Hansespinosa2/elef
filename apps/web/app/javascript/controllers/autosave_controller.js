@@ -244,6 +244,7 @@ export default class extends Controller {
     const session = this.flow
     const key = this.localDraftKey
     const database = this.database
+    this.materializeEditorEdits()
     const discardedSnapshot = this.snapshot()
     const result = session?.useDiskVersion()
     if (!result) return false

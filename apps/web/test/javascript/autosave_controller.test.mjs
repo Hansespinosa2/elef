@@ -286,6 +286,7 @@ test("discarding a conflict clears the captured local draft after accepting disk
     fieldTargets: [field],
     localDraftKey: "document:1:legacy",
     database: Promise.resolve({ id: "draft database" }),
+    materializeEditorEdits() { field.value = "# Projection changes before discard" },
     deleteDraft: async (key, database, canDelete, expectedVersion) => {
       deleted.push({ key, database, canDelete: canDelete(), expectedVersion })
       return true
@@ -297,7 +298,7 @@ test("discarding a conflict clears the captured local draft after accepting disk
   assert.equal(deleted.length, 1)
   assert.equal(deleted[0].key, "document:1:legacy")
   assert.equal(deleted[0].canDelete, true)
-  assert.deepEqual(deleted[0].expectedVersion, { snapshot: "# Local version" })
+  assert.deepEqual(deleted[0].expectedVersion, { snapshot: "# Projection changes before discard" })
 })
 
 test("draft cleanup removes submitted and older copies from both backends but keeps newer edits", async () => {
