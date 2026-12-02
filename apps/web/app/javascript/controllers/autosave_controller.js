@@ -1209,7 +1209,7 @@ export default class extends Controller {
     if (!this.isCurrentSession(session)) return false
     if (!recovered) {
       target.disabled = false
-      this.setStatus("Draft recovery failed; the saved draft is still available.", "error")
+      this.setStatus("Draft recovery failed; the saved draft is still available.")
       this.sharedDraftRecoveryInProgress = false
       return false
     }
@@ -1224,7 +1224,7 @@ export default class extends Controller {
       await this.restoreLocalDraft(session, recovered, initialSnapshot)
     } catch {
       if (this.isCurrentSession(session)) {
-        this.setStatus("Draft copied for this tab. Reload this page to recover it.", "error")
+        this.setStatus("Draft copied for this tab. Reload this page to recover it.")
       }
     } finally {
       this.sharedDraftRecoveryInProgress = false
