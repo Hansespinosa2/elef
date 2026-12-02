@@ -1909,12 +1909,18 @@ test("Turbo before-cache cancels a pending create instead of replaying it during
   const editorEdits = deferred()
   const submitted = []
   const form = submitForm(submitted)
-  let resumed = 0
+  let paused = false
+  let scheduledSaves = 0
+  let noteChanges = 0
   const flow = {
     hasPendingEditorEdits: true,
-    pause() {},
-    resume() { resumed += 1 },
-    waitForPendingEdits: () => editorEdits.promise,
+    pause() { paused = true },
+    resume() { paused = false; if (this.dirty) scheduledSaves += 1 },
+    noteChange() { noteChanges += 1; if (!paused) scheduledSaves += 1 },
+    waitForPendingEdits: () => editorEdits.promise.then(() => {
+      flow.hasPendingEditorEdits = false
+      flow.noteChange()
+    }),
     dispose() {}
   }
 
@@ -1926,13 +1932,14 @@ test("Turbo before-cache cancels a pending create instead of replaying it during
     documentListeners.get("turbo:before-cache")()
     assert.equal(form.inert, false)
     assert.equal(controller.pendingSubmitActive, false)
-    assert.equal(resumed, 1)
+    assert.equal(paused, true)
 
-    flow.hasPendingEditorEdits = false
     editorEdits.resolve()
     await editorEdits.promise
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.deepEqual(submitted, [])
+    assert.equal(noteChanges, 1, "the completed replacement still records its edit")
+    assert.equal(scheduledSaves, 0, "the save-disabled cached form does not schedule an autosave")
     controller.disconnect()
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)

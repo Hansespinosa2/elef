@@ -39,7 +39,7 @@ export default class extends Controller {
     this.disconnecting = false
     this.restoreSubmitInputBeforeCache = () => {
       if (this.pendingSubmitActive) {
-        this.cancelPendingSubmit(undefined, this.flow, this.pendingSubmitOperation)
+        this.cancelPendingSubmit(undefined, this.flow, this.pendingSubmitOperation, { resumeSession: false })
       } else {
         this.restorePendingSubmitInput()
       }
@@ -560,7 +560,7 @@ export default class extends Controller {
     return true
   }
 
-  cancelPendingSubmit(error, session = this.flow, operation = this.pendingSubmitOperation) {
+  cancelPendingSubmit(error, session = this.flow, operation = this.pendingSubmitOperation, { resumeSession = true } = {}) {
     if (!this.isPendingSubmitOperationCurrent(session, operation)) return
     if (!this.pendingSubmitActive) return
     this.pendingSubmit = null
@@ -568,7 +568,7 @@ export default class extends Controller {
     this.pendingSubmitWaitsOnly = false
     this.pendingSubmitOperation = null
     this.restorePendingSubmitInput()
-    session?.resume?.()
+    if (resumeSession) session?.resume?.()
     this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
     if (error) {
       this.lastSaveError = error
