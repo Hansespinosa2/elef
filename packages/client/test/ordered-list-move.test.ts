@@ -46,11 +46,16 @@ test("nested ordered items keep their own markers and the enclosing quote", () =
     "> - 1. Bravo\n>   2. Alpha\n> - Tail")
 })
 
-test("repeated markers stay repeated and unrelated lists and code use normal line movement", () => {
+test("repeated markers stay repeated, and the shortcut does not cross into a separate list", () => {
   const doc = "1. Alpha\n1. Bravo\n\n1) Charlie"
   assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(), "1. Bravo\n1. Alpha\n\n1) Charlie")
-  assert.equal(moveOrderedListItems(editor(doc, 12), 1), null)
+  assert.equal(moveOrderedListItems(editor(doc, 12), 1)?.docChanged, false)
+})
+
+test("code, unordered lists, and paragraphs keep their ordinary line-move behavior", () => {
   assert.equal(moveOrderedListItems(editor("```\n1. Alpha\n2. Bravo\n```", 8), 1), null)
+  assert.equal(moveOrderedListItems(editor("- Alpha\n- Bravo", 5), 1), null)
+  assert.equal(moveOrderedListItems(editor("Alpha\nBravo", 3), 1), null)
 })
 
 test("moving an empty item to the start keeps the list separate from the preceding paragraph", () => {
@@ -99,6 +104,13 @@ test("an empty item separated from indented content by a blank line stays in pla
   const move = moveOrderedListItems(editor(doc, 4), 1)
   assert.ok(move)
   assert.equal(move.docChanged, false)
+})
+
+test("moving past a list boundary cannot detach a continuation from its marker", () => {
+  const atBottom = "1. Alpha\n2. Bravo\n   Details"
+  const atTop = "1. Alpha\n   Details\n2. Bravo"
+  assert.equal(moveOrderedListItems(editor(atBottom, atBottom.indexOf("Bravo")), 1)?.docChanged, false)
+  assert.equal(moveOrderedListItems(editor(atTop, atTop.indexOf("Details")), -1)?.docChanged, false)
 })
 
 test("the destination padding keeps following blocks outside the list", () => {

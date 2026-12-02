@@ -46,7 +46,9 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
 
   const before = direction < 0 ? siblingItem(first, -1) : first
   const after = direction > 0 ? siblingItem(last, 1) : last
-  if (!before || !after || (after.to === tree.length && tree.length < state.doc.length)) return null
+  // An ordered-list move stops at the edge of its list. Falling back to a
+  // raw line move could split the item or change the list's starting marker.
+  if (!before || !after || (after.to === tree.length && tree.length < state.doc.length)) return state.update()
 
   let quoteDepth = 0
   for (let parent = first.parent?.parent; parent; parent = parent.parent) {
