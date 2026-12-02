@@ -15,13 +15,14 @@ const NEW_WORK_DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const NEW_WORK_DRAFT_TOKEN_KEY = "elef.newWorkDraftToken"
 const WINDOW_NAME_DRAFT_TOKEN_PREFIX = "|elef-draft-token:"
 const DRAFT_WRITE_LOCK_PREFIX = "elef.draft-write-lock."
+const DRAFT_WRITE_CONTEXT_ID = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 const DRAFT_WRITE_LOCK_LEASE_MS = 30_000
 const DRAFT_WRITE_LOCK_RETRY_MS = 20
 const DRAFT_WRITE_LOCK_TIMEOUT_MS = 45_000
 const draftUpdatedAtByKey = new Map()
 const draftRequestUpdatedAtByKey = new Map()
 const draftWriteQueuesByKey = new Map()
-const pendingDraftCleanupsByKey = new Map()
+const pendingDraftWorkByKey = new Map()
 const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 
 function draftClockNow() {
@@ -44,28 +45,28 @@ function sameDraftContent(left, right) {
     left.values.every((value, index) => value === right.values[index])
 }
 
-function trackPendingDraftCleanup(key, cleanup) {
-  if (!key) return Promise.resolve(cleanup)
-  const pending = Promise.resolve(cleanup)
-  let cleanups = pendingDraftCleanupsByKey.get(key)
-  if (!cleanups) {
-    cleanups = new Set()
-    pendingDraftCleanupsByKey.set(key, cleanups)
+function trackPendingDraftWork(key, work) {
+  if (!key) return Promise.resolve(work)
+  const pending = Promise.resolve(work)
+  let workItems = pendingDraftWorkByKey.get(key)
+  if (!workItems) {
+    workItems = new Set()
+    pendingDraftWorkByKey.set(key, workItems)
   }
-  cleanups.add(pending)
+  workItems.add(pending)
   const forget = () => {
-    cleanups.delete(pending)
-    if (cleanups.size === 0 && pendingDraftCleanupsByKey.get(key) === cleanups) {
-      pendingDraftCleanupsByKey.delete(key)
+    workItems.delete(pending)
+    if (workItems.size === 0 && pendingDraftWorkByKey.get(key) === workItems) {
+      pendingDraftWorkByKey.delete(key)
     }
   }
   void pending.then(forget, forget)
   return pending
 }
 
-async function waitForPendingDraftCleanups(key) {
+async function waitForPendingDraftWork(key) {
   while (true) {
-    const pending = pendingDraftCleanupsByKey.get(key)
+    const pending = pendingDraftWorkByKey.get(key)
     if (!pending?.size) return
     await Promise.allSettled([...pending])
   }
@@ -197,7 +198,8 @@ export default class extends Controller {
     const pendingWork = [
       this.restorePromise,
       ...(this.pendingSubmitEnds || []),
-      ...(this.pendingDraftWrites || [])
+      ...(this.pendingDraftWrites || []),
+      ...(pendingDraftWorkByKey.get(this.localDraftKey) || [])
     ].filter(Boolean)
     if (pendingWork.length > 0) {
       void Promise.allSettled(pendingWork).then(closeDatabase)
@@ -339,10 +341,11 @@ export default class extends Controller {
     const discardedSnapshot = this.snapshot()
     const result = session?.useDiskVersion()
     if (!result) return false
-    return Promise.resolve(result).then(applied => {
+    const discard = Promise.resolve(result).then(applied => {
       if (!applied) return false
       return this.clearLocalDraft(session, key, database, { snapshot: discardedSnapshot }, { allowStaleSession: true })
     })
+    return trackPendingDraftWork(key, discard)
   }
 
   saveMergedVersion() {
@@ -812,16 +815,16 @@ export default class extends Controller {
       values: this.fieldTargets.map(field => field.value),
       updatedAt: this.nextDraftRequestUpdatedAt()
     }
-    const session = this.flow
     const database = this.database
     this.pendingDraftWrites ??= new Set()
     let pendingWrite
-    // A write already requested for this session must survive disconnect, but
-    // a reconnect replaces flow and prevents the old write from starting.
-    pendingWrite = Promise.resolve(this.writeDraftInOrder(record, database, () => this.flow === session))
+    // The record is an immutable recovery snapshot. Let it finish across a
+    // reconnect; request-time ordering prevents it from replacing newer work.
+    pendingWrite = Promise.resolve(this.writeDraftInOrder(record, database))
       .catch(() => false)
       .finally(() => this.pendingDraftWrites.delete(pendingWrite))
     this.pendingDraftWrites.add(pendingWrite)
+    trackPendingDraftWork(record.key, pendingWrite)
     return pendingWrite
   }
 
@@ -849,7 +852,7 @@ export default class extends Controller {
     const canDelete = () => allowStaleSession || this.flow === session || (
       snapshot !== null && snapshot !== undefined && this.localDraftKey === key && this.snapshot() === snapshot
     )
-    return this.deleteDraft(key, database, canDelete, expectedSnapshot)
+    return trackPendingDraftWork(key, this.deleteDraft(key, database, canDelete, expectedSnapshot))
   }
 
   newWorkDraftToken() {
@@ -879,11 +882,16 @@ export default class extends Controller {
     const draftKey = this.localDraftKey
     const database = this.database
     const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
-    const expectedVersion = { snapshot, updatedAt: this.nextDraftRequestUpdatedAt() }
+    const expectedVersion = {
+      snapshot,
+      updatedAt: this.nextDraftRequestUpdatedAt(),
+      storageUpdatedAt: Number(this.lastStoredDraftUpdatedAt) || 0,
+      requestContextId: DRAFT_WRITE_CONTEXT_ID
+    }
     const pendingDraftWrites = Array.from(this.pendingDraftWrites || [])
     if (typeof window.Turbo === "undefined" || !form?.addEventListener) {
       if (pendingDraftWrites.length === 0) {
-        return trackPendingDraftCleanup(
+        return trackPendingDraftWork(
           draftKey,
           this.clearLocalDraft(session, draftKey, database, expectedVersion, { allowStaleSession: true })
         )
@@ -891,7 +899,7 @@ export default class extends Controller {
       const cleanup = Promise.allSettled(pendingDraftWrites)
         .then(() => this.clearLocalDraft(session, draftKey, database, expectedVersion, { allowStaleSession: true }))
         .catch(() => false)
-      const trackedCleanup = trackPendingDraftCleanup(draftKey, cleanup)
+      const trackedCleanup = trackPendingDraftWork(draftKey, cleanup)
       this.pendingSubmitEnds.add(trackedCleanup)
       trackedCleanup.then(() => this.pendingSubmitEnds.delete(trackedCleanup))
       return trackedCleanup
@@ -912,7 +920,7 @@ export default class extends Controller {
     attempt.finish = finishSubmitEnd
     this.pendingCreateSubmissions.push(attempt)
     this.pendingSubmitEnds.add(pendingSubmitEnd)
-    trackPendingDraftCleanup(draftKey, pendingSubmitEnd)
+    trackPendingDraftWork(draftKey, pendingSubmitEnd)
     this.pendingSubmitEnd = pendingSubmitEnd
     this.ensureCreateSubmitListeners(form)
 
@@ -1032,8 +1040,8 @@ export default class extends Controller {
   async restoreLocalDraft(session = this.flow) {
     if (!this.localDraftKey || !this.isCurrentSession(session)) return
     const draftKey = this.localDraftKey
-    if (pendingDraftCleanupsByKey.get(draftKey)?.size) {
-      await waitForPendingDraftCleanups(draftKey)
+    if (pendingDraftWorkByKey.get(draftKey)?.size) {
+      await waitForPendingDraftWork(draftKey)
       if (!this.isCurrentSession(session)) return
     }
     const legacyDraftKey = this.legacyLocalDraftKey
@@ -1046,7 +1054,12 @@ export default class extends Controller {
     // a successful create is handled by submit(), which clears the draft on
     // success, and abandonment is bounded by the new-work TTL below.
     const initialSnapshot = this.snapshot()
+    const requestWatermark = Number(draftRequestUpdatedAtByKey.get(draftKey)) || 0
     let record = await this.readDraft(draftKey, database)
+    if (pendingDraftWorkByKey.get(draftKey)?.size ||
+      (Number(draftRequestUpdatedAtByKey.get(draftKey)) || 0) > Math.max(requestWatermark, draftRequestUpdatedAt(record))) {
+      record = await this.readDraftAfterPendingWork(draftKey, database)
+    }
     if (!this.isCurrentSession(session)) return
     if (!record && isNewWork) {
       record = await this.adoptLegacyDraft(session, { draftKey, legacyDraftKey, database })
@@ -1065,6 +1078,12 @@ export default class extends Controller {
     const editorHost = this.element.querySelector(".source-field")
     await this.waitForEditorReady(editorHost)
     if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || record.snapshot === this.snapshot()) return
+    if (pendingDraftWorkByKey.get(draftKey)?.size ||
+      (Number(draftRequestUpdatedAtByKey.get(draftKey)) || 0) > draftRequestUpdatedAt(record)) {
+      record = await this.readDraftAfterPendingWork(draftKey, database)
+      if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot ||
+        !record || typeof record.snapshot !== "string" || !Array.isArray(record.values) || record.snapshot === this.snapshot()) return
+    }
 
     const sourceField = this.fieldTargets.find(field => field.name?.endsWith("[source]"))
     const sourceIndex = sourceField ? this.fieldTargets.indexOf(sourceField) : -1
@@ -1179,6 +1198,10 @@ export default class extends Controller {
       ? localRecord
       : databaseRecord
     this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(record?.updatedAt) || 0)
+    this.lastStoredDraftUpdatedAt = Math.max(
+      Number(this.lastStoredDraftUpdatedAt) || 0,
+      Number(record?.updatedAt) || 0
+    )
     this.lastDraftRequestAt = Math.max(Number(this.lastDraftRequestAt) || 0, draftRequestUpdatedAt(record))
     if (this.localDraftKey) {
       draftUpdatedAtByKey.set(
@@ -1191,6 +1214,18 @@ export default class extends Controller {
       )
     }
     return record
+  }
+
+  async readDraftAfterPendingWork(key, databasePromise = this.database) {
+    while (true) {
+      if (pendingDraftWorkByKey.get(key)?.size) await waitForPendingDraftWork(key)
+      const requestWatermark = Number(draftRequestUpdatedAtByKey.get(key)) || 0
+      const record = await this.readDraft(key, databasePromise)
+      if (pendingDraftWorkByKey.get(key)?.size) continue
+      const latestRequest = Number(draftRequestUpdatedAtByKey.get(key)) || 0
+      if (latestRequest > Math.max(requestWatermark, draftRequestUpdatedAt(record))) continue
+      return record
+    }
   }
 
   async writeDraftInOrder(record, databasePromise = this.database, canWrite = () => true) {
@@ -1221,17 +1256,17 @@ export default class extends Controller {
         )
       }
       return this.writeDraft({ ...record, requestUpdatedAt: requestedUpdatedAt, updatedAt }, databasePromise, canWriteLocked)
-    })
+    }, databasePromise)
   }
 
-  withDraftWriteLock(key, callback) {
+  withDraftWriteLock(key, callback, databasePromise = this.database) {
     let locks
     try {
       locks = typeof window === "undefined" ? null : window.navigator?.locks
     } catch (_error) {
       locks = null
     }
-    if (typeof locks?.request !== "function") return this.withFallbackDraftWriteLock(key, callback)
+    if (typeof locks?.request !== "function") return this.withFallbackDraftWriteLock(key, callback, databasePromise)
 
     let callbackStarted = false
     let requested
@@ -1241,15 +1276,15 @@ export default class extends Controller {
         return callback(() => true)
       })
     } catch (_error) {
-      return this.withFallbackDraftWriteLock(key, callback)
+      return this.withFallbackDraftWriteLock(key, callback, databasePromise)
     }
     return Promise.resolve(requested).catch(error => {
       if (callbackStarted) throw error
-      return this.withFallbackDraftWriteLock(key, callback)
+      return this.withFallbackDraftWriteLock(key, callback, databasePromise)
     })
   }
 
-  async withFallbackDraftWriteLock(key, callback) {
+  async withFallbackDraftWriteLock(key, callback, databasePromise = this.database) {
     const queueKey = String(key)
     const previous = draftWriteQueuesByKey.get(queueKey) || Promise.resolve()
     let releaseQueue
@@ -1257,96 +1292,155 @@ export default class extends Controller {
     draftWriteQueuesByKey.set(queueKey, current)
     await previous.catch(() => {})
     try {
-      return await this.withFallbackStorageLock(queueKey, callback)
+      return await this.withFallbackStorageLock(queueKey, callback, databasePromise)
     } finally {
       releaseQueue()
       if (draftWriteQueuesByKey.get(queueKey) === current) draftWriteQueuesByKey.delete(queueKey)
     }
   }
 
-  async withFallbackStorageLock(key, callback) {
+  async withFallbackStorageLock(key, callback, databasePromise = this.database) {
     let storage
     try {
       storage = typeof window === "undefined" ? null : window.localStorage
     } catch (_error) {
       storage = null
     }
-    if (typeof storage?.getItem !== "function" || typeof storage?.setItem !== "function") {
-      return callback(() => true)
+    const useDatabaseWithoutLocalStorage = async () => {
+      try {
+        if (await databasePromise) return callback(() => true)
+      } catch (_error) {
+        // Continue to the fail-closed path below.
+      }
+      throw new Error("Could not establish exclusive access to browser draft storage.")
+    }
+    if (typeof storage?.getItem !== "function" || typeof storage?.setItem !== "function" ||
+      typeof storage?.key !== "function" || !Number.isFinite(Number(storage.length))) {
+      return useDatabaseWithoutLocalStorage()
     }
 
-    const lockKey = `${DRAFT_WRITE_LOCK_PREFIX}${encodeURIComponent(key)}`
+    const lockPrefix = `${DRAFT_WRITE_LOCK_PREFIX}${encodeURIComponent(key)}.`
+    const lockKey = `${lockPrefix}${DRAFT_WRITE_CONTEXT_ID}`
     const token = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
     const deadline = Date.now() + DRAFT_WRITE_LOCK_TIMEOUT_MS
-    const readLock = () => {
-      let serialized
+    const readEntry = storageKey => {
       try {
-        serialized = storage.getItem(lockKey)
-      } catch (_error) {
-        return { unavailable: true }
-      }
-      if (!serialized) return null
-      try {
-        const lock = JSON.parse(serialized)
-        return typeof lock?.token === "string" && Number.isFinite(Number(lock.expiresAt))
-          ? lock
+        const serialized = storage.getItem(storageKey)
+        if (!serialized) return null
+        const entry = JSON.parse(serialized)
+        return typeof entry?.token === "string" && typeof entry?.writerId === "string" &&
+          Number.isFinite(Number(entry.ticket)) && Number.isFinite(Number(entry.expiresAt))
+          ? entry
           : null
       } catch (_error) {
-        return null
+        throw new Error("Could not read the browser draft lock.")
       }
     }
+    const readEntries = () => {
+      const entries = []
+      try {
+        for (let index = 0; index < storage.length; index += 1) {
+          const storageKey = storage.key(index)
+          if (!storageKey?.startsWith(lockPrefix)) continue
+          const entry = readEntry(storageKey)
+          if (entry) entries.push(entry)
+        }
+      } catch (_error) {
+        throw new Error("Could not enumerate browser draft locks.")
+      }
+      return entries
+    }
+    const writeEntry = entry => {
+      try {
+        storage.setItem(lockKey, JSON.stringify(entry))
+      } catch (_error) {
+        throw new Error("Could not claim the browser draft lock.")
+      }
+    }
+    const activeEntry = entry => Number(entry.expiresAt) > Date.now()
+    const currentEntry = () => readEntry(lockKey)
+    const comparePriority = (left, right) => Number(left.ticket) - Number(right.ticket) ||
+      String(left.writerId).localeCompare(String(right.writerId))
 
-    while (Date.now() < deadline) {
-      const current = readLock()
-      if (!current || current.unavailable || Number(current.expiresAt) <= Date.now()) {
+    let ticket = 0
+    let lost = false
+    let heartbeat = null
+    const initialEntry = {
+      token,
+      writerId: DRAFT_WRITE_CONTEXT_ID,
+      choosing: true,
+      ticket: 0,
+      expiresAt: Date.now() + DRAFT_WRITE_LOCK_LEASE_MS
+    }
+
+    try {
+      // Each context owns a separate slot. The choosing flag and bakery ticket
+      // avoid overwriting a competing context's claim during simultaneous entry.
+      writeEntry(initialEntry)
+      const maximumTicket = readEntries()
+        .filter(entry => entry.writerId !== DRAFT_WRITE_CONTEXT_ID && activeEntry(entry) && Number(entry.ticket) > 0)
+        .reduce((maximum, entry) => Math.max(maximum, Number(entry.ticket)), 0)
+      ticket = maximumTicket + 1
+      writeEntry({ ...initialEntry, choosing: false, ticket, expiresAt: Date.now() + DRAFT_WRITE_LOCK_LEASE_MS })
+
+      const isLockOwner = () => {
+        if (lost) return false
+        let owner
         try {
-          storage.setItem(lockKey, JSON.stringify({ token, expiresAt: Date.now() + DRAFT_WRITE_LOCK_LEASE_MS }))
+          owner = currentEntry()
         } catch (_error) {
-          return callback(() => true)
+          lost = true
+          return false
         }
-        // Let same-origin tabs contend before confirming ownership. A losing
-        // writer waits for the winner instead of entering the critical section.
-        await new Promise(resolve => setTimeout(resolve, 0))
-        const acquired = readLock()
-        if (acquired?.unavailable || !acquired) return callback(() => true)
-        if (acquired.token !== token) continue
-
-        let lost = false
-        const isLockOwner = () => {
-          if (lost) return false
-          const owner = readLock()
-          if (owner?.token !== token) {
-            lost = true
-            return false
-          }
-          return true
+        if (!owner || owner.token !== token || Number(owner.ticket) !== ticket || !activeEntry(owner)) {
+          lost = true
+          return false
         }
-        const heartbeat = setInterval(() => {
-          if (!isLockOwner()) return
-          try {
-            storage.setItem(lockKey, JSON.stringify({ token, expiresAt: Date.now() + DRAFT_WRITE_LOCK_LEASE_MS }))
-          } catch (_error) {
-            lost = true
-          }
-        }, Math.floor(DRAFT_WRITE_LOCK_LEASE_MS / 3))
-        try {
-          return await callback(isLockOwner)
-        } finally {
-          clearInterval(heartbeat)
-          if (isLockOwner()) {
-            try { storage.removeItem(lockKey) } catch (_error) {}
-          }
-        }
+        return true
       }
-      await new Promise(resolve => setTimeout(resolve, DRAFT_WRITE_LOCK_RETRY_MS))
+      heartbeat = setInterval(() => {
+        if (!isLockOwner()) return
+        try {
+          const owner = currentEntry()
+          writeEntry({ ...owner, expiresAt: Date.now() + DRAFT_WRITE_LOCK_LEASE_MS })
+        } catch (_error) {
+          lost = true
+        }
+      }, Math.floor(DRAFT_WRITE_LOCK_LEASE_MS / 3))
+
+      while (Date.now() < deadline) {
+        if (!isLockOwner()) throw new Error("Lost the browser draft lock before entering its critical section.")
+        const blocked = readEntries().some(entry => {
+          if (entry.writerId === DRAFT_WRITE_CONTEXT_ID || !activeEntry(entry)) return false
+          if (entry.choosing === true) return true
+          return Number(entry.ticket) > 0 && comparePriority(entry, { ticket, writerId: DRAFT_WRITE_CONTEXT_ID }) < 0
+        })
+        if (!blocked) return await callback(isLockOwner)
+        await new Promise(resolve => setTimeout(resolve, DRAFT_WRITE_LOCK_RETRY_MS))
+      }
+      throw new Error("Timed out waiting for the browser draft lock.")
+    } finally {
+      clearInterval(heartbeat)
+      try {
+        const owner = currentEntry()
+        if (owner?.token === token) {
+          if (typeof storage.removeItem === "function") storage.removeItem(lockKey)
+          else writeEntry({ ...owner, choosing: false, ticket: 0, expiresAt: 0 })
+        }
+      } catch (_error) {
+        // Lock records expire if the browser storage cannot release them.
+      }
     }
-    throw new Error("Timed out waiting for the browser draft lock.")
   }
 
   async writeDraft(record, databasePromise = this.database, canWrite = () => true) {
     let database
     const requestUpdatedAt = draftRequestUpdatedAt(record)
-    let writeRecord = { ...record, requestUpdatedAt }
+    let writeRecord = {
+      ...record,
+      requestUpdatedAt,
+      requestContextId: record.requestContextId || DRAFT_WRITE_CONTEXT_ID
+    }
     try {
       database = await databasePromise
     } catch (_error) {
@@ -1372,6 +1466,7 @@ export default class extends Controller {
             const existing = request.result
             const existingUpdatedAt = Number(existing?.updatedAt || 0)
             const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
+            this.lastStoredDraftUpdatedAt = Math.max(Number(this.lastStoredDraftUpdatedAt) || 0, existingUpdatedAt)
             this.lastDraftRequestAt = Math.max(
               Number(this.lastDraftRequestAt) || 0,
               existingRequestUpdatedAt,
@@ -1394,6 +1489,7 @@ export default class extends Controller {
             )
             committedRecord = { ...writeRecord, updatedAt }
             this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, updatedAt)
+            this.lastStoredDraftUpdatedAt = Math.max(Number(this.lastStoredDraftUpdatedAt) || 0, updatedAt)
             if (this.localDraftKey) {
               draftUpdatedAtByKey.set(
                 this.localDraftKey,
@@ -1437,6 +1533,7 @@ export default class extends Controller {
       }
       const existingUpdatedAt = Number(existing?.updatedAt || 0)
       const existingRequestUpdatedAt = draftRequestUpdatedAt(existing)
+      this.lastStoredDraftUpdatedAt = Math.max(Number(this.lastStoredDraftUpdatedAt) || 0, existingUpdatedAt)
       this.lastDraftRequestAt = Math.max(
         Number(this.lastDraftRequestAt) || 0,
         existingRequestUpdatedAt,
@@ -1464,12 +1561,17 @@ export default class extends Controller {
         )
       }
       this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(writeRecord.updatedAt) || 0)
+      this.lastStoredDraftUpdatedAt = Math.max(
+        Number(this.lastStoredDraftUpdatedAt) || 0,
+        Number(writeRecord.updatedAt) || 0
+      )
       if (this.localDraftKey) {
         draftUpdatedAtByKey.set(
           this.localDraftKey,
           Math.max(Number(draftUpdatedAtByKey.get(this.localDraftKey)) || 0, this.lastDraftUpdatedAt)
         )
       }
+      if (!canWrite()) return false
       window.localStorage.setItem(localStorageKey, JSON.stringify(writeRecord))
       return true
     } catch (_error) {
@@ -1500,7 +1602,7 @@ export default class extends Controller {
       databasePromise,
       () => canDelete() && isLockOwner(),
       expectedVersion
-    ))
+    ), databasePromise)
   }
 
   async deleteDraftLocked(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
@@ -1509,6 +1611,10 @@ export default class extends Controller {
       : expectedVersion
     const expiresBefore = typeof expected?.expiresBefore === "number" ? expected.expiresBefore : null
     const requestCutoff = Number(expected?.updatedAt) > 0 ? Number(expected.updatedAt) : null
+    const storageCutoff = Number(expected?.storageUpdatedAt) >= 0
+      ? Number(expected.storageUpdatedAt)
+      : null
+    const requestContextId = typeof expected?.requestContextId === "string" ? expected.requestContextId : null
     let newestExpectedRequestAt = requestCutoff || 0
     let hasExpectedVersion = requestCutoff !== null
     let deleted = true
@@ -1528,13 +1634,17 @@ export default class extends Controller {
         return record.snapshot === expected.snapshot && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
       }
       const requestUpdatedAt = draftRequestUpdatedAt(record)
+      const fromOtherContext = requestContextId !== null && record.requestContextId !== requestContextId
+      const newerStoredVersion = fromOtherContext && storageCutoff !== null &&
+        Number(record.updatedAt || 0) > storageCutoff
       if (record.snapshot === expected.snapshot) {
-        if (requestCutoff !== null && requestUpdatedAt > requestCutoff) return false
+        if ((requestCutoff !== null && requestUpdatedAt > requestCutoff) || newerStoredVersion) return false
         hasExpectedVersion = true
         if (requestCutoff === null) newestExpectedRequestAt = Math.max(newestExpectedRequestAt, requestUpdatedAt)
         return true
       }
-      return hasExpectedVersion && requestUpdatedAt > 0 && requestUpdatedAt < newestExpectedRequestAt
+      return hasExpectedVersion && requestUpdatedAt > 0 && requestUpdatedAt < newestExpectedRequestAt &&
+        !newerStoredVersion
     }
 
     const initialLocalRecord = expected ? readLocalRecord() : null
@@ -1579,7 +1689,7 @@ export default class extends Controller {
         hasExpectedVersion = true
         newestExpectedRequestAt = Math.max(newestExpectedRequestAt, draftRequestUpdatedAt(localRecord))
       }
-      if (shouldDelete(localRecord)) window.localStorage.removeItem(localStorageKey)
+      if (shouldDelete(localRecord) && canDelete()) window.localStorage.removeItem(localStorageKey)
     } catch (_error) {
       deleted = false
     }
