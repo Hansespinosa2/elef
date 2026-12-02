@@ -618,6 +618,59 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_includes presentation.reload.source, "# Unsent after refresh"
   end
 
+  test "offers an old shared new-presentation draft for explicit recovery" do
+    visit new_presentation_path(editor_mode: "visual")
+    original_source = find_field("Markdown source").value
+
+    recovery = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      (async () => {
+        const form = document.querySelector('form[data-controller~="autosave"]');
+        const controller = window.Stimulus.getControllerForElementAndIdentifier(form, "autosave");
+        const source = controller.fieldTargets.find((field) => field.name.endsWith("[source]"));
+        const values = controller.fieldTargets.map((field) => field.value);
+        values[controller.fieldTargets.indexOf(source)] = "# Recovered shared draft";
+        const key = controller.sharedLegacyLocalDraftKey;
+        const written = await controller.writeDraftInOrder({
+          key,
+          snapshot: values.join("\u001f"),
+          values,
+          updatedAt: Date.now(),
+          requestUpdatedAt: Date.now()
+        }, controller.database);
+        await controller.restoreLocalDraft(controller.flow);
+        return {
+          key,
+          written,
+          source: source.value,
+          buttonHidden: document.querySelector('[data-autosave-target="sharedDraftRecovery"]').hidden
+        };
+      })().then(done).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+
+    assert_equal true, recovery["written"]
+    assert_equal original_source, recovery["source"], "the shared draft is not restored before the user chooses it"
+    assert_equal false, recovery["buttonHidden"]
+    click_button "Recover a draft saved in another tab"
+
+    assert_field "Markdown source", with: "# Recovered shared draft", wait: 5
+    assert_selector '[data-autosave-target="status"]', exact_text: "Recovered unsent changes", wait: 5
+    result = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      (async () => {
+        const form = document.querySelector('form[data-controller~="autosave"]');
+        const controller = window.Stimulus.getControllerForElementAndIdentifier(form, "autosave");
+        const [shared, tab] = await Promise.all([
+          controller.readDraft(controller.sharedLegacyLocalDraftKey),
+          controller.readDraft(controller.localDraftKey)
+        ]);
+        return { shared, tabSnapshot: tab?.snapshot };
+      })().then(done).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+    assert_nil result["shared"]
+    assert_includes result["tabSnapshot"], "# Recovered shared draft"
+  end
+
   test "explicit save waits for autosave and refreshes the latest preview" do
     presentation = Presentation.create!(title: "Manual save order", source: "# Original")
     visit edit_presentation_path(presentation, editor_mode: "visual")
