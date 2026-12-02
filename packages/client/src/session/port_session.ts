@@ -47,7 +47,7 @@ export async function createPortSession(
     if (disposed) return
     latestStatus = status
     const version = ++statusVersion
-    for (const handler of statusHandlers) {
+    for (const handler of [...statusHandlers]) {
       if (disposed || version !== statusVersion) return
       try {
         handler(status)

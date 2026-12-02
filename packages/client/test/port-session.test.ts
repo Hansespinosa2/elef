@@ -564,6 +564,23 @@ test("nested status notifications do not deliver a stale clean status", async ()
   session.dispose();
 });
 
+test("a status subscriber added during notification receives the status once", async () => {
+  const session = await createPortSession(memoryPorts(), ws("subscriber-during-status"));
+  const addedStatuses: string[] = [];
+  let added = false;
+  session.onStatus((status) => {
+    if (!added && status.kind === "dirty") {
+      added = true;
+      session.onStatus((next) => addedStatuses.push(next.kind));
+    }
+  });
+
+  await session.replaceText("edited\n");
+
+  assert.deepEqual(addedStatuses, ["dirty"]);
+  session.dispose();
+});
+
 test("disposing from a saving subscriber prevents the host write", async () => {
   const ports = memoryPorts();
   const originalSave = ports.saveWork.bind(ports);
