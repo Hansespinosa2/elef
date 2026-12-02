@@ -1091,6 +1091,39 @@ test("pending editor submit replays when the original submit has no button", asy
   assert.deepEqual(submitCalls, [[]], "requestSubmit is called without an invalid null submitter")
 })
 
+test("reconnect restores pending submit input before resetting its saved inert state", () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { location: { pathname: "/documents/new" } }
+  })
+  const form = { inert: true }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    pendingSubmitWasInert: false,
+    hasConflictTarget: false,
+    hasWorkKindValue: false,
+    hasWorkIdValue: false,
+    hasWorkIdentityValue: false,
+    newWorkDraftToken: () => "tab-1",
+    openDatabase: () => null,
+    createSession: () => ({}),
+    attachSessionToEditor() {},
+    restoreLocalDraft: () => Promise.resolve()
+  })
+
+  try {
+    controller.connect()
+
+    assert.equal(form.inert, false)
+    assert.equal(controller.pendingSubmitWasInert, null)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("new-work submit waits for pending editor writes without autosaving", async () => {
   let releaseEdit
   const editGate = new Promise(resolve => { releaseEdit = resolve })
@@ -1182,6 +1215,57 @@ test("disconnect waits for an asynchronous editor replacement before disposing t
 
   assert.equal(controller.active, false)
   assert.equal(disposed, true)
+})
+
+test("disconnect restores input held by a deferred submit before Turbo can cache the form", async () => {
+  let releaseFlush
+  let releaseEdit
+  const flushGate = new Promise(resolve => { releaseFlush = resolve })
+  const editGate = new Promise(resolve => { releaseEdit = resolve })
+  const submitted = []
+  const form = {
+    inert: false,
+    querySelector: () => null,
+    dispatchEvent() {},
+    requestSubmit(...args) { submitted.push(args) }
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    database: null,
+    saveEnabledValue: true,
+    pendingSubmitWasInert: null,
+    flow: {
+      hasPendingEditorEdits: true,
+      saving: false,
+      dirty: true,
+      pause() {},
+      flush: () => flushGate,
+      waitForPendingEdits: () => editGate,
+      dispose() {}
+    },
+    editorReadyCleanup: null,
+    pendingSubmitInputCleanup: null,
+    requestTimeout: null,
+    requestController: null,
+    hasConflictTarget: false
+  })
+
+  controller.submit({ submitter: { name: "save" }, preventDefault() {}, stopImmediatePropagation() {} })
+  assert.equal(form.inert, true)
+
+  controller.disconnect()
+
+  assert.equal(form.inert, false)
+  assert.equal(controller.pendingSubmitWasInert, null)
+  assert.equal(controller.pendingSubmitActive, false)
+  controller.flow.hasPendingEditorEdits = false
+  releaseFlush({ kind: "saved" })
+  releaseEdit()
+  await Promise.all([flushGate, editGate])
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(submitted, [], "a detached form does not replay its deferred submit")
 })
 
 test("autosave delegates merged conflict text to the shared save flow", () => {

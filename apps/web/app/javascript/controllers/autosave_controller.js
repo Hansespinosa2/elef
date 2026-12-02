@@ -27,6 +27,7 @@ export default class extends Controller {
   }
 
   connect() {
+    if (typeof this.pendingSubmitWasInert === "boolean") this.restorePendingSubmitInput()
     this.active = true
     this.pendingSubmit = null
     this.pendingSubmitActive = false
@@ -107,6 +108,10 @@ export default class extends Controller {
     }
     this.editorReadyCleanup?.()
     this.pendingSubmitInputCleanup?.()
+    this.restorePendingSubmitInput()
+    this.pendingSubmit = null
+    this.pendingSubmitActive = false
+    this.pendingSubmitWaitsOnly = false
     if (disposeSession) {
       editorFor(this.element.querySelector(".source-field"))?.detachSession?.(session)
       session?.dispose?.()
@@ -440,7 +445,7 @@ export default class extends Controller {
   }
 
   restorePendingSubmitInput() {
-    if (this.pendingSubmitWasInert === null) return
+    if (typeof this.pendingSubmitWasInert !== "boolean") return
     this.element.inert = this.pendingSubmitWasInert
     this.pendingSubmitWasInert = null
   }
@@ -448,7 +453,8 @@ export default class extends Controller {
   keepPendingSubmitInputUntilEnd() {
     if (typeof window === "undefined" || typeof window.Turbo === "undefined" || typeof this.element.addEventListener !== "function") return false
     const restore = () => {
-      this.pendingSubmitInputCleanup = null
+      this.element.removeEventListener?.("turbo:submit-end", restore)
+      if (this.pendingSubmitInputCleanup === restore) this.pendingSubmitInputCleanup = null
       this.restorePendingSubmitInput()
     }
     this.pendingSubmitInputCleanup = restore
