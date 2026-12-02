@@ -1760,6 +1760,100 @@ test("cleanup fences a pre-submit write delayed while its IndexedDB connection o
   }
 })
 
+test("an equal-time delayed IndexedDB write is fenced when SharedWorker ordering is unavailable", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const key = "document:42:cleanup-before-delayed-open-without-worker"
+  const databaseRecords = new Map()
+  const database = indexedDbFor(databaseRecords)
+  const delayedDatabase = deferred()
+  let elapsed = 100
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} })
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { timeOrigin: 1000, now: () => elapsed }
+  })
+  const writer = new autosave.default()
+  Object.assign(writer, {
+    localDraftKey: key,
+    database: delayedDatabase.promise,
+    fieldTargets: [{ value: "# Older write awaiting database open" }],
+    lastDraftRequestAt: 100
+  })
+  const cleaner = new secondAutosave.default()
+  Object.assign(cleaner, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [],
+    lastDraftRequestAt: 100
+  })
+
+  try {
+    const delayedWrite = writer.persistLocalDraft()
+    const cleanup = cleaner.clearDraftAfterSuccessfulSubmit()
+    assert.equal(await cleanup, true)
+    assert.equal(databaseRecords.get(key).deleted, true)
+
+    elapsed = 300
+    delayedDatabase.resolve(database)
+    assert.equal(await delayedWrite, false, "an unprovable timer tie is treated as pre-submit")
+    assert.equal(databaseRecords.get(key).deleted, true)
+    assert.equal(await cleaner.readDraft(key, Promise.resolve(database)), null)
+  } finally {
+    delayedDatabase.resolve(database)
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
+    else delete globalThis.performance
+  }
+})
+
+test("an equal-time operation from a restarted SharedWorker is conservatively fenced", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const key = "document:42:cleanup-across-worker-restart"
+  const databaseRecords = new Map([[key, {
+    key,
+    deleted: true,
+    scope: "all",
+    updatedAt: 200,
+    operationFence: { kind: "sharedWorker", generation: "previous-worker", sequence: 2, startedAt: 1100 }
+  }]])
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      reserveDraftOperationOrder() {
+        return Promise.resolve({ kind: "sharedWorker", generation: "restarted-worker", sequence: 1 })
+      }
+    }
+  })
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { timeOrigin: 1000, now: () => 100 }
+  })
+  const writer = new secondAutosave.default()
+  Object.assign(writer, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [{ value: "# Delayed write from the old worker generation" }],
+    lastDraftRequestAt: 200
+  })
+
+  try {
+    assert.equal(await writer.persistLocalDraft(), false)
+    assert.equal(databaseRecords.get(key).deleted, true)
+    assert.equal(databaseRecords.get(key).operationFence.generation, "previous-worker")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
+    else delete globalThis.performance
+  }
+})
+
 test("the shared draft order client returns worker-issued key sequences", async () => {
   let messageListener
   let posted
@@ -1848,7 +1942,17 @@ test("equal cross-context start timestamps preserve the later serialized draft w
   const database = indexedDbFor(databaseRecords)
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
-  Object.defineProperty(globalThis, "window", { configurable: true, value: {} })
+  const sharedSequences = new Map()
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      reserveDraftOperationOrder(requestedKey) {
+        const sequence = (sharedSequences.get(requestedKey) || 0) + 1
+        sharedSequences.set(requestedKey, sequence)
+        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", sequence })
+      }
+    }
+  })
   Object.defineProperty(globalThis, "performance", {
     configurable: true,
     value: { timeOrigin: 1000, now: () => 100 }
@@ -1872,7 +1976,7 @@ test("equal cross-context start timestamps preserve the later serialized draft w
     assert.equal(await cleaner.clearDraftAfterSuccessfulSubmit(), true)
     assert.equal(databaseRecords.get(key).deleted, true)
 
-    assert.equal(await writer.persistLocalDraft(), true, "backend sequence resolves equal cross-context timestamps in commit order")
+    assert.equal(await writer.persistLocalDraft(), true, "shared worker order preserves an edit started after cleanup")
     const storedDraft = databaseRecords.get(key)
     assert.equal(storedDraft.snapshot, "# New edit after submit")
     assert.equal(storedDraft.operationOrder.sequence, 3, "the post-submit write follows both cleanup sequence reservations")

@@ -28,7 +28,6 @@ const draftRequestUpdatedAtByKey = new Map()
 const draftDatabaseUpdatedAtByKey = new Map()
 const draftLocalStorageUpdatedAtByKey = new Map()
 const draftOperationFenceByKey = new Map()
-const draftOperationStartedAtByKey = new Map()
 const draftWriteQueuesByKey = new Map()
 const pendingDraftWorkByKey = new Map()
 const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -39,15 +38,6 @@ function draftClockNow() {
   const elapsed = Number(performanceClock?.now?.())
   const preciseTime = timeOrigin + elapsed
   return Number.isFinite(timeOrigin) && Number.isFinite(elapsed) ? preciseTime : Date.now()
-}
-
-function nextDraftOperationStartedAt(key) {
-  const startedAt = Math.max(
-    draftClockNow(),
-    (Number(draftOperationStartedAtByKey.get(key)) || 0) + 0.001
-  )
-  draftOperationStartedAtByKey.set(key, startedAt)
-  return startedAt
 }
 
 function draftRequestUpdatedAt(record) {
@@ -70,12 +60,33 @@ function compareDraftOperationOrder(left, right) {
   if (!left || !right) return null
   const leftStartedAt = Number(left.startedAt)
   const rightStartedAt = Number(right.startedAt)
-  if (Number.isFinite(leftStartedAt) && Number.isFinite(rightStartedAt)) {
+  if (Number.isFinite(leftStartedAt) || Number.isFinite(rightStartedAt)) {
+    if (!Number.isFinite(leftStartedAt) || !Number.isFinite(rightStartedAt)) return 0
     const difference = leftStartedAt - rightStartedAt
     if (difference !== 0) return difference
-    // Timer precision can make starts in separate contexts equal. Use the
-    // serialized backend order for that ambiguous case so a later committed
-    // edit is not discarded merely because both contexts saw the same tick.
+
+    if (left.kind === "sharedWorker" && right.kind === "sharedWorker" && left.generation === right.generation) {
+      const sequenceDifference = Number(left.sequence) - Number(right.sequence)
+      return Number.isFinite(sequenceDifference) ? sequenceDifference : 0
+    }
+    if (left.kind === "indexedDBLocked" && right.kind === "indexedDBLocked") {
+      const sequenceDifference = Number(left.sequence) - Number(right.sequence)
+      return Number.isFinite(sequenceDifference) ? sequenceDifference : 0
+    }
+    if (left.kind === "localStorage" && right.kind === "localStorage") {
+      const sequenceDifference = Number(left.sequence) - Number(right.sequence)
+      return Number.isFinite(sequenceDifference) ? sequenceDifference : 0
+    }
+    if (left.kind === "localStorageTicket" && right.kind === "localStorageTicket") {
+      const ticketDifference = Number(left.ticket) - Number(right.ticket)
+      if (!Number.isFinite(ticketDifference)) return 0
+      return ticketDifference || String(left.writerId).localeCompare(String(right.writerId))
+    }
+
+    // Equal timer readings do not prove which cross-context operation began
+    // first. Fail closed against cleanup so an older delayed write cannot
+    // recreate a draft after successful submission.
+    return 0
   }
   if (left.kind !== right.kind) return null
   if (left.kind === "localStorage" || left.kind === "indexedDB") {
@@ -892,7 +903,7 @@ export default class extends Controller {
       snapshot,
       values: this.fieldTargets.map(field => field.value),
       updatedAt: this.nextDraftRequestUpdatedAt(),
-      operationStartedAt: nextDraftOperationStartedAt(this.localDraftKey)
+      operationStartedAt: draftClockNow()
     }
     const database = this.database
     this.pendingDraftWrites ??= new Set()
@@ -960,7 +971,7 @@ export default class extends Controller {
     const session = this.flow
     const draftKey = this.localDraftKey
     const database = this.database
-    const operationStartedAt = draftKey ? nextDraftOperationStartedAt(draftKey) : null
+    const operationStartedAt = draftKey ? draftClockNow() : null
     const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
     const expectedVersion = {
       snapshot,
@@ -1375,7 +1386,7 @@ export default class extends Controller {
   }
 
   async writeDraftInOrder(record, databasePromise = this.database, canWrite = () => true) {
-    const operationStartedAt = Number(record.operationStartedAt) || nextDraftOperationStartedAt(record.key)
+    const operationStartedAt = Number(record.operationStartedAt) || draftClockNow()
     return this.withDraftWriteLock(record.key, async (isLockOwner = () => true) => {
       const canWriteLocked = () => canWrite() && isLockOwner()
       if (isLockOwner.databaseLock) canWriteLocked.databaseLock = isLockOwner.databaseLock
@@ -1500,11 +1511,12 @@ export default class extends Controller {
       let database
       try { database = await databasePromise } catch (_error) { database = null }
       if (!database) return null
-      return this.nextIndexedDbDraftOperationOrder(key, database)
+      const operationOrder = await this.nextIndexedDbDraftOperationOrder(key, database)
+      return operationOrder ? { ...operationOrder, kind: "indexedDBLocked" } : null
     }
   }
 
-  reserveDraftOperationOrder(key, databasePromise = this.database, operationStartedAt = nextDraftOperationStartedAt(key)) {
+  reserveDraftOperationOrder(key, databasePromise = this.database, operationStartedAt = draftClockNow()) {
     return this.withDraftWriteLock(key, isLockOwner => {
       if (!isLockOwner.operationOrder) return null
       return { ...isLockOwner.operationOrder, startedAt: operationStartedAt }

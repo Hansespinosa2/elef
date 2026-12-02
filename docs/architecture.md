@@ -153,9 +153,11 @@ IndexedDB lock is needed because Web Locks and localStorage coordination are
 unavailable, a Rails-owned SharedWorker assigns that order before the IndexedDB
 connection is awaited. Successful-submit tombstones compare distinct start
 timestamps first and use the shared sequence when timer precision makes starts
-equal, so an earlier writer stays fenced even when its database open finishes
-later. If SharedWorker is unsupported or cannot start, the fallback uses its
-available IndexedDB sequence and timestamps.
+equal and both operations have the same worker generation, so an earlier
+writer stays fenced even when its database open finishes later. If the worker
+is unavailable or has restarted, equal or missing timestamps are treated as
+pre-submit during cleanup; the fallback IndexedDB sequence is allocated after
+the connection opens and cannot prove when a cross-context write began.
 Content-free deletion tombstones preserve the durable per-key storage
 high-water mark across deletion and recreation. Request times are compared
 separately from that storage version, so synthetic version

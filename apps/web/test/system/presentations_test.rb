@@ -565,9 +565,10 @@ class PresentationsTest < ApplicationSystemTestCase
       import("draft_operation_order_client").then(async ({ createSharedDraftOperationOrderClient }) => {
         const firstClient = createSharedDraftOperationOrderClient();
         const secondClient = createSharedDraftOperationOrderClient();
+        const key = `system-test-${crypto.randomUUID()}`;
         done(await Promise.all([
-          firstClient("system-test-work"),
-          secondClient("system-test-work")
+          firstClient(key),
+          secondClient(key)
         ]));
       }).catch((error) => done({ error: String(error) }));
     JAVASCRIPT
@@ -575,7 +576,9 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_kind_of Array, orders, orders.to_json
     assert_equal "sharedWorker", orders[0]["kind"]
     assert_equal orders[0]["generation"], orders[1]["generation"]
-    assert_operator orders[1]["sequence"], :>, orders[0]["sequence"]
+    sequences = orders.map { |order| order["sequence"] }.sort
+    assert_equal 2, sequences.uniq.length
+    assert_equal sequences.first + 1, sequences.last
   end
 
   test "discarding a conflicted draft accepts the disk baseline without another save" do
