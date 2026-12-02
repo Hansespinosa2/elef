@@ -556,6 +556,26 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_includes presentation.revisions.recoveries.order(:id).last.source, "# Local tab"
   end
 
+  test "the browser loads the shared draft operation worker from the importmap" do
+    presentation = Presentation.create!(title: "Draft operation worker", source: "# Initial")
+    visit edit_presentation_path(presentation, editor_mode: "visual")
+
+    orders = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      import("draft_operation_order_client").then(async ({ reserveSharedDraftOperationOrder }) => {
+        done([
+          await reserveSharedDraftOperationOrder("system-test-work"),
+          await reserveSharedDraftOperationOrder("system-test-work")
+        ]);
+      }).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+
+    assert_kind_of Array, orders, orders.to_json
+    assert_equal "sharedWorker", orders[0]["kind"]
+    assert_equal orders[0]["generation"], orders[1]["generation"]
+    assert_operator orders[1]["sequence"], :>, orders[0]["sequence"]
+  end
+
   test "discarding a conflicted draft accepts the disk baseline without another save" do
     presentation = Presentation.create!(title: "Discard conflict", source: "# Initial")
     external_source = "# External version\n\nKeep the disk bytes.\n"
