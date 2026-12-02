@@ -840,6 +840,7 @@ desktop_source_reasons = {
     "export-transport.js": "drives the shared PPTX engine over IPC-resolved media into the native save dialog",
     "file-library/application.ts": "wires the desktop-owned shell to shared client features and injected native ports",
     "file-library/delete_active_work.ts": "holds the active editor session through a final save and native Trash confirmation",
+    "input_blocker.ts": "keeps body input blocked until every overlapping native lifecycle transition releases it",
     "file-library/desktop_menu_keys.ts": "routes desktop menu chords to shared palette and presentation actions",
     "file-library/diagnostics_export.ts": "maps the shared diagnostics export contract to the native save dialog",
     "file-library/editor_binding.ts": "connects the shared editor surface to the native media transport",

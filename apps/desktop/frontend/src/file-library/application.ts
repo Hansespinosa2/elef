@@ -3,6 +3,7 @@ import { canOpenPalette, desktopMenuKeyAction } from "./desktop_menu_keys.js"
 import { createWorkOpenFlow, prepareWorkOpen } from "./work_open_flow.js"
 import { measurePaintedAction } from "./performance_measurement.js"
 import { createRequestGuard } from "./request_identity.js"
+import { createInertBlocker } from "../input_blocker.js"
 import { createWorkSession, createTitleSaveFlow, setupAppToolbar, CREATE_WORK_EVENT, chordDisplay, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, shortcutById } from "@elef/client"
 import type { ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand } from "@elef/client"
 import type { WorkId } from "@elef/contracts"
@@ -136,6 +137,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   }
   let editorFormBlockDepth = 0
   let editorFormWasInertBeforeBlock = false
+  const blockBodyInput = createInertBlocker(document.body)
   function blockEditorInput(): () => void {
     if (editorFormBlockDepth === 0) editorFormWasInertBeforeBlock = elements.editorForm.inert
     editorFormBlockDepth += 1
@@ -1493,6 +1495,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     void saveFlow?.restoreDraft()
   })
   window.addEventListener("blur", () => void flushSave())
+  let unblockCloseInput: (() => void) | null = null
   void getCurrentWindow().onCloseRequested(createCloseFlow({
     isDirty: () => hasUnsavedChanges(),
     flushForClose,
@@ -1502,7 +1505,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     confirmDiscard: () => fileLibrary.confirmDiscardUnsavedChanges(),
     onError: showError,
     updateRuntime,
-    setClosing: (closing: boolean) => { document.body.inert = closing }
+    setClosing: (closing: boolean) => {
+      if (closing) {
+        unblockCloseInput ??= blockBodyInput()
+      } else {
+        unblockCloseInput?.()
+        unblockCloseInput = null
+      }
+    }
   }))
 
   function toggleEditorLibrarySidebar(): void {
@@ -1570,11 +1580,10 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       if (!activeSession) return deleteWork(workId)
       return deleteActiveWorkSafely({
         blockInput: () => {
-          const bodyWasInert = document.body.inert
+          const unblockBody = blockBodyInput()
           const unblockEditor = blockEditorInput()
-          document.body.inert = true
           return () => {
-            document.body.inert = bodyWasInert
+            unblockBody()
             unblockEditor()
           }
         },
