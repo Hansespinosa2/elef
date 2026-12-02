@@ -93,6 +93,43 @@ test("flush waits for an asynchronous local editor edit", async () => {
   }
 })
 
+test("applyLocalChange reads offsets from the materialized editor text", async () => {
+  let source = "old"
+  let materialized = false
+  const work = { id: "work-1", content_hash: "hash-1", source }
+  const session = createWorkSession({
+    transport: {
+      async saveSource() {
+        return { content_hash: "hash-2" }
+      },
+      acceptDiskVersion() {},
+    },
+    policy: {
+      workId: work.id,
+      work,
+      getText: () => source,
+      setText(next, meta) {
+        if (meta.expectedSource !== source) return false
+        source = next
+        return true
+      },
+      materializeEdits() {
+        if (!materialized) {
+          materialized = true
+          source = "fresh"
+        }
+      },
+    },
+  })
+
+  try {
+    await session.applyLocalChange({ from: 0, to: 1, insert: "F" })
+    assert.equal(session.getText(), "Fresh")
+  } finally {
+    session.dispose()
+  }
+})
+
 test("an identical text snapshot at a newer revision queues a distinct flush", async () => {
   let source = "original"
   let releaseSave!: () => void

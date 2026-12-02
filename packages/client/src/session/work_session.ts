@@ -484,24 +484,29 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   }
 
   function applyLocalChange(change: { from?: unknown; to?: unknown; insert?: unknown } | null | undefined): Promise<void> {
-    const requested = change == null ? change : {
-      from: change.from,
-      to: change.to,
-      insert: change.insert
+    let requested: { from?: unknown; to?: unknown; insert?: unknown } | null | undefined
+    try {
+      requested = change == null ? change : {
+        from: change.from,
+        to: change.to,
+        insert: change.insert
+      }
+    } catch (error) {
+      return Promise.reject(error)
     }
-    const current = getText()
     const from = requested?.from
     const to = requested?.to
     const insert = requested?.insert
     if (typeof from !== "number" || !Number.isInteger(from) || typeof to !== "number" || !Number.isInteger(to) || typeof insert !== "string") {
       return Promise.reject(new TypeError("applyLocalChange requires { from, to, insert }."))
     }
-    if (from < 0 || to < from || to > current.length) {
-      return Promise.reject(new RangeError("applyLocalChange range is outside the current text."))
-    }
     try {
       materializeEdits()
-      const expectedSource = getText()
+      const current = getText()
+      if (from < 0 || to < from || to > current.length) {
+        return Promise.reject(new RangeError("applyLocalChange range is outside the current text."))
+      }
+      const expectedSource = current
       const replacement = current.slice(0, from) + insert + current.slice(to)
       return queueEditorEdit(() => applyEditorReplacement(replacement, expectedSource))
     } catch (error) {
