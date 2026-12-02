@@ -39,6 +39,31 @@ class HostApiControllerTest < ActionDispatch::IntegrationTest
     assert_nil Document.find_by(id: created["id"])
   end
 
+  test "PostgreSQL create and repeated saves return current revision tokens" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    post "/api/host/works",
+      params: { workspace_id: "default", title: "Revision token", kind: "document", text: "# Initial" },
+      as: :json
+    assert_response :created
+    created = response.parsed_body
+    work = Work.find(created.fetch("id"))
+    assert_equal work.revision_token, created.dig("baseline", "revision")
+
+    patch "/api/host/works/#{work.id}",
+      params: { text: "# First update\n\nqz", baseline_revision: created.dig("baseline", "revision") },
+      as: :json
+    assert_response :ok
+    first_update = response.parsed_body
+    assert_equal Work.find(work.id).revision_token, first_update.dig("baseline", "revision")
+
+    patch "/api/host/works/#{work.id}",
+      params: { text: "# Second update", baseline_revision: first_update.dig("baseline", "revision") },
+      as: :json
+    assert_response :ok
+    assert_equal Work.find(work.id).revision_token, response.parsed_body.dig("baseline", "revision")
+  end
+
   test "create without text seeds workspace theme front matter" do
     post "/api/host/works", params: { workspace_id: "default", title: "Seeded", kind: "document" }, as: :json
     assert_response :created
@@ -46,6 +71,22 @@ class HostApiControllerTest < ActionDispatch::IntegrationTest
     get "/api/host/works/#{response.parsed_body["id"]}", as: :json
     assert_response :ok
     assert_equal "---\ntheme: match\n---\n# Seeded\n", response.parsed_body["text"]
+  end
+
+  test "library previews return a bounded source prefix and a stable revision" do
+    source = "# Large preview\n\n#{"early text " * 7_000}\n\nLateMarker"
+    document = Document.create!(title: "Large preview", source: source)
+
+    get "/api/host/works/#{document.id}/preview", as: :json
+
+    assert_response :ok
+    assert_operator response.parsed_body.fetch("text").length, :<=, HostApiController::MAX_PREVIEW_CHARS
+    assert_includes response.parsed_body.fetch("text"), "Large preview"
+    refute_includes response.parsed_body.fetch("text"), "LateMarker"
+
+    get "/api/host/works", params: { workspace_id: document.workspace_id }, as: :json
+    summary = response.parsed_body.find { |item| item["id"] == document.id.to_s }
+    assert_equal document.lock_version.to_s, summary.fetch("preview_version")
   end
 
   test "destroy answers recomputed card notes for orphaned forks" do

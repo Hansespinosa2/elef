@@ -52,6 +52,28 @@ class DocumentsControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to documents_path
   end
 
+  test "legacy over-limit document reader returns a bounded preview and notice" do
+    document = Document.create!(
+      workspace: Workspace.default,
+      title: "Legacy large document",
+      source: "# Legacy reader\n\n#{'visible text. ' * 20}ReaderTailMarker"
+    )
+    renderer = Source::JavascriptRenderer
+    original_limit = renderer.const_get(:MAX_RENDER_BYTES)
+    renderer.send(:remove_const, :MAX_RENDER_BYTES)
+    renderer.const_set(:MAX_RENDER_BYTES, 64)
+
+    get document_path(document)
+
+    assert_response :success
+    assert_select "[role=status]", /bounded preview/
+    assert_includes response.body, "Legacy reader"
+    refute_includes response.body, "ReaderTailMarker"
+  ensure
+    renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
+    renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
   test "new document uses an available untitled heading" do
     Document.create!(source: Document::DEFAULT_SOURCE)
 
@@ -317,6 +339,19 @@ class DocumentsControllerTest < ActionDispatch::IntegrationTest
     get presentations_path
     assert_select "template[data-client-slot='graph'] .document-graph-panel", count: 0
     assert_select "template[data-client-slot='lineage'] .lineage-panel"
+  end
+
+  test "document graph resolves materialized portable aliases without loading Markdown" do
+    target = Document.create!(
+      title: "Current graph title",
+      source: "---\nelef_aliases: [\"Earlier graph title\"]\n---\n# Current graph title"
+    )
+    source = Document.create!(title: "Alias source", source: "[[Earlier graph title]]")
+
+    get documents_path
+
+    graph = JSON.parse(Nokogiri::HTML(response.body).at_css("[data-graph-data]")["data-graph-data"])
+    assert_includes graph.fetch("edges"), { "source" => source.id, "target" => target.id }
   end
 
   test "renaming a document preserves incoming links through aliases" do

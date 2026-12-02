@@ -43,6 +43,164 @@ function withActiveElement(activeElement: unknown, run: () => void) {
   }
 }
 
+test("document indexes block fragments once per projection and rebuilds after a map update", () => {
+  const { editor, projection } = mountDocument();
+  const querySelectorAll = projection.querySelectorAll.bind(projection);
+  let blockIndexScans = 0;
+  Object.defineProperty(projection, "querySelectorAll", {
+    configurable: true,
+    value: (selector: string) => {
+      if (selector === "[data-editor-block-id]") blockIndexScans += 1;
+      return querySelectorAll(selector);
+    },
+  });
+
+  assert.equal(editor.blockFragments("b1").length, 1);
+  assert.equal(editor.blockFragments("b2").length, 1);
+  assert.equal(blockIndexScans, 1);
+
+  editor.setMap({ editable_regions: [] });
+  assert.equal(editor.blockFragments("b2").length, 1);
+  assert.equal(blockIndexScans, 2);
+});
+
+test("document caches cumulative visible offsets across large fragment groups", () => {
+  const { editor, projection } = mountDocument();
+  const document = projection.ownerDocument;
+  projection.replaceChildren();
+  const fragments = Array.from({ length: 80 }, (_, index) => {
+    const fragment = document.createElement("div");
+    fragment.dataset.editorBlockId = "large-block";
+    fragment.textContent = `page${index}`;
+    projection.append(fragment);
+    return fragment;
+  });
+  let visibleLengthScans = 0;
+  editor.visibleTextLength = (element) => {
+    visibleLengthScans += 1;
+    return element.textContent?.length ?? 0;
+  };
+  editor.deps.visibleOffsetAtPoint = (_block, _node, offset) => offset;
+
+  const target = fragments[60];
+  assert.ok(target);
+  const expectedPrefix = fragments.slice(0, 60).reduce((sum, fragment) => sum + (fragment.textContent?.length ?? 0), 0);
+  assert.equal(editor.visibleOffsetInBlockGroup(target, null, 2), expectedPrefix + 2);
+  const scansAfterIndex = visibleLengthScans;
+  for (let index = 0; index < 20; index += 1) {
+    assert.equal(editor.visibleOffsetInBlockGroup(target, null, 2), expectedPrefix + 2);
+  }
+  assert.equal(visibleLengthScans, scansAfterIndex);
+
+  target.textContent = "longer page";
+  editor.projectionInput({ target, preventDefault() {} });
+  assert.equal(editor.visibleOffsetInBlockGroup(target, null, 2), expectedPrefix + 2);
+  assert.equal(visibleLengthScans, scansAfterIndex + fragments.length);
+});
+
+test("projection input reindexes only the edited block in a large projection", () => {
+  const { editor, projection } = mountDocument();
+  const document = projection.ownerDocument;
+  projection.replaceChildren();
+  const blocks = Array.from({ length: 300 }, (_, index) => {
+    const block = document.createElement("div");
+    block.dataset.editorBlockId = `block-${index}`;
+    block.textContent = `content ${index}`;
+    projection.append(block);
+    return block;
+  });
+  let visibleLengthScans = 0;
+  editor.visibleTextLength = (element) => {
+    visibleLengthScans += 1;
+    return element.textContent?.length ?? 0;
+  };
+  editor.deps.visibleOffsetAtPoint = (_block, _node, offset) => offset;
+  const target = blocks[150];
+  assert.ok(target);
+
+  editor.blockFragments("block-0");
+  editor.blockFragments("block-299");
+  assert.equal(visibleLengthScans, blocks.length);
+  const scansAfterProjectionIndex = visibleLengthScans;
+
+  target.textContent = "updated content";
+  editor.projectionInput({ target, preventDefault() {} });
+  assert.equal(visibleLengthScans, scansAfterProjectionIndex + 1);
+  editor.visibleOffsetInBlockGroup(target, null, 2);
+  assert.equal(visibleLengthScans, scansAfterProjectionIndex + 1);
+});
+
+test("very large fragmented blocks stay readable but use the bounded Source-mode fallback", () => {
+  const { editor, projection } = mountDocument();
+  const document = projection.ownerDocument;
+  projection.replaceChildren();
+  const fragments = Array.from({ length: 8 }, () => {
+    const fragment = document.createElement("div");
+    fragment.className = "document-editor-block";
+    fragment.dataset.editorBlockId = "giant-block";
+    fragment.textContent = "x".repeat(20_000);
+    projection.append(fragment);
+    return fragment;
+  });
+  const sourceLength = 160_000;
+  editor.setMap({
+    slides: [{
+      blocks: [{ id: "giant-block", range: { start: 0, end: sourceLength } }],
+    }],
+    editable_regions: [{
+      id: "giant-region",
+      block_id: "giant-block",
+      kind: "paragraph",
+      editable: true,
+      content_range: { start: 0, end: sourceLength },
+    }],
+  });
+  let expensiveMappingCalls = 0;
+  editor.visibleTextLength = () => { expensiveMappingCalls += 1; return 0; };
+  editor.deps.visibleOffsetAtPoint = () => { expensiveMappingCalls += 1; return 0; };
+  editor.readyEditor = { value: "x".repeat(sourceLength) } as unknown as NonNullable<typeof editor.editorController>;
+  const labels: string[] = [];
+  editor.deps.setProjectionBlockEditable = (block, editable, label) => {
+    labels.push(label);
+    (block as Element).setAttribute("contenteditable", String(editable));
+  };
+  editor.syncProjectionEditability();
+
+  assert.ok(fragments.every((fragment) => fragment.getAttribute("contenteditable") === "false"));
+  assert.ok(labels.includes("This block is too large for Visual editing. Switch to Source mode to edit it."));
+  assert.equal(editor.selectionPointForSourceOffset(50_000), null);
+  const previousNode = Object.getOwnPropertyDescriptor(globalThis, "Node");
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "Node", { configurable: true, value: { ELEMENT_NODE: 1 } });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { getSelection: () => ({ focusNode: fragments[3]?.firstChild, focusOffset: 4 }) },
+  });
+  try {
+    assert.equal(editor.captureCaret(), null);
+  } finally {
+    if (previousNode) Object.defineProperty(globalThis, "Node", previousNode);
+    else delete (globalThis as Record<string, unknown>).Node;
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+  assert.equal(expensiveMappingCalls, 0);
+});
+
+test("document sorts placeholder regions before binary source lookup", () => {
+  const { editor } = mountDocument();
+  const blockA = { id: "a", block_id: "a", kind: "paragraph", editable: true, content_range: { start: 0, end: 3 } };
+  const blockB = { id: "b", block_id: "b", kind: "heading", editable: true, content_range: { start: 10, end: 13 } };
+  const trailingEmpty = {
+    id: "empty", block_id: "empty", kind: "paragraph", editable: true, empty_placeholder: true,
+    content_range: { start: 5, end: 5 },
+  };
+  editor.setMap({ editable_regions: [blockA, blockB, trailingEmpty] });
+
+  assert.deepEqual(editor.indexedEditableRegions.map((region) => region.id), ["a", "empty", "b"]);
+  assert.equal(editor.regionForSourceOffset(11)?.id, "b");
+});
+
 test("document leaves assist-consumed keys out of block handling", () => {
   const { editor, projection } = mountDocument();
   const block = projection.querySelector("[data-editor-block-id]");

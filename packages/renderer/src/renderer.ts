@@ -9,6 +9,7 @@ import { analyzeArtList, ART_DIAGNOSTICS } from "@elef/work-model/art-source"
 import { slidePositionClasses, slidePositionLayout } from "@elef/work-model/slide-position-layout"
 import type {
   EditorMap,
+  EditorStructure,
   EditorStyle,
   LinkableDocument,
   MapArtDiagnostic,
@@ -99,6 +100,12 @@ export interface RenderPreviewInput {
   readonly allowRemoteMedia?: boolean
   readonly style?: PreviewStyleOverrides
   readonly marginSettings?: Partial<MarginSettings>
+  readonly firstSlideOnly?: boolean
+}
+
+export interface RenderPreviewOptions {
+  readonly chrome?: RendererChrome
+  readonly structure?: EditorStructure
 }
 
 export interface RenderPreviewOutput {
@@ -177,6 +184,59 @@ function asRenderEnv(env: unknown): RenderEnv {
 
 const SAFE_LINK = /^(?:https?:|mailto:|tel:|#|\/|\.\.?\/|[^:]*$)/i
 
+interface WikiLinkCloseCursor {
+  source: string
+  close: number
+  searchFrom: number
+}
+
+const wikiLinkCloseCursors = new WeakMap<object, WikiLinkCloseCursor>()
+
+function nextWikiLinkClose(state: { src: string }, start: number): number {
+  let cursor = wikiLinkCloseCursors.get(state)
+  if (!cursor || cursor.source !== state.src) {
+    const close = state.src.indexOf("]]", start + 2)
+    cursor = {
+      source: state.src,
+      close,
+      searchFrom: close < 0 ? state.src.length : close + 2
+    }
+    wikiLinkCloseCursors.set(state, cursor)
+  }
+  while (cursor.close >= 0 && cursor.close < start + 2) {
+    cursor.close = state.src.indexOf("]]", cursor.searchFrom)
+    cursor.searchFrom = cursor.close < 0 ? state.src.length : cursor.close + 2
+  }
+  return cursor.close
+}
+
+const MAX_RENDER_BYTES = 50 * 1024 * 1024
+
+function exceedsUtf8ByteLimit(source: string, limit: number): boolean {
+  let bytes = 0
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index)
+    if (code <= 0x7f) {
+      bytes += 1
+    } else if (code <= 0x7ff) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = source.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        index += 1
+      } else {
+        bytes += 3
+      }
+    } else {
+      // TextEncoder replaces a lone low surrogate with U+FFFD (three bytes).
+      bytes += 3
+    }
+    if (bytes > limit) return true
+  }
+  return false
+}
+
 const markdown = new MarkdownIt({
   html: false,
   linkify: true,
@@ -184,7 +244,7 @@ const markdown = new MarkdownIt({
   typographer: false,
   highlight(code, language) {
     if (language?.trim().toLowerCase() === "mermaid") {
-      return `<pre class="mermaid">${MarkdownIt().utils.escapeHtml(code)}</pre>`
+      return `<pre class="mermaid">${escapeHtml(code)}</pre>`
     }
     if (language && hljs.getLanguage(language)) {
       try {
@@ -286,7 +346,8 @@ markdown.inline.ruler.after("backticks", "elef_math", (state, silent) => {
 
 markdown.inline.ruler.after("backticks", "elef_wiki_link", (state, silent) => {
   const start = state.pos
-  const token = parseDocumentLinkAt(state.src, start)
+  if (state.src[start] !== "[") return false
+  const token = parseDocumentLinkAt(state.src, start, nextWikiLinkClose(state, start))
   if (!token) return false
   const close = token.end - 2
   const raw = token.title.trim()
@@ -388,7 +449,7 @@ export function collectMediaReferences(source = ""): string[] {
 
 export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions = {}): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
   const documentNodes = options.documentNodes || []
   return markdown.render(source, {
     mediaBaseUrl: options.mediaBaseUrl || "",
@@ -448,13 +509,14 @@ export function renderPreviewCore({
   mediaMap = {},
   allowRemoteMedia = false,
   style: styleOverrides = {},
-  marginSettings: marginOverrides = {}
-}: RenderPreviewInput = {}, { chrome = bareChrome }: { chrome?: RendererChrome } = {}): RenderPreviewOutput {
+  marginSettings: marginOverrides = {},
+  firstSlideOnly = false
+}: RenderPreviewInput = {}, { chrome = bareChrome, structure: cachedStructure }: RenderPreviewOptions = {}): RenderPreviewOutput {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to preview.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to preview.")
   const mode = kind === "document" ? "document" : "presentation"
   const sourceName = String(title || "Untitled")
-  const structure = buildEditorStructure(source, { sourceName, mode })
+  const structure = cachedStructure ?? buildEditorStructure(source, { sourceName, mode })
   const map = structure.editorMap
   const slides: RenderSlide[] = structure.slides.map(({ map: slideMap, art_diagnostics: structureDiagnostics, ...metadata }) => {
     // Rendered slides carry the map diagnostics (absolute ranges); the
@@ -486,7 +548,7 @@ export function renderPreviewCore({
 
   const html = mode === "document"
     ? renderDocument(source, slides[0], style, env, chrome)
-    : renderPresentation(source, slides, style, marginSettings, env, chrome)
+    : renderPresentation(source, slides, style, marginSettings, env, chrome, firstSlideOnly)
   return { html, warnings, editor_map: map, style }
 }
 
@@ -496,6 +558,7 @@ function renderDocument(source: string, slide: RenderSlide | undefined, style: E
   const emptyBlocks = slide.blocks.filter(block => block.empty_placeholder)
   const regions = new Map<string, MapRegion>(slide.editable_regions.map((region): [string, MapRegion] => [region.block_id, region]))
   const blocks: string[] = []
+  let mappedIndex = 0
   let emptyIndex = 0
   const appendEmpty = (mapped: MapBlock): void => {
     const region = regions.get(mapped.id)
@@ -503,7 +566,7 @@ function renderDocument(source: string, slide: RenderSlide | undefined, style: E
     blocks.push(chrome.emptyDocumentBlock({ mapped }))
   }
   for (const block of slide.parsed_blocks) {
-    const mapped = mappedBlocks.shift()
+    const mapped = mappedBlocks[mappedIndex++]
     let empty = emptyBlocks[emptyIndex]
     while (empty && empty.range.start <= (mapped?.range.start ?? Number.POSITIVE_INFINITY)) {
       appendEmpty(empty)
@@ -578,8 +641,9 @@ function emptyStructuredLine(rendered: string, caretToken: string, kind: string)
   return `${rendered.slice(0, tagEnd + 1)}<br>${rendered.slice(endTag)}`
 }
 
-function renderPresentation(source: string, slides: RenderSlide[], style: EditorStyle, margin: MarginSettings, env: RenderEnv, chrome: RendererChrome): string {
-  const frames = slides.map((slide, index) => {
+function renderPresentation(source: string, slides: RenderSlide[], style: EditorStyle, margin: MarginSettings, env: RenderEnv, chrome: RendererChrome, firstSlideOnly = false): string {
+  const renderedSlides = firstSlideOnly ? slides.slice(0, 1) : slides
+  const frames = renderedSlides.map((slide, index) => {
     // Positional pairing runs against non-empty blocks only; empty
     // placeholders interleave by source position (mirroring documents)
     // so they never shift parsed alignment.
@@ -587,6 +651,8 @@ function renderPresentation(source: string, slides: RenderSlide[], style: Editor
     const emptyBlocks = slide.blocks.filter(block => block.empty_placeholder)
     const regions = new Map<string, MapRegion>(slide.editable_regions.map((region): [string, MapRegion] => [region.block_id, region]))
     const blocks = slide.parsed_blocks
+    const mappedIndexById = new Map(slide.blocks.map((block, mappedIndex) => [block.id, mappedIndex]))
+    const parsedIndexByBlock = new Map(blocks.map((block, blockIndex) => [block, blockIndex]))
     let emptyIndex = 0
     const flushEmptyBefore = (boundary: number): string => {
       let markup = ""
@@ -622,8 +688,8 @@ function renderPresentation(source: string, slides: RenderSlide[], style: Editor
         : rendered
       // Controls address the full mapped list (placeholders included):
       // the client resolves blocks from the same map.
-      const mappedIndex = mapped ? slide.blocks.indexOf(mapped) : blockIndex
-      const controls = valid ? chrome.presentationBlockControls({ slideIndex: index, blockIndex: mappedIndex, blockCount: slide.blocks.length, position: block.position }) : ""
+      const controlBlockIndex = mapped ? mappedIndexById.get(mapped.id) ?? blockIndex : blockIndex
+      const controls = valid ? chrome.presentationBlockControls({ slideIndex: index, blockIndex: controlBlockIndex, blockCount: slide.blocks.length, position: block.position }) : ""
       const blockMarkup = chrome.slideBlock({ className, attributes, content, controls, revealEvent: block.reveal_event })
       const markup = wrapInArtRegion
         ? `<div class="slide-region-block ${slidePositionClasses(block.position, vertical)}">${blockMarkup}</div>`
@@ -659,7 +725,7 @@ function renderPresentation(source: string, slides: RenderSlide[], style: Editor
       ? `<div class="slide-regions">${slide.regions.map(region => {
         const regionArtHost = region.some(block => block.art)
         const hostAttribute = regionArtHost ? ` data-art-host="fixed" data-art-overfull="false"` : ""
-        const regionBlocks = renderPlacedBlocks(region, block => blocks.indexOf(block), { artHost: regionArtHost })
+        const regionBlocks = renderPlacedBlocks(region, (block, localIndex) => parsedIndexByBlock.get(block) ?? localIndex, { artHost: regionArtHost })
         return `<div class="slide-region"${hostAttribute}>${regionBlocks}</div>`
       }).join("")}</div>`
       : renderPlacedBlocks(contentBlocks, (_block, localIndex) => localIndex + contentOffset, {

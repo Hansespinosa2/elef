@@ -9,11 +9,13 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::assets::remove_stale_asset_temps;
-use crate::consts::{MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, MAX_LIBRARY_PREVIEW_SOURCE_BYTES};
+use crate::consts::{
+    MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, MAX_LIBRARY_PREVIEW_SOURCE_BYTES,
+    MAX_SEARCH_SOURCE_BYTES,
+};
 use crate::discovery::{choose_source_file, path_id};
 use crate::io::{
-    file_name, fingerprint_bytes, move_to_trash, read_regular_file, read_regular_file_limited,
-    sha256, write_new_file,
+    file_name, fingerprint_bytes, move_to_trash, read_regular_file_limited, sha256, write_new_file,
 };
 use crate::library::Library;
 use crate::manifest::write_manifest_atomic;
@@ -131,7 +133,7 @@ impl Library {
             }
         }
 
-        let source = read_regular_file(&record.source_path)?;
+        let source = read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
         let fingerprint = fingerprint_bytes(&source, &record.source_path)?;
         let source = String::from_utf8(source).map_err(|_| CoreError::InvalidInput)?;
         record.persisted_source = Some(source.clone());
@@ -163,7 +165,7 @@ impl Library {
             record = self.record(id)?;
         }
         self.validate_work_folder_path(&record.path)?;
-        let bytes = read_regular_file(&record.source_path)?;
+        let bytes = read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
         let content_hash = sha256(&bytes);
         let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;
         Ok(SourceSnapshot {
@@ -263,6 +265,8 @@ impl Library {
         if target.exists() && target != record.path {
             return Err(CoreError::InvalidInput);
         }
+        self.derived_index.invalidate_path(&record.source_path);
+        self.invalidate_asset_owner_index();
         fs::rename(&record.path, &target)?;
         let canonical_path = fs::canonicalize(&target)?;
         let source_path = canonical_path.join(&record.source_file);
@@ -286,12 +290,16 @@ impl Library {
         let _guard = lock.lock().expect("work folder write lock poisoned");
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
+        self.derived_index.invalidate_path(&record.source_path);
+        self.invalidate_asset_owner_index();
         move_to_trash(&record.path)
             .map_err(|_| CoreError::Io(std::io::Error::other("trash failed")))?;
         self.records
             .write()
             .expect("work folder index lock poisoned")
             .remove(id);
+        self.search_watch_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         // Purge snapshot history: deterministic path-ids mean a deck recreated
         // at the same path would otherwise inherit (and could restore) the
         // deleted deck's history. Runs after the trash succeeds so a failed
@@ -311,6 +319,7 @@ mod tests {
     use std::fs;
 
     use crate::consts::{MANIFEST_FILE, MAX_LIBRARY_PREVIEW_SOURCE_BYTES};
+    use crate::derived_index::FileMetadataKey;
     use crate::discovery::path_id;
     use crate::io::sha256;
     use crate::test_support::{library, write_work_folder};
@@ -329,6 +338,86 @@ mod tests {
         assert_eq!(opened.fingerprint.content_hash, sha256(b"# Notes\n"));
         assert!(opened.manifest.is_some());
         assert!(work_folder.join(MANIFEST_FILE).is_file());
+    }
+
+    #[test]
+    fn delete_invalidates_search_metadata_before_same_path_recreation() {
+        let (temp, library) = library();
+        let folder = write_work_folder(
+            temp.path(),
+            "Recreated Search",
+            &[("document.md", "oldsearchtoken")],
+        );
+        let id = path_id(&folder.canonicalize().unwrap());
+        library.list_work_folders().unwrap();
+        let source_path = folder.join("document.md");
+        let old_key = FileMetadataKey::read(&source_path).unwrap();
+        assert_eq!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        library.delete_work_folder(&id).unwrap();
+
+        assert!(
+            library
+                .derived_index
+                .cached_search_fields(&old_key)
+                .is_none()
+        );
+        let replacement = write_work_folder(
+            temp.path(),
+            "Recreated Search",
+            &[("document.md", "newsearchtoken")],
+        );
+        assert_eq!(replacement, folder);
+        assert!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            library
+                .search_work_folders("newsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rename_invalidates_search_metadata_for_the_old_source_path() {
+        let (temp, library) = library();
+        let folder = write_work_folder(
+            temp.path(),
+            "Before Rename",
+            &[("document.md", "oldsearchtoken")],
+        );
+        let id = path_id(&folder.canonicalize().unwrap());
+        library.list_work_folders().unwrap();
+        let old_source_path = folder.join("document.md");
+        let old_key = FileMetadataKey::read(&old_source_path).unwrap();
+        library.search_work_folders("oldsearchtoken", 30).unwrap();
+
+        library.rename_work_folder(&id, "After Rename").unwrap();
+
+        assert!(
+            library
+                .derived_index
+                .cached_search_fields(&old_key)
+                .is_none()
+        );
+        assert_eq!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

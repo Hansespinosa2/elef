@@ -14,6 +14,9 @@ export interface WorkSummary {
   // the type for backward compatibility; every adapter populates it and the
   // conformance suite asserts its presence.
   updatedAt?: string;
+  // Host-provided source revision for derived previews. It must change when
+  // saved content changes, even when two writes share one timestamp tick.
+  previewVersion?: string;
   // Non-blocking library notices for the card (name/path notices). Optional
   // in the type; every adapter populates it (possibly empty) and the
   // conformance suite asserts its presence.

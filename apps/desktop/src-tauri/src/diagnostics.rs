@@ -81,14 +81,18 @@ pub(crate) async fn export_diagnostics(app: AppHandle) -> Result<bool, CommandEr
 }
 
 async fn export_diagnostics_inner(app: &AppHandle) -> Result<bool, CommandError> {
-    let Some(selection) = app
-        .dialog()
-        .file()
-        .set_title("Export Elef Diagnostics")
-        .set_file_name("elef-diagnostics.zip")
-        .add_filter("ZIP archive", &["zip"])
-        .blocking_save_file()
-    else {
+    let dialog_app = app.clone();
+    let selection = crate::error::run_blocking(move || {
+        Ok(dialog_app
+            .dialog()
+            .file()
+            .set_title("Export Elef Diagnostics")
+            .set_file_name("elef-diagnostics.zip")
+            .add_filter("ZIP archive", &["zip"])
+            .blocking_save_file())
+    })
+    .await?;
+    let Some(selection) = selection else {
         return Ok(false);
     };
     let destination = selection

@@ -684,4 +684,61 @@ class PresentationTest < ActiveSupport::TestCase
     presentation.define_singleton_method(:typography) { '"technical"' }
     assert_equal "technical-light", presentation.presentation_theme
   end
+
+  test "cached style overrides continue to resolve changed workspace defaults" do
+    workspace = Workspace.create!(name: "Style cache", slug: "style-cache-#{SecureRandom.hex(4)}")
+    presentation = Presentation.create!(workspace:, title: "Default styled", source: "# Slides")
+
+    assert_equal "match", presentation.theme
+    assert_equal "book", presentation.typography
+    assert_equal "book-light", presentation.presentation_theme
+
+    workspace.update_style_defaults(theme: "dark", typography: "technical")
+    presentation.reload
+
+    assert_equal "dark", presentation.theme
+    assert_equal "technical", presentation.typography
+    assert_equal "modern-dark", presentation.presentation_theme
+  end
+
+  test "lineage preview cache omits a large slide instead of copying source into the work row" do
+    markdown = "# Large preview\n\n" + ("large slide text " * 4_000)
+    presentation = Presentation.create!(title: "Large preview", source: markdown)
+    cached = presentation.reload[:presentation_card_preview]
+    preview = JSON.parse(cached)
+
+    assert_operator cached.bytesize, :<, Work::MAX_LINEAGE_PREVIEW_BYTES
+    assert_nil preview.fetch("slide")
+    assert_includes presentation.source, "large slide text"
+  end
+
+  test "renderer failure caches empty style overrides instead of retrying V8 on reads" do
+    renderer = Source::JavascriptRenderer.singleton_class
+    original_metadata = Source::JavascriptRenderer.method(:work_metadata)
+    renderer.define_method(:work_metadata) { |*_args, **_kwargs| raise RuntimeError, "renderer unavailable" }
+    begin
+      presentation = Presentation.create!(title: "Renderer fallback", source: "# Slides")
+    ensure
+      renderer.define_method(:work_metadata, original_metadata)
+    end
+
+    original_overrides = Source::JavascriptRenderer.method(:style_overrides)
+    renderer.define_method(:style_overrides) { |*_args| raise "unexpected renderer retry" }
+    begin
+      assert_equal "match", presentation.theme
+      assert_equal "book", presentation.typography
+      assert_equal "book-light", presentation.presentation_theme
+    ensure
+      renderer.define_method(:style_overrides, original_overrides)
+    end
+  end
+
+  test "memoized style overrides are invalidated when source is reassigned" do
+    presentation = Presentation.new(title: "Theme", source: "---\ntheme: dark\n---\n# Hi")
+    assert_equal "dark", presentation.theme
+
+    presentation.source = "---\ntheme: light\n---\n# Hi"
+
+    assert_equal "light", presentation.theme
+  end
 end

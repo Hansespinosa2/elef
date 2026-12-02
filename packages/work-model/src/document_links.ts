@@ -1,3 +1,5 @@
+import { parsePortableDocumentLinks } from "./portable_metadata.js"
+
 export interface DocumentLinkToken {
   title: string;
   start: number;
@@ -12,6 +14,7 @@ export interface LinkableDocument {
   url?: unknown;
   href?: unknown;
   aliases?: unknown;
+  outgoingLinks?: unknown;
   documentKey?: unknown;
   document_key?: unknown;
 }
@@ -41,15 +44,13 @@ export interface DocumentGraph {
   edges: DocumentGraphEdge[];
 }
 
-export interface PortableDocumentLinks {
-  documentKey: string | null;
-  aliases: string[];
-}
+export { parsePortableDocumentLinks } from "./portable_metadata.js"
+export type { PortableDocumentLinks } from "./portable_metadata.js"
 
-export function parseDocumentLinkAt(source: string, start = 0): DocumentLinkToken | null {
+export function parseDocumentLinkAt(source: string, start = 0, closeAt?: number): DocumentLinkToken | null {
   if (typeof source !== "string" || !source.startsWith("[[", start) || source.startsWith("[[[", start) ||
       (start > 0 && source[start - 1] === "[")) return null
-  const close = source.indexOf("]]", start + 2)
+  const close = closeAt ?? source.indexOf("]]", start + 2)
   if (close < 0 || source.slice(start + 2, close).includes("\n")) return null
   return { title: source.slice(start + 2, close), start, end: close + 2 }
 }
@@ -69,7 +70,7 @@ interface CodeFence {
   length: number;
 }
 
-export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToken[] {
+export function extractDocumentLinkTokens(source: string = "", maxTokens = Number.MAX_SAFE_INTEGER): DocumentLinkToken[] {
   if (typeof source !== "string") return []
   const links: DocumentLinkToken[] = []
   let fence: CodeFence | null = null
@@ -87,18 +88,34 @@ export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToke
       if (!fence) fence = { character: run[0] ?? "", length: run.length }
       else if (run[0] === fence.character && run.length >= fence.length && !rest.trim()) fence = null
     } else if (!fence && !line.startsWith("    ") && !line.startsWith("\t")) {
+      const codeRanges = inlineCodeRanges(line)
+      let codeRangeIndex = 0
       let cursor = 0
+      let close = line.indexOf("]]", 0)
       while (cursor + 1 < line.length) {
         const start = line.indexOf("[[", cursor)
         if (start < 0) break
-        const token = parseDocumentLinkAt(line, start)
-        if (!token) {
+        if (line.startsWith("[[[", start) || (start > 0 && line[start - 1] === "[")) {
           cursor = start + 2
           continue
         }
-        if (!isEscaped(line, start) && !inlineCodeContains(line, start, token.end) &&
-            isLinkableDocumentTitle(token.title)) {
+
+        while (close >= 0 && close < start + 2) close = line.indexOf("]]", close + 2)
+        if (close < 0) {
+          cursor = start + 2
+          continue
+        }
+        const token = { title: line.slice(start + 2, close), start, end: close + 2 }
+        while (true) {
+          const nextCodeRange = codeRanges[codeRangeIndex]
+          if (!nextCodeRange || nextCodeRange[1] > start) break
+          codeRangeIndex += 1
+        }
+        const codeRange = codeRanges[codeRangeIndex]
+        const insideCode = codeRange !== undefined && start < codeRange[1] && token.end > codeRange[0]
+        if (!isEscaped(line, start) && !insideCode && isLinkableDocumentTitle(token.title)) {
           links.push({ ...token, start: lineStart + token.start, end: lineStart + token.end })
+          if (links.length >= maxTokens) return links
         }
         cursor = token.end
       }
@@ -119,43 +136,6 @@ export function extractDocumentLinkTitles(source: string = ""): string[] {
 // the desktop Stable profile can use it without the link/graph modules.
 import { extractFirstMarkdownHeading } from "./heading.js"
 export { extractFirstMarkdownHeading }
-
-export function parsePortableDocumentLinks(source: string = ""): PortableDocumentLinks {
-  if (typeof source !== "string") return { documentKey: null, aliases: [] }
-  const lines = source.split(/\r\n?|\n/)
-  if (lines[0]?.replace(/^\uFEFF/, "").trimEnd() !== "---") return { documentKey: null, aliases: [] }
-
-  const closingLine = lines.findIndex((line, index) => index > 0 && line.trimEnd() === "---")
-  if (closingLine < 0) return { documentKey: null, aliases: [] }
-  const values = new Map<string, string>()
-  for (const line of lines.slice(1, closingLine)) {
-    const match = line.match(/^(elef_document_key|elef_aliases)\s*:\s*(.*)$/)
-    const key = match?.[1]
-    const raw = match?.[2] ?? ""
-    if (key && !values.has(key)) values.set(key, raw.trim())
-  }
-
-  let documentKey: string | null = null
-  try {
-    const value = values.get("elef_document_key")
-    if (value) {
-      const parsed: unknown = JSON.parse(value)
-      if (typeof parsed === "string" && parsed.trim()) documentKey = parsed
-    }
-  } catch (_error) {
-    // Invalid optional portable metadata behaves like an absent value.
-  }
-
-  let aliases: string[] = []
-  try {
-    const parsed: unknown = JSON.parse(values.get("elef_aliases") || "null")
-    if (Array.isArray(parsed)) aliases = [...new Set(parsed.filter(value => typeof value === "string" && value.trim()).map(value => (value as string).trim()))]
-  } catch (_error) {
-    // Invalid optional portable metadata behaves like an absent value.
-  }
-
-  return { documentKey, aliases }
-}
 
 export function createDocumentLinkResolver(documents: readonly LinkableDocument[] = []): (value: unknown) => ResolvedDocument | null {
   const byTitle = new Map<string, ResolvedDocument>()
@@ -216,7 +196,10 @@ export function buildDocumentGraph(documents: readonly LinkableDocument[] = []):
   const seen = new Set<string>()
 
   for (const doc of entries) {
-    for (const title of extractDocumentLinkTitles(typeof doc.source === "string" ? doc.source : "")) {
+    const titles = Array.isArray(doc.outgoingLinks)
+      ? doc.outgoingLinks.filter((title): title is string => typeof title === "string")
+      : extractDocumentLinkTitles(typeof doc.source === "string" ? doc.source : "")
+    for (const title of titles) {
       const target = resolve(title)
       if (!target) continue
       const key = JSON.stringify([String(doc.id), String(target.id)])
@@ -253,31 +236,42 @@ function addUniqueIndex(index: Map<string, ResolvedDocument>, ambiguous: Set<str
   }
 }
 
-function inlineCodeContains(line: string, start: number, end: number): boolean {
+function inlineCodeRanges(line: string): Array<[number, number]> {
+  const runs: Array<{ start: number; end: number; length: number }> = []
   let cursor = 0
   while (cursor < line.length) {
-    if (line[cursor] !== "`") {
-      cursor += 1
-      continue
-    }
-    const runStart = cursor
+    const runStart = line.indexOf("`", cursor)
+    if (runStart < 0) break
+    cursor = runStart
     while (line[cursor] === "`") cursor += 1
-    const runLength = cursor - runStart
-    let search = cursor
-    while (search < line.length) {
-      const closingStart = line.indexOf("`", search)
-      if (closingStart < 0) break
-      let closingEnd = closingStart
-      while (line[closingEnd] === "`") closingEnd += 1
-      if (closingEnd - closingStart === runLength) {
-        if (start < closingEnd && end > runStart) return true
-        cursor = closingEnd
-        break
-      }
-      search = closingEnd
+    runs.push({ start: runStart, end: cursor, length: cursor - runStart })
+  }
+
+  const positionsByLength = new Map<number, number[]>()
+  runs.forEach((run, index) => {
+    const positions = positionsByLength.get(run.length) ?? []
+    positions.push(index)
+    positionsByLength.set(run.length, positions)
+  })
+  const nextPositionByLength = new Map<number, number>()
+  const ranges: Array<[number, number]> = []
+  let index = 0
+  while (index < runs.length) {
+    const run = runs[index]
+    if (!run) break
+    const positions = positionsByLength.get(run.length) ?? []
+    let nextPosition = nextPositionByLength.get(run.length) ?? 0
+    while (positions[nextPosition] !== undefined && positions[nextPosition]! <= index) nextPosition += 1
+    nextPositionByLength.set(run.length, nextPosition)
+    const closingIndex = positions[nextPosition]
+    if (closingIndex !== undefined) {
+      ranges.push([run.start, runs[closingIndex]!.end])
+      index = closingIndex + 1
+    } else {
+      index += 1
     }
   }
-  return false
+  return ranges
 }
 
 function isEscaped(line: string, position: number): boolean {

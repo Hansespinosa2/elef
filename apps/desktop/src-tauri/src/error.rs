@@ -35,6 +35,18 @@ impl CommandError {
     }
 }
 
+pub(crate) async fn run_blocking<T, F>(operation: F) -> Result<T, CommandError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CommandError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(operation)
+        .await
+        .map_err(|_| {
+            CommandError::new("internal", "The desktop operation could not finish.", true)
+        })?
+}
+
 impl From<CoreError> for CommandError {
     fn from(error: CoreError) -> Self {
         match error {

@@ -1,0 +1,66 @@
+const SEARCH_HEADING_TIMEOUT_MS = 120_000;
+
+export function createSearchHeadingWorkerClient({
+  WorkerClass = globalThis.Worker,
+  workerUrl = new URL("./search-heading-worker.js", import.meta.url),
+  timeoutMs = SEARCH_HEADING_TIMEOUT_MS,
+} = {}) {
+  let worker = null;
+  let nextId = 0;
+  const pending = new Map();
+
+  function failAll(error) {
+    for (const request of pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(error);
+    }
+    pending.clear();
+    worker?.terminate();
+    worker = null;
+  }
+
+  function ensureWorker() {
+    if (worker) return worker;
+    if (typeof WorkerClass !== "function") {
+      throw Object.assign(new Error("Search workers are unavailable."), { code: "unsupported" });
+    }
+    worker = new WorkerClass(workerUrl, { type: "module", name: "elef-search-indexer" });
+    worker.addEventListener("message", ({ data }) => {
+      const request = pending.get(data?.id);
+      if (!request) return;
+      pending.delete(data.id);
+      clearTimeout(request.timer);
+      if (data.error) request.reject(new Error(String(data.error)));
+      else request.resolve(data.metadata);
+    });
+    worker.addEventListener("error", () => {
+      failAll(Object.assign(new Error("The search worker stopped unexpectedly."), { code: "search_worker_error" }));
+    });
+    return worker;
+  }
+
+  return {
+    extract(works) {
+      const id = ++nextId;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const request = pending.get(id);
+          pending.delete(id);
+          request?.reject(Object.assign(new Error("Search indexing took too long."), { code: "search_timeout" }));
+          failAll(Object.assign(new Error("The search worker timed out."), { code: "search_timeout" }));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        try {
+          ensureWorker().postMessage({ id, works });
+        } catch (error) {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(error);
+        }
+      });
+    },
+    terminate() {
+      failAll(Object.assign(new Error("Search indexing was cancelled."), { code: "search_cancelled" }));
+    },
+  };
+}

@@ -37,8 +37,10 @@ export function createExportTransport({ invoke, libraryUrl = PPTX_LIBRARY_URL, e
       }
       const model = await modelBuilder({ source, title, mediaMap })
       const blob = await engine(model, { libraryUrl, prepareMedia: createDesktopPrepareMedia({ invoke, workId }) })
-      const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()))
-      return invoke("save_pptx_bytes", { filename: model.filename, bytes })
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      return invoke("save_pptx_bytes", bytes, {
+        headers: { "x-elef-filename": model.filename }
+      })
     }
   }
 }

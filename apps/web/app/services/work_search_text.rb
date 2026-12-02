@@ -1,0 +1,604 @@
+module WorkSearchText
+  WHITESPACE_PATTERN = /[\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/.freeze
+  SEARCH_HEADING_PATTERN = /\A[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]{0,3}\#{1,6}[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/.freeze
+  SEARCH_FENCE_PATTERN = /\A[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]{0,3}(`{3,}|~{3,})(.*)\z/.freeze
+  SEARCH_WHITESPACE_PATTERN = /[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/.freeze
+  SOURCE_OFFSET_STRIDE = 16_384
+  NORMALIZATION_CHUNK_BYTES = 64 * 1024
+  MAX_NORMALIZED_SEARCH_BYTES = 64 * 1024 * 1024
+  CASED_PATTERN = /\A(?:\p{Lowercase}|\p{Uppercase})\z/.freeze
+  CASE_IGNORABLE_PATTERN = /\A(?:\p{M}|\u00ad|\u034f|\u061c|\u180e|[\u200b-\u200f]|[\u202a-\u202e]|[\u2060-\u206f]|\ufeff|\u2019|[\u02b0-\u02ff]|')\z/.freeze
+  MARK_PATTERN = /\p{M}/.freeze
+  ASCII_WHITESPACE_RUN_PATTERN = /[ \t\n\v\f\r]+/.freeze
+
+  module_function
+
+  class OverflowSearchScanner
+    Node = Struct.new(:edges, :failure, :outputs)
+
+    def initialize(clauses, leading_characters: 70)
+      @targets = clauses.map(&:to_s).reject(&:empty?).uniq
+      @offsets = {}
+      @normalized_offset = 0
+      @leading_characters = leading_characters
+      @ring = Array.new((@targets.map(&:length).max || 0) + leading_characters + 1)
+      @nodes = [Node.new({}, 0, [])]
+      @state = 0
+      @source_offset = 0
+      @source_character_offset = 0
+      @pending_utf8 = +"".b
+      @nfkd_character_cache = {}
+      @pending_space = false
+      @pending_sigma_offset = nil
+      @has_cased_before = false
+      build_matcher
+    end
+
+    def feed_bytes(bytes)
+      return if bytes.empty?
+
+      input = @pending_utf8 + bytes.b
+      complete_bytes = complete_utf8_prefix(input)
+      complete = input.byteslice(0, complete_bytes).to_s.force_encoding(Encoding::UTF_8)
+      complete.each_char do |raw_character|
+        source_offset = @source_offset
+        @source_offset += raw_character.bytesize
+        source_character_offset = @source_character_offset
+        @source_character_offset += 1
+        if raw_character.ascii_only?
+          normalize_character(raw_character, source_offset, source_character_offset)
+        else
+          normalized_characters = @nfkd_character_cache[raw_character.ord]
+          unless normalized_characters
+            decomposed = raw_character.unicode_normalize(:nfkd).each_char.to_a
+            if @nfkd_character_cache.length < 4_096
+              @nfkd_character_cache[raw_character.ord] = decomposed
+            end
+            normalized_characters = decomposed
+          end
+          normalized_characters.each do |character|
+            normalize_character(character, source_offset, source_character_offset)
+          end
+        end
+      end
+      @pending_utf8 = input.byteslice(complete_bytes..).to_s.b
+    end
+
+    def finish
+      raise ArgumentError, "search source ended inside a UTF-8 character" unless @pending_utf8.empty?
+
+      if @pending_sigma_offset
+        emit("ς", @pending_sigma_offset[0], @pending_sigma_offset[1])
+      end
+      @pending_sigma_offset = nil
+      @offsets
+    end
+
+    private
+
+    def complete_utf8_prefix(value)
+      offset = 0
+      while offset < value.bytesize
+        first = value.getbyte(offset)
+        width = if first < 0x80
+          1
+        elsif (first & 0xe0) == 0xc0
+          2
+        elsif (first & 0xf0) == 0xe0
+          3
+        elsif (first & 0xf8) == 0xf0
+          4
+        else
+          raise ArgumentError, "search source contains invalid UTF-8"
+        end
+        break if value.bytesize - offset < width
+
+        (1...width).each do |continuation|
+          byte = value.getbyte(offset + continuation)
+          raise ArgumentError, "search source contains invalid UTF-8" unless (byte & 0xc0) == 0x80
+        end
+        offset += width
+      end
+      offset
+    end
+
+    def normalize_character(character, source_offset, source_character_offset)
+      if character.ascii_only?
+        normalize_ascii_character(character, source_offset, source_character_offset)
+        return
+      end
+
+      return if MARK_PATTERN.match?(character)
+
+      if WHITESPACE_PATTERN.match?(character)
+        resolve_pending_sigma(character)
+        @pending_space = @normalized_offset.positive?
+        @has_cased_before = false
+        return
+      end
+
+      unless @pending_sigma_offset.nil? || CASE_IGNORABLE_PATTERN.match?(character)
+        resolve_pending_sigma(character)
+      end
+      if @pending_space
+        emit(" ", source_offset, source_character_offset)
+        @pending_space = false
+      end
+
+      if character == "Σ" && @has_cased_before
+        @pending_sigma_offset = [source_offset, source_character_offset]
+      else
+        character.downcase.each_char do |lowercase_character|
+          emit(lowercase_character, source_offset, source_character_offset)
+        end
+      end
+      @has_cased_before = CASED_PATTERN.match?(character) unless CASE_IGNORABLE_PATTERN.match?(character)
+    end
+
+    def normalize_ascii_character(character, source_byte_offset, source_character_offset)
+      byte = character.getbyte(0)
+      if (byte >= 9 && byte <= 13) || byte == 32
+        resolve_pending_sigma(nil, next_is_cased: false)
+        @pending_space = @normalized_offset.positive?
+        @has_cased_before = false
+        return
+      end
+
+      case_ignorable = byte == 39
+      cased = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+      resolve_pending_sigma(nil, next_is_cased: cased) if @pending_sigma_offset && !case_ignorable
+      if @pending_space
+        emit(" ", source_byte_offset, source_character_offset)
+        @pending_space = false
+      end
+
+      lowercase_character = byte >= 65 && byte <= 90 ? (byte + 32).chr : character
+      emit(lowercase_character, source_byte_offset, source_character_offset)
+      @has_cased_before = cased unless case_ignorable
+    end
+
+    def resolve_pending_sigma(next_character, next_is_cased: nil)
+      return unless @pending_sigma_offset
+
+      next_is_cased = CASED_PATTERN.match?(next_character) if next_is_cased.nil?
+      lowercase_sigma = next_is_cased ? "σ" : "ς"
+      emit(lowercase_sigma, @pending_sigma_offset[0], @pending_sigma_offset[1])
+      @pending_sigma_offset = nil
+    end
+
+    def emit(character, source_byte_offset, source_character_offset)
+      @ring[@normalized_offset % @ring.length] = [source_byte_offset, source_character_offset]
+      while @state.positive? && !@nodes[@state].edges.key?(character)
+        @state = @nodes[@state].failure
+      end
+      @state = @nodes[@state].edges.fetch(character, 0)
+      @nodes[@state].outputs.each do |target, target_length|
+        next if @offsets.key?(target)
+
+        first = @normalized_offset - target_length + 1
+        context = [first - @leading_characters, 0].max
+        match = @ring[first % @ring.length]
+        context_offset = @ring[context % @ring.length]
+        @offsets[target] = [match[0], context_offset[0], match[1], context_offset[1]]
+      end
+      @normalized_offset += 1
+    end
+
+    def build_matcher
+      @targets.each do |target|
+        node_index = 0
+        target.each_char do |character|
+          next_index = @nodes[node_index].edges[character]
+          unless next_index
+            next_index = @nodes.length
+            @nodes[node_index].edges[character] = next_index
+            @nodes << Node.new({}, 0, [])
+          end
+          node_index = next_index
+        end
+        @nodes[node_index].outputs << [target, target.length]
+      end
+
+      queue = []
+      @nodes[0].edges.each_value { |child| queue << child }
+      queue_index = 0
+      while queue_index < queue.length
+        parent = queue[queue_index]
+        queue_index += 1
+        @nodes[parent].edges.each do |character, child|
+          fallback = @nodes[parent].failure
+          while fallback.positive? && !@nodes[fallback].edges.key?(character)
+            fallback = @nodes[fallback].failure
+          end
+          @nodes[child].failure = @nodes[fallback].edges.fetch(character, 0)
+          @nodes[child].outputs.concat(@nodes[@nodes[child].failure].outputs)
+          queue << child
+        end
+      end
+    end
+  end
+
+  def normalize(text)
+    normalize_with_limit(text, byte_limit: nil).first
+  end
+
+  # Search fields are disposable derived data. Bound compatibility expansion
+  # per field; callers retain the overflow bit and use the authoritative raw
+  # value for exact query-time matching.
+  def normalize_with_limit(text, byte_limit: MAX_NORMALIZED_SEARCH_BYTES)
+    value = text.to_s
+    utf8 = if value.encoding == Encoding::UTF_8 && value.valid_encoding?
+      value
+    else
+      value.dup.force_encoding(Encoding::UTF_8).scrub
+    end
+    if utf8.ascii_only?
+      return normalize_ascii_bounded(utf8, byte_limit)
+    end
+
+    normalized_chunks = normalize_nfkd_chunks(utf8, byte_limit: byte_limit)
+    return byte_limit ? normalized_chunks : [normalized_chunks, false] if normalized_chunks
+
+    result = lowercase_stream(
+      nfkd_characters(utf8),
+      collapse_whitespace: true,
+      strip_marks: true,
+      byte_limit: byte_limit
+    )
+    byte_limit ? result : [result, false]
+  end
+
+  # Search an overflow field in bounded normalization windows. The raw
+  # Markdown remains authoritative, so a term after the indexed prefix still
+  # matches without retaining the expanded normalized copy.
+  def find_normalized_match(source, clause)
+    find_normalized_offsets(source, clause)&.first
+  end
+
+  def find_normalized_context_offset(source, clause, leading_characters: 70)
+    find_normalized_offsets(source, clause, leading_characters: leading_characters)&.last
+  end
+
+  def find_normalized_offsets(source, clause, leading_characters: 70)
+    offsets = find_normalized_offsets_for_clauses(
+      source,
+      [clause],
+      leading_characters: leading_characters
+    )[clause.to_s]
+    offsets&.first(2)
+  end
+
+  def find_normalized_offsets_for_clauses(source, clauses, leading_characters: 70)
+    return {} if clauses.empty?
+
+    scanner = OverflowSearchScanner.new(clauses, leading_characters: leading_characters)
+    value = source.to_s
+    scanner.feed_bytes(value.b)
+    scanner.finish
+  end
+  def find_normalized_offsets_for_clauses_from_io(io, clauses, leading_characters: 70)
+    scanner = OverflowSearchScanner.new(clauses, leading_characters: leading_characters)
+    while (chunk = io.read(64 * 1024))
+      scanner.feed_bytes(chunk)
+    end
+    scanner.finish
+  end
+
+  def normalize_whitespace(text)
+    value = text.to_s
+    return collapse_ascii_whitespace(value) if value.ascii_only?
+
+    output = +""
+    pending_space = false
+    value.each_char do |character|
+      if WHITESPACE_PATTERN.match?(character)
+        pending_space = !output.empty?
+      else
+        output << " " if pending_space
+        pending_space = false
+        output << character
+      end
+    end
+    output
+  end
+
+  def whitespace?(character)
+    WHITESPACE_PATTERN.match?(character.to_s)
+  end
+
+  def lowercase_unicode(text)
+    return text.to_s.downcase if text.to_s.ascii_only?
+
+    lowercase_stream(text.each_char, collapse_whitespace: false, strip_marks: false)
+  end
+
+  def lowercase_stream(characters, collapse_whitespace:, strip_marks:, byte_limit: nil)
+    output = +""
+    has_cased_before = false
+    pending_sigma_offset = nil
+    pending_space = false
+
+    characters.each do |character|
+      next if strip_marks && MARK_PATTERN.match?(character)
+
+      if collapse_whitespace && WHITESPACE_PATTERN.match?(character)
+        resolve_final_sigma(output, character, pending_sigma_offset)
+        pending_sigma_offset = nil unless CASE_IGNORABLE_PATTERN.match?(character)
+        has_cased_before = false unless CASE_IGNORABLE_PATTERN.match?(character)
+        pending_space = !output.empty?
+        next
+      end
+
+      if pending_sigma_offset && !CASE_IGNORABLE_PATTERN.match?(character)
+        resolve_final_sigma(output, character, pending_sigma_offset)
+        pending_sigma_offset = nil
+      end
+      if pending_space
+        output << " "
+        pending_space = false
+      end
+
+      if character == "Σ" && has_cased_before
+        pending_sigma_offset = output.bytesize
+        output << "σ"
+      else
+        output << character.downcase
+      end
+      unless CASE_IGNORABLE_PATTERN.match?(character)
+        has_cased_before = CASED_PATTERN.match?(character)
+      end
+      if byte_limit && output.bytesize > byte_limit
+        return [truncate_utf8(output, byte_limit), true]
+      end
+    end
+    resolve_final_sigma(output, nil, pending_sigma_offset) if pending_sigma_offset
+    byte_limit ? [output, false] : output
+  end
+
+  def nfkd_characters(text)
+    Enumerator.new do |characters|
+      each_nfkd_chunk(text) do |chunk|
+        chunk.each_char { |character| characters << character }
+      end
+    end
+  end
+
+  # The uncommon contextual Greek sigma case uses the stateful path below.
+  # Other Unicode chunks can use Ruby's native bulk transforms and stay fast
+  # even when one compatibility character expands to many search characters.
+  def normalize_nfkd_chunks(text, byte_limit: nil)
+    output = +""
+    pending_space = false
+    each_nfkd_chunk(text) do |chunk|
+      return nil if chunk.include?("Σ")
+
+      collapsed = chunk.gsub(MARK_PATTERN, "").downcase.gsub(WHITESPACE_PATTERN, " ")
+      starts_with_space = collapsed.start_with?(" ")
+      ends_with_space = collapsed.end_with?(" ")
+      content = collapsed.strip
+      if content.empty?
+        pending_space ||= !output.empty? && (starts_with_space || ends_with_space)
+        next
+      end
+
+      separator = !output.empty? && (pending_space || starts_with_space) ? " " : ""
+      if byte_limit && output.bytesize + separator.bytesize + content.bytesize > byte_limit
+        remaining = byte_limit - output.bytesize
+        return [output, true] if separator.bytesize > remaining
+
+        output << separator
+        output << truncate_utf8(content, byte_limit - output.bytesize)
+        return [output, true]
+      end
+      output << separator
+      output << content
+      pending_space = ends_with_space
+    end
+    byte_limit ? [output, false] : output
+  end
+
+  def truncate_utf8(value, byte_limit)
+    return value if value.bytesize <= byte_limit
+
+    result = value.byteslice(0, byte_limit).to_s
+    result = result.byteslice(0, result.bytesize - 1).to_s until result.valid_encoding?
+    result
+  end
+
+  # NFKD does not compose adjacent characters. Chunking at character
+  # boundaries keeps compatibility expansions bounded; subsequent mark
+  # removal makes canonical combining-mark reordering across chunks immaterial.
+  def each_nfkd_chunk(text)
+    return enum_for(__method__, text) unless block_given?
+
+    source_chunk = +""
+    text.each_char do |character|
+      if !source_chunk.empty? && source_chunk.bytesize + character.bytesize > NORMALIZATION_CHUNK_BYTES
+        yield source_chunk.unicode_normalize(:nfkd)
+        source_chunk = +""
+      end
+      source_chunk << character
+    end
+    yield source_chunk.unicode_normalize(:nfkd) unless source_chunk.empty?
+  end
+
+  def resolve_final_sigma(output, next_character, offset)
+    return unless offset
+    return if next_character && CASE_IGNORABLE_PATTERN.match?(next_character)
+    return if next_character && CASED_PATTERN.match?(next_character)
+
+    # Both Greek small sigma forms are two-byte UTF-8 sequences; replace the
+    # final byte in place so a long run of marks after Σ needs no side buffer.
+    output.setbyte(offset + 1, 0x82)
+  end
+
+  def normalize_ascii(value)
+    value.downcase.gsub(ASCII_WHITESPACE_RUN_PATTERN, " ").strip
+  end
+
+  def normalize_ascii_bounded(value, byte_limit)
+    output = +""
+    pending_space = false
+    value.each_byte do |byte|
+      if ascii_whitespace_byte?(byte)
+        pending_space = !output.empty?
+        next
+      end
+      if pending_space
+        return [output, true] if byte_limit && output.bytesize >= byte_limit
+
+        output << " "
+        pending_space = false
+      end
+      return [output, true] if byte_limit && output.bytesize >= byte_limit
+
+      output << (byte.between?(65, 90) ? byte + 32 : byte)
+    end
+    [output, false]
+  end
+
+  def collapse_ascii_whitespace(value)
+    output = String.new(capacity: value.bytesize, encoding: value.encoding)
+    pending_space = false
+    value.each_byte do |byte|
+      if ascii_whitespace_byte?(byte)
+        pending_space = !output.empty?
+        next
+      end
+      output << " " if pending_space
+      pending_space = false
+      output << byte
+    end
+    output
+  end
+
+  def ascii_whitespace_byte?(byte)
+    byte == 32 || byte.between?(9, 13)
+  end
+
+  # Used when a source exceeds the MiniRacer renderer input limit. This
+  # streaming projection keeps search headings complete without constructing
+  # an editor structure or copying the full source into a line array.
+  def search_headings(source)
+    value = source.to_s
+    offset = front_matter_body_offset(value)
+    fence = nil
+    headings = +""
+    each_source_line(value, offset) do |line, _byte_offset|
+      marker = line.match(SEARCH_FENCE_PATTERN)
+      if marker
+        run = marker[1].to_s
+        rest = marker[2].to_s
+        if fence.nil?
+          fence = [run[0], run.length]
+        elsif run[0] == fence[0] && run.length >= fence[1] &&
+            rest.each_char.all? { |character| SEARCH_WHITESPACE_PATTERN.match?(character) }
+          fence = nil
+        end
+      elsif fence.nil? && line.match?(SEARCH_HEADING_PATTERN)
+        headings << "\n" unless headings.empty?
+        headings << line
+      end
+    end
+    headings
+  end
+
+  def front_matter_body_offset(source)
+    opening = nil
+    each_source_line(source, 0) do |line, _byte_offset, next_offset|
+      opening ||= [line, next_offset]
+      first_line, body_offset = opening
+      first_line = first_line.delete_prefix("\uFEFF")
+      return 0 unless strip_search_whitespace_end(first_line) == "---"
+      return 0 if body_offset >= source.bytesize && line == first_line
+
+      fields_found = false
+      each_source_line(source, body_offset) do |header_line, _header_offset, next_header_offset|
+        return fields_found ? next_header_offset : 0 if strip_search_whitespace_end(header_line) == "---"
+        fields_found ||= header_line.match?(/\A[A-Za-z_][\w-]*#{SEARCH_WHITESPACE_PATTERN}*:/)
+      end
+      return 0
+    end
+    0
+  end
+
+  def each_source_line(source, start_offset)
+    return enum_for(__method__, source, start_offset) unless block_given?
+
+    bytes = source.b
+    cursor = start_offset
+    bytesize = bytes.bytesize
+    while cursor < bytesize
+      line_end = bytes.index(/[\r\n]/n, cursor) || bytesize
+      line = source.byteslice(cursor, line_end - cursor).to_s
+      next_offset = line_end
+      if bytes.getbyte(line_end) == 13 && bytes.getbyte(line_end + 1) == 10
+        next_offset += 2
+      elsif line_end < bytesize
+        next_offset += 1
+      end
+      yield line, cursor, next_offset
+      break if next_offset <= cursor
+
+      cursor = next_offset
+    end
+  end
+
+  def strip_search_whitespace(value)
+    value.to_s.gsub(/\A#{SEARCH_WHITESPACE_PATTERN}+|#{SEARCH_WHITESPACE_PATTERN}+\z/, "")
+  end
+
+  def strip_search_whitespace_end(value)
+    value.to_s.gsub(/#{SEARCH_WHITESPACE_PATTERN}+\z/, "")
+  end
+
+  # Store a coarse mapping from normalized character offsets back to Markdown
+  # character offsets. Search only loads one bounded source slice around a hit.
+  def source_offsets(source)
+    value = source.to_s
+    return "[]" if value.bytesize <= SOURCE_OFFSET_STRIDE
+
+    if value.ascii_only?
+      offsets = [[0, 0, false]]
+      normalized_count = 0
+      pending_space = false
+      value.each_byte.with_index do |byte, source_index|
+        if source_index.positive? && (source_index % SOURCE_OFFSET_STRIDE).zero?
+          offsets << [source_index, normalized_count, pending_space]
+        end
+        if ascii_whitespace_byte?(byte)
+          pending_space = normalized_count.positive?
+        else
+          normalized_count += 1 if pending_space
+          pending_space = false
+          normalized_count += 1
+        end
+      end
+      return JSON.generate(offsets)
+    end
+
+    # Checkpoints are [source character offset, normalized character offset,
+    # pending collapsed whitespace]. The third value matters when a checkpoint
+    # falls in a run of whitespace: the separator is counted only when the
+    # next non-whitespace character arrives.
+    offsets = [[0, 0, false]]
+    normalized_count = 0
+    pending_space = false
+    value.each_char.with_index do |character, source_index|
+      if source_index.positive? && (source_index % SOURCE_OFFSET_STRIDE).zero?
+        offsets << [source_index, normalized_count, pending_space]
+      end
+      expanded = character.unicode_normalize(:nfkd).gsub(/\p{M}/, "").downcase
+      expanded.each_char do |normalized_character|
+        if whitespace?(normalized_character)
+          pending_space = normalized_count.positive?
+        else
+          normalized_count += 1 if pending_space
+          pending_space = false
+          normalized_count += 1
+        end
+      end
+    end
+    JSON.generate(offsets)
+  end
+end

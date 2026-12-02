@@ -18,6 +18,7 @@ class Presentation < Work
   end
 
   default_scope { where(kind: WORK_TYPE) }
+  has_one :lineage_edge, class_name: "PresentationLineageEdge", foreign_key: :child_work_id, inverse_of: :child_work
 
   class << self
     def find_by(attributes = nil, *args)
@@ -99,8 +100,7 @@ class Presentation < Work
   def parent
     return @pending_lineage_parent if !persisted? && defined?(@pending_lineage_parent)
 
-    edge = lineage_edge
-    edge && Presentation.find_by(id: edge.parent_work_id)
+    lineage_edge&.parent_presentation
   end
 
   def parent=(work)
@@ -115,14 +115,7 @@ class Presentation < Work
     Presentation.where(id: PresentationLineageEdge.where(parent_work_id: id).select(:child_work_id))
   end
 
-  def lineage_edge
-    return unless persisted?
-
-    @lineage_edge ||= PresentationLineageEdge.includes(:parent_work, :origin_revision).find_by(child_work_id: id)
-  end
-
   def reload(*)
-    @lineage_edge = nil
     @sample_id = nil
     super
   end
@@ -143,7 +136,7 @@ class Presentation < Work
   end
 
   def fork_parent_title
-    lineage_edge&.parent_title_snapshot || lineage_edge&.parent_work&.title
+    lineage_edge&.parent_title_snapshot || lineage_edge&.parent_presentation&.title
   end
 
   # Card note for library listings, shared by the shell page and the host

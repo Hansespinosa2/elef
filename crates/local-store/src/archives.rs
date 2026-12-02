@@ -395,6 +395,10 @@ impl Library {
         let destination_name = if let Some(id) = replace_id.as_deref() {
             let fresh = self.record(id)?;
             self.validate_work_folder_path(&fresh.path)?;
+            // The replacement reuses this source path. Remove persisted derived
+            // metadata before the old folder leaves the library so a cache
+            // keyed only by coarse mtime and size cannot survive the replace.
+            self.derived_index.invalidate_path(&fresh.source_path);
             move_to_trash(&fresh.path)
                 .map_err(|_| CoreError::Io(std::io::Error::other("trash failed")))?;
             self.records
@@ -436,6 +440,7 @@ impl Library {
                 self.refresh_record(record);
             }
         }
+        self.invalidate_asset_owner_index();
         Ok(ImportResult {
             work_folder,
             replaced,
@@ -459,6 +464,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use crate::consts::{MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, MAX_ARCHIVE_UNCOMPRESSED_BYTES};
+    use crate::derived_index::FileMetadataKey;
     use crate::discovery::path_id;
     use crate::library::Library;
     use crate::test_support::{
@@ -627,6 +633,80 @@ mod tests {
         // over from the replaced deck.
         let record = library.record(&opened.id).unwrap();
         assert_eq!(record.persisted_source.as_deref(), Some("# New"));
+    }
+
+    #[test]
+    fn archive_import_replace_invalidates_search_metadata_for_reused_source_path() {
+        let (temp, library) = library();
+        let folder = write_work_folder(
+            temp.path(),
+            "Replace Search Cache",
+            &[("document.md", "oldsearchtoken")],
+        );
+        library.list_work_folders().unwrap();
+        let opened = library
+            .open_work_folder(&crate::discovery::path_id(&folder.canonicalize().unwrap()))
+            .unwrap();
+        let source_path = folder.join("document.md");
+        let old_key = FileMetadataKey::read(&source_path).unwrap();
+        assert_eq!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            library
+                .derived_index
+                .cached_search_fields(&old_key)
+                .is_some()
+        );
+
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("document.md", options).unwrap();
+        // Same length as the previous text to exercise metadata-key reuse on
+        // filesystems with coarse timestamps and no stable file identity.
+        zip.write_all(b"newsearchtoken").unwrap();
+        zip.start_file(MANIFEST_FILE, options).unwrap();
+        zip.write_all(
+            &serde_json::to_vec(&WorkFolderManifest {
+                id: opened.id.parse().unwrap(),
+                schema_version: MANIFEST_SCHEMA_VERSION,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let archive_path = temp.path().join("replacement.elef");
+        fs::write(&archive_path, zip.finish().unwrap().into_inner()).unwrap();
+
+        let replaced = library
+            .import_elef(&archive_path, Some(ImportResolution::Replace))
+            .unwrap();
+
+        assert!(replaced.replaced);
+        assert!(
+            library
+                .derived_index
+                .cached_search_fields(&old_key)
+                .is_none()
+        );
+        assert!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            library
+                .search_work_folders("newsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -8,7 +8,11 @@ class PresentationsController < ApplicationController
 
   def index
     @filter = "presentations"
-    @works = Presentation.includes(:presentation_detail).recent_first
+    @works = Presentation
+      .select(:id, :workspace_id, :title, :kind, :created_at, :updated_at, :published_release_id,
+        :latest_checkpoint_id, :derived_metadata_version, :presentation_card_preview)
+      .includes(:workspace, :published_release, lineage_edge: :parent_presentation)
+      .recent_first
     @lineage_presentations = @works.select(&:presentation?)
     @card_notes = @works.filter_map do |work|
       note = work.library_card_note

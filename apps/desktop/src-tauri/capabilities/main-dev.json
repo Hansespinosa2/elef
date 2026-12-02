@@ -35,6 +35,8 @@
     "allow-merge-external-change",
     "allow-upload-asset",
     "allow-list-media",
+    "allow-search-library",
+    "allow-find-asset-owner",
     "allow-remove-media",
     "allow-import-elef-bytes",
     "allow-export-elef",

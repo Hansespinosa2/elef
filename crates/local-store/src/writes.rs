@@ -8,11 +8,11 @@ use std::time::Instant;
 use tempfile::Builder as TempFileBuilder;
 
 use crate::assets::is_sha256;
-use crate::consts::MAX_SOURCE_BYTES;
+use crate::consts::{MAX_SEARCH_SOURCE_BYTES, MAX_SOURCE_BYTES};
 use crate::discovery::source_file_for_write;
 use crate::io::{
-    fingerprint_bytes, now_ms, pause_for_save_fault, read_regular_file, save_fault_enabled, sha256,
-    sync_directory,
+    fingerprint_bytes, now_ms, pause_for_save_fault, read_regular_file_limited, save_fault_enabled,
+    sha256, sync_directory,
 };
 use crate::library::Library;
 use crate::merge::{MergeOutcome, merge_sources};
@@ -28,6 +28,10 @@ pub(crate) fn conflict_error(
         disk_source: String::from_utf8_lossy(&disk_bytes).into_owned(),
         disk_source_file,
     }
+}
+
+fn unchanged_legacy_source(source: &str, disk_bytes: &[u8], write_limit: usize) -> bool {
+    source.len() > write_limit && source.as_bytes() == disk_bytes
 }
 
 pub(crate) fn remove_stale_temps(work_folder_path: &Path) -> Result<(), CoreError> {
@@ -55,7 +59,7 @@ impl Library {
         source: &str,
         base_hash: &str,
     ) -> Result<SaveResult, CoreError> {
-        if source.len() > MAX_SOURCE_BYTES {
+        if source.len() as u64 > MAX_SEARCH_SOURCE_BYTES {
             return Err(CoreError::TooLarge);
         }
         if !is_sha256(base_hash) {
@@ -70,14 +74,15 @@ impl Library {
         if selected_source_file != record.source_file {
             self.list_work_folders()?;
             let current = self.record(id)?;
-            let current_bytes = read_regular_file(&current.source_path)?;
+            let current_bytes =
+                read_regular_file_limited(&current.source_path, MAX_SEARCH_SOURCE_BYTES)?;
             return Err(conflict_error(
                 sha256(&current_bytes),
                 current_bytes,
                 current.source_file,
             ));
         }
-        let disk_bytes = read_regular_file(&record.source_path)?;
+        let disk_bytes = read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
         let disk_hash = sha256(&disk_bytes);
         if disk_hash != base_hash {
             return Err(conflict_error(
@@ -85,6 +90,20 @@ impl Library {
                 disk_bytes,
                 record.source_file.clone(),
             ));
+        }
+
+        if source.len() > MAX_SOURCE_BYTES {
+            if !unchanged_legacy_source(source, &disk_bytes, MAX_SOURCE_BYTES) {
+                return Err(CoreError::TooLarge);
+            }
+            let fingerprint = fingerprint_bytes(&disk_bytes, &record.source_path)?;
+            return Ok(SaveResult {
+                ok: true,
+                saved_at_ms: now_ms(),
+                content_hash: fingerprint.content_hash.clone(),
+                fingerprint,
+                check_to_rename_us: 0,
+            });
         }
 
         let mut temp = TempFileBuilder::new()
@@ -112,14 +131,16 @@ impl Library {
         if selected_source_file != record.source_file {
             self.list_work_folders()?;
             let current = self.record(id)?;
-            let current_bytes = read_regular_file(&current.source_path)?;
+            let current_bytes =
+                read_regular_file_limited(&current.source_path, MAX_SEARCH_SOURCE_BYTES)?;
             return Err(conflict_error(
                 sha256(&current_bytes),
                 current_bytes,
                 current.source_file,
             ));
         }
-        let current_bytes = read_regular_file(&record.source_path)?;
+        let current_bytes =
+            read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
         let current_hash = sha256(&current_bytes);
         if current_hash != base_hash {
             return Err(conflict_error(
@@ -132,6 +153,7 @@ impl Library {
         pause_for_save_fault("after_flush_before_rename");
         temp.persist(&record.source_path)
             .map_err(|error| CoreError::Io(error.error))?;
+        self.derived_index.invalidate_path(&record.source_path);
         pause_for_save_fault("after_rename");
         let check_to_rename_us = verified_at.elapsed().as_micros();
         sync_directory(&record.path)?;
@@ -165,7 +187,12 @@ impl Library {
         let Some(ancestor) = record.persisted_source.as_deref() else {
             return Ok(MergeOutcome::Overlap);
         };
-        let disk_bytes = read_regular_file(&record.source_path)?;
+        let disk_bytes =
+            match read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(CoreError::TooLarge) => return Ok(MergeOutcome::Overlap),
+                Err(error) => return Err(error),
+            };
         let Ok(external) = String::from_utf8(disk_bytes) else {
             return Ok(MergeOutcome::Overlap);
         };
@@ -184,6 +211,7 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::unchanged_legacy_source;
     use crate::discovery::path_id;
     use crate::io::sha256;
     use crate::library::Library;
@@ -192,6 +220,13 @@ mod tests {
         MERGE_EXTERNAL, MERGE_LOCAL, MERGE_OLD, library, wait_for_pause_marker, write_work_folder,
     };
     use crate::types::CoreError;
+
+    #[test]
+    fn oversized_legacy_save_only_accepts_unchanged_bytes() {
+        assert!(unchanged_legacy_source("legacy", b"legacy", 3));
+        assert!(!unchanged_legacy_source("changed", b"legacy", 3));
+        assert!(!unchanged_legacy_source("old", b"old", 3));
+    }
 
     #[test]
     fn save_conflicts_if_external_files_change_the_selected_source_file() {

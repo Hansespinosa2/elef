@@ -22,6 +22,9 @@ export interface LibraryPort {
 
 export interface WorksPort {
   getWork(workId: WorkId): Promise<WorkSnapshot>;
+  // Bounded source for library cards. Hosts may omit this in test adapters;
+  // the UI then marks the preview unavailable instead of fetching a snapshot.
+  getWorkPreview?(workId: WorkId): Promise<{ text: string }>;
   saveWork(
     workId: WorkId,
     text: string,

@@ -16,6 +16,9 @@ module Source
     Parsed = Data.define(:source_name, :mode, :theme, :typography, :margin_settings, :slides, :warnings)
     SourceLine = Data.define(:start, :end_pos, :text, :ending)
     FrontMatter = Data.define(:lines, :closing_line, :body_start, :eol)
+    FRONT_MATTER_PREFIX_BYTES = 64 * 1024
+    ECMASCRIPT_WHITESPACE_CLASS = "\\t\\v\\f \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff".freeze
+    ECMASCRIPT_WHITESPACE = Regexp.new("[#{ECMASCRIPT_WHITESPACE_CLASS}]").freeze
 
     module_function
 
@@ -30,52 +33,72 @@ module Source
       raise ArgumentError, "Unsupported document mode" unless %i[presentation document].include?(mode)
 
       structure = Source::JavascriptRenderer.work_structure(source, source_name: source_name, mode: mode)
-      slides = structure[:slides].map.with_index do |slide, index|
-        blocks = slide[:blocks].map { |block| build_block(block) }
-        Slide.new(
-          id: "#{source_name}-#{index + 1}",
-          index: index,
-          markdown: blocks.map(&:markdown).join("\n\n"),
-          layout: slide[:layout],
-          blocks: blocks,
-          title: slide[:title],
-          regions: map_regions(slide[:regions], blocks, layout: slide[:layout]),
-          section: slide[:section],
-          subsection: slide[:subsection],
-          footnote: slide[:footnote],
-          warnings: slide[:warnings],
-          art_diagnostics: slide[:art_diagnostics] || []
-        )
-      end
+      slides = structure[:slides].map.with_index { |slide, index| slide_from_structure(slide, source_name:, index:) }
       Parsed.new(
         source_name: source_name,
         mode: mode,
         theme: structure[:style][:theme],
         typography: structure[:style][:typography],
-        margin_settings: MarginSettings.new(**structure[:marginSettings].slice(:section, :subsection, :footnote, :slide_count)),
+        margin_settings: margin_settings_from_structure(structure[:marginSettings]),
         slides: slides,
         warnings: structure[:warnings]
       )
     end
 
+    def slide_from_structure(slide, source_name:, index: 0)
+      blocks = Array(slide[:blocks]).map { |block| build_block(block) }
+      Slide.new(
+        id: "#{source_name}-#{index + 1}",
+        index: index,
+        markdown: blocks.map(&:markdown).join("\n\n"),
+        layout: slide[:layout],
+        blocks: blocks,
+        title: slide[:title],
+        regions: map_regions(slide[:regions], blocks, layout: slide[:layout]),
+        section: slide[:section],
+        subsection: slide[:subsection],
+        footnote: slide[:footnote],
+        warnings: slide[:warnings],
+        art_diagnostics: slide[:art_diagnostics] || []
+      )
+    end
+
+    def margin_settings_from_structure(settings)
+      MarginSettings.new(**settings.slice(:section, :subsection, :footnote, :slide_count))
+    end
+
     def theme_from_source(source)
-      Source::JavascriptRenderer.read_style(source.to_s)[:theme]
+      Source::JavascriptRenderer.read_style(renderer_metadata_source(source))[:theme]
     end
 
     def typography_from_source(source)
-      Source::JavascriptRenderer.read_style(source.to_s)[:typography]
+      Source::JavascriptRenderer.read_style(renderer_metadata_source(source))[:typography]
     end
 
     def style_overrides(source)
-      Source::JavascriptRenderer.style_overrides(source.to_s)
+      Source::JavascriptRenderer.style_overrides(renderer_metadata_source(source))
     end
 
     def with_front_matter_value(source, key, value)
-      Source::JavascriptRenderer.with_front_matter_value(source.to_s, key.to_s, value)
+      text = source.to_s
+      return Source::JavascriptRenderer.with_front_matter_value(text, key.to_s, value) if within_renderer_limit?(text)
+
+      body_start, eol = large_source_front_matter(text)
+      header = body_start.positive? ? text[0...body_start] : ""
+      if header.bytesize <= FRONT_MATTER_PREFIX_BYTES
+        body = body_start.positive? ? text[body_start..].to_s : text
+        updated_header = Source::JavascriptRenderer.with_front_matter_value(header, key.to_s, value)
+        return updated_header + body
+      end
+
+      ruby_with_front_matter_value(text, key.to_s, value, body_start, eol)
     end
 
     def portable_document_link_metadata(source)
-      metadata = Source::JavascriptRenderer.portable_document_link_metadata(source.to_s)
+      text = source.to_s
+      return ruby_portable_document_link_metadata(text) unless within_renderer_limit?(text)
+
+      metadata = Source::JavascriptRenderer.portable_document_link_metadata(text)
       { document_key: metadata[:documentKey], aliases: metadata[:aliases] }
     end
 
@@ -95,15 +118,225 @@ module Source
     end
 
     def extract_first_h1(source)
-      Source::JavascriptRenderer.first_heading(source.to_s)
+      text = source.to_s
+      return Source::JavascriptRenderer.first_heading(text) if within_renderer_limit?(text)
+
+      body_start, = large_source_front_matter(text)
+      fence = nil
+      offset = 0
+      text.each_line do |raw_line|
+        line_start = offset
+        offset += raw_line.length
+        next if line_start < body_start
+
+        line = raw_line.delete_suffix("\n").delete_suffix("\r")
+        marker = line.match(/\A[#{ECMASCRIPT_WHITESPACE_CLASS}]{0,3}(`{3,}|~{3,})(.*)\z/)
+        if marker
+          run, rest = marker.captures
+          if fence.nil?
+            fence = [run[0], run.length]
+          elsif run[0] == fence[0] && run.length >= fence[1] && ecmascript_trim(rest).empty?
+            fence = nil
+          end
+          next
+        end
+        next if fence
+
+        heading = line.match(/\A[#{ECMASCRIPT_WHITESPACE_CLASS}]{0,3}#(?!#)[#{ECMASCRIPT_WHITESPACE_CLASS}]+(.+?)[#{ECMASCRIPT_WHITESPACE_CLASS}]*#*[#{ECMASCRIPT_WHITESPACE_CLASS}]*\z/)
+        return ecmascript_trim(heading[1]) if heading
+      end
+      nil
     end
 
     def front_matter_has_key?(source, key)
-      Source::JavascriptRenderer.front_matter_has_key?(source.to_s, key.to_s)
+      Source::JavascriptRenderer.front_matter_has_key?(renderer_metadata_source(source), key.to_s)
     end
 
     def replace_first_h1(source, title)
-      Source::JavascriptRenderer.replace_first_heading(source.to_s, title.to_s)
+      text = source.to_s
+      return Source::JavascriptRenderer.replace_first_heading(text, title.to_s) if within_renderer_limit?(text)
+
+      body_start, front_eol = large_source_front_matter(text)
+      normalized_title = ecmascript_trim(title.to_s.gsub(/[\r\n]/, " ").gsub(ECMASCRIPT_WHITESPACE, " ").gsub(/ +/, " "))
+      fence = nil
+      offset = 0
+      text.each_line do |raw_line|
+        line_start = offset
+        offset += raw_line.length
+        next if line_start < body_start
+
+        line = raw_line.delete_suffix("\n").delete_suffix("\r")
+        marker = line.match(/\A[#{ECMASCRIPT_WHITESPACE_CLASS}]{0,3}(`{3,}|~{3,})(.*)\z/)
+        if marker
+          run, rest = marker.captures
+          if fence.nil?
+            fence = [run[0], run.length]
+          elsif run[0] == fence[0] && run.length >= fence[1] && ecmascript_trim(rest).empty?
+            fence = nil
+          end
+          next
+        end
+        next if fence
+
+        heading = line.match(/\A([#{ECMASCRIPT_WHITESPACE_CLASS}]{0,3}#)(?:[#{ECMASCRIPT_WHITESPACE_CLASS}]+|\z)/)
+        next unless heading
+
+        ending = raw_line[line.length..].to_s
+        return text[0...line_start] + "#{heading[1]} #{normalized_title}#{ending}" + text[offset..].to_s
+      end
+      body = text[body_start..].to_s
+      prefix = text[0...body_start]
+      eol = front_eol || (text.include?("\r\n") ? "\r\n" : text.include?("\r") ? "\r" : "\n")
+      separator = ecmascript_trim(body).empty? ? "" : eol + eol
+      "#{prefix}# #{normalized_title}#{separator}#{body}"
+    end
+
+    def within_renderer_limit?(source)
+      source.to_s.bytesize <= Source::JavascriptRenderer::MAX_RENDER_BYTES
+    end
+
+    def renderer_metadata_source(source)
+      text = source.to_s
+      return text if within_renderer_limit?(text)
+      return "" unless text.start_with?("---", "\uFEFF---")
+
+      lines = text.each_line
+      opening = lines.next
+      opening_text = opening.delete_suffix("\n").delete_suffix("\r").sub(/\A\uFEFF/, "")
+      return "" unless ecmascript_trim_end(opening_text) == "---"
+
+      header = +opening
+      max_bytes = Source::JavascriptRenderer::MAX_RENDER_BYTES
+      return "" if header.bytesize > max_bytes
+      loop do
+        begin
+          line = lines.next
+        rescue StopIteration
+          break
+        end
+        header << line
+        return "" if header.bytesize > max_bytes
+        line_text = line.delete_suffix("\n").delete_suffix("\r")
+        return header if ecmascript_trim_end(line_text) == "---"
+      end
+      ""
+    end
+
+    def ruby_portable_document_link_metadata(source)
+      values = {}
+      first_line = true
+      closed = false
+      source.each_line do |raw_line|
+        line = raw_line.delete_suffix("\n").delete_suffix("\r")
+        if first_line
+          first_line = false
+          return { document_key: nil, aliases: [] } unless ecmascript_trim_end(line.delete_prefix("\uFEFF")) == "---"
+
+          next
+        end
+        if ecmascript_trim_end(line) == "---"
+          closed = true
+          break
+        end
+
+        match = line.match(/\A(elef_document_key|elef_aliases)[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*:[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*(.*)\z/)
+        values[match[1]] ||= ecmascript_trim(match[2]) if match
+      end
+      return { document_key: nil, aliases: [] } unless closed
+
+      document_key = begin
+        value = JSON.parse(values["elef_document_key"].presence || "null")
+        value if value.is_a?(String) && ecmascript_trim(value).present?
+      rescue JSON::ParserError, TypeError
+        nil
+      end
+      aliases = begin
+        value = JSON.parse(values["elef_aliases"].presence || "null")
+        if value.is_a?(Array)
+          value.filter_map do |entry|
+            next unless entry.is_a?(String) && ecmascript_trim(entry).present?
+
+            ecmascript_trim(entry)
+          end.uniq
+        else
+          []
+        end
+      rescue JSON::ParserError, TypeError
+        []
+      end
+      { document_key:, aliases: }
+    end
+
+    def large_source_front_matter(source)
+      return [0, nil] unless source.start_with?("---", "\uFEFF---")
+
+      lines = source.each_line
+      opening = lines.next
+      opening_text = opening.delete_suffix("\n").delete_suffix("\r").sub(/\A\uFEFF/, "")
+      return [0, nil] unless ecmascript_trim_end(opening_text) == "---"
+
+      offset = opening.length
+      eol = opening[/\r\n|\n|\r\z/]
+      has_metadata = false
+      loop do
+        begin
+          line = lines.next
+        rescue StopIteration
+          break
+        end
+        line_text = line.delete_suffix("\n").delete_suffix("\r")
+        offset += line.length
+        if ecmascript_trim_end(line_text) == "---"
+          return has_metadata ? [offset, eol] : [0, nil]
+        end
+        has_metadata ||= line_text.match?(/\A[A-Za-z_][\w-]*\s*:/)
+      end
+      [0, nil]
+    end
+
+    def ecmascript_trim_end(value)
+      value.to_s.sub(/[#{ECMASCRIPT_WHITESPACE_CLASS}]+\z/, "")
+    end
+
+    def ecmascript_trim(value)
+      ecmascript_trim_end(value.to_s.sub(/\A[#{ECMASCRIPT_WHITESPACE_CLASS}]+/, ""))
+    end
+
+    def ruby_with_front_matter_value(source, key, value, body_start, eol)
+      remove = value.nil?
+      unless body_start.positive?
+        return source if remove
+
+        ending = source.include?("\r\n") ? "\r\n" : source.include?("\r") ? "\r" : "\n"
+        return "---#{ending}#{key}: #{value}#{ending}---#{ending}#{source}"
+      end
+
+      header = source[0...body_start]
+      ending = eol || (source.include?("\r\n") ? "\r\n" : source.include?("\r") ? "\r" : "\n")
+      matching = nil
+      line_start = 0
+      header.each_line do |line|
+        line_text = line.delete_suffix("\n").delete_suffix("\r")
+        if line_start.positive? && line_text.match?(/\A\s*#{Regexp.escape(key)}\s*:/)
+          matching = [line_start, line_start + line.length, line]
+          break
+        end
+        line_start += line.length
+      end
+
+      if matching
+        start, finish, line = matching
+        if remove && header.each_line.count == 3
+          return source[body_start..].to_s.sub(/\A\r?\n/, "")
+        end
+        line_ending = line[/\r\n|\n|\r\z/].to_s
+        replacement = remove ? "" : "#{key}: #{value}#{line_ending}"
+        return source[0...start] + replacement + source[finish..].to_s
+      end
+      return source if remove
+
+      closing_start = header.rindex("---") || body_start
+      source[0...closing_start] + "#{key}: #{value}#{ending}" + source[closing_start..].to_s
     end
 
     def normalize_folder_name(title, fallback: "Untitled presentation")

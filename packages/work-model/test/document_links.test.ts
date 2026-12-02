@@ -41,6 +41,11 @@ test("document link tokens preserve UTF-16 source ranges and share title validat
   assert.deepEqual(linkableDocumentTitles(["Readable title", "", "Title with `code`"]), ["Readable title"])
 })
 
+test("document link extraction handles dense and unmatched openers without rescanning the suffix", () => {
+  assert.deepEqual(extractDocumentLinkTokens("[[".repeat(20_000)), [])
+  assert.equal(extractDocumentLinkTokens(Array.from({ length: 1_000 }, (_, index) => `[[Link ${index}]]`).join(" ")).length, 1_000)
+})
+
 test("web and desktop graph inputs use one resolver for titles, aliases, and stable keys", () => {
   const graph = buildDocumentGraph([
     {
@@ -115,6 +120,15 @@ test("portable Markdown front matter resolves stable keys and aliases in the sha
   assert.equal(graph.nodes[1]?.documentKey, "portable-key")
   assert.deepEqual(graph.nodes[1]?.aliases, ["Old title", "Earlier name"])
   assert.deepEqual(graph.edges, [{ source: "source", target: "manifest-uuid" }])
+})
+
+test("portable front matter scans dense LF-only metadata without losing trailing aliases", () => {
+  const source = `---\n${"note: x\n".repeat(40_000)}elef_aliases: ["Latest name"]\n---\n# Body`
+
+  assert.deepEqual(parsePortableDocumentLinks(source), {
+    documentKey: null,
+    aliases: ["Latest name"]
+  })
 })
 
 test("duplicate portable keys and aliases stay unresolved instead of selecting the last document", () => {

@@ -44,7 +44,11 @@ Web-only pages, host adapters, and shared styles belong under `apps/web/app/`; h
 | Runtime integration | Rails routes, sessions, and web browser APIs | Tauri transport, Rust commands, native dialogs/menus, filesystem access, lifecycle, updater |
 | Rendering | Shared JavaScript renderer called from Rails through MiniRacer; no Ruby renderer remains | The same renderer bundle in a web worker; platform links and media use desktop adapters |
 
-Markdown is the authored source. Rendered HTML, editor projections, library cards, and graph views are derived. Desktop has no database server and does not require Rails to run.
+Markdown is the authored source. Rendered HTML, editor projections, library cards, graph views, and every desktop index/cache are derived. Desktop indexes and caches are disposable, live outside portable work data, and rebuild from the Markdown folders; they never become a second source of truth. Desktop has no database server and does not require Rails to run.
+
+The desktop app cache stores bounded file fingerprints and a disposable SQLite FTS5 trigram search index keyed by source path and file metadata. Exact one- and two-character postings cover queries shorter than an FTS trigram. The search sidecar stores bounded heading projections from the shared work-model worker and sparse offsets for bounded heading excerpts; it does not parse Markdown. Content excerpts use sparse normalized-to-source offsets and bounded reads from the Markdown source. The separate JSON metadata cache has an integrity checksum; invalid cache data is discarded and rebuilt from disk. Both indexes remain derived: cache-open or capacity failures fall back to Markdown, and evicted works are source-scanned so cache state cannot change results. Source writes invalidate the corresponding cache entry through a small sidecar marker, so a process restart cannot reuse stale metadata when the filesystem exposes coarse timestamps.
+
+Visual projection editing is bounded to logical source blocks of at most 128 Ki code units. Larger blocks remain readable in Visual mode but are read-only there and must be edited in Source mode; this keeps caret and input mapping work bounded independently of total document size. Presentation lineage thumbnails are rendered into derived Work metadata during save/backfill, so loading the library does not invoke MiniRacer once per slide block.
 
 ## Code map
 

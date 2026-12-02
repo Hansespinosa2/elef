@@ -13,6 +13,13 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_empty WorkSearch.call('""', workspace: @workspace)
   end
 
+  test "bounds query length and clause count before building the ranked SQL" do
+    Document.create!(workspace: @workspace, title: "Many terms", source: "# Source")
+
+    assert_empty WorkSearch.call("x" * (WorkSearch::MAX_QUERY_CHARS + 1), workspace: @workspace)
+    assert_empty WorkSearch.call((1..(WorkSearch::MAX_QUERY_CLAUSES + 1)).map { |i| "term#{i}" }.join(" "), workspace: @workspace)
+  end
+
   test "finds works by title, alias, heading, and content" do
     doc_title = Document.create!(workspace: @workspace, title: "Quantum Computing Basics", source: "# Intro\n\nOverview")
     doc_alias = Document.create!(workspace: @workspace, title: "Complex Analysis", source: "# Functions\n\nDerivatives")
@@ -42,12 +49,254 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_includes content_results.first[:context], "fluorescence"
   end
 
+  test "drops a ranked hit if the Work changes before result assembly" do
+    doc = Document.create!(workspace: @workspace, title: "Search race", source: "StaleContentNeedle")
+    original_lock_version = doc.reload.lock_version
+    connection = Work.connection
+    original_select_all = connection.method(:select_all)
+    changed_after_rank = false
+    intercept_ranked_query = lambda do |sql, *arguments, **keywords|
+      rows = original_select_all.call(sql, *arguments, **keywords)
+      query_text = sql.respond_to?(:to_sql) ? sql.to_sql : sql.to_s
+      if !changed_after_rank && query_text.include?("search_ranked")
+        changed_after_rank = true
+        Work.where(id: doc.id).update_all(
+          source: "Fresh content",
+          search_content: WorkSearchText.normalize("Fresh content"),
+          search_source_bytes: "Fresh content".bytesize,
+          search_offsets: "[]",
+          lock_version: original_lock_version + 1
+        )
+      end
+      rows
+    end
+
+    connection.define_singleton_method(:select_all, &intercept_ranked_query)
+    begin
+      results =
+      WorkSearch.call("StaleContentNeedle", workspace: @workspace)
+    ensure
+      connection.singleton_class.remove_method(:select_all) if connection.singleton_class.instance_methods(false).include?(:select_all)
+    end
+
+    assert changed_after_rank
+    assert_empty results
+  end
+
+  test "drops a hit if the source changes while its excerpt is assembled" do
+    doc = Document.create!(workspace: @workspace, title: "Excerpt race", source: "ExcerptRaceNeedle")
+    original_lock_version = doc.reload.lock_version
+    connection = Work.connection
+    original_select_all = connection.method(:select_all)
+    changed_after_offsets = false
+    intercept_offsets_query = lambda do |sql, *arguments, **keywords|
+      rows = original_select_all.call(sql, *arguments, **keywords)
+      query_text = sql.respond_to?(:to_sql) ? sql.to_sql : sql.to_s
+      if !changed_after_offsets && query_text.include?("search_offsets")
+        changed_after_offsets = true
+        fresh_source = "Fresh source"
+        Work.where(id: doc.id).update_all(
+          source: fresh_source,
+          search_content: WorkSearchText.normalize(fresh_source),
+          search_source_bytes: fresh_source.bytesize,
+          search_offsets: "[]",
+          lock_version: original_lock_version + 1
+        )
+      end
+      rows
+    end
+
+    connection.define_singleton_method(:select_all, &intercept_offsets_query)
+    begin
+      results = WorkSearch.call("ExcerptRaceNeedle", workspace: @workspace)
+    ensure
+      connection.singleton_class.remove_method(:select_all) if connection.singleton_class.instance_methods(false).include?(:select_all)
+    end
+
+    assert changed_after_offsets
+    assert_empty results
+  end
+
+  test "drops a hit if an alias changes without changing the Work lock version" do
+    doc = Document.create!(workspace: @workspace, title: "Alias race", source: "# Alias race")
+    alias_record = doc.document_aliases.create!(workspace: @workspace, alias_name: "Racing alias")
+    doc.refresh_search_aliases!
+    original_lock_version = doc.reload.lock_version
+    connection = Work.connection
+    original_select_all = connection.method(:select_all)
+    changed_after_rank = false
+    intercept_ranked_query = lambda do |sql, *arguments, **keywords|
+      rows = original_select_all.call(sql, *arguments, **keywords)
+      query_text = sql.respond_to?(:to_sql) ? sql.to_sql : sql.to_s
+      if !changed_after_rank && query_text.include?("search_ranked")
+        changed_after_rank = true
+        DocumentAlias.where(id: alias_record.id).delete_all
+        Work.find(doc.id).refresh_search_aliases!
+      end
+      rows
+    end
+
+    connection.define_singleton_method(:select_all, &intercept_ranked_query)
+    begin
+      results = WorkSearch.call("Racing alias", workspace: @workspace)
+    ensure
+      connection.singleton_class.remove_method(:select_all) if connection.singleton_class.instance_methods(false).include?(:select_all)
+    end
+
+    assert changed_after_rank
+    assert_equal original_lock_version, doc.reload.lock_version
+    assert_empty results
+  end
+
+  test "short substring clauses match interiors and suffixes with HD-07 ranking" do
+    content = Document.create!(workspace: @workspace, title: "General notes", source: "pain and encyclopedia")
+    title = Document.create!(workspace: @workspace, title: "AI guide", source: "Overview")
+
+    ai_results = WorkSearch.call("ai", workspace: @workspace)
+    assert_equal [title.id, content.id], ai_results.map { |result| result[:id] }
+    assert_equal [120, 40], ai_results.map { |result| result[:score] }
+    assert_equal "content", ai_results.second[:matched_in]
+    assert_equal [content.id], WorkSearch.call("ia", workspace: @workspace).map { |result| result[:id] }
+    assert_equal [content.id], WorkSearch.call("ai pedia", workspace: @workspace).map { |result| result[:id] }
+  end
+
+  test "short substring clauses treat SQL wildcard characters literally" do
+    percent = Document.create!(workspace: @workspace, title: "Percent marker", source: "100% covered")
+    underscore = Document.create!(workspace: @workspace, title: "Underscore marker", source: "under_score")
+    slash = Document.create!(workspace: @workspace, title: "Slash marker", source: "back\\slash")
+
+    assert_equal [percent.id], WorkSearch.call("%", workspace: @workspace).map { |result| result[:id] }
+    assert_equal [underscore.id], WorkSearch.call("_", workspace: @workspace).map { |result| result[:id] }
+    assert_equal [slash.id], WorkSearch.call("\\", workspace: @workspace).map { |result| result[:id] }
+  end
+
+  test "heading extraction shares JavaScript whitespace semantics" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Whitespace headings",
+      source: "\t# TabHeading\n\u00a0## NbspHeading\n    # IndentedContent"
+    )
+
+    assert_equal "heading", WorkSearch.call("TabHeading", workspace: @workspace).first[:matched_in]
+    assert_equal "heading", WorkSearch.call("NbspHeading", workspace: @workspace).first[:matched_in]
+    assert_equal "content", WorkSearch.call("IndentedContent", workspace: @workspace).first[:matched_in]
+  end
+
+  test "front matter delimiters retain trimEnd-only heading semantics" do
+    source = "---\n# Metadata note\nkey: x\n\u00a0---\n# Real heading\n"
+
+    assert_equal ["# Metadata note", "# Real heading"], WorkSearchText.search_headings(source).split("\n")
+    assert_equal ["# Still body"], WorkSearchText.search_headings(" ---\nkey: x\n---\n# Still body\n").split("\n")
+  end
+
+  test "heading extraction ignores fenced code in both fence styles" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Fence-aware headings",
+      source: "# VisibleHeading\n\n```markdown\n# HiddenBacktickHeading\n```\n\n  ~~~~text\n## HiddenTildeHeading\n  ~~~~\n"
+    )
+
+    assert_equal "heading", WorkSearch.call("VisibleHeading", workspace: @workspace).sole[:matched_in]
+    assert_equal "content", WorkSearch.call("HiddenBacktickHeading", workspace: @workspace).sole[:matched_in]
+    assert_equal "content", WorkSearch.call("HiddenTildeHeading", workspace: @workspace).sole[:matched_in]
+  end
+
+  test "oversized source headings after the renderer limit retain heading rank and context" do
+    oversized_source = "opening body\n" + ("x" * (Source::JavascriptRenderer::MAX_RENDER_BYTES + 1)) +
+      "\n# LateRendererLimitTerm"
+    heading_work = Document.create!(
+      workspace: @workspace,
+      title: "Late heading projection",
+      source: "# Initial"
+    )
+    raw_headings = heading_work.send(
+      :search_headings_for_materialization,
+      oversized_source,
+      false,
+      ""
+    )
+    assert_operator oversized_source.bytesize, :>, Source::JavascriptRenderer::MAX_RENDER_BYTES
+    Work.where(id: heading_work.id).update_all(
+      search_headings_raw: raw_headings,
+      search_headings: WorkSearchText.normalize(raw_headings),
+      search_heading_offsets: WorkSearchText.source_offsets(raw_headings)
+    )
+    Document.create!(
+      workspace: @workspace,
+      title: "Content only",
+      source: "LateRendererLimitTerm"
+    )
+
+    results = WorkSearch.call("LateRendererLimitTerm", workspace: @workspace)
+
+    assert_equal heading_work.id, results.first[:id]
+    assert_equal "heading", results.first[:matched_in]
+    assert_includes results.first[:context], "LateRendererLimitTerm"
+  end
+
+  test "dense oversized heading fallback retains no per-line heading array" do
+    renderer = Source::JavascriptRenderer
+    original_limit = renderer.const_get(:MAX_RENDER_BYTES)
+    renderer.send(:remove_const, :MAX_RENDER_BYTES)
+    renderer.const_set(:MAX_RENDER_BYTES, 64)
+    source = "# DenseFallbackHeading\n" * 20_000
+    document = Document.create!(workspace: @workspace, title: "Fallback heading index", source: source)
+
+    assert_equal 20_000, document.search_headings_raw.lines.count
+    result = WorkSearch.call("DenseFallbackHeading", workspace: @workspace).sole
+    assert_equal document.id, result[:id]
+    assert_equal "heading", result[:matched_in]
+  ensure
+    renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
+    renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
+  test "context centers on the first query clause found in the selected field" do
+    gap = "far away " * 24
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Term Overview",
+      source: "# Notes\n\nAlpha #{gap}Beta Gamma"
+    )
+
+    result = WorkSearch.call("Alpha Beta Gamma", workspace: @workspace).sole
+
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context], "Alpha"
+    refute_includes result[:context], "Beta"
+  end
+
   test "supports quoted phrase search and matches across line breaks" do
     doc = Document.create!(workspace: @workspace, title: "Survey Notes", source: "# Survey\n\nA memorable\nphrase from field research.")
 
     results = WorkSearch.call('"memorable phrase"', workspace: @workspace)
     assert_equal 1, results.length
     assert_equal doc.id, results.first[:id]
+  end
+
+  test "trims whitespace around quoted search clauses like the desktop ranker" do
+    doc = Document.create!(workspace: @workspace, title: "Alphabet Notes", source: "# Notes\n\nBody")
+
+    assert_equal [doc.id], WorkSearch.call('" alpha "', workspace: @workspace).map { |result| result[:id] }
+  end
+
+  test "quoted phrase candidates must match the contiguous phrase before the result limit" do
+    false_positive = Document.create!(
+      workspace: @workspace,
+      title: "Needle reference",
+      source: "# Notes\n\nquoted words in between phrase"
+    )
+    exact_match = Document.create!(
+      workspace: @workspace,
+      title: "Exact phrase",
+      source: "# Notes\n\nquoted phrase needle"
+    )
+    false_positive.update_columns(updated_at: exact_match.updated_at + 1.second)
+    assert_operator false_positive.updated_at, :>=, exact_match.updated_at
+
+    results = WorkSearch.call('"quoted phrase" needle', workspace: @workspace, limit: 1)
+
+    assert_equal [exact_match.id], results.map { |result| result[:id] }
   end
 
   test "ignores diacritics and case when matching" do
@@ -57,6 +306,272 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal [doc.id], WorkSearch.call("resume", workspace: @workspace).map { |r| r[:id] }
     assert_equal [doc.id], WorkSearch.call("zurich", workspace: @workspace).map { |r| r[:id] }
     assert_equal [doc.id], WorkSearch.call("CAFÉ", workspace: @workspace).map { |r| r[:id] }
+  end
+
+  test "strips decomposed spacing marks with the desktop normalization rules" do
+    doc = Document.create!(workspace: @workspace, title: "Indic text", source: "# Indic\n\nकि")
+
+    assert_equal [doc.id], WorkSearch.call("क", workspace: @workspace).map { |result| result[:id] }
+    assert_equal [doc.id], WorkSearch.call("कि", workspace: @workspace).map { |result| result[:id] }
+  end
+
+  test "heading excerpts preserve source spelling and include long heading matches" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Heading excerpt",
+      source: "# #{'é' * 90} Needle RÉSUMÉ\n"
+    )
+
+    result = WorkSearch.call("needle", workspace: @workspace).sole
+
+    assert_equal "heading", result[:matched_in]
+    assert_includes result[:context], "Needle"
+    assert_includes result[:context], "RÉSUMÉ"
+    refute_includes result[:context], "resume"
+  end
+
+  test "long heading excerpts map sparse offsets through decomposed Unicode and whitespace" do
+    raw_prefix = ("Cafe\u0301\u00a0" * 2_500)
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Long heading offsets",
+      source: "# #{raw_prefix}Needle Ω\n"
+    )
+
+    result = WorkSearch.call("needle", workspace: @workspace).sole
+
+    assert_equal "heading", result[:matched_in]
+    assert_includes result[:context], "Needle Ω"
+    assert_includes result[:context], "Cafe\u0301"
+    refute_includes result[:context], "cafe"
+    assert_operator doc.search_heading_offsets.bytesize, :>, 2
+  end
+
+  test "lowercases Greek final sigma with the same contextual rule as desktop" do
+    doc = Document.create!(workspace: @workspace, title: "Greek source", source: "ΟΣ")
+
+    assert_equal "ος", WorkSearchText.normalize("ΟΣ")
+    assert_equal [doc.id], WorkSearch.call("ος", workspace: @workspace).map { |result| result[:id] }
+    assert_empty WorkSearch.call("οσ", workspace: @workspace)
+  end
+
+  test "escapes backslash and SQL LIKE metacharacters as literal search text" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Literal characters",
+      source: "# Literal\n\npath\\segment 100% _value"
+    )
+
+    ["path\\segment", "100%", "_value"].each do |query|
+      assert_equal [doc.id], WorkSearch.call(query, workspace: @workspace).map { |result| result[:id] }
+    end
+  end
+
+  test "normalizes UTF-8 bytes imported with a binary encoding" do
+    assert_equal "resume", WorkSearchText.normalize("Résumé".b)
+  end
+
+  test "compatibility normalization bounds intermediate chunks and preserves sigma across boundaries" do
+    source = "ﷺ" * 30_000
+    maximum_chunk_bytes = 0
+    WorkSearchText.each_nfkd_chunk(source) do |chunk|
+      maximum_chunk_bytes = [maximum_chunk_bytes, chunk.bytesize].max
+    end
+
+    normalized_character = WorkSearchText.normalize("ﷺ")
+    normalized_source = WorkSearchText.normalize(source)
+
+    assert_operator maximum_chunk_bytes, :<=, WorkSearchText::NORMALIZATION_CHUNK_BYTES * 12
+    assert_equal normalized_character * source.length, normalized_source
+    boundary_sigma = "A" * WorkSearchText::NORMALIZATION_CHUNK_BYTES + "Σ\u0301"
+    assert WorkSearchText.normalize(boundary_sigma).end_with?("ς")
+  end
+
+  test "bounded Unicode normalization never exceeds its byte budget at a chunk boundary" do
+    limit = WorkSearchText::NORMALIZATION_CHUNK_BYTES
+    source = ("x" * (limit - 1)) + "e\u0301 c"
+
+    normalized, overflow = WorkSearchText.normalize_with_limit(source, byte_limit: limit)
+
+    assert overflow
+    assert_operator normalized.bytesize, :<=, limit
+  end
+
+  test "overflow content stays searchable after the normalized field cap with mixed clauses" do
+    document = Document.create!(workspace: @workspace, title: "Mixed library topic", source: "# Placeholder")
+    source = ("ﷺ" * 2_100_000) + "\nOverflowNeedleTail"
+    normalized, overflow = WorkSearchText.normalize_with_limit(source)
+
+    assert overflow
+    assert_operator normalized.bytesize, :<=, WorkSearchText::MAX_NORMALIZED_SEARCH_BYTES
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: normalized,
+      search_overflow_mask: 8,
+      search_offsets: "[]"
+    )
+
+    content_result = WorkSearch.call("OverflowNeedleTail", workspace: @workspace).sole
+    mixed_result = WorkSearch.call("OverflowNeedleTail Mixed", workspace: @workspace).sole
+
+    assert_equal "content", content_result[:matched_in]
+    assert_includes content_result[:context], "OverflowNeedleTail"
+    assert_equal 160, mixed_result[:score]
+    assert_equal document.id, mixed_result[:id]
+  end
+
+  test "overflow excerpts keep the earliest clause match when later clauses span another window" do
+    document = Document.create!(workspace: @workspace, title: "First match context", source: "# Initial")
+    source = "firstneedle" + ("x" * 1_100_000) + "firstneedle" + ("y" * 100_000) + "secondneedle"
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: "",
+      search_overflow_mask: 8
+    )
+
+    result = WorkSearch.call("firstneedle secondneedle", workspace: @workspace).sole
+
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context], "firstneedle"
+    refute result[:context].start_with?("…"), "the first match is at the beginning of the source"
+  end
+
+  test "overflow matching preserves final sigma across a long combining-mark run" do
+    document = Document.create!(workspace: @workspace, title: "Sigma boundary", source: "# Initial")
+    source = "AΣ" + ("\u0301" * 65_536) + "B"
+    query = WorkSearchText.normalize("AΣ")
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: "",
+      search_overflow_mask: 8
+    )
+
+    assert_equal "aσb", WorkSearchText.normalize(source)
+    assert_equal "aς", query
+    refute WorkSearch.call(query, workspace: @workspace).any? { |result| result[:id] == document.id }
+    streamed_hit = WorkSearchText.find_normalized_offsets_for_clauses(source, ["aσb"]).fetch("aσb")
+    assert_equal 0, streamed_hit.first
+    assert_equal 0, streamed_hit.at(2)
+  end
+
+  test "streamed overflow offsets preserve byte and character positions through UTF-8 input" do
+    source = "😀" + ("x" * 100) + "Needle" + ("y" * 100)
+    offsets = WorkSearchText.find_normalized_offsets_for_clauses(source, ["needle"]).fetch("needle")
+    match_character = source.index("Needle")
+    context_character = [match_character - 70, 0].max
+
+    assert_equal source[0...match_character].bytesize, offsets.first
+    assert_equal match_character, offsets.at(2)
+    assert_equal source[0...context_character].bytesize, offsets.second
+    assert_equal context_character, offsets.at(3)
+  end
+
+  test "alias refresh records overflow and searches the authoritative alias text" do
+    document = Document.create!(workspace: @workspace, title: "Alias overflow", source: "# Alias overflow")
+    alias_text = ("ﷺ" * 80) + "AliasNeedleTail"
+    original_limit = WorkSearchText::MAX_NORMALIZED_SEARCH_BYTES
+    WorkSearchText.send(:remove_const, :MAX_NORMALIZED_SEARCH_BYTES)
+    WorkSearchText.const_set(:MAX_NORMALIZED_SEARCH_BYTES, 128)
+
+    DocumentAlias.create!(workspace: @workspace, work: document, alias_name: alias_text)
+
+    assert_operator document.reload.search_overflow_mask.to_i & 2, :>, 0
+    result = WorkSearch.call("AliasNeedleTail", workspace: @workspace).sole
+    assert_equal "alias", result[:matched_in]
+    assert_includes result[:context], "AliasNeedleTail"
+  ensure
+    WorkSearchText.send(:remove_const, :MAX_NORMALIZED_SEARCH_BYTES) if WorkSearchText.const_defined?(:MAX_NORMALIZED_SEARCH_BYTES, false)
+    WorkSearchText.const_set(:MAX_NORMALIZED_SEARCH_BYTES, original_limit) if original_limit
+  end
+
+  test "overflow fallback does not load source when only aliases overflow" do
+    document = Document.create!(workspace: @workspace, title: "Alias only overflow", source: "# Initial")
+    Work.where(id: document.id).update_all(
+      source: "x" * 200_000,
+      search_aliases: "",
+      search_aliases_raw: '["AliasNeedle"]',
+      search_overflow_mask: 2
+    )
+    statements = []
+    subscriber = ->(_name, _start, _finish, _id, payload) { statements << payload[:sql] if payload[:sql].to_s.match?(/SELECT/i) }
+
+    result = nil
+    ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
+      result = WorkSearch.call("AliasNeedle", workspace: @workspace).sole
+    end
+
+    assert_equal document.id, result[:id]
+    assert_equal "alias", result[:matched_in]
+    refute_match(/SELECT\s+works\.source\s+FROM/i, statements.join("\n"))
+  end
+
+  test "overflow rows use bounded excerpts for an indexed content hit" do
+    document = Document.create!(
+      workspace: @workspace,
+      title: "Indexed content with alias overflow",
+      source: ("😀" * 100) + "NeedleTail"
+    )
+    Work.where(id: document.id).update_all(
+      search_aliases: "",
+      search_aliases_raw: '["AliasOverflow"]',
+      search_overflow_mask: 2
+    )
+    statements = []
+    subscriber = ->(_name, _start, _finish, _id, payload) { statements << payload[:sql] if payload[:sql].to_s.match?(/SELECT/i) }
+
+    result = nil
+    ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
+      result = WorkSearch.call("NeedleTail", workspace: @workspace).sole
+    end
+
+    assert_equal document.id, result[:id]
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context], "NeedleTail"
+    assert_match(/substr\(works\.source,/i, statements.join("\n"))
+    refute_match(/SELECT\s+works\.source\s+FROM/i, statements.join("\n"))
+  end
+
+  test "short gram overflow fields stay exact candidates" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    document = Document.create!(workspace: @workspace, title: "Short gram overflow", source: "# Initial\n\nqz")
+    WorkSearchShortGram.where(work_id: document.id).delete_all
+    Work.where(id: document.id).update_all(search_short_gram_overflow_mask: 8)
+
+    result = WorkSearch.call("qz", workspace: @workspace).sole
+
+    assert_equal document.id, result[:id]
+    assert_equal "content", result[:matched_in]
+  end
+
+  test "PostgreSQL short clause candidates use the short gram index" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    now = Time.current
+    rows = Array.new(3_000) do |index|
+      {
+        title: "Short gram plan #{index}",
+        source: "",
+        kind: "document",
+        workspace_id: @workspace.id,
+        created_at: now,
+        updated_at: now
+      }
+    end
+    ids = Work.insert_all!(rows, returning: ["id"]).rows.flatten
+    postings = ids.map do |id|
+      { work_id: id, workspace_id: @workspace.id, field: "search_content", gram: "xy" }
+    end
+    postings << { work_id: ids.first, workspace_id: @workspace.id, field: "search_content", gram: "qz" }
+    WorkSearchShortGram.insert_all!(postings)
+    ActiveRecord::Base.connection.execute("ANALYZE work_search_short_grams")
+    ActiveRecord::Base.connection.execute("ANALYZE works")
+
+    search = WorkSearch.new("qz", workspace: @workspace, limit: 12, type: nil)
+    scope = search.send(:constrain_short_clause_candidates, Work.where(workspace_id: @workspace.id), "qz")
+    plan = scope.explain
+
+    assert_match(/index_work_search_short_grams_lookup/, plan)
   end
 
   test "requires all clauses to match at least one field" do
@@ -75,9 +590,59 @@ class WorkSearchTest < ActiveSupport::TestCase
 
     results = WorkSearch.call("RankTerm", workspace: @workspace)
     assert_equal [doc_title.id, doc_alias.id, doc_heading.id, doc_content.id], results.map { |r| r[:id] }
+    assert_equal [120, 100, 75, 40], results.map { |result| result[:score] }
     assert_operator results[0][:score], :>, results[1][:score]
     assert_operator results[1][:score], :>, results[2][:score]
     assert_operator results[2][:score], :>, results[3][:score]
+  end
+
+  test "mixed title and alias matches center context on the winning alias field" do
+    doc = Document.create!(workspace: @workspace, title: "Alpha overview", source: "# Source")
+    doc.document_aliases.create!(workspace: @workspace, alias_name: "Needle one")
+    doc.document_aliases.create!(workspace: @workspace, alias_name: "Needle two")
+
+    result = WorkSearch.call("Alpha Needle one Needle two", workspace: @workspace).sole
+
+    assert_equal "alias", result[:matched_in]
+    assert_includes result[:context], "Needle one"
+  end
+
+  test "portable Markdown aliases are ranked and shown in alias context" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Current title",
+      source: "---\nelef_aliases: [\"Portable older title\"]\n---\n# Other heading"
+    )
+
+    result = WorkSearch.call("portable older", workspace: @workspace).sole
+
+    assert_equal doc.id, result[:id]
+    assert_equal "alias", result[:matched_in]
+    assert_includes result[:context], "Portable older title"
+  end
+
+  test "uses Unicode lowercase title keys and bytewise ties across database collations" do
+    upper = Document.create!(workspace: @workspace, title: "Ä SearchTie", source: "# Upper")
+    lower = Document.create!(workspace: @workspace, title: "ä SearchTie", source: "# Lower")
+    shared_time = Time.utc(2025, 1, 1)
+    upper.update_columns(updated_at: shared_time)
+    lower.update_columns(updated_at: shared_time)
+
+    results = WorkSearch.call("SearchTie", workspace: @workspace)
+
+    assert_equal [lower.id, upper.id], results.map { |result| result[:id] }
+  end
+
+  test "orders Greek final sigma title ties like the desktop ranker" do
+    final_sigma = Document.create!(workspace: @workspace, title: "ΟΣ SearchTie", source: "# Final sigma")
+    medial_sigma = Document.create!(workspace: @workspace, title: "Οσ SearchTie", source: "# Medial sigma")
+    shared_time = Time.utc(2025, 1, 1)
+    final_sigma.update_columns(updated_at: shared_time)
+    medial_sigma.update_columns(updated_at: shared_time)
+
+    assert_equal "ος searchtie", final_sigma.reload.search_sort_title
+    assert_equal "οσ searchtie", medial_sigma.reload.search_sort_title
+    assert_equal [final_sigma.id, medial_sigma.id], WorkSearch.call("SearchTie", workspace: @workspace).map { |result| result[:id] }
   end
 
   test "filters by work type using singular or plural names" do
@@ -129,5 +694,58 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert context.start_with?("…")
     assert context.end_with?("…")
     assert_includes context, "UniqueAnchor"
+  end
+
+  test "maps excerpts through compatibility expansions and exact 180 character endings" do
+    expanded = Document.create!(workspace: @workspace, title: "Expanded source", source: ("ﬃ" * 100) + " Needle")
+    exact = Document.create!(workspace: @workspace, title: "Exact source", source: "z" * 180)
+
+    expanded_context = WorkSearch.call("needle", workspace: @workspace).find { |result| result[:id] == expanded.id }.fetch(:context)
+    exact_context = WorkSearch.call("z", workspace: @workspace).find { |result| result[:id] == exact.id }.fetch(:context)
+
+    assert_includes expanded_context, "Needle"
+    assert_equal "z" * 180, exact_context
+    refute exact_context.end_with?("…")
+  end
+
+  test "content excerpts read a bounded source slice instead of each matching document" do
+    padding = "far words " * 4_000
+    doc = Document.create!(workspace: @workspace, title: "Large source context", source: "#{padding}UniqueSourceMarker")
+    statements = []
+    subscriber = ->(_name, _start, _finish, _id, payload) { statements << payload[:sql] if payload[:sql].to_s.match?(/SELECT/i) }
+
+    result = nil
+    ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
+      result = WorkSearch.call("UniqueSourceMarker", workspace: @workspace).sole
+    end
+
+    assert_equal doc.id, result[:id]
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context], "UniqueSourceMarker"
+    context_sql = statements.find { |sql| sql.match?(/substr\(works\.source,/i) }
+    assert context_sql, "expected the selected content excerpt to use SQL substr"
+    assert_match(/substr\(works\.source,\s*\d+,\s*#{WorkSearchText::SOURCE_OFFSET_STRIDE + 181}\)/i, context_sql)
+    refute_match(/SELECT\s+works\.source\s+FROM/i, statements.join("\n"))
+  end
+
+  test "source offset checkpoints preserve pending collapsed whitespace" do
+    source = ("x" * (WorkSearchText::SOURCE_OFFSET_STRIDE - 2)) + " \t" + ("y" * 200) + " Needle"
+    doc = Document.create!(workspace: @workspace, title: "Offset boundary", source: source)
+
+    checkpoint = JSON.parse(doc.search_offsets).find { |entry| entry.first == WorkSearchText::SOURCE_OFFSET_STRIDE }
+    assert_equal [WorkSearchText::SOURCE_OFFSET_STRIDE, WorkSearchText::SOURCE_OFFSET_STRIDE - 2, true], checkpoint
+    result = WorkSearch.call("Needle", workspace: @workspace).find { |hit| hit[:id] == doc.id }
+    assert_includes result.fetch(:context), "Needle"
+  end
+
+  test "excerpt whitespace follows ECMAScript whitespace without treating NEL as a separator" do
+    bom = Document.create!(workspace: @workspace, title: "BOM context", source: "alpha\uFEFFbeta")
+    nel = Document.create!(workspace: @workspace, title: "NEL context", source: "alpha\u0085beta")
+
+    bom_context = WorkSearch.call("alpha", workspace: @workspace).find { |result| result[:id] == bom.id }.fetch(:context)
+    nel_context = WorkSearch.call("alpha", workspace: @workspace).find { |result| result[:id] == nel.id }.fetch(:context)
+
+    assert_equal "alpha beta", bom_context
+    assert_includes nel_context, "\u0085"
   end
 end

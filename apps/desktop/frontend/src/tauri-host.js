@@ -1,12 +1,13 @@
 // ElefHost over Tauri invoke against the desktop command surface.
 // Transport policy: the library root is a single workspace ("local"); search
-// is adapter-side ranked filtering with the WorkSearch weights
+// is ranked inside local-store with the WorkSearch weights
 // (apps/web/app/services/work_search.rb) over titles plus work sources;
 // delete is dialog-mediated in production, so automation runs with
 // deleteProgrammatic: false. Exported bytes come from the e2e harness export
 // file; import takes archive bytes through import_elef_bytes.
 import { createPortSession } from "@elef/client/port-session";
 import { extractFirstMarkdownHeading } from "@elef/work-model";
+import { createSearchHeadingWorkerClient } from "./search-heading-worker-client.js";
 
 export const tauriPolicy = {
   deleteProgrammatic: false,
@@ -17,7 +18,42 @@ function commandError(error) {
   return { code: "internal", message: String(error), retryable: false };
 }
 
-export function createTauriHost({ invoke, readExportFile, initialStatus, updaterEnabled = true }) {
+function compareSearchHits(left, right) {
+  const leftRank = left?.ranking ?? {};
+  const rightRank = right?.ranking ?? {};
+  const leftUpdated = BigInt(leftRank.updatedNs ?? "0");
+  const rightUpdated = BigInt(rightRank.updatedNs ?? "0");
+  const leftTitle = String(leftRank.titleSortKey ?? "");
+  const rightTitle = String(rightRank.titleSortKey ?? "");
+  const leftId = String(leftRank.idSortKey ?? "");
+  const rightId = String(rightRank.idSortKey ?? "");
+  return (
+    Number(rightRank.score ?? 0) - Number(leftRank.score ?? 0) ||
+    (leftUpdated === rightUpdated ? 0 : leftUpdated > rightUpdated ? -1 : 1) ||
+    (leftTitle === rightTitle ? 0 : leftTitle < rightTitle ? -1 : 1) ||
+    (leftId === rightId ? 0 : leftId > rightId ? -1 : 1) ||
+    Number(leftRank.originalPosition ?? 0) - Number(rightRank.originalPosition ?? 0)
+  );
+}
+
+function mergeSearchHits(indexedHits, metadataHits) {
+  const byWorkId = new Map();
+  for (const hit of [...indexedHits, ...metadataHits]) {
+    const id = String(hit?.work_folder?.id ?? "");
+    if (!id) continue;
+    const prior = byWorkId.get(id);
+    if (!prior || compareSearchHits(hit, prior) < 0) byWorkId.set(id, hit);
+  }
+  return [...byWorkId.values()].sort(compareSearchHits).slice(0, 30);
+}
+
+export function createTauriHost({
+  invoke,
+  readExportFile,
+  initialStatus,
+  updaterEnabled = true,
+  searchHeadingWorker = null,
+}) {
   const baseHashes = new Map();
   // Boot snapshot reuse: the host already fetched get_library_status at
   // boot, so the client's first list serves it instead of paying two more
@@ -36,6 +72,7 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
   // open_work_folder, which repairs manifestless identities and would invalidate
   // the listed id the caller is holding.
   const summaries = new Map();
+  const searchHeadingClient = searchHeadingWorker ?? createSearchHeadingWorkerClient();
 
   function remember(workFolder) {
     const work = summary(workFolder);
@@ -49,6 +86,7 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
     const kind =
       workFolder.kind ?? (workFolder.source_file === "presentation.md" ? "presentation" : "document");
     const modifiedMs = workFolder.modified_ms ?? workFolder.fingerprint?.modified_ms;
+    const previewVersion = workFolder.preview_version ?? workFolder.previewVersion;
     return {
       id: String(workFolder.id),
       workspaceId: "local",
@@ -58,6 +96,9 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
         modifiedMs === null || modifiedMs === undefined
           ? new Date().toISOString()
           : new Date(Number(modifiedMs)).toISOString(),
+      ...(previewVersion === undefined || previewVersion === null || String(previewVersion) === ""
+        ? {}
+        : { previewVersion: String(previewVersion) }),
       warnings: [...(workFolder.warnings ?? []), ...(workFolder.notices ?? [])].map(String),
     };
   }
@@ -202,6 +243,10 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
     async getWork(workId) {
       return snapshotOf(workId);
     },
+    async getWorkPreview(workId) {
+      const preview = await call("read_work_folder_preview", { id: workId });
+      return { text: String(preview.source ?? "") };
+    },
     async saveWork(workId, text, baseline) {
       // A save bumps the work mtime, so the next list must re-fetch rather
       // than serve the noted work folders, or card keys would not turn over and
@@ -256,33 +301,27 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
       };
     },
     async removeMedia(mediaId) {
-      const found = await findOwningWork(mediaId);
-      await call("remove_media", { id: found, digest: mediaId });
+      const owner = await findOwningWork(mediaId);
+      await call("remove_media", { id: owner.workId, digest: mediaId });
     },
     async resolveMedia(mediaId) {
-      const found = await findOwningWork(mediaId);
-      const items = await call("list_media", { id: found });
-      const match = items.find((item) => String(item.digest) === String(mediaId));
-      if (!match) {
-        throw commandError({ code: "not_found", message: "media not found", retryable: false });
-      }
+      const owner = await findOwningWork(mediaId);
       return {
         id: String(mediaId),
-        workId: String(found),
+        workId: owner.workId,
         name: `${mediaId}.asset`,
-        mimeType: match.content_type,
-        url: `elefasset://localhost/${encodeURIComponent(found)}/${encodeURIComponent(mediaId)}`,
+        mimeType: owner.contentType,
+        url: `elefasset://localhost/${encodeURIComponent(owner.workId)}/${encodeURIComponent(mediaId)}`,
       };
     },
   };
 
   async function findOwningWork(mediaId) {
-    const workFolders = await call("list_work_folders");
-    for (const workFolder of workFolders) {
-      const items = await call("list_media", { id: workFolder.id });
-      if (items.some((item) => String(item.digest) === String(mediaId))) return workFolder.id;
-    }
-    throw commandError({ code: "not_found", message: "media not found", retryable: false });
+    const owner = await call("find_asset_owner", { digest: String(mediaId) });
+    return {
+      workId: String(owner.work_id),
+      contentType: String(owner.asset.content_type),
+    };
   }
 
   const settingsPort = {
@@ -297,154 +336,51 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
     },
   };
 
-  // Offline port of the Rails WorkSearch ranking
-  // (apps/web/app/services/work_search.rb): phrase-aware clauses, diacritic-
-  // insensitive matching, per-field weights, all-clauses-must-match, 180-char
-  // context excerpts, and score/updated/title/id ordering. The desktop keeps
-  // no alias store, so the alias field is always empty — the web equivalent of
-  // a work with no aliases. Kept adapter-local: the web ranks server-side in
-  // Ruby, so a shared JS ranker would have exactly one consumer.
-  const SEARCH_WEIGHTS = { title: 120, aliases: 100, headings: 75, content: 40 };
-  const SEARCH_MAX_LIMIT = 30;
-  const SEARCH_HEADING_LINE = /^\s{0,3}#{1,6}\s+/;
-
-  function normalizeSearchText(text) {
-    return String(text ?? "")
-      .normalize("NFKD")
-      .replace(/\p{Mn}/gu, "")
-      .toLowerCase()
-      .replace(/\s+/g, " ");
-  }
-
-  function searchClauses(query) {
-    const clauses = [];
-    const pattern = /"([^"]+)"|(\S+)/g;
-    let match;
-    while ((match = pattern.exec(query)) !== null) {
-      const clause = normalizeSearchText(match[1] ?? match[2] ?? "");
-      if (clause.trim() !== "") clauses.push(clause);
-    }
-    return clauses;
-  }
-
-  function searchContextFor(text, clause) {
-    const collapsed = String(text ?? "").replace(/\s+/g, " ").trim();
-    if (!clause) return collapsed.slice(0, 180);
-    const position = normalizeSearchText(collapsed).indexOf(clause);
-    const at = position === -1 ? 0 : position;
-    const start = Math.min(Math.max(at - 70, 0), Math.max(collapsed.length - 180, 0));
-    const snippet = collapsed.slice(start, start + 180);
-    const prefix = start > 0 ? "…" : "";
-    const suffix = start + snippet.length < collapsed.length ? "…" : "";
-    return `${prefix}${snippet}${suffix}`;
-  }
-
-  // Faithful to Ruby String#to_i (leading whitespace, optional sign, digits):
-  // non-numeric ids sort as 0, exactly as on the server.
-  function searchIdNumber(id) {
-    const match = /^\s*[+-]?\d+/.exec(String(id ?? ""));
-    return match ? Number.parseInt(match[0], 10) : 0;
-  }
-
-  function rankSearchEntries(entries, clauses) {
-    const ranked = [];
-    for (const entry of entries) {
-      const fields = {
-        title: entry.title,
-        aliases: "",
-        headings: String(entry.source ?? "")
-          .split("\n")
-          .filter((line) => SEARCH_HEADING_LINE.test(line))
-          .join("\n"),
-        content: entry.source ?? "",
-      };
-      const normalized = {
-        title: normalizeSearchText(fields.title),
-        aliases: "",
-        headings: normalizeSearchText(fields.headings),
-        content: normalizeSearchText(fields.content),
-      };
-      const fieldMatches = [];
-      let missed = false;
-      for (const clause of clauses) {
-        const field = ["title", "aliases", "headings", "content"].find((name) =>
-          normalized[name].includes(clause),
-        );
-        if (!field) {
-          missed = true;
-          break;
-        }
-        fieldMatches.push(field);
-      }
-      if (missed) continue;
-      const score = fieldMatches.reduce((sum, field) => sum + SEARCH_WEIGHTS[field], 0);
-      const counts = new Map();
-      for (const field of fieldMatches) counts.set(field, (counts.get(field) ?? 0) + 1);
-      let matchedField = fieldMatches[0];
-      for (const field of counts.keys()) {
-        if (
-          counts.get(field) > counts.get(matchedField) ||
-          (counts.get(field) === counts.get(matchedField) &&
-            SEARCH_WEIGHTS[field] > SEARCH_WEIGHTS[matchedField])
-        ) {
-          matchedField = field;
-        }
-      }
-      const contextClause =
-        clauses.find((clause) => normalized[matchedField].includes(clause)) ?? clauses[0];
-      ranked.push({
-        work: entry.work,
-        excerpt: searchContextFor(fields[matchedField], contextClause),
-        score,
-        updatedMs: entry.updatedMs,
-        titleLower: entry.title.toLowerCase(),
-        idNumber: entry.idNumber,
-      });
-    }
-    ranked.sort(
-      (a, b) =>
-        b.score - a.score ||
-        b.updatedMs - a.updatedMs ||
-        (a.titleLower < b.titleLower ? -1 : a.titleLower > b.titleLower ? 1 : 0) ||
-        b.idNumber - a.idNumber,
-    );
-    return ranked.slice(0, SEARCH_MAX_LIMIT);
-  }
-
   const searchPort = {
     async search(input) {
       const query = String(input.query ?? "").trim();
       if (query === "") return { requestId: input.requestId, hits: [] };
-      const clauses = searchClauses(query);
-      if (clauses.length === 0) return { requestId: input.requestId, hits: [] };
-      const workFolders = await call("list_work_folders");
-      const graph = await call("document_graph").catch(() => []);
-      const sources = new Map(graph.map((doc) => [String(doc.id), doc.source ?? ""]));
-      const entries = [];
-      for (const workFolder of workFolders) {
-        const summaryValue = summary(workFolder);
-        let source = sources.get(String(workFolder.id));
-        if (source === undefined) {
-          // document_graph covers documents only; read every other work's
-          // source directly so headings and content match for every kind.
-          try {
-            source = (await call("read_source_snapshot", { id: workFolder.id })).source ?? "";
-          } catch {
-            source = "";
-          }
+      const metadataHits = [];
+      let cursor = 0;
+      let metadata = [];
+      let response = await call("search_library", { query, metadata, cursor });
+      while (response?.status === "needs_metadata") {
+        if (Array.isArray(response.metadataHits)) {
+          metadataHits.splice(0, metadataHits.length, ...mergeSearchHits(metadataHits, response.metadataHits));
         }
-        const parsed = Date.parse(summaryValue.updatedAt);
-        entries.push({
-          work: summaryValue,
-          title: String(workFolder.name ?? ""),
-          source,
-          updatedMs: Number.isNaN(parsed) ? 0 : parsed,
-          idNumber: searchIdNumber(summaryValue.id),
+        const works = Array.isArray(response.works) ? response.works : [];
+        if (works.length === 0) {
+          throw { code: "invalid_response", message: "Search metadata request was empty.", retryable: false };
+        }
+        const parsed = await searchHeadingClient.extract(works.map((work) => ({
+          source: String(work.source ?? ""),
+          mode: work.kind === "presentation" ? "presentation" : "document",
+        })));
+        metadata = works.map((work, index) => {
+          const derived = parsed[index] ?? { headingText: "", headingCheckpoints: [], aliases: [] };
+          return {
+            workId: String(work.workId),
+            fingerprint: String(work.fingerprint),
+            headingText: String(derived.headingText ?? ""),
+            headingCheckpoints: Array.isArray(derived.headingCheckpoints) ? derived.headingCheckpoints : [],
+            aliases: derived.aliases ?? [],
+          };
         });
+        if (Number.isSafeInteger(response.nextCursor) && response.nextCursor >= 0) {
+          cursor = response.nextCursor;
+        }
+        response = await call("search_library", { query, metadata, cursor });
       }
-      const hits = rankSearchEntries(entries, clauses).map(({ work, excerpt }) => ({
-        work,
-        excerpt,
+      if (Array.isArray(response?.metadataHits)) {
+        metadataHits.splice(0, metadataHits.length, ...mergeSearchHits(metadataHits, response.metadataHits));
+      }
+      if (response?.status !== "complete" || !Array.isArray(response.hits)) {
+        throw { code: "invalid_response", message: "Search returned an unrecognized result.", retryable: false };
+      }
+      const results = mergeSearchHits(response.hits, metadataHits);
+      const hits = results.map((result) => ({
+        work: summary(result.work_folder),
+        excerpt: String(result.excerpt ?? ""),
       }));
       return { requestId: input.requestId, hits };
     },
@@ -462,7 +398,7 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
     async importElef(bytes) {
       dropListCaches();
       try {
-        const result = await call("import_elef_bytes", { bytes: Array.from(bytes) });
+        const result = await call("import_elef_bytes", new Uint8Array(bytes));
         if (!result) throw new Error("import produced no Work");
         if (result.name_collision) {
           const resolved = await call("resolve_import_conflict", { resolution: "keep_both" });

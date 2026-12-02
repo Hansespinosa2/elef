@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, JSX, MouseEvent, RefObject } from "react";
 import type { ElefHost, WorkKind, WorkSummary } from "@elef/contracts";
 import { presentationTheme } from "@elef/work-model/style-vocab";
@@ -33,13 +33,15 @@ function localTarget(value: string, label: string): string {
 function formattedUpdateDate(updatedAt: string | undefined): string {
   const timestamp = Date.parse(updatedAt ?? "");
   if (!Number.isFinite(timestamp) || timestamp <= 0) return "date unavailable";
-  return new Intl.DateTimeFormat("en", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    timeZone: "UTC",
-  }).format(new Date(timestamp));
+  return UPDATE_DATE_FORMATTER.format(new Date(timestamp));
 }
+
+const UPDATE_DATE_FORMATTER = new Intl.DateTimeFormat("en", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
 
 function libraryMetadata(kind: WorkKind, updatedAt: string | undefined): string {
   const description = kind === "document" ? "Continuous Markdown" : "Markdown slides";
@@ -56,6 +58,39 @@ interface PreviewState {
 
 const previewCache = new WeakMap<ElefHost, Map<string, PreviewState>>();
 const previewListeners = new WeakMap<ElefHost, Set<() => void>>();
+const PREVIEW_CACHE_LIMIT = 64;
+const PREVIEW_CACHE_MAX_CHARACTERS = 8 * 1024 * 1024;
+const documentNodeRevisions = new WeakMap<readonly unknown[], number>();
+let nextDocumentNodeRevision = 1;
+
+function documentNodeRevision(nodes: readonly unknown[]): number {
+  const cached = documentNodeRevisions.get(nodes);
+  if (cached !== undefined) return cached;
+  const revision = nextDocumentNodeRevision++;
+  documentNodeRevisions.set(nodes, revision);
+  return revision;
+}
+
+function previewCacheKey(
+  work: WorkSummary,
+  nodes: readonly unknown[],
+  mediaBaseUrl: string,
+): string {
+  return `${work.id}:${work.previewVersion ?? work.updatedAt ?? ""}:${work.title}:${documentNodeRevision(nodes)}:${mediaBaseUrl}`;
+}
+
+function previewCharacters(state: PreviewState): number {
+  return state.html?.length ?? 0;
+}
+
+function readPreviewCache(host: ElefHost, key: string): PreviewState | undefined {
+  const map = previewCache.get(host);
+  const state = map?.get(key);
+  if (!map || !state) return state;
+  map.delete(key);
+  map.set(key, state);
+  return state;
+}
 
 function cachePreview(host: ElefHost, key: string, state: PreviewState): void {
   let map = previewCache.get(host);
@@ -63,7 +98,16 @@ function cachePreview(host: ElefHost, key: string, state: PreviewState): void {
     map = new Map();
     previewCache.set(host, map);
   }
+  map.delete(key);
   map.set(key, state);
+  let characters = [...map.values()].reduce((sum, item) => sum + previewCharacters(item), 0);
+  while (map.size > PREVIEW_CACHE_LIMIT || characters > PREVIEW_CACHE_MAX_CHARACTERS) {
+    const oldest = map.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    const evicted = map.get(oldest);
+    map.delete(oldest);
+    if (evicted) characters -= previewCharacters(evicted);
+  }
   previewListeners.get(host)?.forEach((listener) => listener());
 }
 
@@ -245,6 +289,9 @@ function RenameControl({
   readonly onChanged: (notice: string | null, tone?: NoticeTone) => void;
 }): JSX.Element {
   const [title, setTitle] = useState(work.title);
+  useEffect(() => {
+    setTitle(work.title);
+  }, [work.title]);
 
   async function submit(event: FormEvent): Promise<void> {
     event.preventDefault();
@@ -389,7 +436,13 @@ export function CardPreview({
 }): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [started, setStarted] = useState(false);
-  const [state, setState] = useState<PreviewState>({ phase: "idle" });
+  const mediaBaseUrl = options.resolveMediaBaseUrl?.(work) ?? "";
+  const key = previewCacheKey(work, documentNodes, mediaBaseUrl);
+  const [preview, setPreview] = useState<{ readonly key: string; readonly state: PreviewState }>({
+    key,
+    state: readPreviewCache(host, key) ?? { phase: "idle" },
+  });
+  const state = preview.key === key ? preview.state : readPreviewCache(host, key) ?? { phase: "loading" as const };
   useSlideScale(containerRef as RefObject<HTMLElement | null>, work.kind === "document" ? { width: 794, height: 1123 } : {});
 
   useEffect(() => {
@@ -428,10 +481,14 @@ export function CardPreview({
   }, []);
   useEffect(() => {
     if (!started) return;
-    const key = `${work.id}:${work.updatedAt ?? ""}`;
     if (loadKey.current === key) return;
     loadKey.current = key;
-    setState({ phase: "loading" });
+    const cached = readPreviewCache(host, key);
+    if (cached) {
+      setPreview({ key, state: cached });
+      return;
+    }
+    setPreview({ key, state: { phase: "loading" } });
     // Standing down while hidden keeps editor opens (and tab hides) from
     // spending fetches or main-thread renders on cards out of view. With an
     // observer the visibility effect resubscribes and restarts the load on
@@ -447,14 +504,14 @@ export function CardPreview({
     }
     async function load(): Promise<void> {
       function commit(next: PreviewState): void {
-        if (mounted.current && loadKey.current === key) setState(next);
+        if (mounted.current && loadKey.current === key) setPreview({ key, state: next });
       }
       await afterIdle();
       if (!mounted.current || loadKey.current !== key) return;
       if (standDown()) return;
       try {
-        const [snapshot, previewCore] = await Promise.all([
-          host.works.getWork(work.id),
+        const [previewSource, previewCore] = await Promise.all([
+          host.works.getWorkPreview?.(work.id) ?? Promise.reject(new Error("Preview unavailable.")),
           import("@elef/client/preview-core"),
         ]);
         if (!mounted.current || loadKey.current !== key) return;
@@ -462,7 +519,7 @@ export function CardPreview({
         // and renderer loaded: re-check before spending the render.
         if (standDown()) return;
         const rendered = previewCore.renderPreviewCore({
-          source: snapshot.text,
+          source: previewSource.text,
           kind: work.kind,
           title: work.title,
           workId: work.id,
@@ -484,7 +541,16 @@ export function CardPreview({
       }
     }
     void load();
-  });
+  }, [started, key, host, work.kind, work.title, documentNodes, options]);
+
+  const kind = work.kind;
+  const sanitize = useCallback((container: Element, html: string) => {
+    sanitizePreview(container, html, {
+      interactive: false,
+      documentPagination: kind === "document",
+      mediaBaseUrl,
+    });
+  }, [kind, mediaBaseUrl]);
 
   if (state.phase !== "ready" || state.html === undefined) {
     return (
@@ -505,19 +571,11 @@ export function CardPreview({
     work.kind === "presentation"
       ? `library-preview-stage presentation-surface work-surface slides slides-theme-${theme} slides-typography-${typography} slides-presentation-${presentationTheme(theme, typography)} work-theme-${theme} work-typography-${typography}`
       : `library-preview-page document-reader document-theme-${theme} document-typography-${typography} work-theme-${theme} work-typography-${typography}`;
-  const kind = work.kind;
-  const mediaBaseUrl = options.resolveMediaBaseUrl?.(work) ?? "";
   const sanitized = (
     <SafeHtml
       {...(kind === "document" ? { className: "document-surface", documentPageSurface: true } : { className: stageClass })}
       html={state.html}
-      sanitize={(container, html) =>
-        sanitizePreview(container, html, {
-          interactive: false,
-          documentPagination: kind === "document",
-          mediaBaseUrl,
-        })
-      }
+      sanitize={sanitize}
     />
   );
   return (
@@ -543,14 +601,17 @@ export function CardPreview({
 export function StagePreview({
   host,
   work,
+  documentNodes,
   options,
 }: {
   readonly host: ElefHost;
   readonly work: WorkSummary;
+  readonly documentNodes: readonly unknown[];
   readonly options: ElefMountOptions;
 }): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const key = `${work.id}:${work.updatedAt ?? ""}`;
+  const mediaBaseUrl = options.resolveMediaBaseUrl?.(work) ?? "";
+  const key = previewCacheKey(work, documentNodes, mediaBaseUrl);
   const [, setVersion] = useState(0);
 
   useSlideScale(containerRef as RefObject<HTMLElement | null>, work.kind === "document" ? { width: 794, height: 1123 } : {});
@@ -568,7 +629,7 @@ export function StagePreview({
     };
   }, [host]);
 
-  const cached = previewCache.get(host)?.get(key);
+  const cached = readPreviewCache(host, key);
   if (cached?.phase !== "ready" || cached.html === undefined) {
     return (
       <div ref={containerRef} className="library-preview">
@@ -588,19 +649,18 @@ export function StagePreview({
     work.kind === "presentation"
       ? `library-preview-stage presentation-surface work-surface slides slides-theme-${theme} slides-typography-${typography} slides-presentation-${presentationTheme(theme, typography)} work-theme-${theme} work-typography-${typography}`
       : `library-preview-page document-reader document-theme-${theme} document-typography-${typography} work-theme-${theme} work-typography-${typography}`;
-  const mediaBaseUrl = options.resolveMediaBaseUrl?.(work) ?? "";
+  const sanitize = useCallback((container: Element, html: string) => {
+    sanitizePreview(container, html, {
+      interactive: false,
+      documentPagination: work.kind === "document",
+      mediaBaseUrl,
+    });
+  }, [work.kind, mediaBaseUrl]);
   const sanitized = (
     <SafeHtml
-      key={key}
       {...(work.kind === "document" ? { className: "document-surface", documentPageSurface: true } : { className: stageClass })}
       html={cached.html}
-      sanitize={(container, html) =>
-        sanitizePreview(container, html, {
-          interactive: false,
-          documentPagination: work.kind === "document",
-          mediaBaseUrl,
-        })
-      }
+      sanitize={sanitize}
     />
   );
   return (

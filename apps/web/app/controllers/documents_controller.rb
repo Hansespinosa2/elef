@@ -7,7 +7,11 @@ class DocumentsController < ApplicationController
 
   def index
     @filter = "documents"
-    @works = Document.recent_first
+    @works = Document
+      .select(:id, :workspace_id, :title, :kind, :created_at, :updated_at,
+        :derived_metadata_version, :document_link_tokens, :search_aliases_raw)
+      .includes(:document_detail, :document_aliases)
+      .recent_first
     @lineage_presentations = []
     @card_notes = {}
     @document_graph = DocumentLinks::Graph.new(@works).as_json

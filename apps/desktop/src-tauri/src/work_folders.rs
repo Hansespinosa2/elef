@@ -19,72 +19,95 @@ pub(crate) struct DeleteResult {
     deleted: bool,
 }
 #[tauri::command]
-pub(crate) fn list_work_folders(
+pub(crate) async fn list_work_folders(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<WorkFolderSummary>, CommandError> {
-    Ok(state.current_library()?.list_work_folders()?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.list_work_folders()?)).await
 }
 
 #[cfg(feature = "desktop-dev")]
 #[tauri::command]
-pub(crate) fn document_graph(
+pub(crate) async fn document_graph(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<DocumentGraphDocument>, CommandError> {
-    Ok(state.current_library()?.document_graph()?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.document_graph()?)).await
 }
 
 #[tauri::command]
-pub(crate) fn create_work_folder(
+pub(crate) async fn search_library(
+    state: State<'_, DesktopState>,
+    query: String,
+    metadata: Vec<local_store::SearchWorkMetadata>,
+    cursor: usize,
+) -> Result<local_store::SearchLibraryResult, CommandError> {
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || {
+        Ok(library.search_work_folders_with_metadata_cursor(&query, 30, &metadata, cursor)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn create_work_folder(
     state: State<'_, DesktopState>,
     name: String,
     kind: String,
 ) -> Result<OpenWorkFolder, CommandError> {
-    Ok(state.current_library()?.create_work_folder(&name, &kind)?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.create_work_folder(&name, &kind)?)).await
 }
 
 #[tauri::command]
-pub(crate) fn open_work_folder(
+pub(crate) async fn open_work_folder(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
 ) -> Result<OpenWorkFolder, CommandError> {
-    let result = state
-        .current_library()
-        .and_then(|library| library.open_work_folder(&id).map_err(CommandError::from));
+    let library = state.current_library()?;
+    let result = crate::error::run_blocking(move || {
+        library.open_work_folder(&id).map_err(CommandError::from)
+    })
+    .await;
     record_command_result(&app, EventCode::Open, &result);
     result
 }
 
 #[tauri::command]
-pub(crate) fn read_work_folder_preview(
+pub(crate) async fn read_work_folder_preview(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
 ) -> Result<WorkFolderPreview, CommandError> {
-    let result = state.current_library().and_then(|library| {
+    let library = state.current_library()?;
+    let result = crate::error::run_blocking(move || {
         library
             .read_work_folder_preview(&id)
             .map_err(CommandError::from)
-    });
+    })
+    .await;
     record_command_result(&app, EventCode::Render, &result);
     result
 }
 
 #[tauri::command]
-pub(crate) fn read_source_snapshot(
+pub(crate) async fn read_source_snapshot(
     state: State<'_, DesktopState>,
     id: String,
 ) -> Result<SourceSnapshot, CommandError> {
-    Ok(state.current_library()?.read_source_snapshot(&id)?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.read_source_snapshot(&id)?)).await
 }
 
 #[tauri::command]
-pub(crate) fn rename_work_folder(
+pub(crate) async fn rename_work_folder(
     state: State<'_, DesktopState>,
     id: String,
     name: String,
 ) -> Result<WorkFolderSummary, CommandError> {
-    Ok(state.current_library()?.rename_work_folder(&id, &name)?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.rename_work_folder(&id, &name)?)).await
 }
 
 #[tauri::command]
@@ -94,7 +117,12 @@ pub(crate) async fn delete_work_folder(
     id: String,
 ) -> Result<DeleteResult, CommandError> {
     let library = state.current_library()?;
-    let work_folder_name = library.work_folder_summary(&id)?.name;
+    let summary_library = library.clone();
+    let summary_id = id.clone();
+    let work_folder_name = crate::error::run_blocking(move || {
+        Ok(summary_library.work_folder_summary(&summary_id)?.name)
+    })
+    .await?;
     let confirmed = confirm_native_action(
         &app,
         format!("Move ‘{work_folder_name}’ to the system Trash?"),
@@ -105,8 +133,11 @@ pub(crate) async fn delete_work_folder(
     if !confirmed {
         return Ok(DeleteResult { deleted: false });
     }
-    library.delete_work_folder(&id)?;
-    Ok(DeleteResult { deleted: true })
+    crate::error::run_blocking(move || {
+        library.delete_work_folder(&id)?;
+        Ok(DeleteResult { deleted: true })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -120,82 +151,92 @@ pub(crate) async fn confirm_discard_unsaved_changes(app: AppHandle) -> Result<bo
     .await
 }
 #[tauri::command]
-pub(crate) fn save_source(
+pub(crate) async fn save_source(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
     source: String,
     base_hash: String,
 ) -> Result<SaveResult, CommandError> {
-    let result = state.current_library().and_then(|library| {
+    let library = state.current_library()?;
+    let result = crate::error::run_blocking(move || {
         library
             .save_source(&id, &source, &base_hash)
             .map_err(CommandError::from)
-    });
+    })
+    .await;
     record_command_result(&app, EventCode::Save, &result);
     result
 }
 
 #[tauri::command]
-pub(crate) fn poll_file_events(
+pub(crate) async fn poll_file_events(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<FileEvent>, CommandError> {
-    Ok(state.current_library()?.poll_file_events())
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.poll_file_events())).await
 }
 
 #[tauri::command]
-pub(crate) fn take_snapshot(
+pub(crate) async fn take_snapshot(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
     reason: String,
     source: Option<String>,
 ) -> Result<SnapshotInfo, CommandError> {
-    let result = state.current_library().and_then(|library| {
+    let library = state.current_library()?;
+    let result = crate::error::run_blocking(move || {
         library
             .take_snapshot(&id, &reason, source.as_deref())
             .map_err(CommandError::from)
-    });
+    })
+    .await;
     record_command_result(&app, EventCode::Snapshot, &result);
     result
 }
 
 #[tauri::command]
-pub(crate) fn list_snapshots(
+pub(crate) async fn list_snapshots(
     state: State<'_, DesktopState>,
     id: String,
 ) -> Result<Vec<SnapshotInfo>, CommandError> {
-    Ok(state.current_library()?.list_snapshots(&id)?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.list_snapshots(&id)?)).await
 }
 
 #[tauri::command]
-pub(crate) fn restore_snapshot(
+pub(crate) async fn restore_snapshot(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
     snapshot_id: String,
 ) -> Result<RestoreOutcome, CommandError> {
-    let result = state.current_library().and_then(|library| {
+    let library = state.current_library()?;
+    let result = crate::error::run_blocking(move || {
         library
             .restore_snapshot(&id, &snapshot_id)
             .map_err(CommandError::from)
-    });
+    })
+    .await;
     record_command_result(&app, EventCode::SnapshotRestore, &result);
     result
 }
 
 #[tauri::command]
-pub(crate) fn merge_external_change(
+pub(crate) async fn merge_external_change(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
     local_source: String,
 ) -> Result<MergeOutcome, CommandError> {
-    let result = state.current_library().and_then(|library| {
+    let library = state.current_library()?;
+    let result = crate::error::run_blocking(move || {
         library
             .merge_external_change(&id, &local_source)
             .map_err(CommandError::from)
-    });
+    })
+    .await;
     match &result {
         Ok(MergeOutcome::Merged(_)) => {
             record_diagnostic(&app, EventCode::ExternalMerge, EventResult::Success, None);

@@ -101,8 +101,13 @@ ops/deploy-origin-branches retry main
 Deployments replace one web container, so a brief interruption is expected.
 Rails runs `db:prepare` when the new container starts; that task applies
 pending migrations. Keep schema changes compatible with the previous app
-version when possible. The production backup is on the Mac mini, so copy
-timestamped backups to another device regularly.
+version when possible. Do not change this deployment to an overlapping or
+rolling web release without revisiting migrations that materialize derived
+Work metadata. The large-library search migration rebuilds search, preview,
+and backlink data while writes are quiesced. PostgreSQL holds a write lock
+through the full backfill and commits the rebuilt derived data together. The
+production backup is on the Mac mini, so copy timestamped backups to another
+device regularly.
 
 ## One-time setup
 

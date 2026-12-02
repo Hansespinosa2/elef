@@ -40,6 +40,7 @@ bundle(join(here, "src", "slide_position_layout.ts"), join(here, "dist", "slide-
 bundle(join(here, "src", "style_vocab.ts"), join(here, "dist", "style-vocab.js"));
 bundle(join(here, "src", "math_source.ts"), join(here, "dist", "math-source.js"));
 bundle(join(here, "src", "heading.ts"), join(here, "dist", "heading.js"));
+bundle(join(here, "src", "portable_metadata.ts"), join(here, "dist", "portable-metadata.js"));
 bundle(join(here, "src", "index.ts"), join(here, "dist", "elef-work-model.js"), {
   external: ["@elef/work-model/*"],
 });
@@ -49,4 +50,4 @@ bundle(join(here, "src", "index.ts"), join(here, "dist", "elef-work-model.js"), 
 bundle(join(here, "src", "index.stable.ts"), join(here, "dist", "elef-work-model.stable.js"), {
   external: ["@elef/work-model/*"],
 });
-console.log("packages/work-model: dist/elef-work-model.js + dist/document-map.js + dist/document-links.js + dist/document-transforms.js + dist/art-source.js + dist/slide-position-layout.js + dist/elef-work-model.stable.js built");
+console.log("packages/work-model: dist/elef-work-model.js + dist/document-map.js + dist/document-links.js + dist/document-transforms.js + dist/art-source.js + dist/slide-position-layout.js + dist/heading.js + dist/portable-metadata.js + dist/elef-work-model.stable.js built");

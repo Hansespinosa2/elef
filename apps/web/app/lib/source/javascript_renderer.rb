@@ -11,29 +11,28 @@ module Source
     module_function
 
     def document_graph(documents)
-      context.call("ElefRenderer.buildDocumentGraph", documents).deep_symbolize_keys
+      entries = Array(documents)
+      entries.each { |document| checked_source(document[:source] || document["source"]) if document.respond_to?(:[]) }
+      call_renderer("ElefRenderer.buildDocumentGraph", entries).deep_symbolize_keys
     end
 
     def document_link_tokens(source)
-      context.call("ElefRenderer.extractDocumentLinkTokens", source.to_s)
+      call_renderer("ElefRenderer.extractDocumentLinkTokens", checked_source(source))
         .map(&:deep_symbolize_keys)
     end
 
     def resolve_art_bindings(source)
-      context.call("ElefRenderer.resolveArtBindings", source.to_s).deep_symbolize_keys
+      call_renderer("ElefRenderer.resolveArtBindings", checked_source(source)).deep_symbolize_keys
     end
 
     def linkable_document_titles(titles)
-      context.call("ElefRenderer.linkableDocumentTitles", Array(titles).map(&:to_s))
+      call_renderer("ElefRenderer.linkableDocumentTitles", Array(titles).map(&:to_s))
     end
 
     def render(markdown, media_resolver: nil, document_nodes: [], allow_remote_media: true, bare: false)
-      source = markdown.to_s
-      raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
-
-      renderer = context
-      media_map = resolved_media(renderer, source, media_resolver)
-      renderer.call(
+      source = checked_source(markdown)
+      media_map = resolved_media(source, media_resolver)
+      call_renderer(
         bare ? "ElefRenderer.renderMarkdownBlockBare" : "ElefRenderer.renderMarkdownBlock",
         source,
         {
@@ -45,12 +44,9 @@ module Source
     end
 
     def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true)
-      source = markdown.to_s
-      raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
-
-      renderer = context
-      media_map = resolved_media(renderer, source, media_resolver)
-      renderer.call(
+      source = checked_source(markdown)
+      media_map = resolved_media(source, media_resolver)
+      call_renderer(
         "ElefRenderer.renderArtBlock",
         source,
         {
@@ -63,13 +59,12 @@ module Source
     end
 
     def editor_map(source, source_name:, mode:)
-      raise ArgumentError, "The selected file did not contain readable text." unless source.is_a?(String)
-      raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
+      source = checked_source(source, strict: true)
 
       normalized_mode = mode.to_sym
       raise ArgumentError, "Unsupported document mode" unless %i[presentation document].include?(normalized_mode)
 
-      context.call(
+      call_renderer(
         "ElefRenderer.buildEditorMap",
         source,
         { sourceName: source_name.to_s, mode: normalized_mode.to_s }
@@ -77,60 +72,91 @@ module Source
     end
 
     def work_structure(source, source_name:, mode:)
-      raise ArgumentError, "The selected file did not contain readable text." unless source.is_a?(String)
+      source = checked_source(source, strict: true)
 
       normalized_mode = mode.to_sym
       raise ArgumentError, "Unsupported document mode" unless %i[presentation document].include?(normalized_mode)
 
-      context.call(
+      call_renderer(
         "ElefRenderer.buildEditorStructure",
         source,
         { sourceName: source_name.to_s, mode: normalized_mode.to_s }
       ).deep_symbolize_keys
     end
 
+    def search_headings(source, mode:)
+      source = checked_source(source, strict: true)
+      normalized_mode = mode.to_sym
+      raise ArgumentError, "Unsupported document mode" unless %i[presentation document].include?(normalized_mode)
+
+      call_renderer("ElefRenderer.extractMarkdownSearchHeadings", source, normalized_mode.to_s).to_s
+    end
+
+    def work_metadata(source, source_name:, mode:, default_theme: "match", default_typography: "book", media_base_url: nil)
+      source = checked_source(source, strict: true)
+
+      normalized_mode = mode.to_sym
+      raise ArgumentError, "Unsupported document mode" unless %i[presentation document].include?(normalized_mode)
+
+      call_renderer(
+        "ElefRenderer.buildWorkMetadata",
+        source,
+        {
+          sourceName: source_name.to_s,
+          mode: normalized_mode.to_s,
+          defaultTheme: default_theme.to_s,
+          defaultTypography: default_typography.to_s,
+          mediaBaseUrl: media_base_url.to_s
+        }
+      ).deep_symbolize_keys
+    end
+
     def slide_position_layout(blocks)
-      context.call("ElefRenderer.slidePositionLayout", Array(blocks)).deep_symbolize_keys
+      call_renderer("ElefRenderer.slidePositionLayout", Array(blocks)).deep_symbolize_keys
     end
 
     def read_style(source)
-      context.call("ElefRenderer.readStyle", source.to_s).deep_symbolize_keys
+      call_renderer("ElefRenderer.readStyle", checked_source(source)).deep_symbolize_keys
     end
 
     def style_overrides(source)
-      context.call("ElefRenderer.readStyleOverrides", source.to_s).deep_symbolize_keys
+      call_renderer("ElefRenderer.readStyleOverrides", checked_source(source)).deep_symbolize_keys
     end
 
     def normalize_theme_value(value)
-      context.call("ElefRenderer.normalizeThemeValue", value.to_s)
+      call_renderer("ElefRenderer.normalizeThemeValue", value.to_s)
     end
 
     def normalize_typography_value(value)
-      context.call("ElefRenderer.normalizeTypographyValue", value.to_s)
+      call_renderer("ElefRenderer.normalizeTypographyValue", value.to_s)
+    end
+
+    def presentation_theme(theme, typography)
+      call_renderer("ElefRenderer.presentationTheme", theme.to_s, typography.to_s)
     end
 
     def with_front_matter_value(source, key, value)
-      context.call("ElefRenderer.withFrontMatterValue", source.to_s, key.to_s, value)
+      call_renderer("ElefRenderer.withFrontMatterValue", checked_source(source), key.to_s, value)
     end
 
     def portable_document_link_metadata(source)
-      context.call("ElefRenderer.parsePortableDocumentLinks", source.to_s).deep_symbolize_keys
+      call_renderer("ElefRenderer.parsePortableDocumentLinks", checked_source(source)).deep_symbolize_keys
     end
 
     def first_heading(source)
-      context.call("ElefRenderer.extractFirstMarkdownHeading", source.to_s)
+      call_renderer("ElefRenderer.extractFirstMarkdownHeading", checked_source(source))
     end
 
     def front_matter_has_key?(source, key)
-      context.call("ElefRenderer.frontMatterHasKey", source.to_s, key.to_s)
+      call_renderer("ElefRenderer.frontMatterHasKey", checked_source(source), key.to_s)
     end
 
     def replace_first_heading(source, title)
-      context.call("ElefRenderer.replaceFirstHeading", source.to_s, title.to_s)
+      call_renderer("ElefRenderer.replaceFirstHeading", checked_source(source), title.to_s)
     end
 
     def source_anchor_lines(source)
-      context.call("ElefRenderer.sourceAnchorLines", source.to_s)
+      call_renderer("ElefRenderer.sourceAnchorLines", checked_source(source))
     end
 
     def editor_preview(
@@ -144,14 +170,12 @@ module Source
       margin_settings: {},
       allow_remote_media: true
     )
-      raise ArgumentError, "The selected file did not contain readable text." unless source.is_a?(String)
-      raise ArgumentError, "Markdown source exceeds the renderer limit" if source.bytesize > MAX_RENDER_BYTES
+      source = checked_source(source, strict: true)
       raise ArgumentError, "Unsupported document mode" unless %w[presentation document].include?(kind.to_s)
       raise ArgumentError, "Document links must be a list." unless document_nodes.is_a?(Array)
 
-      renderer = context
-      media_map = resolved_media(renderer, source, media_resolver)
-      renderer.call(
+      media_map = resolved_media(source, media_resolver)
+      call_renderer(
         "ElefRenderer.renderPreview",
         {
           source: source,
@@ -167,10 +191,10 @@ module Source
       ).deep_symbolize_keys
     end
 
-    def resolved_media(renderer, source, media_resolver)
+    def resolved_media(source, media_resolver)
       return {} unless media_resolver && source.include?("!")
 
-      renderer.call("ElefRenderer.collectMediaReferences", source)
+      call_renderer("ElefRenderer.collectMediaReferences", source)
         .first(MAX_MEDIA_REFERENCES)
         .each_with_object({}) do |reference, entries|
           identifier = reference.match?(/\Aelef-asset:[0-9a-f]{64}\z/i) ? reference.delete_prefix("elef-asset:") : reference
@@ -198,13 +222,52 @@ module Source
           timeout: CONTEXT_TIMEOUT_MS,
           max_memory: CONTEXT_MAX_MEMORY,
           ensure_gc_after_idle: 60_000
-        ).tap do |renderer|
+        )
+        begin
           renderer.eval(BUNDLE_PATH.read, filename: "composed_renderer.js")
+        rescue MiniRacer::Error
+          safely_dispose(renderer)
+          raise
         end
         Thread.current.thread_variable_set(CONTEXT_KEY, renderer)
         Thread.current.thread_variable_set(CONTEXT_PID_KEY, Process.pid)
         renderer
       end
+    end
+
+    def call_renderer(function, *arguments)
+      renderer = context
+      renderer.call(function, *arguments)
+    rescue MiniRacer::Error
+      reset_context(renderer)
+      raise
+    end
+
+    def checked_source(source, strict: false)
+      raise ArgumentError, "The selected file did not contain readable text." if strict && !source.is_a?(String)
+
+      value = strict ? source : source.to_s
+      raise ArgumentError, "Markdown source exceeds the renderer limit" if value.bytesize > MAX_RENDER_BYTES
+
+      value
+    end
+
+    def reset_context(renderer = nil)
+      current = Thread.current.thread_variable_get(CONTEXT_KEY)
+      target = renderer || current
+      return unless target
+
+      safely_dispose(target)
+      if current.equal?(target)
+        Thread.current.thread_variable_set(CONTEXT_KEY, nil)
+        Thread.current.thread_variable_set(CONTEXT_PID_KEY, nil)
+      end
+    end
+
+    def safely_dispose(renderer)
+      renderer.dispose
+    rescue MiniRacer::Error, StandardError
+      nil
     end
 
     # Puma calls this in its quiescent master before starting worker processes.
@@ -216,7 +279,8 @@ module Source
         renderer = thread.thread_variable_get(CONTEXT_KEY)
         next unless renderer
 
-        renderer.dispose
+        safely_dispose(renderer)
+      ensure
         thread.thread_variable_set(CONTEXT_KEY, nil)
         thread.thread_variable_set(CONTEXT_PID_KEY, nil)
       end

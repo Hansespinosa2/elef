@@ -87,7 +87,55 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
   test "all renderer entry points bound the source size before evaluating JavaScript" do
     source = "x" * (Source::JavascriptRenderer::MAX_RENDER_BYTES + 1)
     assert_raises(ArgumentError) { Source::JavascriptRenderer.render(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.render_art_block(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.document_link_tokens(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.resolve_art_bindings(source) }
     assert_raises(ArgumentError) { Source::JavascriptRenderer.editor_map(source, source_name: "Large", mode: :document) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.work_structure(source, source_name: "Large", mode: :document) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.work_metadata(source, source_name: "Large", mode: :document) }
     assert_raises(ArgumentError) { Source::JavascriptRenderer.editor_preview(source, kind: :document, title: "Large") }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.read_style(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.style_overrides(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.with_front_matter_value(source, "theme", "dark") }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.portable_document_link_metadata(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.first_heading(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.front_matter_has_key?(source, "theme") }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.replace_first_heading(source, "Large") }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.source_anchor_lines(source) }
+    assert_raises(ArgumentError) do
+      Source::JavascriptRenderer.document_graph([{ source: source }])
+    end
+  end
+
+  test "V8 out of memory and termination errors dispose and clear the thread context" do
+    fake_context = Class.new do
+      attr_reader :disposed
+
+      def initialize(error)
+        @error = error
+      end
+
+      def call(*)
+        raise @error
+      end
+
+      def dispose
+        @disposed = true
+      end
+    end
+
+    [MiniRacer::V8OutOfMemoryError.new("out of memory"), MiniRacer::ScriptTerminatedError.new("terminated")].each do |error|
+      context = fake_context.new(error)
+      Thread.current.thread_variable_set(Source::JavascriptRenderer::CONTEXT_KEY, context)
+      Thread.current.thread_variable_set(Source::JavascriptRenderer::CONTEXT_PID_KEY, Process.pid)
+
+      assert_raises(error.class) { Source::JavascriptRenderer.send(:call_renderer, "test") }
+      assert context.disposed
+      assert_nil Thread.current.thread_variable_get(Source::JavascriptRenderer::CONTEXT_KEY)
+      assert_nil Thread.current.thread_variable_get(Source::JavascriptRenderer::CONTEXT_PID_KEY)
+    end
+  ensure
+    Thread.current.thread_variable_set(Source::JavascriptRenderer::CONTEXT_KEY, nil)
+    Thread.current.thread_variable_set(Source::JavascriptRenderer::CONTEXT_PID_KEY, nil)
   end
 end

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use local_store::CoreError;
 use local_store::diagnostics::EventCode;
 use tauri::AppHandle;
+use tauri::ipc::{InvokeBody, Request as IpcRequest};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::diagnostics::record_bool_command_result;
@@ -20,7 +21,7 @@ async fn save_pptx_bytes_impl(
     bytes: Vec<u8>,
     use_native_dialog: bool,
 ) -> Result<bool, CommandError> {
-    let result = save_pptx_bytes_inner(&app, filename, &bytes, use_native_dialog).await;
+    let result = save_pptx_bytes_inner(&app, filename, bytes, use_native_dialog).await;
     record_bool_command_result(&app, EventCode::Export, &result);
     result
 }
@@ -28,7 +29,7 @@ async fn save_pptx_bytes_impl(
 async fn save_pptx_bytes_inner(
     app: &AppHandle,
     filename: String,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     use_native_dialog: bool,
 ) -> Result<bool, CommandError> {
     if bytes.is_empty() {
@@ -41,49 +42,86 @@ async fn save_pptx_bytes_inner(
     let suggested = suggested_pptx_filename(&filename);
     #[cfg(feature = "webdriver")]
     if !use_native_dialog && let Some(destination) = std::env::var_os("ELEF_E2E_PPTX_EXPORT_PATH") {
-        save_pptx_bytes_to_path(bytes, PathBuf::from(destination))?;
-        return Ok(true);
+        return crate::error::run_blocking(move || {
+            save_pptx_bytes_to_path(&bytes, PathBuf::from(destination))?;
+            Ok(true)
+        })
+        .await;
     }
     #[cfg(not(feature = "webdriver"))]
     let _ = use_native_dialog;
     // The work-view Export menu already chose the format, so this dialog
     // carries no Export wording: it only picks the destination file.
-    let Some(selection) = app
-        .dialog()
-        .file()
-        .set_title("Save PowerPoint")
-        .set_file_name(suggested)
-        .add_filter("PowerPoint", &["pptx"])
-        .blocking_save_file()
-    else {
+    let dialog_app = app.clone();
+    let selection = crate::error::run_blocking(move || {
+        Ok(dialog_app
+            .dialog()
+            .file()
+            .set_title("Save PowerPoint")
+            .set_file_name(suggested)
+            .add_filter("PowerPoint", &["pptx"])
+            .blocking_save_file())
+    })
+    .await?;
+    let Some(selection) = selection else {
         return Ok(false);
     };
     let destination = selection
         .into_path()
         .map_err(|_| CommandError::new("invalid_input", "Choose a local file.", false))?;
-    save_pptx_bytes_to_path(bytes, destination)?;
-    Ok(true)
+    crate::error::run_blocking(move || {
+        save_pptx_bytes_to_path(&bytes, destination)?;
+        Ok(true)
+    })
+    .await
 }
 
 #[cfg(feature = "webdriver")]
 #[tauri::command]
 pub(crate) async fn save_pptx_bytes(
     app: AppHandle,
-    filename: String,
-    bytes: Vec<u8>,
-    use_native_dialog: Option<bool>,
+    request: IpcRequest<'_>,
 ) -> Result<bool, CommandError> {
-    save_pptx_bytes_impl(app, filename, bytes, use_native_dialog.unwrap_or(false)).await
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let filename = header("x-elef-filename")
+        .unwrap_or("presentation.pptx")
+        .to_owned();
+    let use_native_dialog = header("x-elef-use-native-dialog") == Some("true");
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err(CommandError::new(
+            "invalid_input",
+            "The presentation produced no PowerPoint bytes.",
+            false,
+        ));
+    };
+    save_pptx_bytes_impl(app, filename, bytes.to_vec(), use_native_dialog).await
 }
 
 #[cfg(not(feature = "webdriver"))]
 #[tauri::command]
 pub(crate) async fn save_pptx_bytes(
     app: AppHandle,
-    filename: String,
-    bytes: Vec<u8>,
+    request: IpcRequest<'_>,
 ) -> Result<bool, CommandError> {
-    save_pptx_bytes_impl(app, filename, bytes, false).await
+    let filename = request
+        .headers()
+        .get("x-elef-filename")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("presentation.pptx")
+        .to_owned();
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err(CommandError::new(
+            "invalid_input",
+            "The presentation produced no PowerPoint bytes.",
+            false,
+        ));
+    };
+    save_pptx_bytes_impl(app, filename, bytes.to_vec(), false).await
 }
 
 // The suggested dialog name is a bare file name: strip any directories the

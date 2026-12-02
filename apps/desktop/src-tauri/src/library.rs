@@ -40,72 +40,123 @@ pub(crate) struct AuthoringRegistryWriteResult {
     content_hash: String,
 }
 
+fn derived_library_cache_file(app: &AppHandle, root: &Path) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let app_cache = app.path().app_cache_dir().ok()?;
+    let root_key = local_store::sha256_hex(canonical_root.to_string_lossy().as_bytes());
+    Some(
+        app_cache
+            .join("library-index")
+            .join(format!("{root_key}.json")),
+    )
+}
+
 #[tauri::command]
 pub(crate) async fn choose_library_root(
     app: AppHandle,
-    state: State<'_, DesktopState>,
 ) -> Result<Option<LibraryStatus>, CommandError> {
-    let Some(selection) = app
-        .dialog()
-        .file()
-        .set_title("Choose your Elef library folder")
-        .blocking_pick_folder()
-    else {
+    let dialog_app = app.clone();
+    let selection = crate::error::run_blocking(move || {
+        Ok(dialog_app
+            .dialog()
+            .file()
+            .set_title("Choose your Elef library folder")
+            .blocking_pick_folder())
+    })
+    .await?;
+    let Some(selection) = selection else {
         return Ok(None);
     };
     let path = selection
         .into_path()
         .map_err(|_| CommandError::new("invalid_input", "Choose a local folder.", false))?;
-    let status = state.use_library(path)?;
-    persist_library_root(&app, &status.root)?;
-    Ok(Some(status))
+    let cache_file = derived_library_cache_file(&app, &path);
+    crate::error::run_blocking(move || {
+        let state = app.state::<DesktopState>();
+        let status = state.use_library_with_cache(path, cache_file)?;
+        persist_library_root(&app, &status.root)?;
+        Ok(Some(status))
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn get_library_status(
-    state: State<'_, DesktopState>,
+pub(crate) async fn get_library_status(
+    app: AppHandle,
 ) -> Result<Option<LibraryStatus>, CommandError> {
-    let root = state.root.read().expect("root state lock poisoned").clone();
-    let Some(root) = root else {
-        return Ok(None);
-    };
-    let library = state.current_library()?;
-    Ok(Some(library_status(&library, &root)?))
+    crate::error::run_blocking(move || {
+        let state = app.state::<DesktopState>();
+        #[cfg(feature = "webdriver")]
+        if state
+            .root
+            .read()
+            .expect("root state lock poisoned")
+            .is_none()
+            && let Some(root) = std::env::var_os("ELEF_E2E_LIBRARY_ROOT")
+        {
+            let path = PathBuf::from(root);
+            let cache_file = derived_library_cache_file(&app, &path);
+            state.use_library_with_cache_if_unset(path, cache_file)?;
+        }
+        #[cfg(not(feature = "webdriver"))]
+        let _ = &state;
+        if state
+            .root
+            .read()
+            .expect("root state lock poisoned")
+            .is_none()
+        {
+            restore_library_root(&app, &state);
+        }
+        let Ok((library, root)) = state.current_library_snapshot() else {
+            return Ok(None);
+        };
+        Ok(Some(library_status(&library, &root)?))
+    })
+    .await
 }
 #[tauri::command]
-pub(crate) fn read_library_config(
+pub(crate) async fn read_library_config(
     state: State<'_, DesktopState>,
 ) -> Result<LibraryConfig, CommandError> {
-    Ok(state.current_library()?.read_config()?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.read_config()?)).await
 }
 
 #[tauri::command]
-pub(crate) fn write_library_config(
+pub(crate) async fn write_library_config(
     state: State<'_, DesktopState>,
     config: LibraryConfig,
 ) -> Result<(), CommandError> {
-    state.current_library()?.write_config(&config)?;
-    Ok(())
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || {
+        library.write_config(&config)?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn read_authoring_registries(
+pub(crate) async fn read_authoring_registries(
     state: State<'_, DesktopState>,
 ) -> Result<AuthoringRegistries, CommandError> {
-    Ok(state.current_library()?.read_authoring_registries()?)
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || Ok(library.read_authoring_registries()?)).await
 }
 
 #[tauri::command]
-pub(crate) fn write_authoring_registry(
+pub(crate) async fn write_authoring_registry(
     state: State<'_, DesktopState>,
     registry: String,
     entries: Vec<serde_json::Value>,
     base_hash: String,
 ) -> Result<AuthoringRegistryWriteResult, CommandError> {
-    let content_hash = state
-        .current_library()?
-        .write_authoring_registry(&registry, &entries, &base_hash)?;
-    Ok(AuthoringRegistryWriteResult { content_hash })
+    let library = state.current_library()?;
+    crate::error::run_blocking(move || {
+        let content_hash = library.write_authoring_registry(&registry, &entries, &base_hash)?;
+        Ok(AuthoringRegistryWriteResult { content_hash })
+    })
+    .await
 }
 fn persisted_root_path(app: &AppHandle) -> Result<PathBuf, tauri::Error> {
     Ok(app.path().app_data_dir()?.join("library-root.json"))
@@ -142,7 +193,8 @@ pub(crate) fn restore_library_root(app: &AppHandle, state: &DesktopState) {
     let Some(root) = read_persisted_library_root(&path) else {
         return;
     };
-    let _ = state.use_library(root);
+    let cache_file = derived_library_cache_file(app, &root);
+    let _ = state.use_library_with_cache_if_unset(root, cache_file);
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
+import { extractMarkdownSearchHeadingLines } from "@elef/work-model"
+
 export interface WorkerRenderInput {
   kind?: string;
   source?: string;
+  works?: Array<{ source: string; mode: "document" | "presentation" }>;
   [key: string]: unknown;
 }
 
@@ -16,9 +19,11 @@ export function renderWorkerMessage(
 ) {
   const { id, input } = data || {}
   try {
-    const result = input?.kind === "markdown-block"
-      ? renderMarkdownBlock(input.source)
-      : renderPreview(input)
+    const result = input?.kind === "search-headings"
+      ? (input.works ?? []).map((work) => extractMarkdownSearchHeadingLines(work.source, work.mode))
+      : input?.kind === "markdown-block"
+        ? renderMarkdownBlock(input.source)
+        : renderPreview(input)
     return { id, result }
   } catch (error) {
     const failure = error as { code?: unknown; message?: unknown; retryable?: unknown } | null | undefined

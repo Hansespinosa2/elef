@@ -11,9 +11,9 @@
       <span class="presentation-editor-slide-label">Slide <%= slide.index + 1 %></span>
       <button type="button" data-presentation-editor-action="add-slide-after" data-slide-index="<%= slide.index %>">Add slide</button>
       <button type="button" class="presentation-editor-add-image" data-action="click->media#chooseForSlide" data-slide-index="<%= slide.index %>">Add image</button>
-      <button type="button" data-presentation-editor-action="delete-slide" data-slide-index="<%= slide.index %>"<%= " disabled" if presentation.slides.length == 1 %>>Delete</button>
+      <button type="button" data-presentation-editor-action="delete-slide" data-slide-index="<%= slide.index %>"<%= " disabled" if presentation.reader_preview_document.slides.length == 1 %>>Delete</button>
       <button type="button" data-presentation-editor-action="move-slide-up" data-slide-index="<%= slide.index %>"<%= " disabled" if slide.index.zero? %>>Move up</button>
-      <button type="button" data-presentation-editor-action="move-slide-down" data-slide-index="<%= slide.index %>"<%= " disabled" if slide.index == presentation.slides.length - 1 %>>Move down</button>
+      <button type="button" data-presentation-editor-action="move-slide-down" data-slide-index="<%= slide.index %>"<%= " disabled" if slide.index == presentation.reader_preview_document.slides.length - 1 %>>Move down</button>
     </div>
   <% end %>
   <% if margin_settings.subsection || margin_settings.section %>
