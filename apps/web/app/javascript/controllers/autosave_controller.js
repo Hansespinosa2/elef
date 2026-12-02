@@ -2138,7 +2138,14 @@ export default class extends Controller {
       } catch (error) {
         if (storageCallbackStarted || error?.code !== "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE") throw error
         let database
-        try { database = await databasePromise } catch {}
+        let settled = false
+        const opening = Promise.resolve(databasePromise).then(
+          value => { database = value; settled = true },
+          () => { settled = true }
+        )
+        await Promise.resolve()
+        if (!settled) throw error
+        await opening
         if (!database) throw error
         return this.withIndexedDbDraftLock(
           reservationKey,

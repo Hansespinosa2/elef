@@ -2399,16 +2399,13 @@ test("cleanup fences a delayed pre-submit IndexedDB write that enters after it",
     fieldTargets: [{ value: "# Pre-submit delayed write" }],
     lastDraftRequestAt: 100
   })
-  const nextSequence = writer.nextIndexedDbDraftOperationOrder.bind(writer)
-  let delayFirstSequence = true
-  writer.nextIndexedDbDraftOperationOrder = async (...args) => {
-    const order = await nextSequence(...args)
-    if (delayFirstSequence) {
-      delayFirstSequence = false
-      sequenceReserved.resolve()
-      await releaseWriter.promise
-    }
-    return order
+  const reserveOperationOrder = writer.reserveDraftOperationOrder.bind(writer)
+  const preSubmitOrder = await reserveOperationOrder(key, Promise.resolve(database))
+  assertDraftOperationOrder(preSubmitOrder, "indexedDB", 1)
+  writer.reserveDraftOperationOrder = async () => {
+    sequenceReserved.resolve()
+    await releaseWriter.promise
+    return preSubmitOrder
   }
   const cleaner = new secondAutosave.default()
 
@@ -2431,6 +2428,7 @@ test("cleanup fences a delayed pre-submit IndexedDB write that enters after it",
     assert.equal(databaseRecords.get(key).deleted, true)
     assert.equal(await cleaner.readDraft(key, Promise.resolve(database)), null)
 
+    writer.reserveDraftOperationOrder = reserveOperationOrder
     writer.fieldTargets = [{ value: "# Later edit after cleanup" }]
     assert.equal(await writer.persistLocalDraft(), true, "a later sequence resumes recovery after the conservative fence")
     assert.equal((await writer.readDraft(key, Promise.resolve(database))).snapshot, "# Later edit after cleanup")
