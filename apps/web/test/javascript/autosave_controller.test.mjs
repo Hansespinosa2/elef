@@ -913,6 +913,72 @@ test("stale session conflict and error callbacks leave current controller state 
   assert.deepEqual(status, [])
 })
 
+test("an editor replacement may finish after disconnect while its session still owns the controller", async () => {
+  const editorReady = deferred()
+  const sourceField = { name: "presentation[source]", value: "# Original" }
+  const editorHost = { editorController: null, waitForEditorController: () => editorReady.promise }
+  const form = {
+    querySelector: selector => selector === ".source-field" ? editorHost :
+      selector === '[name$="[source]"]' ? sourceField : null,
+    dispatchEvent() {}
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    fieldTargets: [sourceField],
+    active: true,
+    flowWorkId: "presentation-1",
+    delayValue: 1_000,
+    hasConflictTarget: false
+  })
+  const session = controller.createSession()
+  controller.flow = session
+  const replacement = session.replaceText("# Disk version")
+  await Promise.resolve()
+
+  controller.disconnect()
+  editorReady.resolve({ setExternalValue: value => { sourceField.value = value } })
+  await replacement
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(sourceField.value, "# Disk version")
+  assert.equal(session.disposed, true)
+})
+
+test("an editor replacement cannot write into a reconnected session", async () => {
+  const editorReady = deferred()
+  const sourceField = { name: "presentation[source]", value: "# Original" }
+  const editorHost = { editorController: null, waitForEditorController: () => editorReady.promise }
+  const form = {
+    querySelector: selector => selector === ".source-field" ? editorHost :
+      selector === '[name$="[source]"]' ? sourceField : null,
+    dispatchEvent() {}
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    fieldTargets: [sourceField],
+    active: true,
+    flowWorkId: "presentation-1",
+    delayValue: 1_000,
+    hasConflictTarget: false
+  })
+  const oldSession = controller.createSession()
+  controller.flow = oldSession
+  const replacement = oldSession.replaceText("# Stale disk version")
+  await Promise.resolve()
+
+  controller.disconnect()
+  controller.flow = {}
+  controller.active = true
+  editorReady.resolve({ setExternalValue: value => { sourceField.value = value } })
+  await assert.rejects(replacement, /Text replacement was not applied/)
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(sourceField.value, "# Original")
+  assert.equal(oldSession.disposed, true)
+})
+
 test("draft reads fall back to local storage when IndexedDB throws", async () => {
   const record = {
     key: "presentation:1:identity",
@@ -1243,6 +1309,102 @@ test("submit without Turbo clears immediately", () => {
   }
 })
 
+test("a delayed autosave cleanup cannot delete the reconnected session draft", async () => {
+  const removal = deferred()
+  let markRemovalStarted
+  const removalStarted = new Promise(resolve => { markRemovalStarted = resolve })
+  const oldSession = {}
+  const newSession = {}
+  const removed = []
+  const oldDatabase = Promise.resolve({ id: "old database" })
+  const sourceField = { value: "# Saved version" }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: oldSession,
+    fieldTargets: [sourceField],
+    localDraftKey: "document:new:/documents/new:tab-1",
+    database: oldDatabase,
+    hasSavedSinceConnect: true,
+    setStatus() {},
+    deleteDraft: async (key, database, canDelete, expectedSnapshot) => {
+      markRemovalStarted({ key, database, expectedSnapshot })
+      await removal.promise
+      if (canDelete()) removed.push(key)
+      return true
+    }
+  })
+
+  controller.handleSaveState("Saved", { dirty: false, conflict: false }, oldSession)
+  const started = await removalStarted
+  controller.flow = newSession
+  controller.localDraftKey = "document:new:/documents/new:tab-1"
+  sourceField.value = "# New edit"
+  controller.database = Promise.resolve({ id: "new database" })
+  removal.resolve()
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(started.key, "document:new:/documents/new:tab-1")
+  assert.equal(started.database, oldDatabase)
+  assert.equal(started.expectedSnapshot, "# Saved version")
+  assert.deepEqual(removed, [])
+})
+
+test("a delayed successful submit cleanup cannot delete a reconnected draft", async () => {
+  const removal = deferred()
+  let markRemovalStarted
+  const removalStarted = new Promise(resolve => { markRemovalStarted = resolve })
+  const listeners = new Map()
+  const oldSession = {}
+  const newSession = {}
+  const removed = []
+  const oldDatabase = Promise.resolve({ id: "old database" })
+  const sourceField = { value: "# Submitted version" }
+  const form = {
+    addEventListener(name, handler) { listeners.set(name, handler) },
+    removeEventListener(name, handler) {
+      if (listeners.get(name) === handler) listeners.delete(name)
+    }
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    flow: oldSession,
+    fieldTargets: [sourceField],
+    localDraftKey: "document:new:/documents/new:tab-1",
+    database: oldDatabase,
+    deleteDraft: async (key, database, canDelete, expectedSnapshot) => {
+      markRemovalStarted({ key, database, expectedSnapshot })
+      await removal.promise
+      if (canDelete()) removed.push(key)
+      return true
+    }
+  })
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { Turbo: {} } })
+
+  try {
+    controller.clearDraftAfterSuccessfulSubmit()
+    const pendingSubmitEnd = controller.pendingSubmitEnd
+    controller.flow = newSession
+    controller.localDraftKey = "document:new:/documents/new:tab-1"
+    sourceField.value = "# New draft"
+    controller.database = Promise.resolve({ id: "new database" })
+    listeners.get("turbo:submit-end")({ detail: { success: true } })
+    const started = await removalStarted
+    removal.resolve()
+    await pendingSubmitEnd
+
+    assert.equal(started.key, "document:new:/documents/new:tab-1")
+    assert.equal(started.database, oldDatabase)
+    assert.equal(started.expectedSnapshot, "# Submitted version")
+    assert.deepEqual(removed, [])
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("persisted form submit waits for pending editor writes and a forced flush", async () => {
   let releaseFlush
   const flushGate = new Promise(resolve => { releaseFlush = resolve })
@@ -1338,6 +1500,81 @@ test("pending editor submit replays when the original submit has no button", asy
   assert.deepEqual(submitCalls, [[]], "requestSubmit is called without an invalid null submitter")
 })
 
+test("an older flush cannot cancel a newer submit from the same session", async () => {
+  const oldFlush = deferred()
+  const newFlush = deferred()
+  const submitted = []
+  const form = submitForm(submitted)
+  const flow = {
+    hasPendingEditorEdits: false,
+    saving: true,
+    dirty: true,
+    pause() {},
+    resume() {},
+    flush: (() => {
+      const flushes = [oldFlush, newFlush]
+      return () => flushes.shift().promise
+    })()
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    saveEnabledValue: true,
+    pendingSubmitWasInert: null,
+    flow
+  })
+
+  controller.submit(submitEvent({ name: "old-save" }))
+  const newSubmitter = { name: "new-save" }
+  controller.submit(submitEvent(newSubmitter))
+  oldFlush.reject(new Error("older flush failed"))
+  await oldFlush.promise.catch(() => {})
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(controller.pendingSubmit, newSubmitter)
+  assert.equal(controller.pendingSubmitActive, true)
+  assert.deepEqual(submitted, [])
+
+  flow.saving = false
+  flow.dirty = false
+  newFlush.resolve({ kind: "saved" })
+  await newFlush.promise
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(submitted, [newSubmitter])
+})
+
+test("a failed editor replacement reports why a pending submit was cancelled", async () => {
+  const error = new Error("The editor change could not be applied.")
+  const submitted = []
+  const statuses = []
+  const form = submitForm(submitted)
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    saveEnabledValue: true,
+    pendingSubmitWasInert: null,
+    setStatus: text => statuses.push(text),
+    flow: {
+      hasPendingEditorEdits: false,
+      saving: true,
+      dirty: true,
+      pause() {},
+      resume() {},
+      flush: async () => ({ kind: "failed", error })
+    }
+  })
+
+  controller.submit(submitEvent({ name: "save" }))
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(controller.pendingSubmitActive, false)
+  assert.equal(controller.lastSaveError, error)
+  assert.deepEqual(statuses, [error.message])
+  assert.deepEqual(submitted, [])
+})
+
 test("reconnect restores pending submit input before resetting its saved inert state", () => {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", {
@@ -1425,6 +1662,57 @@ test("Turbo caches deferred-submit forms after restoring their input state", () 
     restoredController.connect()
     assert.equal(cachedForm.inert, false, "a fresh controller sees the state cloned by Turbo")
     restoredController.disconnect()
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument)
+    else delete globalThis.document
+  }
+})
+
+test("Turbo before-cache cancels a pending create instead of replaying it during navigation", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document")
+  const documentListeners = new Map()
+  const document = {
+    addEventListener(name, handler) { documentListeners.set(name, handler) },
+    removeEventListener(name, handler) {
+      if (documentListeners.get(name) === handler) documentListeners.delete(name)
+    }
+  }
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { Turbo: {}, location: { pathname: "/documents/new" } }
+  })
+  Object.defineProperty(globalThis, "document", { configurable: true, value: document })
+  const editorEdits = deferred()
+  const submitted = []
+  const form = submitForm(submitted)
+  let resumed = 0
+  const flow = {
+    hasPendingEditorEdits: true,
+    pause() {},
+    resume() { resumed += 1 },
+    waitForPendingEdits: () => editorEdits.promise,
+    dispose() {}
+  }
+
+  try {
+    const controller = connectAutosaveForSubmit(form, flow, false)
+    controller.submit(submitEvent({ name: "create" }))
+    assert.equal(form.inert, true)
+
+    documentListeners.get("turbo:before-cache")()
+    assert.equal(form.inert, false)
+    assert.equal(controller.pendingSubmitActive, false)
+    assert.equal(resumed, 1)
+
+    flow.hasPendingEditorEdits = false
+    editorEdits.resolve()
+    await editorEdits.promise
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(submitted, [])
+    controller.disconnect()
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window

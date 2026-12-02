@@ -32,9 +32,16 @@ export default class extends Controller {
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
+    this.pendingSubmitOperation = null
     this.pendingSubmitWasInert = null
     this.disconnecting = false
-    this.restoreSubmitInputBeforeCache = () => this.restorePendingSubmitInput()
+    this.restoreSubmitInputBeforeCache = () => {
+      if (this.pendingSubmitActive) {
+        this.cancelPendingSubmit(undefined, this.flow, this.pendingSubmitOperation)
+      } else {
+        this.restorePendingSubmitInput()
+      }
+    }
     if (typeof document !== "undefined") {
       document.addEventListener("turbo:before-cache", this.restoreSubmitInputBeforeCache)
     }
@@ -121,6 +128,7 @@ export default class extends Controller {
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
+    this.pendingSubmitOperation = null
     if (disposeSession) {
       editorFor(this.element.querySelector(".source-field"))?.detachSession?.(session)
       session?.dispose?.()
@@ -142,16 +150,18 @@ export default class extends Controller {
         this.pendingSubmit = event.submitter
         this.pendingSubmitActive = true
         this.pendingSubmitWaitsOnly = true
+        const operation = {}
+        this.pendingSubmitOperation = operation
         this.holdPendingSubmitInput()
         session.pause()
         void session.waitForPendingEdits().then(
           () => {
-            if (session !== this.flow) return
-            this.releasePendingSubmit(session)
+            if (!this.isPendingSubmitOperationCurrent(session, operation)) return
+            this.releasePendingSubmit(session, operation)
           },
           error => {
-            if (session !== this.flow) return
-            this.cancelPendingSubmit(error, session)
+            if (!this.isPendingSubmitOperationCurrent(session, operation)) return
+            this.cancelPendingSubmit(error, session, operation)
           }
         )
         return
@@ -168,14 +178,20 @@ export default class extends Controller {
     this.pendingSubmit = event.submitter
     this.pendingSubmitActive = true
     this.pendingSubmitWaitsOnly = false
+    const operation = {}
+    this.pendingSubmitOperation = operation
     if (pendingEditorEdits) this.holdPendingSubmitInput()
     void session.flush({ force: true }).then(result => {
-      if (session !== this.flow) return
-      if (result && (result.kind === "clean" || result.kind === "saved")) this.releasePendingSubmit(session)
-      else this.cancelPendingSubmit(undefined, session)
+      if (!this.isPendingSubmitOperationCurrent(session, operation)) return
+      if (result && (result.kind === "clean" || result.kind === "saved")) {
+        this.releasePendingSubmit(session, operation)
+      } else {
+        const error = result?.kind === "failed" ? result.error : undefined
+        this.cancelPendingSubmit(error, session, operation)
+      }
     }, error => {
-      if (session !== this.flow) return
-      this.cancelPendingSubmit(error, session)
+      if (!this.isPendingSubmitOperationCurrent(session, operation)) return
+      this.cancelPendingSubmit(error, session, operation)
     })
   }
 
@@ -263,7 +279,7 @@ export default class extends Controller {
           content_hash: initialRevisionBaseline
         },
         getText: () => this.isCurrentSession(session) ? this.currentSource() : initialSource,
-        setText: (source, options) => this.isCurrentSession(session)
+        setText: (source, options) => this.ownsSession(session)
           ? this.applyExternalSource(source, options, session, flowWorkId)
           : false,
         getSnapshot: () => this.isCurrentSession(session) ? this.snapshot() : initialSnapshot,
@@ -278,7 +294,7 @@ export default class extends Controller {
         onConflict: conflict => this.handleSaveConflict(conflict, session),
         onError: error => this.handleSaveError(error, session),
         materializeEdits: () => {
-          if (this.isCurrentSession(session)) this.materializeEditorEdits()
+          if (this.ownsSession(session)) this.materializeEditorEdits()
         }
       }
     })
@@ -286,7 +302,11 @@ export default class extends Controller {
   }
 
   isCurrentSession(session) {
-    return session === this.flow && this.active !== false
+    return this.ownsSession(session) && this.active !== false
+  }
+
+  ownsSession(session) {
+    return session === this.flow && session?.disposed !== true
   }
 
   currentRevisionBaseline() {
@@ -437,28 +457,36 @@ export default class extends Controller {
       this.conflictPayload = null
       this.closeConflictDialog()
     }
-    if ((this.hasSavedSinceConnect || resolvingConflict) && !details.dirty && state.startsWith("Saved")) this.clearLocalDraft()
+    if ((this.hasSavedSinceConnect || resolvingConflict) && !details.dirty && state.startsWith("Saved")) {
+      const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
+      this.clearLocalDraft(session, this.localDraftKey, this.database, snapshot)
+    }
     if (this.pendingSubmitActive && !details.dirty && state.startsWith("Saved")) {
-      setTimeout(() => this.releasePendingSubmit(session), 0)
+      const operation = this.pendingSubmitOperation
+      setTimeout(() => this.releasePendingSubmit(session, operation), 0)
     }
   }
 
-  releasePendingSubmit(session = this.flow) {
-    if (session !== this.flow) return
+  isPendingSubmitOperationCurrent(session, operation) {
+    return session === this.flow && operation === this.pendingSubmitOperation
+  }
+
+  releasePendingSubmit(session = this.flow, operation = this.pendingSubmitOperation) {
+    if (!this.isPendingSubmitOperationCurrent(session, operation)) return
     if (!this.active || !this.pendingSubmitActive) return
     if (session?.saving) {
-      setTimeout(() => this.releasePendingSubmit(session), 10)
+      setTimeout(() => this.releasePendingSubmit(session, operation), 10)
       return
     }
     if (session?.hasPendingEditorEdits) {
       void session.waitForPendingEdits().then(
         () => {
-          if (session !== this.flow) return
-          this.releasePendingSubmit(session)
+          if (!this.isPendingSubmitOperationCurrent(session, operation)) return
+          this.releasePendingSubmit(session, operation)
         },
         error => {
-          if (session !== this.flow) return
-          this.cancelPendingSubmit(error, session)
+          if (!this.isPendingSubmitOperationCurrent(session, operation)) return
+          this.cancelPendingSubmit(error, session, operation)
         }
       )
       return
@@ -471,6 +499,7 @@ export default class extends Controller {
         this.pendingSubmit = null
         this.pendingSubmitActive = false
         this.pendingSubmitWaitsOnly = false
+        this.pendingSubmitOperation = null
         session?.resume?.()
         this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
         return
@@ -481,6 +510,7 @@ export default class extends Controller {
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
+    this.pendingSubmitOperation = null
     const waitsForTurbo = keepInputBlocked && this.keepPendingSubmitInputUntilEnd()
     try {
       if (submitter) this.element.requestSubmit(submitter)
@@ -519,12 +549,13 @@ export default class extends Controller {
     return true
   }
 
-  cancelPendingSubmit(error, session = this.flow) {
-    if (session !== this.flow) return
+  cancelPendingSubmit(error, session = this.flow, operation = this.pendingSubmitOperation) {
+    if (!this.isPendingSubmitOperationCurrent(session, operation)) return
     if (!this.pendingSubmitActive) return
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
+    this.pendingSubmitOperation = null
     this.restorePendingSubmitInput()
     session?.resume?.()
     this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
@@ -570,29 +601,30 @@ export default class extends Controller {
   }
 
   async applyExternalSource(source, { id, expectedSource, preserveMetadata = false }, session = this.flow, flowWorkId = this.flowWorkId) {
-    if (!this.isCurrentSession(session)) return false
+    if (!this.ownsSession(session)) return false
     const editorHost = this.element.querySelector(".source-field")
     const current = this.conflictPayload?.current
     const applied = await applyEditorSource(source, {
       id,
       expectedSource,
-      getWorkId: () => this.isCurrentSession(session) ? flowWorkId : null,
-      getSource: () => this.isCurrentSession(session) ? this.currentSource() : null,
+      getWorkId: () => this.ownsSession(session) ? flowWorkId : null,
+      getSource: () => this.ownsSession(session) ? this.currentSource() : null,
       waitForEditor: () => waitForEditorController(editorHost, editorFor),
       materializeEdits: () => {
-        if (this.isCurrentSession(session)) this.materializeEditorEdits()
+        if (this.ownsSession(session)) this.materializeEditorEdits()
       },
       setFallback: value => {
-        if (!this.isCurrentSession(session)) return
+        if (!this.ownsSession(session)) return
         const field = this.sourceField()
         field.value = value
         field.dispatchEvent(new Event("input", { bubbles: true }))
       }
     })
-    if (!this.isCurrentSession(session)) return false
+    if (!this.ownsSession(session)) return false
     if (preserveMetadata || !applied || typeof current?.source !== "string" || current.source !== source) return applied
 
     for (const field of this.fieldTargets) {
+      if (!this.ownsSession(session)) return false
       const match = field.name?.match(/\[([^\]]+)\]$/)
       const key = match?.[1]
       if (key && key !== "source" && Object.prototype.hasOwnProperty.call(current, key)) {
@@ -682,9 +714,12 @@ export default class extends Controller {
     return this.writeDraft(record, database, () => this.isCurrentSession(session))
   }
 
-  clearLocalDraft() {
-    if (!this.localDraftKey) return Promise.resolve(false)
-    return this.deleteDraft(this.localDraftKey)
+  clearLocalDraft(session = this.flow, key = this.localDraftKey, database = this.database, expectedSnapshot = null) {
+    if (!key) return Promise.resolve(false)
+    const canDelete = () => this.flow === session || (
+      expectedSnapshot !== null && this.localDraftKey === key && this.snapshot() === expectedSnapshot
+    )
+    return this.deleteDraft(key, database, canDelete, expectedSnapshot)
   }
 
   newWorkDraftToken() {
@@ -707,8 +742,12 @@ export default class extends Controller {
   // the next keystroke.
   clearDraftAfterSuccessfulSubmit() {
     const form = this.element
+    const session = this.flow
+    const draftKey = this.localDraftKey
+    const database = this.database
+    const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
     if (typeof window.Turbo === "undefined" || !form?.addEventListener) {
-      this.clearLocalDraft()
+      this.clearLocalDraft(session, draftKey, database, snapshot)
       return
     }
     let finishSubmitEnd
@@ -720,7 +759,7 @@ export default class extends Controller {
         finishSubmitEnd()
       }
       if (submitEnd?.detail?.success) {
-        void this.clearLocalDraft().then(finish, finish)
+        void this.clearLocalDraft(session, draftKey, database, snapshot).then(finish, finish)
       } else {
         finish()
       }
@@ -933,7 +972,7 @@ export default class extends Controller {
     }
   }
 
-  async deleteDraft(key, databasePromise = this.database, canDelete = () => true) {
+  async deleteDraft(key, databasePromise = this.database, canDelete = () => true, expectedSnapshot = null) {
     let deleted = true
     try {
       const database = await databasePromise
@@ -941,12 +980,28 @@ export default class extends Controller {
       if (database) {
         if (!canDelete()) return false
         const transaction = database.transaction(STORE_NAME, "readwrite")
+        const store = transaction.objectStore(STORE_NAME)
+        let recordMatches = true
         const completed = new Promise((resolve) => {
           transaction.oncomplete = () => resolve(true)
           transaction.onabort = transaction.onerror = () => resolve(false)
         })
-        transaction.objectStore(STORE_NAME).delete(key)
+        if (expectedSnapshot === null) {
+          store.delete(key)
+        } else {
+          const request = store.get(key)
+          request.onsuccess = () => {
+            if (!canDelete()) return
+            const record = request.result
+            if (record && record.snapshot !== expectedSnapshot) {
+              recordMatches = false
+              return
+            }
+            store.delete(key)
+          }
+        }
         deleted = await completed
+        if (!recordMatches) return false
       }
     } catch (_error) {
       deleted = false
@@ -954,6 +1009,10 @@ export default class extends Controller {
 
     try {
       if (!canDelete()) return false
+      if (expectedSnapshot !== null) {
+        const localRecord = JSON.parse(window.localStorage.getItem(this.storageKey(key)) || "null")
+        if (localRecord && localRecord.snapshot !== expectedSnapshot) return false
+      }
       window.localStorage.removeItem(this.storageKey(key))
     } catch (_error) {
       deleted = false
