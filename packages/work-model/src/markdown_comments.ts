@@ -1,6 +1,6 @@
 // HTML comments are source-only notes: rendered Markdown omits them while
 // authored source keeps the bytes. CommonMark comments without a closer run
-// to the end of the document.
+// through the end of the source.
 import { GFM, parser, type BlockContext, type Element, type InlineContext, type Line, type MarkdownConfig } from "@lezer/markdown"
 import { initialFrontMatter } from "./style_vocab.js"
 import { mathSourceAt, sourceIsEscaped } from "./math_source.js"
