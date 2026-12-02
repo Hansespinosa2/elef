@@ -163,7 +163,9 @@ high-water mark across deletion and recreation. Request times are compared
 separately from that storage version, so synthetic version
 increments do not make a later request look stale. New-work drafts use a
 per-tab session token, with a `window.name` fallback that keeps the key
-tab-scoped across reloads when session storage is blocked. Captured recovery
+tab-scoped across reloads when session storage is blocked. Drafts under the
+older shared new-work key are offered for explicit recovery into the current
+tab and are never restored automatically. Captured recovery
 writes finish across reconnects; restoration waits for pending same-key work
 and revalidates the stored record under the cross-context lock after editor
 readiness, using a form snapshot captured before it waits for pending work.

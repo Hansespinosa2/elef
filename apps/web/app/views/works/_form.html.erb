@@ -92,4 +92,7 @@
     }
   } %>
   <div data-editor-form-controllers="<%= controllers.join(" ") %>" data-editor-view-config="<%= ERB::Util.html_escape(editor_host_config.to_json) %>"></div>
+  <% unless persisted %>
+    <button type="button" class="button secondary" data-autosave-target="sharedDraftRecovery" data-action="click->autosave#recoverSharedDraft" hidden>Recover a draft saved in another tab</button>
+  <% end %>
 <% end %>

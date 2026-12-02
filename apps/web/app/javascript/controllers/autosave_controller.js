@@ -179,7 +179,7 @@ function fallbackNewWorkDraftToken() {
 }
 
 export default class extends Controller {
-  static targets = ["field", "status", "retry", "conflict", "conflictMessage", "localSource", "serverSource", "mergeSource"]
+  static targets = ["field", "status", "retry", "conflict", "conflictMessage", "localSource", "serverSource", "mergeSource", "sharedDraftRecovery"]
   static values = {
     delay: { type: Number, default: 900 },
     timeout: { type: Number, default: 15000 },
@@ -193,6 +193,11 @@ export default class extends Controller {
   connect() {
     if (typeof this.pendingSubmitWasInert === "boolean") this.restorePendingSubmitInput()
     this.active = true
+    this.sharedDraftRecoveryInProgress = false
+    if (this.hasSharedDraftRecoveryTarget) {
+      this.sharedDraftRecoveryTarget.hidden = true
+      this.sharedDraftRecoveryTarget.disabled = false
+    }
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
@@ -247,6 +252,7 @@ export default class extends Controller {
       Number(draftRequestUpdatedAtByKey.get(this.localDraftKey)) || 0
     )
     this.legacyLocalDraftKey = this.hasWorkIdValue ? null : `${workKind}:new:${window.location.pathname}`
+    this.sharedLegacyLocalDraftKey = this.hasWorkIdValue ? null : `${this.legacyLocalDraftKey}:shared`
     this.database = this.openDatabase()
     this.flowWorkId = this.hasWorkIdValue ? String(this.workIdValue) : this.localDraftKey
     this.flow = null
@@ -1107,42 +1113,129 @@ export default class extends Controller {
     }
   }
 
-  // One-time migration from the pre-tab-scoping global new-work key. Returns
-  // the adopted record (or null); restore proceeds from it regardless of
-  // whether the re-key write succeeds.
+  // One-time migration from an older new-work key. By default, restore
+  // proceeds from the legacy record if re-keying fails. Explicit recovery can
+  // require the destination to hold the selected content before restoring it.
   async adoptLegacyDraft(session = this.flow, {
     draftKey = this.localDraftKey,
     legacyDraftKey = this.legacyLocalDraftKey,
-    database = this.database
+    database = this.database,
+    requireRecoverableDestination = false
   } = {}) {
     if (!legacyDraftKey || !this.isCurrentSession(session)) return null
     const legacy = await this.readDraft(legacyDraftKey, database)
     if (!this.isCurrentSession(session)) return null
     if (!legacy) return null
+    let copied = false
+    let adopted = null
     try {
-      const copied = await this.writeDraftInOrder({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
-      const adopted = await this.readDraft(draftKey, database)
-      if (adopted) {
-        // A newer per-tab record may have appeared after the initial miss.
-        // Restore that winner rather than replaying and persisting the legacy copy.
-        if (copied && sameDraftContent(adopted, legacy)) {
+      copied = await this.writeDraftInOrder({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
+    } catch {
+      // The legacy record below can still restore this visit unless the caller
+      // explicitly requires a recoverable destination.
+    }
+    try {
+      adopted = await this.readDraft(draftKey, database)
+    } catch {
+      // Preserve the legacy source if the destination cannot be verified.
+    }
+    if (adopted) {
+      // A newer per-tab record may have appeared after the initial miss.
+      // Restore that winner rather than replaying and persisting the legacy copy.
+      if (copied && sameDraftContent(adopted, legacy)) {
+        try {
           await this.deleteDraft(legacyDraftKey, database, () => true, {
             snapshot: legacy.snapshot,
             updatedAt: draftRequestUpdatedAt(legacy)
           })
+        } catch {
+          // The verified destination remains recoverable if source cleanup fails.
         }
-        return adopted
       }
-    } catch {
-      // Fall through: the legacy record below still restores this visit.
+      if (!requireRecoverableDestination || sameDraftContent(adopted, legacy)) return adopted
     }
-    return legacy
+    return requireRecoverableDestination ? null : legacy
   }
 
-  async restoreLocalDraft(session = this.flow) {
+  async offerSharedDraftRecovery(session = this.flow) {
+    const target = this.hasSharedDraftRecoveryTarget ? this.sharedDraftRecoveryTarget : null
+    const sharedDraftKey = this.sharedLegacyLocalDraftKey
+    if (!target || !sharedDraftKey || !this.isNewWork || !this.isCurrentSession(session)) return false
+    const initialSnapshot = this.snapshot()
+    const database = this.database
+    const shared = await this.readDraft(sharedDraftKey, database)
+    if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || !shared) return false
+
+    // Recheck both destinations after reading the shared key. Another form may
+    // have written a tab draft, or an unsuffixed legacy draft may have appeared
+    // while this controller was connecting.
+    const [current, legacy] = await Promise.all([
+      this.readDraft(this.localDraftKey, database),
+      this.legacyLocalDraftKey ? this.readDraft(this.legacyLocalDraftKey, database) : null
+    ])
+    if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || current || legacy) return false
+    if (typeof shared.snapshot !== "string" || !Array.isArray(shared.values) || shared.snapshot === initialSnapshot) return false
+    if (typeof shared.updatedAt === "number" && Date.now() - shared.updatedAt > NEW_WORK_DRAFT_TTL_MS) {
+      await this.deleteDraft(sharedDraftKey, database, () => this.isCurrentSession(session), {
+        snapshot: shared.snapshot,
+        updatedAt: shared.updatedAt,
+        expiresBefore: Date.now() - NEW_WORK_DRAFT_TTL_MS
+      })
+      return false
+    }
+    target.hidden = false
+    return true
+  }
+
+  async recoverSharedDraft(event) {
+    event?.preventDefault()
+    const target = this.hasSharedDraftRecoveryTarget ? this.sharedDraftRecoveryTarget : null
+    const session = this.flow
+    if (!target || !this.isNewWork || !this.isCurrentSession(session) || this.sharedDraftRecoveryInProgress) return false
+    const initialSnapshot = this.snapshot()
+    this.sharedDraftRecoveryInProgress = true
+    target.disabled = true
+    let recovered
+    try {
+      recovered = await this.adoptLegacyDraft(session, {
+        draftKey: this.localDraftKey,
+        legacyDraftKey: this.sharedLegacyLocalDraftKey,
+        database: this.database,
+        requireRecoverableDestination: true
+      })
+    } catch {
+      recovered = null
+    }
+    if (!this.isCurrentSession(session)) return false
+    if (!recovered) {
+      target.disabled = false
+      this.setStatus("Draft recovery failed; the saved draft is still available.", "error")
+      this.sharedDraftRecoveryInProgress = false
+      return false
+    }
+
+    target.hidden = true
+    if (this.snapshot() !== initialSnapshot) {
+      this.setStatus("Draft copied to this tab; your current edits were left unchanged.", "recovered")
+      this.sharedDraftRecoveryInProgress = false
+      return true
+    }
+    try {
+      await this.restoreLocalDraft(session, recovered, initialSnapshot)
+    } catch {
+      if (this.isCurrentSession(session)) {
+        this.setStatus("Draft copied for this tab. Reload this page to recover it.", "error")
+      }
+    } finally {
+      this.sharedDraftRecoveryInProgress = false
+    }
+    return true
+  }
+
+  async restoreLocalDraft(session = this.flow, recordOverride = undefined, initialSnapshotOverride = undefined) {
     if (!this.localDraftKey || !this.isCurrentSession(session)) return
     const draftKey = this.localDraftKey
-    const initialSnapshot = this.snapshot()
+    const initialSnapshot = initialSnapshotOverride === undefined ? this.snapshot() : initialSnapshotOverride
     const requestWatermark = Number(draftRequestUpdatedAtByKey.get(draftKey)) || 0
     if (pendingDraftWorkByKey.get(draftKey)?.size) {
       await waitForPendingDraftWork(draftKey)
@@ -1157,7 +1250,7 @@ export default class extends Controller {
     // draft destroys unsent work and defeats crash recovery. Freshness after
     // a successful create is handled by submit(), which clears the draft on
     // success, and abandonment is bounded by the new-work TTL below.
-    let record = await this.readDraft(draftKey, database)
+    let record = recordOverride === undefined ? await this.readDraft(draftKey, database) : recordOverride
     if (pendingDraftWorkByKey.get(draftKey)?.size ||
       (Number(draftRequestUpdatedAtByKey.get(draftKey)) || 0) > Math.max(requestWatermark, draftRequestUpdatedAt(record))) {
       record = await this.readDraftAfterPendingWork(draftKey, database)
@@ -1165,6 +1258,10 @@ export default class extends Controller {
     if (!this.isCurrentSession(session)) return
     if (!record && isNewWork) {
       record = await this.adoptLegacyDraft(session, { draftKey, legacyDraftKey, database })
+      if (!this.isCurrentSession(session)) return
+    }
+    if (!record && isNewWork) {
+      await this.offerSharedDraftRecovery(session)
       if (!this.isCurrentSession(session)) return
     }
     if (isNewWork && record && typeof record.updatedAt === "number" && Date.now() - record.updatedAt > NEW_WORK_DRAFT_TTL_MS) {

@@ -3455,6 +3455,160 @@ test("new-work restore adopts a legacy global draft once", async () => {
   assert.deepEqual(deletedKeys, [legacyKey])
 })
 
+test("shared legacy drafts are offered for explicit recovery without changing fields or scheduling saves", async () => {
+  const session = {}
+  const tabKey = "document:new:/documents/new:tab-1"
+  const legacyKey = "document:new:/documents/new"
+  const sharedKey = `${legacyKey}:shared`
+  const sourceField = {
+    name: "document[source]",
+    value: "",
+    dispatched: [],
+    dispatchEvent(event) { this.dispatched.push(event.type) }
+  }
+  const sharedRecord = { key: sharedKey, snapshot: "# Shared draft", values: ["# Shared draft"], updatedAt: Date.now() }
+  const target = { hidden: true, disabled: false }
+  const records = new Map([[sharedKey, sharedRecord]])
+  const calls = []
+  let writes = 0
+  let deletes = 0
+  let scheduledSaves = 0
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    localDraftKey: tabKey,
+    legacyLocalDraftKey: legacyKey,
+    sharedLegacyLocalDraftKey: sharedKey,
+    database: Promise.resolve(null),
+    element: { querySelector: () => null },
+    fieldTargets: [sourceField],
+    hasSharedDraftRecoveryTarget: true,
+    sharedDraftRecoveryTarget: target,
+    snapshot: () => sourceField.value,
+    readDraft: async key => {
+      calls.push(key)
+      return records.get(key) || null
+    },
+    writeDraftInOrder: async () => { writes += 1; return true },
+    deleteDraft: async () => { deletes += 1; return true },
+    scheduleSave: () => { scheduledSaves += 1 },
+    setStatus() {}
+  })
+
+  await controller.restoreLocalDraft()
+
+  assert.equal(target.hidden, false, "the shared draft appears as an explicit action")
+  assert.equal(sourceField.value, "", "the shared draft is not restored automatically")
+  assert.deepEqual(sourceField.dispatched, [])
+  assert.equal(writes, 0)
+  assert.equal(deletes, 0)
+  assert.equal(scheduledSaves, 0)
+  assert.ok(calls.includes(sharedKey))
+})
+
+test("explicit shared-draft recovery copies and verifies the tab draft before deleting the shared source", async () => {
+  const session = {}
+  const tabKey = "document:new:/documents/new:tab-1"
+  const legacyKey = "document:new:/documents/new"
+  const sharedKey = `${legacyKey}:shared`
+  const sourceField = {
+    name: "document[source]",
+    value: "",
+    dispatched: [],
+    dispatchEvent(event) { this.dispatched.push(event.type) }
+  }
+  const sharedRecord = { key: sharedKey, snapshot: "# Shared draft", values: ["# Shared draft"], updatedAt: Date.now() }
+  const records = new Map([[sharedKey, sharedRecord]])
+  const target = { hidden: true, disabled: false }
+  const status = []
+  let scheduledSaves = 0
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    localDraftKey: tabKey,
+    legacyLocalDraftKey: legacyKey,
+    sharedLegacyLocalDraftKey: sharedKey,
+    database: Promise.resolve(null),
+    element: { querySelector: () => null },
+    fieldTargets: [sourceField],
+    hasSharedDraftRecoveryTarget: true,
+    sharedDraftRecoveryTarget: target,
+    snapshot: () => sourceField.value,
+    readDraft: async key => records.get(key) || null,
+    writeDraftInOrder: async record => {
+      records.set(record.key, record)
+      return true
+    },
+    deleteDraft: async key => {
+      assert.deepEqual(records.get(tabKey), { ...sharedRecord, key: tabKey }, "the tab copy is readable before source cleanup")
+      records.delete(key)
+      return true
+    },
+    withDraftWriteLock: (_key, callback) => callback(),
+    scheduleSave: () => { scheduledSaves += 1 },
+    setStatus: text => status.push(text)
+  })
+
+  await controller.restoreLocalDraft()
+  assert.equal(target.hidden, false)
+  await controller.recoverSharedDraft({ preventDefault() {} })
+
+  assert.equal(records.has(sharedKey), false)
+  assert.equal(records.get(tabKey).snapshot, "# Shared draft")
+  assert.equal(sourceField.value, "# Shared draft")
+  assert.deepEqual(sourceField.dispatched, ["input"])
+  assert.equal(target.hidden, true)
+  assert.equal(scheduledSaves, 1)
+  assert.deepEqual(status, ["Recovered unsent changes"])
+})
+
+test("failed explicit shared-draft copy leaves the legacy record available and does not restore it", async () => {
+  const session = {}
+  const tabKey = "document:new:/documents/new:tab-1"
+  const legacyKey = "document:new:/documents/new"
+  const sharedKey = `${legacyKey}:shared`
+  const sourceField = { name: "document[source]", value: "" }
+  const sharedRecord = { key: sharedKey, snapshot: "# Shared draft", values: ["# Shared draft"], updatedAt: Date.now() }
+  const records = new Map([[sharedKey, sharedRecord]])
+  const target = { hidden: true, disabled: false }
+  const status = []
+  let deletes = 0
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    localDraftKey: tabKey,
+    legacyLocalDraftKey: legacyKey,
+    sharedLegacyLocalDraftKey: sharedKey,
+    database: Promise.resolve(null),
+    element: { querySelector: () => null },
+    fieldTargets: [sourceField],
+    hasSharedDraftRecoveryTarget: true,
+    sharedDraftRecoveryTarget: target,
+    snapshot: () => sourceField.value,
+    readDraft: async key => records.get(key) || null,
+    writeDraftInOrder: async () => false,
+    deleteDraft: async () => { deletes += 1; return true },
+    setStatus: text => status.push(text)
+  })
+
+  await controller.restoreLocalDraft()
+  await controller.recoverSharedDraft({ preventDefault() {} })
+
+  assert.equal(records.get(sharedKey), sharedRecord)
+  assert.equal(records.has(tabKey), false)
+  assert.equal(sourceField.value, "")
+  assert.equal(deletes, 0)
+  assert.equal(target.hidden, false)
+  assert.equal(target.disabled, false)
+  assert.deepEqual(status, ["Draft recovery failed; the saved draft is still available."])
+})
+
 test("new-work draft keys are scoped per browser tab", () => {
   const connectWithToken = (token) => {
     const readKeys = []
