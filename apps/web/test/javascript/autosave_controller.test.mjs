@@ -496,6 +496,92 @@ test("legacy adoption returns a newer target draft that appeared during the copy
   }
 })
 
+test("shared-draft cleanup preserves newer content even when its write started before cleanup", async () => {
+  const session = {}
+  const suffix = Date.now().toString(36)
+  const sharedKey = `document:new:/documents/new:${suffix}:shared`
+  const tabKey = `document:new:/documents/new:${suffix}:tab-1`
+  const sharedStorageKey = `elef.draft.${sharedKey}`
+  const tabStorageKey = `elef.draft.${tabKey}`
+  const startedAt = Date.now() - 10_000
+  const legacy = {
+    key: sharedKey,
+    snapshot: "# Captured shared draft",
+    values: ["# Captured shared draft"],
+    updatedAt: 100,
+    requestUpdatedAt: 100,
+    requestContextId: "first-writer",
+    operationOrder: { kind: "localStorage", sequence: 1, startedAt }
+  }
+  const newerShared = {
+    key: sharedKey,
+    snapshot: "# Newer shared draft",
+    values: ["# Newer shared draft"],
+    updatedAt: 101,
+    requestUpdatedAt: 101,
+    requestContextId: "second-writer",
+    operationOrder: { kind: "localStorage", sequence: 2, startedAt: startedAt + 1 }
+  }
+  const localRecords = new Map([[sharedStorageKey, JSON.stringify(legacy)]])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: localStorageFor(localRecords) }
+  })
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    localDraftKey: tabKey,
+    legacyLocalDraftKey: null,
+    sharedLegacyLocalDraftKey: sharedKey,
+    database: Promise.resolve(null),
+    writeDraftInOrder: async record => {
+      localRecords.set(tabStorageKey, JSON.stringify({ ...record, requestUpdatedAt: 100 }))
+      // This write began before source cleanup but committed after the initial
+      // legacy read. Its newer request version must keep it recoverable.
+      localRecords.set(sharedStorageKey, JSON.stringify(newerShared))
+      return true
+    }
+  })
+
+  try {
+    const adopted = await controller.adoptLegacyDraft(session, {
+      draftKey: tabKey,
+      legacyDraftKey: sharedKey,
+      requireRecoverableDestination: true
+    })
+
+    assert.equal(adopted.snapshot, legacy.snapshot)
+    assert.equal((await controller.readDraft(tabKey)).snapshot, legacy.snapshot)
+    assert.equal((await controller.readDraft(sharedKey)).snapshot, newerShared.snapshot)
+    assert.equal(JSON.parse(localRecords.get(sharedStorageKey)).deleted, undefined)
+
+    const expiredKey = `document:new:/documents/new:${suffix}:expired-shared`
+    const expiredStorageKey = `elef.draft.${expiredKey}`
+    const newerExpiredKeyContent = {
+      key: expiredKey,
+      snapshot: "# Refreshed shared draft",
+      values: ["# Refreshed shared draft"],
+      updatedAt: 300,
+      requestUpdatedAt: 300,
+      operationOrder: { kind: "localStorage", sequence: 1, startedAt }
+    }
+    localRecords.set(expiredStorageKey, JSON.stringify(newerExpiredKeyContent))
+    const canDelete = () => true
+    canDelete.operationOrder = { kind: "localStorage", sequence: 2, startedAt: Date.now() }
+    await controller.deleteDraftLocked(expiredKey, Promise.resolve(null), canDelete, {
+      snapshot: "# Expired shared draft",
+      updatedAt: 100,
+      expiresBefore: 200
+    })
+    assert.equal((await controller.readDraft(expiredKey)).snapshot, newerExpiredKeyContent.snapshot)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("discarding a conflict clears the captured local draft after accepting disk", async () => {
   const field = { name: "document[source]", value: "# Local version" }
   const deleted = []
@@ -3563,7 +3649,7 @@ test("explicit shared-draft recovery copies and verifies the tab draft before de
   assert.deepEqual(sourceField.dispatched, ["input"])
   assert.equal(target.hidden, true)
   assert.equal(scheduledSaves, 1)
-  assert.deepEqual(status, ["Recovered unsent changes"])
+  assert.deepEqual(status, ["Recovering previous draft…", "Recovered unsent changes"])
 })
 
 test("failed explicit shared-draft copy leaves the legacy record available and does not restore it", async () => {
@@ -3606,7 +3692,107 @@ test("failed explicit shared-draft copy leaves the legacy record available and d
   assert.equal(deletes, 0)
   assert.equal(target.hidden, false)
   assert.equal(target.disabled, false)
-  assert.deepEqual(status, ["Draft recovery failed; the saved draft is still available."])
+  assert.deepEqual(status, ["Recovering previous draft…", "Draft recovery failed; the saved draft is still available."])
+})
+
+test("Create submission waits until explicit shared-draft recovery finishes restoring the form", async () => {
+  const session = {}
+  const restoreStarted = deferred()
+  const releaseRestore = deferred()
+  const record = { key: "document:new:/documents/new:tab-1", snapshot: "# Shared", values: ["# Shared"] }
+  const target = { hidden: false, disabled: false }
+  const statuses = []
+  let sharedSourceDeleted = false
+  let cleanupCalls = 0
+  const form = {
+    inert: false,
+    dispatchEvent() {},
+    querySelector: () => null
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    saveEnabledValue: false,
+    localDraftKey: record.key,
+    sharedLegacyLocalDraftKey: "document:new:/documents/new:shared",
+    element: form,
+    fieldTargets: [],
+    hasSharedDraftRecoveryTarget: true,
+    sharedDraftRecoveryTarget: target,
+    snapshot: () => "",
+    adoptLegacyDraft: async () => {
+      sharedSourceDeleted = true
+      return record
+    },
+    restoreLocalDraft: async () => {
+      restoreStarted.resolve()
+      await releaseRestore.promise
+    },
+    clearDraftAfterSuccessfulSubmit() { cleanupCalls += 1 },
+    setStatus: text => statuses.push(text)
+  })
+
+  const recovery = controller.recoverSharedDraft({ preventDefault() {} })
+  await restoreStarted.promise
+  assert.equal(sharedSourceDeleted, true)
+  assert.equal(form.inert, true, "the form remains blocked while recovery is restoring the copied record")
+
+  const submit = { prevented: false, stopped: false, preventDefault() { this.prevented = true }, stopImmediatePropagation() { this.stopped = true } }
+  controller.submit(submit)
+  assert.equal(submit.prevented, true)
+  assert.equal(submit.stopped, true)
+  assert.equal(cleanupCalls, 0, "successful-submit cleanup cannot remove the only tab copy before restoration")
+  assert.ok(statuses.includes("Finish recovering the previous draft before saving."))
+
+  releaseRestore.resolve()
+  assert.equal(await recovery, true)
+  assert.equal(form.inert, false)
+  assert.equal(controller.sharedDraftRecoveryInProgress, false)
+  const retrySubmit = { prevented: false, stopImmediatePropagation() {}, preventDefault() { this.prevented = true } }
+  controller.submit(retrySubmit)
+  assert.equal(retrySubmit.prevented, false)
+  assert.equal(cleanupCalls, 1, "Create can proceed normally after recovery completes")
+})
+
+test("disconnect keeps the database open until explicit shared-draft recovery settles", async () => {
+  const session = {}
+  const adoptionStarted = deferred()
+  const releaseAdoption = deferred()
+  const target = { hidden: false, disabled: false }
+  let closed = 0
+  const form = { inert: false, querySelector: () => null }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    localDraftKey: "document:new:/documents/new:tab-1",
+    sharedLegacyLocalDraftKey: "document:new:/documents/new:shared",
+    database: Promise.resolve({ close() { closed += 1 } }),
+    element: form,
+    fieldTargets: [],
+    hasSharedDraftRecoveryTarget: true,
+    sharedDraftRecoveryTarget: target,
+    snapshot: () => "",
+    adoptLegacyDraft: async () => {
+      adoptionStarted.resolve()
+      return releaseAdoption.promise
+    },
+    setStatus() {}
+  })
+
+  const recovery = controller.recoverSharedDraft({ preventDefault() {} })
+  await adoptionStarted.promise
+  controller.disconnect()
+  assert.equal(form.inert, false, "disconnect restores the cached form input state")
+  assert.equal(closed, 0, "disconnect waits for recovery's IndexedDB work")
+
+  releaseAdoption.resolve(null)
+  assert.equal(await recovery, false)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(closed, 1)
 })
 
 test("new-work draft keys are scoped per browser tab", () => {

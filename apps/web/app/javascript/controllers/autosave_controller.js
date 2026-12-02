@@ -192,8 +192,10 @@ export default class extends Controller {
 
   connect() {
     if (typeof this.pendingSubmitWasInert === "boolean") this.restorePendingSubmitInput()
+    this.restoreSharedDraftRecoveryInput()
     this.active = true
     this.sharedDraftRecoveryInProgress = false
+    this.sharedDraftRecoveryPromise = null
     if (this.hasSharedDraftRecoveryTarget) {
       this.sharedDraftRecoveryTarget.hidden = true
       this.sharedDraftRecoveryTarget.disabled = false
@@ -213,6 +215,7 @@ export default class extends Controller {
       } else {
         this.restorePendingSubmitInput()
       }
+      this.restoreSharedDraftRecoveryInput()
     }
     if (typeof document !== "undefined") {
       document.addEventListener("turbo:before-cache", this.restoreSubmitInputBeforeCache)
@@ -283,15 +286,18 @@ export default class extends Controller {
 
   finishDisconnect(session, disposeSession) {
     this.active = false
+    this.restoreSharedDraftRecoveryInput()
     const database = this.database
     const closeDatabase = () => {
       if (this.database === database) this.database = null
       return Promise.resolve(database).then((opened) => opened?.close()).catch(() => {})
     }
-    // Draft adoption and successful new-work submission can each span several
-    // IndexedDB operations. Keep the handle available through both sequences.
+    // Draft adoption, explicit recovery, and successful new-work submission
+    // can each span several IndexedDB operations. Keep the handle open through
+    // those sequences.
     const pendingWork = [
       this.restorePromise,
+      this.sharedDraftRecoveryPromise,
       ...(this.pendingSubmitEnds || []),
       ...(this.pendingDraftWrites || []),
       ...(pendingDraftWorkByKey.get(this.localDraftKey) || [])
@@ -328,6 +334,13 @@ export default class extends Controller {
   // Let an outstanding PATCH finish before the explicit form submission so
   // an older autosave cannot overwrite the manually saved version.
   submit(event) {
+    if (this.sharedDraftRecoveryInProgress) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      this.element.dispatchEvent(new CustomEvent("autosave:submit-cancelled"))
+      this.setStatus("Finish recovering the previous draft before saving.")
+      return
+    }
     const session = this.flow
     if (!this.saveEnabledValue) {
       if (session?.hasPendingEditorEdits) {
@@ -1194,42 +1207,59 @@ export default class extends Controller {
     if (!target || !this.isNewWork || !this.isCurrentSession(session) || this.sharedDraftRecoveryInProgress) return false
     const initialSnapshot = this.snapshot()
     this.sharedDraftRecoveryInProgress = true
+    this.sharedDraftRecoveryWasInert = Boolean(this.element?.inert)
+    if (this.element) this.element.inert = true
     target.disabled = true
-    let recovered
-    try {
-      recovered = await this.adoptLegacyDraft(session, {
-        draftKey: this.localDraftKey,
-        legacyDraftKey: this.sharedLegacyLocalDraftKey,
-        database: this.database,
-        requireRecoverableDestination: true
-      })
-    } catch {
-      recovered = null
-    }
-    if (!this.isCurrentSession(session)) return false
-    if (!recovered) {
-      target.disabled = false
-      this.setStatus("Draft recovery failed; the saved draft is still available.")
-      this.sharedDraftRecoveryInProgress = false
-      return false
-    }
-
-    target.hidden = true
-    if (this.snapshot() !== initialSnapshot) {
-      this.setStatus("Draft copied to this tab; your current edits were left unchanged.", "recovered")
-      this.sharedDraftRecoveryInProgress = false
-      return true
-    }
-    try {
-      await this.restoreLocalDraft(session, recovered, initialSnapshot)
-    } catch {
-      if (this.isCurrentSession(session)) {
-        this.setStatus("Draft copied for this tab. Reload this page to recover it.")
+    this.setStatus("Recovering previous draft…")
+    const recoveryPromise = (async () => {
+      let recovered
+      try {
+        recovered = await this.adoptLegacyDraft(session, {
+          draftKey: this.localDraftKey,
+          legacyDraftKey: this.sharedLegacyLocalDraftKey,
+          database: this.database,
+          requireRecoverableDestination: true
+        })
+      } catch {
+        recovered = null
       }
+      if (!this.isCurrentSession(session)) return false
+      if (!recovered) {
+        target.disabled = false
+        this.setStatus("Draft recovery failed; the saved draft is still available.")
+        return false
+      }
+
+      target.hidden = true
+      if (this.snapshot() !== initialSnapshot) {
+        this.setStatus("Draft copied to this tab; your current edits were left unchanged.", "recovered")
+        return true
+      }
+      try {
+        await this.restoreLocalDraft(session, recovered, initialSnapshot)
+      } catch {
+        if (this.isCurrentSession(session)) {
+          this.setStatus("Draft copied for this tab. Reload this page to recover it.")
+        }
+      }
+      return true
+    })()
+    this.sharedDraftRecoveryPromise = recoveryPromise
+    try {
+      return await recoveryPromise
     } finally {
-      this.sharedDraftRecoveryInProgress = false
+      if (this.flow === session) {
+        if (this.sharedDraftRecoveryPromise === recoveryPromise) this.sharedDraftRecoveryPromise = null
+        this.sharedDraftRecoveryInProgress = false
+        this.restoreSharedDraftRecoveryInput()
+      }
     }
-    return true
+  }
+
+  restoreSharedDraftRecoveryInput() {
+    if (typeof this.sharedDraftRecoveryWasInert !== "boolean") return
+    if (this.element) this.element.inert = this.sharedDraftRecoveryWasInert
+    this.sharedDraftRecoveryWasInert = null
   }
 
   async restoreLocalDraft(session = this.flow, recordOverride = undefined, initialSnapshotOverride = undefined) {
@@ -2193,7 +2223,7 @@ export default class extends Controller {
       if (isDeletedDraftRecord(record)) return !expected
       if (!expected) return true
       const operationOrder = compareDraftOperationOrder(record.operationOrder, operationFence)
-      if (operationOrder !== null) return operationOrder <= 0
+      if (operationOrder !== null && operationOrder > 0) return false
       if (expiresBefore !== null) {
         const updatedAt = Number(record.updatedAt || 0)
         return record.snapshot === expected.snapshot && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
