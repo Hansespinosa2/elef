@@ -290,6 +290,7 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
   const legacy = { key: legacyKey, snapshot: "# Legacy", values: ["# Legacy"], updatedAt: 123 }
   const removedFallback = []
   const storage = new Map()
+  const databaseRecords = new Map()
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", {
     configurable: true,
@@ -307,15 +308,16 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
     transaction() {
       const transaction = {}
       const store = {
-        get() {
+        get(key) {
           const request = {}
           queueMicrotask(() => {
-            request.result = null
+            request.result = databaseRecords.get(key) || null
             request.onsuccess()
           })
           return request
         },
         put(record) {
+          databaseRecords.set(record.key, record)
           queueMicrotask(() => {
             controller.active = false
             transaction.oncomplete()
@@ -333,7 +335,7 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
     localDraftKey: tabKey,
     legacyLocalDraftKey: legacyKey,
     database: Promise.resolve(database),
-    readDraft: async key => key === legacyKey ? legacy : null,
+    readDraft: async key => key === legacyKey ? legacy : databaseRecords.get(key) || null,
     deleteDraft: async (key, databasePromise, canDelete, expectedVersion) => {
       deleteCall = { key, databasePromise, canDelete: canDelete(), expectedVersion }
       return true
@@ -343,7 +345,7 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
   try {
     const adopted = await controller.adoptLegacyDraft(session)
 
-    assert.equal(adopted, legacy)
+    assert.deepEqual(adopted, { ...legacy, key: tabKey })
     assert.equal(controller.active, false)
     assert.equal(deleteCall.key, legacyKey)
     assert.equal(deleteCall.canDelete, true)
@@ -353,6 +355,42 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
   }
+})
+
+test("legacy adoption returns a newer target draft that appeared during the copy", async () => {
+  const session = {}
+  const legacyKey = "document:new:/documents/new"
+  const targetKey = `${legacyKey}:tab-1`
+  const legacy = { key: legacyKey, snapshot: "# Legacy", values: ["# Legacy"], updatedAt: 100 }
+  const newerTarget = { key: targetKey, snapshot: "# Newer tab draft", values: ["# Newer tab draft"], updatedAt: 200 }
+  let targetRecord = null
+  let deletedLegacy
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    localDraftKey: targetKey,
+    legacyLocalDraftKey: legacyKey,
+    database: Promise.resolve(null),
+    readDraft: async key => key === legacyKey ? legacy : targetRecord,
+    writeDraft: async () => {
+      targetRecord = newerTarget
+      return true
+    },
+    deleteDraft: async (key, database, canDelete, expectedVersion) => {
+      deletedLegacy = { key, canDelete: canDelete(), expectedVersion }
+      return true
+    }
+  })
+
+  const adopted = await controller.adoptLegacyDraft(session)
+
+  assert.equal(adopted, newerTarget)
+  assert.deepEqual(deletedLegacy, {
+    key: legacyKey,
+    canDelete: true,
+    expectedVersion: { snapshot: "# Legacy", updatedAt: 100 }
+  })
 })
 
 test("discarding a conflict clears the captured local draft after accepting disk", async () => {
@@ -505,29 +543,44 @@ test("draft cleanup removes submitted and older copies from both backends but ke
   }
 })
 
-test("successful Create cleanup removes older drafts and preserves post-submit edits", async () => {
+test("successful Create cleanup waits for captured writes and preserves post-submit edits", async () => {
   const key = "document:new:/documents/new:tab-1"
   const storageKey = `elef.draft.${key}`
   const localRecords = new Map()
-  let databaseRecord = { key, snapshot: "# Earlier edit", values: ["# Earlier edit"], updatedAt: 100 }
-  let attemptedWrite
+  let databaseRecord = { key, snapshot: "# Earlier edit", values: ["# Earlier edit"], updatedAt: 99 }
+  let firstWriteRequest
+  let markFirstReadStarted
+  const firstReadStarted = new Promise(resolve => { markFirstReadStarted = resolve })
+  const attemptedWrites = []
+  let transactionCount = 0
   const listeners = new Map()
   const database = {
     transaction() {
+      const index = ++transactionCount
       const transaction = {}
       const store = {
         get() {
           const request = {}
-          queueMicrotask(() => {
-            request.result = databaseRecord
-            request.onsuccess()
-            queueMicrotask(() => transaction.oncomplete?.())
-          })
+          if (index === 1) {
+            firstWriteRequest = request
+            markFirstReadStarted()
+          } else {
+            queueMicrotask(() => {
+              request.result = databaseRecord
+              request.onsuccess()
+              if (index === 3) queueMicrotask(() => transaction.oncomplete?.())
+            })
+          }
           return request
         },
         put(record) {
-          attemptedWrite = record
-          queueMicrotask(() => transaction.onabort?.())
+          attemptedWrites.push(record)
+          if (index === 1) {
+            databaseRecord = record
+            queueMicrotask(() => transaction.oncomplete?.())
+          } else {
+            queueMicrotask(() => transaction.onabort?.())
+          }
         },
         delete() { databaseRecord = null }
       }
@@ -549,7 +602,7 @@ test("successful Create cleanup removes older drafts and preserves post-submit e
       }
     }
   })
-  const field = { value: "# Submitted edit" }
+  const field = { value: "# Earlier in-flight edit" }
   const controller = new autosave.default()
   const form = {
     addEventListener(name, listener) { listeners.set(name, listener) },
@@ -569,17 +622,16 @@ test("successful Create cleanup removes older drafts and preserves post-submit e
   })
 
   try {
-    assert.equal(await controller.persistLocalDraft(), true)
-    const fallbackRecord = JSON.parse(localRecords.get(storageKey))
-    assert.equal(fallbackRecord.snapshot, "# Submitted edit")
-    assert.ok(attemptedWrite.updatedAt > 100)
-    assert.ok(fallbackRecord.updatedAt > attemptedWrite.updatedAt)
+    const pendingEarlierWrite = controller.persistLocalDraft()
+    await firstReadStarted
 
+    field.value = "# Submitted edit"
     controller.clearDraftAfterSuccessfulSubmit()
     const submitEnd = controller.pendingSubmitEnd
     const submissionCutoff = controller.pendingCreateSubmissions[0].expectedVersion.updatedAt
     field.value = "# Edit after submitting"
-    assert.equal(await controller.persistLocalDraft(), true)
+    const pendingLaterWrite = controller.persistLocalDraft()
+    assert.equal(await pendingLaterWrite, true)
     const laterRecord = JSON.parse(localRecords.get(storageKey))
     assert.equal(laterRecord.snapshot, "# Edit after submitting")
     assert.ok(laterRecord.updatedAt > submissionCutoff)
@@ -587,9 +639,19 @@ test("successful Create cleanup removes older drafts and preserves post-submit e
     const formSubmission = {}
     listeners.get("turbo:submit-start")({ detail: { formSubmission } })
     listeners.get("turbo:submit-end")({ detail: { success: true, formSubmission } })
+    let submitFinished = false
+    submitEnd.then(() => { submitFinished = true })
+    await Promise.resolve()
+    assert.equal(submitFinished, false, "submit cleanup waits for the captured pre-submit write")
+
+    firstWriteRequest.result = databaseRecord
+    firstWriteRequest.onsuccess()
+    assert.equal(await pendingEarlierWrite, true)
+    const delayedWrite = attemptedWrites.find(record => record.snapshot === "# Earlier in-flight edit")
+    assert.ok(delayedWrite.updatedAt < submissionCutoff, "the delayed write keeps its request-time ordering")
     await submitEnd
 
-    assert.equal(databaseRecord, null, "the older IndexedDB version is removed")
+    assert.equal(databaseRecord, null, "the captured pre-submit IndexedDB version is removed")
     assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Edit after submitting", "the later fallback edit survives")
   } finally {
     Date.now = previousNow
@@ -1568,6 +1630,8 @@ test("new-work restore adopts a legacy global draft once", async () => {
   const written = []
   const deletedKeys = []
   const status = []
+  const legacyRecord = { key: legacyKey, snapshot: "# Legacy draft", values: ["# Legacy draft"], updatedAt: Date.now() }
+  let adoptedTarget = null
   const controller = new autosave.default()
   Object.assign(controller, {
     active: true,
@@ -1579,10 +1643,14 @@ test("new-work restore adopts a legacy global draft once", async () => {
     snapshot: () => sourceField.value,
     readDraft: async key => {
       reads.push(key)
-      if (key === sessionKey) return null
-      return { key: legacyKey, snapshot: "# Legacy draft", values: ["# Legacy draft"], updatedAt: Date.now() }
+      if (key === sessionKey) return adoptedTarget
+      return legacyRecord
     },
-    writeDraft: async record => { written.push(record); return true },
+    writeDraft: async record => {
+      written.push(record)
+      adoptedTarget = record
+      return true
+    },
     deleteDraft: async key => { deletedKeys.push(key); return true },
     scheduleSave() {},
     setStatus: text => status.push(text)
@@ -1590,7 +1658,7 @@ test("new-work restore adopts a legacy global draft once", async () => {
 
   await controller.restoreLocalDraft()
 
-  assert.deepEqual(reads, [sessionKey, legacyKey])
+  assert.deepEqual(reads, [sessionKey, legacyKey, sessionKey])
   assert.equal(sourceField.value, "# Legacy draft")
   assert.deepEqual(status, ["Recovered unsent changes"])
   assert.deepEqual(written.map(record => record.key), [sessionKey])
