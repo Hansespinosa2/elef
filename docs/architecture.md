@@ -144,19 +144,25 @@ can leave the session dirty.
 Web recovery drafts are browser-local and owned by the Rails autosave host.
 Same-key writes, deletes, and final restore checks use the browser Web Locks
 API when available. Without it, localStorage uses stable per-context ticket
-slots; when localStorage is unavailable, an IndexedDB lock is checked in the
-same transaction as each mutation. Mutations fail closed if no safe storage
-path can be established. Content-free deletion tombstones preserve the
-per-key storage high-water mark across deletion and recreation. Request times
-are compared separately from that storage version, so synthetic version
+slots; if localStorage is unavailable or cannot claim a slot, an IndexedDB
+lock is checked in the same transaction as each mutation. IndexedDB-locked
+mutations stay in IndexedDB. Mutations fail closed if no safe storage path can
+be established. Operations reserve a per-key order through the active shared
+lock, and successful-submit tombstones fence queued pre-submit writes.
+Content-free deletion tombstones preserve the durable per-key storage
+high-water mark across deletion and recreation. Request times are compared
+separately from that storage version, so synthetic version
 increments do not make a later request look stale. New-work drafts use a
 per-tab session token, with a `window.name` fallback that keeps the key
 tab-scoped across reloads when session storage is blocked. Captured recovery
 writes finish across reconnects; restoration waits for pending same-key work
 and revalidates the stored record under the cross-context lock after editor
-readiness. Successful form cleanup uses a fixed request-time cutoff and the
-durable stored-version boundary, so post-submit drafts are preserved even when
-their content matches the submitted snapshot or a context's request clock lags.
+readiness, using a form snapshot captured before it waits for pending work.
+Successful form cleanup reserves an operation fence at submit time and uses a
+fixed request-time cutoff plus separate per-backend stored-version boundaries.
+This blocks delayed pre-submit writes while preserving post-submit drafts when
+a context's request clock lags, and a tombstone in one backend does not hide a
+surviving draft in the other.
 Before a destructive final flush, hosts block new editor edits, await edits
 already started, flush, and keep input blocked through disposal; a clean status
 alone does not mean the editor is quiescent. A queued flush for a newer edit

@@ -425,7 +425,8 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
       ...legacy,
       key: tabKey,
       requestUpdatedAt: 123,
-      requestContextId: adopted.requestContextId
+      requestContextId: adopted.requestContextId,
+      operationOrder: { kind: "localStorage", sequence: 1 }
     })
     assert.equal(typeof adopted.requestContextId, "string")
     assert.equal(controller.active, false)
@@ -444,7 +445,7 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
 
 test("legacy adoption returns a newer target draft that appeared during the copy", async () => {
   const session = {}
-  const legacyKey = "document:new:/documents/new"
+  const legacyKey = "document:new:/documents/new:adoption-race"
   const targetKey = `${legacyKey}:tab-1`
   const legacy = { key: legacyKey, snapshot: "# Legacy", values: ["# Legacy"], updatedAt: 100 }
   const newerTarget = { key: targetKey, snapshot: "# Newer tab draft", values: ["# Newer tab draft"], updatedAt: 200 }
@@ -1139,6 +1140,77 @@ test("successful Create cleanup preserves a lagging cross-context write after dr
   }
 })
 
+test("successful Create cleanup preserves a newer localStorage draft below the IndexedDB version", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const key = "document:new:/documents/new:cross-backend-cutoff"
+  const storageKey = `elef.draft.${key}`
+  const databaseRecords = new Map([[key, {
+    key,
+    snapshot: "# Submitted",
+    values: ["# Submitted"],
+    updatedAt: 1010,
+    requestUpdatedAt: 1000,
+    requestContextId: "submit-context",
+    operationOrder: { kind: "localStorage", sequence: 0 }
+  }]])
+  const database = indexedDbFor(databaseRecords)
+  const localRecords = new Map()
+  let lockQueue = Promise.resolve()
+  const locks = {
+    request(_name, callback) {
+      const current = lockQueue.then(callback)
+      lockQueue = current.then(() => undefined, () => undefined)
+      return current
+    }
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { navigator: { locks }, localStorage: localStorageFor(localRecords) }
+  })
+  const submittingController = new autosave.default()
+  Object.assign(submittingController, { localDraftKey: key, database: Promise.resolve(database) })
+  const otherContext = new secondAutosave.default()
+  Object.assign(otherContext, { localDraftKey: key, database: Promise.resolve(null) })
+
+  try {
+    await submittingController.readDraft(key, Promise.resolve(database))
+    const operationFence = await submittingController.reserveDraftOperationOrder(key, Promise.resolve(database))
+    assert.deepEqual(operationFence, { kind: "localStorage", sequence: 1 })
+
+    assert.equal(await otherContext.writeDraftInOrder({
+      key,
+      snapshot: "# Post-submit localStorage edit",
+      values: ["# Post-submit localStorage edit"],
+      updatedAt: 1003,
+      requestUpdatedAt: 1003,
+      requestContextId: "local-only-context"
+    }, Promise.resolve(null)), true)
+    const localDraft = JSON.parse(localRecords.get(storageKey))
+    assert.equal(localDraft.updatedAt, 1003, "the independent localStorage clock is below the database version")
+    assert.equal(localDraft.operationOrder.sequence, 2)
+
+    assert.equal(await submittingController.deleteDraft(key, Promise.resolve(database), () => true, {
+      snapshot: "# Submitted",
+      updatedAt: 1004,
+      storageUpdatedAt: 1010,
+      databaseStorageUpdatedAt: 1010,
+      localStorageUpdatedAt: 0,
+      requestContextId: "submit-context",
+      operationFence
+    }), true)
+
+    const databaseTombstone = databaseRecords.get(key)
+    assert.equal(databaseTombstone.deleted, true)
+    assert.equal(databaseTombstone.scope, "fallback", "the database tombstone does not suppress the surviving local copy")
+    assert.equal(databaseTombstone.updatedAt, 1010)
+    assert.equal((await submittingController.readDraft(key, Promise.resolve(database))).snapshot, "# Post-submit localStorage edit")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("a later fractional request wins after an equal-time write gets a storage version", async () => {
   const key = "document:42:fractional-request"
   const storageKey = `elef.draft.${key}`
@@ -1308,7 +1380,12 @@ test("blocked session storage gives each tab a distinct reload-stable new-work t
 
 test("draft timestamps stay ordered across controller instances for the same key", () => {
   const previousNow = Date.now
+  const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
   Date.now = () => 100
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { timeOrigin: 100, now: () => 0 }
+  })
   const key = "document:new:/documents/new:controller-ordering-test"
   const firstController = new autosave.default()
   const reconnectedController = new autosave.default()
@@ -1321,6 +1398,8 @@ test("draft timestamps stay ordered across controller instances for the same key
     assert.ok(reconnectedWrite > firstWrite)
   } finally {
     Date.now = previousNow
+    if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
+    else delete globalThis.performance
   }
 })
 
@@ -1363,9 +1442,11 @@ test("fallback draft locks serialize writes across module contexts", async () =>
     releaseFirst.resolve()
     await Promise.all([firstWrite, secondWrite])
     assert.deepEqual(order, ["first-start", "first-end", "second-start"])
-    const releasedEntries = [...localRecords.values()].map(value => JSON.parse(value))
+    const releasedEntries = [...localRecords.entries()]
+      .filter(([key]) => key.startsWith("elef.draft-write-lock."))
+      .map(([, value]) => JSON.parse(value))
     assert.equal(releasedEntries.length, 2, "each context keeps its stable lock slot")
-    assert.ok(releasedEntries.every(entry => entry.ticket === 0 && entry.expiresAt <= Date.now()))
+    assert.ok(releasedEntries.every(entry => entry.ticket > 0 && entry.expiresAt <= Date.now()))
   } finally {
     releaseFirst.resolve()
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
@@ -1420,9 +1501,11 @@ test("fallback draft tickets serialize simultaneous lock selection", async () =>
     releaseSecond.resolve()
     await Promise.all([firstLock, secondLock])
     assert.deepEqual(order, ["second-start", "second-end", "first-start"])
-    const releasedEntries = [...localRecords.values()].map(value => JSON.parse(value))
+    const releasedEntries = [...localRecords.entries()]
+      .filter(([key]) => key.startsWith("elef.draft-write-lock."))
+      .map(([, value]) => JSON.parse(value))
     assert.equal(releasedEntries.length, 2)
-    assert.ok(releasedEntries.every(entry => entry.ticket === 0 && entry.expiresAt <= Date.now()))
+    assert.ok(releasedEntries.every(entry => entry.ticket > 0 && entry.expiresAt <= Date.now()))
   } finally {
     releaseSecond.resolve()
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
@@ -1506,6 +1589,100 @@ test("IndexedDB fallback serializes a delayed write with cleanup when localStora
     assert.equal(await cleaner.readDraft(key, Promise.resolve(database)), null)
   } finally {
     releaseRead.resolve()
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("a full localStorage lock slot falls back to IndexedDB without writing localStorage", async () => {
+  const key = "document:42:quota-indexeddb-fallback"
+  const databaseRecords = new Map()
+  const database = indexedDbFor(databaseRecords)
+  let localStorageWrites = 0
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        length: 0,
+        key: () => null,
+        getItem: () => null,
+        setItem() {
+          localStorageWrites += 1
+          const error = new Error("localStorage quota exceeded")
+          error.name = "QuotaExceededError"
+          throw error
+        }
+      }
+    }
+  })
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [{ value: "# IndexedDB recovery remains available" }],
+    lastDraftRequestAt: 100
+  })
+
+  try {
+    assert.equal(await controller.persistLocalDraft(), true)
+    assert.equal(databaseRecords.get(key).snapshot, "# IndexedDB recovery remains available")
+    assert.equal(localStorageWrites, 1, "only the failed lock claim is attempted; draft mutations stay in IndexedDB")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("cleanup fences a delayed pre-submit IndexedDB write that enters after it", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const key = "document:42:cleanup-before-delayed-write"
+  const databaseRecords = new Map()
+  const sequenceReserved = deferred()
+  const releaseWriter = deferred()
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} })
+  const writer = new autosave.default()
+  Object.assign(writer, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [{ value: "# Pre-submit delayed write" }],
+    lastDraftRequestAt: 100
+  })
+  const nextSequence = writer.nextIndexedDbDraftOperationOrder.bind(writer)
+  let delayFirstSequence = true
+  writer.nextIndexedDbDraftOperationOrder = async (...args) => {
+    const order = await nextSequence(...args)
+    if (delayFirstSequence) {
+      delayFirstSequence = false
+      sequenceReserved.resolve()
+      await releaseWriter.promise
+    }
+    return order
+  }
+  const cleaner = new secondAutosave.default()
+
+  try {
+    const delayedWrite = writer.persistLocalDraft()
+    await sequenceReserved.promise
+    const operationFence = await cleaner.reserveDraftOperationOrder(key, Promise.resolve(database))
+    assert.deepEqual(operationFence, { kind: "indexedDB", sequence: 2 })
+    assert.equal(await cleaner.deleteDraft(key, Promise.resolve(database), () => true, {
+      snapshot: "# Submitted",
+      updatedAt: 100,
+      storageUpdatedAt: 0,
+      databaseStorageUpdatedAt: 0,
+      localStorageUpdatedAt: 0,
+      operationFence
+    }), true)
+
+    releaseWriter.resolve()
+    assert.equal(await delayedWrite, false, "the earlier request cannot recreate a draft behind the cleanup fence")
+    assert.equal(databaseRecords.get(key).deleted, true)
+    assert.equal(await cleaner.readDraft(key, Promise.resolve(database)), null)
+  } finally {
+    releaseWriter.resolve()
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
   }
@@ -1637,6 +1814,48 @@ test("reconnect waits for and restores a recovery write requested by the old ses
   }
 })
 
+test("restore keeps edits made while pending draft work is finishing", async () => {
+  const key = "document:42:restore-edited-during-pending-work"
+  const pendingWrite = deferred()
+  const oldController = new autosave.default()
+  Object.assign(oldController, {
+    localDraftKey: key,
+    fieldTargets: [{ value: "# Earlier local edit" }],
+    writeDraftInOrder: () => pendingWrite.promise
+  })
+
+  const oldWrite = oldController.persistLocalDraft()
+  const session = {}
+  const field = { name: "document[source]", value: "# Original form value", dispatchEvent() {} }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    localDraftKey: key,
+    database: Promise.resolve(null),
+    element: { querySelector: () => null },
+    fieldTargets: [field],
+    snapshot: () => field.value,
+    readDraft: async () => ({
+      key,
+      snapshot: "# Older recovery copy",
+      values: ["# Older recovery copy"],
+      updatedAt: 100
+    }),
+    waitForEditorReady: async () => {},
+    scheduleSave() {},
+    setStatus() {}
+  })
+
+  const restoring = controller.restoreLocalDraft(session)
+  field.value = "# New user edit"
+  pendingWrite.resolve(true)
+  await oldWrite
+  await restoring
+
+  assert.equal(field.value, "# New user edit", "pending storage work cannot move the restore baseline past a form edit")
+})
+
 test("later request times win when storage versions tie", async () => {
   const key = "document:42:request-time-wins"
   const storageKey = `elef.draft.${key}`
@@ -1713,7 +1932,7 @@ test("later request times win when storage versions tie", async () => {
 })
 
 test("successful Create cleanup waits for captured writes and preserves post-submit edits", async () => {
-  const key = "document:new:/documents/new:tab-1"
+  const key = "document:new:/documents/new:delayed-write-fence"
   const storageKey = `elef.draft.${key}`
   const localRecords = new Map()
   let databaseRecord = { key, snapshot: "# Earlier edit", values: ["# Earlier edit"], updatedAt: 99 }
