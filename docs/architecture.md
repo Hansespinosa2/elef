@@ -186,8 +186,11 @@ tombstones and their per-backend sequence counters expire after seven idle
 days under the per-key lock. Reservations carry their own
 update time, and pruning also takes the per-key reservation lock before
 removing localStorage counters. This preserves an order already reserved by a
-writer waiting for the mutation lock. An expired tombstone stays with any
-recently reserved counter until that counter has been idle for seven days.
+writer waiting for the mutation lock. A new-work operation whose reserved
+order is more than seven days old is rejected before commit, so a suspended
+tab cannot write after its sequence metadata is pruned. An expired tombstone
+stays with any recently reserved counter until that counter has been idle for
+seven days.
 IndexedDB counters and their tombstones are checked and removed in the same
 transaction. Legacy counters without update times receive one full recovery
 lifetime before they can be removed. A newer tombstone or live record in either

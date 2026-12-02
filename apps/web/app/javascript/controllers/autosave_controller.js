@@ -107,6 +107,12 @@ function draftOperationIsAfterFence(operationOrder, fence) {
   return comparison !== null && comparison > 0
 }
 
+function draftOperationOrderExpired(key, operationOrder, now = Date.now()) {
+  const reservedAt = Number(operationOrder?.reservedAt)
+  return String(key).includes(":new:") && Number.isFinite(reservedAt) &&
+    now - reservedAt > NEW_WORK_DRAFT_TTL_MS
+}
+
 function draftDeletionTombstone(key, record, highWater = 0, scope = "all", operationFence = null) {
   const tombstone = {
     key,
@@ -2059,7 +2065,7 @@ export default class extends Controller {
     const requestLock = operationOrder => locks.request(`elef-draft:${key}`, () => {
         callbackStarted = true
         const run = order => {
-          const isLockOwner = () => true
+          const isLockOwner = () => !draftOperationOrderExpired(key, order)
           isLockOwner.operationOrder = order
           return callback(isLockOwner)
         }
@@ -2108,7 +2114,7 @@ export default class extends Controller {
         try {
           return await locks.request(`elef-draft-order:${key}`, () => {
             callbackStarted = true
-            return callback(() => true)
+            return callback(() => true, "webLocks")
           })
         } catch (error) {
           if (callbackStarted) throw error
@@ -2116,14 +2122,32 @@ export default class extends Controller {
       }
 
       const reservationKey = `__elef_draft_order_reservation__:${encodeURIComponent(key)}`
-      return await this.withFallbackStorageLock(
-        reservationKey,
-        callback,
-        databasePromise,
-        null,
-        false,
-        false
-      )
+      let storageCallbackStarted = false
+      try {
+        return await this.withFallbackStorageLock(
+          reservationKey,
+          isLockOwner => {
+            storageCallbackStarted = true
+            return callback(isLockOwner, "localStorage")
+          },
+          databasePromise,
+          null,
+          false,
+          false
+        )
+      } catch (error) {
+        if (storageCallbackStarted || error?.code !== "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE") throw error
+        let database
+        try { database = await databasePromise } catch {}
+        if (!database) throw error
+        return this.withIndexedDbDraftLock(
+          reservationKey,
+          isLockOwner => callback(isLockOwner, "indexedDB"),
+          Promise.resolve(database),
+          null,
+          false
+        )
+      }
     } finally {
       releaseQueue()
       if (draftOperationReservationQueuesByKey.get(queueKey) === current) {
@@ -2137,19 +2161,21 @@ export default class extends Controller {
     return new Promise((resolve, reject) => {
       let transaction
       let sequence = 0
+      let reservedAt = 0
       try {
         transaction = database.transaction(STORE_NAME, "readwrite")
       } catch (error) {
         reject(error)
         return
       }
-      transaction.oncomplete = () => resolve({ kind: "indexedDB", sequence })
+      transaction.oncomplete = () => resolve({ kind: "indexedDB", sequence, reservedAt })
       transaction.onabort = transaction.onerror = () => reject(new Error("Could not register browser draft operation order."))
       const store = transaction.objectStore(STORE_NAME)
       const request = store.get(sequenceKey)
       request.onsuccess = () => {
         sequence = (Number(request.result?.sequence) || 0) + 1
-        store.put({ key: sequenceKey, sequence, updatedAt: Date.now() })
+        reservedAt = Date.now()
+        store.put({ key: sequenceKey, sequence, updatedAt: reservedAt })
       }
       request.onerror = () => {
         try { transaction.abort() } catch {}
@@ -2171,8 +2197,9 @@ export default class extends Controller {
       const generation = typeof current?.generation === "string" && current.generation
         ? current.generation
         : globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      storage.setItem(sequenceKey, JSON.stringify({ generation, sequence, updatedAt: Date.now() }))
-      return { kind: "localStorage", generation, sequence }
+      const reservedAt = Date.now()
+      storage.setItem(sequenceKey, JSON.stringify({ generation, sequence, updatedAt: reservedAt }))
+      return { kind: "localStorage", generation, sequence, reservedAt }
     } catch (error) {
       const unavailable = new Error("Could not register localStorage draft operation order.", { cause: error })
       unavailable.code = "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE"
@@ -2193,10 +2220,13 @@ export default class extends Controller {
   }
 
   async reserveFallbackDraftOperationOrder(key, databasePromise = this.database) {
-    const reserveSequence = async () => {
+    const reserveSequence = async (_isLockOwner, reservationBackend) => {
+      if (reservationBackend !== "indexedDB") {
+        try {
+          return this.nextLocalStorageDraftOperationOrder(key)
+        } catch {}
+      }
       try {
-        return this.nextLocalStorageDraftOperationOrder(key)
-      } catch {
         let database
         let settled = false
         const opening = Promise.resolve(databasePromise).then(
@@ -2204,11 +2234,11 @@ export default class extends Controller {
           () => { settled = true }
         )
         await Promise.resolve()
-        if (!settled) return { kind: "unsequenced" }
+        if (!settled) return { kind: "unsequenced", reservedAt: Date.now() }
         await opening
-        if (!database) return { kind: "unsequenced" }
+        if (!database) return { kind: "unsequenced", reservedAt: Date.now() }
         return this.nextIndexedDbDraftOperationOrder(key, database)
-      }
+      } catch { return { kind: "unsequenced", reservedAt: Date.now() } }
     }
 
     try {
@@ -2217,23 +2247,21 @@ export default class extends Controller {
       // Without a shared worker, writable localStorage, or an already-open
       // IndexedDB connection, there is no cross-context order to claim.
       // Mark the operation incomparable so a later cleanup fails closed.
-      let database
-      let settled = false
-      const opening = Promise.resolve(databasePromise).then(
-        value => { database = value; settled = true },
-        () => { settled = true }
-      )
-      await Promise.resolve()
-      if (!settled) return { kind: "unsequenced" }
-      await opening
-      return database ? this.nextIndexedDbDraftOperationOrder(key, database) : { kind: "unsequenced" }
+      return { kind: "unsequenced", reservedAt: Date.now() }
     }
   }
 
   reserveDraftOperationOrder(key, databasePromise = this.database) {
     return reserveSharedDraftOperationOrder(key)
       .catch(() => null)
-      .then(sharedOrder => sharedOrder || this.reserveFallbackDraftOperationOrder(key, databasePromise))
+      .then(sharedOrder => sharedOrder
+        ? {
+            ...sharedOrder,
+            reservedAt: Number.isFinite(Number(sharedOrder.reservedAt))
+              ? Number(sharedOrder.reservedAt)
+              : Date.now()
+          }
+        : this.reserveFallbackDraftOperationOrder(key, databasePromise))
   }
 
   async withFallbackDraftWriteLock(
@@ -2335,7 +2363,8 @@ export default class extends Controller {
     }
     if (!acquired) throw new Error("Timed out waiting for the IndexedDB draft lock.")
 
-    const isLockOwner = () => !lost && leaseExpiresAt > Date.now()
+    const isLockOwner = () => !lost && leaseExpiresAt > Date.now() &&
+      !draftOperationOrderExpired(key, operationOrder)
     isLockOwner.databaseLock = { key: lockKey, token }
     isLockOwner.operationOrder = operationOrder
     let heartbeat = null
@@ -2386,7 +2415,13 @@ export default class extends Controller {
         unavailable.code = "DRAFT_LOCAL_STORAGE_LOCK_UNAVAILABLE"
         throw unavailable
       }
-      return this.withIndexedDbDraftLock(key, callback, databasePromise, sharedOperationOrder)
+      return this.withIndexedDbDraftLock(
+        key,
+        callback,
+        databasePromise,
+        sharedOperationOrder,
+        reserveOperationOrder
+      )
     }
 
     const lockPrefix = `${DRAFT_WRITE_LOCK_PREFIX}${encodeURIComponent(key)}.`
@@ -2484,7 +2519,7 @@ export default class extends Controller {
       writeEntry({ ...initialEntry, choosing: false, ticket, expiresAt: Date.now() + DRAFT_WRITE_LOCK_LEASE_MS })
 
       const isLockOwner = () => {
-        if (lost) return false
+        if (lost || draftOperationOrderExpired(key, isLockOwner.operationOrder)) return false
         let owner
         try {
           owner = currentEntry()
@@ -2521,7 +2556,8 @@ export default class extends Controller {
               await this.nextDraftOperationOrder(key, databasePromise) || {
                 kind: "localStorageTicket",
                 ticket,
-                writerId: DRAFT_WRITE_CONTEXT_ID
+                writerId: DRAFT_WRITE_CONTEXT_ID,
+                reservedAt: Date.now()
               }
           }
           if (!isLockOwner()) throw new Error("Lost the browser draft lock while registering operation order.")

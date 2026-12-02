@@ -2038,6 +2038,61 @@ test("metadata pruning retains a recently reserved order until its delayed write
   }
 })
 
+test("an expired new-work order cannot commit after its counters are pruned", async () => {
+  const now = Date.now()
+  const key = "document:new:/documents/new:expired-reservation"
+  const storageKey = `elef.draft.${key}`
+  const sequenceKey = `elef.draft-operation.${encodeURIComponent(key)}`
+  const records = new Map([
+    [storageKey, JSON.stringify({
+      key,
+      deleted: true,
+      updatedAt: now - 8 * 24 * 60 * 60 * 1000,
+      deletedAt: now - 8 * 24 * 60 * 60 * 1000
+    })],
+    [sequenceKey, JSON.stringify({
+      generation: "expired-reservation",
+      sequence: 9,
+      updatedAt: now - 8 * 24 * 60 * 60 * 1000
+    })]
+  ])
+  const databaseRecords = new Map()
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: localStorageFor(records), indexedDB: {} }
+  })
+  const controller = new autosave.default()
+  controller.database = Promise.resolve(database)
+  const oldOrder = {
+    kind: "localStorage",
+    generation: "expired-reservation",
+    sequence: 10,
+    reservedAt: now - 8 * 24 * 60 * 60 * 1000
+  }
+  controller.reserveDraftOperationOrder = async () => oldOrder
+
+  try {
+    await controller.pruneLocalDraftMetadata(true)
+    assert.equal(records.has(storageKey), false)
+    assert.equal(records.has(sequenceKey), false)
+
+    const saved = await controller.writeDraftInOrder({
+      key,
+      snapshot: "# Stale delayed write",
+      values: ["# Stale delayed write"],
+      updatedAt: now,
+      requestUpdatedAt: now
+    }, Promise.resolve(database)).catch(() => false)
+    assert.equal(saved, false)
+    assert.equal(databaseRecords.has(key), false)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("metadata pruning waits for an in-flight localStorage order reservation", async () => {
   const now = Date.now()
   const key = "document:new:/documents/new:reservation-lock-race"
@@ -2147,6 +2202,57 @@ test("metadata pruning keeps both records when IndexedDB cannot be checked", asy
     assert.equal(await controller.pruneLocalDraftMetadata(true), false)
     assert.equal(records.has(storageKey), true)
     assert.equal(records.has(sequenceKey), true)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("IndexedDB-only pruning does not reserve a sequence for its own mutation lock", async () => {
+  const now = Date.now()
+  const key = "document:new:/documents/new:indexeddb-only-prune"
+  const sequenceKey = `__elef_draft_sequence__:${encodeURIComponent(key)}`
+  const databaseRecords = new Map([
+    [key, {
+      key,
+      deleted: true,
+      updatedAt: now - 8 * 24 * 60 * 60 * 1000,
+      deletedAt: now - 8 * 24 * 60 * 60 * 1000
+    }],
+    [sequenceKey, {
+      key: sequenceKey,
+      sequence: 6,
+      updatedAt: now - 8 * 24 * 60 * 60 * 1000
+    }]
+  ])
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      indexedDB: {},
+      navigator: {},
+      localStorage: {
+        length: 0,
+        key: () => null,
+        getItem: () => null,
+        setItem() {
+          const error = new Error("localStorage quota exceeded")
+          error.name = "QuotaExceededError"
+          throw error
+        },
+        removeItem() {}
+      }
+    }
+  })
+  const controller = new autosave.default()
+  controller.database = Promise.resolve(database)
+
+  try {
+    assert.equal(await controller.pruneLocalDraftMetadata(true), true)
+    assert.equal(databaseRecords.has(key), false)
+    assert.equal(databaseRecords.has(sequenceKey), false)
+    assert.equal((await controller.nextIndexedDbDraftOperationOrder(key, database)).sequence, 1)
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
