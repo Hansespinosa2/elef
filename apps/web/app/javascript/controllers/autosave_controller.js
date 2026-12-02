@@ -239,7 +239,16 @@ export default class extends Controller {
   }
 
   discardLocal() {
-    return this.flow?.useDiskVersion() || false
+    const session = this.flow
+    const key = this.localDraftKey
+    const database = this.database
+    const discardedSnapshot = this.snapshot()
+    const result = session?.useDiskVersion()
+    if (!result) return false
+    return Promise.resolve(result).then(applied => {
+      if (!applied) return false
+      return this.clearLocalDraft(session, key, database, { snapshot: discardedSnapshot })
+    })
   }
 
   saveMergedVersion() {
@@ -716,8 +725,9 @@ export default class extends Controller {
 
   clearLocalDraft(session = this.flow, key = this.localDraftKey, database = this.database, expectedSnapshot = null) {
     if (!key) return Promise.resolve(false)
+    const snapshot = typeof expectedSnapshot === "string" ? expectedSnapshot : expectedSnapshot?.snapshot
     const canDelete = () => this.flow === session || (
-      expectedSnapshot !== null && this.localDraftKey === key && this.snapshot() === expectedSnapshot
+      snapshot !== null && snapshot !== undefined && this.localDraftKey === key && this.snapshot() === snapshot
     )
     return this.deleteDraft(key, database, canDelete, expectedSnapshot)
   }
@@ -779,9 +789,16 @@ export default class extends Controller {
     if (!this.isCurrentSession(session)) return null
     if (!legacy) return null
     try {
-      await this.writeDraft({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
-      if (!this.isCurrentSession(session)) return legacy
-      await this.deleteDraft(legacyDraftKey, database, () => this.isCurrentSession(session))
+      const copied = await this.writeDraft({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
+      if (copied) {
+        // A successful IndexedDB commit remains useful after this editor
+        // disconnects. Remove only the legacy version that was copied, while
+        // leaving a newer legacy edit intact.
+        await this.deleteDraft(legacyDraftKey, database, () => true, {
+          snapshot: legacy.snapshot,
+          updatedAt: legacy.updatedAt
+        })
+      }
     } catch {
       // Fall through: the legacy record below still restores this visit.
     }
@@ -948,13 +965,10 @@ export default class extends Controller {
           transaction.onabort = transaction.onerror = () => resolve(false)
           transaction.objectStore(STORE_NAME).put(record)
         })
-        if (!canWrite()) return false
         if (committed) {
-          try {
-            window.localStorage.removeItem(this.storageKey(record.key))
-          } catch (_error) {
-            // A newer IndexedDB record wins if an old fallback cannot be removed.
-          }
+          this.removeSupersededLocalDraft(record)
+          // Return storage-commit status separately from owner freshness. A
+          // completed copy may still need its captured legacy key cleaned up.
           return true
         }
       } catch (_error) {
@@ -972,8 +986,51 @@ export default class extends Controller {
     }
   }
 
-  async deleteDraft(key, databasePromise = this.database, canDelete = () => true, expectedSnapshot = null) {
+  removeSupersededLocalDraft(record) {
+    try {
+      const storageKey = this.storageKey(record.key)
+      const existing = JSON.parse(window.localStorage.getItem(storageKey) || "null")
+      if (!existing || existing.snapshot === record.snapshot || Number(existing.updatedAt || 0) < Number(record.updatedAt || 0)) {
+        window.localStorage.removeItem(storageKey)
+      }
+    } catch (_error) {
+      // IndexedDB remains the durable copy if fallback cleanup is unavailable.
+    }
+  }
+
+  async deleteDraft(key, databasePromise = this.database, canDelete = () => true, expectedVersion = null) {
+    const expected = typeof expectedVersion === "string"
+      ? { snapshot: expectedVersion }
+      : expectedVersion
+    let newestExpectedUpdatedAt = Number(expected?.updatedAt || 0)
+    let hasExpectedVersion = Number(expected?.updatedAt) > 0
     let deleted = true
+    const localStorageKey = this.storageKey(key)
+
+    const readLocalRecord = () => {
+      try {
+        return JSON.parse(window.localStorage.getItem(localStorageKey) || "null")
+      } catch (_error) {
+        return null
+      }
+    }
+    const shouldDelete = record => {
+      if (!record || !expected) return true
+      if (record.snapshot === expected.snapshot) {
+        hasExpectedVersion = true
+        newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(record.updatedAt || 0))
+        return true
+      }
+      const updatedAt = Number(record.updatedAt || 0)
+      return hasExpectedVersion && updatedAt > 0 && updatedAt < newestExpectedUpdatedAt
+    }
+
+    const initialLocalRecord = expected ? readLocalRecord() : null
+    if (expected && initialLocalRecord?.snapshot === expected.snapshot) {
+      hasExpectedVersion = true
+      newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(initialLocalRecord.updatedAt || 0))
+    }
+
     try {
       const database = await databasePromise
       if (!canDelete()) return false
@@ -981,27 +1038,25 @@ export default class extends Controller {
         if (!canDelete()) return false
         const transaction = database.transaction(STORE_NAME, "readwrite")
         const store = transaction.objectStore(STORE_NAME)
-        let recordMatches = true
         const completed = new Promise((resolve) => {
           transaction.oncomplete = () => resolve(true)
           transaction.onabort = transaction.onerror = () => resolve(false)
         })
-        if (expectedSnapshot === null) {
+        if (!expected) {
           store.delete(key)
         } else {
           const request = store.get(key)
           request.onsuccess = () => {
             if (!canDelete()) return
             const record = request.result
-            if (record && record.snapshot !== expectedSnapshot) {
-              recordMatches = false
-              return
+            if (record?.snapshot === expected.snapshot) {
+              hasExpectedVersion = true
+              newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(record.updatedAt || 0))
             }
-            store.delete(key)
+            if (shouldDelete(record)) store.delete(key)
           }
         }
         deleted = await completed
-        if (!recordMatches) return false
       }
     } catch (_error) {
       deleted = false
@@ -1009,11 +1064,12 @@ export default class extends Controller {
 
     try {
       if (!canDelete()) return false
-      if (expectedSnapshot !== null) {
-        const localRecord = JSON.parse(window.localStorage.getItem(this.storageKey(key)) || "null")
-        if (localRecord && localRecord.snapshot !== expectedSnapshot) return false
+      const localRecord = readLocalRecord()
+      if (localRecord?.snapshot === expected?.snapshot) {
+        hasExpectedVersion = true
+        newestExpectedUpdatedAt = Math.max(newestExpectedUpdatedAt, Number(localRecord.updatedAt || 0))
       }
-      window.localStorage.removeItem(this.storageKey(key))
+      if (shouldDelete(localRecord)) window.localStorage.removeItem(localStorageKey)
     } catch (_error) {
       deleted = false
     }

@@ -196,6 +196,161 @@ test("disconnect leaves a legacy draft intact when its restore session becomes s
   assert.equal(controller.database, null)
 })
 
+test("legacy adoption removes the copied version after its IndexedDB write commits during disconnect", async () => {
+  const session = {}
+  const legacyKey = "document:new:/documents/new"
+  const tabKey = `${legacyKey}:tab-1`
+  const legacy = { key: legacyKey, snapshot: "# Legacy", values: ["# Legacy"], updatedAt: 123 }
+  const removedFallback = []
+  const storage = new Map()
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: key => storage.get(key) || null,
+        removeItem(key) { removedFallback.push(key); storage.delete(key) },
+        setItem(key, value) { storage.set(key, value) }
+      }
+    }
+  })
+  const controller = new autosave.default()
+  let deleteCall
+  const database = {
+    transaction() {
+      const transaction = {}
+      const store = {
+        put(record) {
+          queueMicrotask(() => {
+            controller.active = false
+            transaction.oncomplete()
+          })
+          return record
+        }
+      }
+      transaction.objectStore = () => store
+      return transaction
+    }
+  }
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    localDraftKey: tabKey,
+    legacyLocalDraftKey: legacyKey,
+    database: Promise.resolve(database),
+    readDraft: async key => key === legacyKey ? legacy : null,
+    deleteDraft: async (key, databasePromise, canDelete, expectedVersion) => {
+      deleteCall = { key, databasePromise, canDelete: canDelete(), expectedVersion }
+      return true
+    }
+  })
+
+  try {
+    const adopted = await controller.adoptLegacyDraft(session)
+
+    assert.equal(adopted, legacy)
+    assert.equal(controller.active, false)
+    assert.equal(deleteCall.key, legacyKey)
+    assert.equal(deleteCall.canDelete, true)
+    assert.deepEqual(deleteCall.expectedVersion, { snapshot: "# Legacy", updatedAt: 123 })
+    assert.deepEqual(removedFallback, [`elef.draft.${tabKey}`])
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("discarding a conflict clears the captured local draft after accepting disk", async () => {
+  const field = { name: "document[source]", value: "# Local version" }
+  const deleted = []
+  const session = {
+    async useDiskVersion() {
+      field.value = "# Disk version"
+      return true
+    }
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    flow: session,
+    fieldTargets: [field],
+    localDraftKey: "document:1:legacy",
+    database: Promise.resolve({ id: "draft database" }),
+    deleteDraft: async (key, database, canDelete, expectedVersion) => {
+      deleted.push({ key, database, canDelete: canDelete(), expectedVersion })
+      return true
+    }
+  })
+
+  await controller.discardLocal()
+
+  assert.equal(deleted.length, 1)
+  assert.equal(deleted[0].key, "document:1:legacy")
+  assert.equal(deleted[0].canDelete, true)
+  assert.deepEqual(deleted[0].expectedVersion, { snapshot: "# Local version" })
+})
+
+test("draft cleanup removes submitted and older copies from both backends but keeps newer edits", async () => {
+  const key = "document:new:/documents/new:tab-1"
+  const storageKey = `elef.draft.${key}`
+  const localRecords = new Map([[storageKey, JSON.stringify({ key, snapshot: "# Submitted", updatedAt: 20 })]])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      localStorage: {
+        getItem: storageKey => localRecords.get(storageKey) || null,
+        removeItem: storageKey => localRecords.delete(storageKey),
+        setItem: (storageKey, value) => localRecords.set(storageKey, value)
+      }
+    }
+  })
+  const makeDatabase = record => {
+    let current = record
+    const deleted = []
+    return {
+      deleted,
+      current: () => current,
+      transaction() {
+        const transaction = {}
+        const store = {
+          get() {
+            const request = {}
+            queueMicrotask(() => {
+              request.result = current
+              request.onsuccess()
+              transaction.oncomplete()
+            })
+            return request
+          },
+          delete(deletedKey) {
+            deleted.push(deletedKey)
+            current = null
+          }
+        }
+        transaction.objectStore = () => store
+        return transaction
+      }
+    }
+  }
+  const controller = new autosave.default()
+
+  try {
+    const olderDatabase = makeDatabase({ key, snapshot: "# Older", updatedAt: 10 })
+    await controller.deleteDraft(key, Promise.resolve(olderDatabase), () => true, { snapshot: "# Submitted" })
+    assert.equal(olderDatabase.current(), null, "the older IndexedDB copy is removed")
+    assert.equal(localRecords.has(storageKey), false, "the submitted localStorage copy is removed")
+
+    localRecords.set(storageKey, JSON.stringify({ key, snapshot: "# Submitted", updatedAt: 20 }))
+    const newerDatabase = makeDatabase({ key, snapshot: "# Newer edit", updatedAt: 30 })
+    await controller.deleteDraft(key, Promise.resolve(newerDatabase), () => true, { snapshot: "# Submitted" })
+    assert.equal(newerDatabase.current().snapshot, "# Newer edit", "a newer IndexedDB edit survives")
+    assert.equal(localRecords.has(storageKey), false, "the submitted localStorage version is still removed")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("disconnect keeps IndexedDB open until a successful new-work submission clears its draft", async () => {
   let closed = 0
   let releaseDelete
