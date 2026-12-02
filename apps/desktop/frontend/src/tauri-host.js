@@ -7,6 +7,63 @@
 // file; import takes archive bytes through import_elef_bytes.
 import { createPortSession } from "@elef/client/port-session";
 import { extractFirstMarkdownHeading } from "@elef/work-model";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+
+const DEFAULT_ZOOM = 100
+const MIN_ZOOM = 50
+const MAX_ZOOM = 200
+const ZOOM_STEP = 10
+
+export function installDesktopZoom(target, {
+  webview = getCurrentWebview(),
+  isMac = target.navigator.userAgent.includes("Macintosh"),
+} = {}) {
+  let zoom
+  let pending = Promise.resolve()
+
+  function changeZoom(action) {
+    // Keep menu clicks and repeated keystrokes ordered across async IPC calls.
+    pending = pending.then(async () => {
+      const current = zoom ?? DEFAULT_ZOOM
+      let next
+      switch (action) {
+        case "zoom-in": next = Math.min(current + ZOOM_STEP, MAX_ZOOM); break
+        case "zoom-out": next = Math.max(current - ZOOM_STEP, MIN_ZOOM); break
+        case "reset-zoom": next = DEFAULT_ZOOM; break
+        default: return
+      }
+      if (next === zoom) return
+      await webview.setZoom(next / DEFAULT_ZOOM)
+      zoom = next
+    }).catch(error => console.error("Could not change desktop zoom", error))
+    return pending
+  }
+
+  // The native webview can retain its zoom across a full page reload.
+  void changeZoom("reset-zoom")
+
+  target.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.isComposing || event.altKey) return
+    const primaryModifier = isMac ? event.metaKey : event.ctrlKey
+    const otherModifier = isMac ? event.ctrlKey : event.metaKey
+    if (!primaryModifier || otherModifier) return
+
+    let action
+    switch (event.key) {
+      case "+":
+      case "=": action = "zoom-in"; break
+      case "-": action = "zoom-out"; break
+      case "0": action = "reset-zoom"; break
+      default: return
+    }
+    event.preventDefault()
+    event.stopPropagation()
+    void changeZoom(action)
+  }, { capture: true })
+
+  return webview.listen("desktop-zoom", event => changeZoom(event.payload))
+    .catch(error => console.error("Could not listen for desktop zoom menu actions", error))
+}
 
 export const tauriPolicy = {
   deleteProgrammatic: false,
