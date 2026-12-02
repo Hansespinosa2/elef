@@ -239,7 +239,7 @@ test("flush requests made during a write serialize later text generations", asyn
   session.dispose();
 });
 
-test("a conflict settles queued generations without retrying the stale baseline", async () => {
+test("queued generations re-read after conflict without writing to a stale baseline", async () => {
   const ports = memoryPorts();
   const originalGet = ports.getWork.bind(ports);
   let readCount = 0;
@@ -275,9 +275,10 @@ test("a conflict settles queued generations without retrying the stale baseline"
   assert.equal(firstResult.kind, "conflict");
   assert.equal(queuedResult.kind, "conflict");
   assert.equal(saveCount, 1);
+  assert.equal(readCount, 2, "the queued generation rechecks the current host snapshot");
   assert.equal((await session.flush()).kind, "conflict");
   assert.equal(saveCount, 1);
-  assert.equal(readCount, 2, "a later explicit flush rechecks the host snapshot");
+  assert.equal(readCount, 3, "a later explicit flush rechecks the host snapshot");
   session.dispose();
 });
 
@@ -624,5 +625,46 @@ test("a later flush recovers after the host returns to the compatible baseline",
   assert.equal((await session.flush()).kind, "saved");
   assert.equal(saveCount, 1);
   assert.equal(ports.text.current, "local edit\n");
+  session.dispose();
+});
+
+test("a queued generation saves when the host restores the compatible baseline", async () => {
+  const ports = memoryPorts();
+  const originalText = ports.text.current;
+  const originalRevision = ports.revision.current;
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  let releaseFirstSave!: () => void;
+  let firstSaveStarted!: () => void;
+  const firstSaveGate = new Promise<void>((resolve) => { releaseFirstSave = resolve; });
+  const started = new Promise<void>((resolve) => { firstSaveStarted = resolve; });
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    if (saveCount === 1) {
+      firstSaveStarted();
+      await firstSaveGate;
+      ports.text.current = "external edit\n";
+      ports.revision.current = "rev-external";
+      const conflict = await originalSave(...args);
+      ports.text.current = originalText;
+      ports.revision.current = originalRevision;
+      return conflict;
+    }
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("queued-conflict-recovery"));
+  await session.replaceText("first local edit\n");
+  const first = session.flush();
+  await started;
+  await session.replaceText("newer local edit\n");
+  const queued = session.flush();
+  releaseFirstSave();
+
+  const [firstResult, queuedResult] = await Promise.all([first, queued]);
+
+  assert.equal(firstResult.kind, "conflict");
+  assert.equal(queuedResult.kind, "saved");
+  assert.equal(saveCount, 2);
+  assert.equal(ports.text.current, "newer local edit\n");
   session.dispose();
 });

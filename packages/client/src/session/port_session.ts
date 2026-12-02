@@ -193,12 +193,11 @@ export async function createPortSession(
     void runFlush(active).then(
       (result) => {
         for (const waiter of waiters) waiter.resolve(result)
-        if (result.kind === "conflict") {
-          const queued = pendingFlushes.splice(0)
-          for (const waiter of queued) waiter.resolve(result)
-        }
         if (inFlight === active) inFlight = null
-        if (result.kind !== "conflict") startNextFlush()
+        // A newer generation gets its own host read after the conflicting
+        // attempt settles. It may recover if the baseline became compatible;
+        // runFlush still rejects stale baselines before attempting a write.
+        startNextFlush()
       },
       (error: unknown) => {
         const failure = toError(error)

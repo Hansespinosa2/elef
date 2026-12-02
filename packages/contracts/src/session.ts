@@ -57,8 +57,9 @@ export interface WorkSession {
   /**
    * Persist the current text. The result describes the persistence attempt(s)
    * joined by this call; edits made after their snapshot is selected may leave
-   * the session dirty. Destructive transitions must block further edits or
-   * recheck the session status before disposal.
+   * the session dirty. Before a destructive final flush, hosts must block new
+   * edits, await edits already started, and keep input blocked through dispose;
+   * a clean status alone does not mean the editor is quiescent.
    */
   flush(): Promise<FlushResult>;
   dispose(): void;
