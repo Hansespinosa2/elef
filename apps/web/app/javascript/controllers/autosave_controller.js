@@ -2872,10 +2872,13 @@ export default class extends Controller {
       ? { snapshot: expectedVersion }
       : expectedVersion
     const requestedOperationFence = await Promise.resolve(expected?.operationFence).catch(() => null)
-    const hasRequestedOperationFence = Boolean(requestedOperationFence)
-    const operationFence = requestedOperationFence?.kind === "unsequenced"
-      ? canDelete.operationOrder || requestedOperationFence
-      : requestedOperationFence || canDelete.operationOrder || null
+    const requestedOperationFenceExpired = draftOperationOrderExpired(key, requestedOperationFence)
+    const hasRequestedOperationFence = Boolean(requestedOperationFence) && !requestedOperationFenceExpired
+    const operationFence = requestedOperationFenceExpired
+      ? canDelete.operationOrder || null
+      : requestedOperationFence?.kind === "unsequenced"
+        ? canDelete.operationOrder || requestedOperationFence
+        : requestedOperationFence || canDelete.operationOrder || null
     const expiresBefore = typeof expected?.expiresBefore === "number" ? expected.expiresBefore : null
     const requestCutoff = Number(expected?.updatedAt) > 0 ? Number(expected.updatedAt) : null
     const storageCutoff = Number(expected?.storageUpdatedAt) >= 0
@@ -2914,7 +2917,7 @@ export default class extends Controller {
         const updatedAt = Number(record.updatedAt || 0)
         return sameDraftContent(record, expected) && updatedAt === Number(expected.updatedAt) && updatedAt < expiresBefore
       }
-      if (expected.successfulSubmit === true && record.snapshot === expected.snapshot &&
+      if (expected.successfulSubmit === true && hasRequestedOperationFence && record.snapshot === expected.snapshot &&
         operationOrder !== null && operationOrder < 0) return true
       // Comparable sequences are authoritative for successful-submit cleanup.
       // An incomparable record is conservatively pre-submit only when cleanup
@@ -2927,7 +2930,9 @@ export default class extends Controller {
       if (newerStoredVersion) return false
       const requestUpdatedAt = draftRequestUpdatedAt(record)
       if (record.snapshot === expected.snapshot) {
-        if (requestCutoff !== null && requestUpdatedAt > requestCutoff) return false
+        if (requestCutoff !== null && (requestUpdatedAt > requestCutoff || (
+          expected.successfulSubmit === true && requestedOperationFenceExpired && requestUpdatedAt >= requestCutoff
+        ))) return false
         hasExpectedVersion = true
         if (requestCutoff === null) newestExpectedRequestAt = Math.max(newestExpectedRequestAt, requestUpdatedAt)
         return true

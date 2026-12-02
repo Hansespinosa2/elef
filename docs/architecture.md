@@ -176,9 +176,11 @@ waits for pending same-key work and revalidates the stored record under the
 cross-context lock after editor readiness, using a form snapshot captured
 before it waits for pending work.
 Successful form cleanup reserves an operation fence at submit time. Comparable
-operation sequences decide whether a write began before or after that fence;
-legacy records without an order use the captured request cutoff and separate
-per-backend stored-version boundaries. A tombstone in one backend does not
+operation sequences decide whether a write began before or after that fence.
+When a new-work fence is older than seven days, cleanup falls back to the
+captured request cutoff and separate per-backend stored-version boundaries;
+ambiguous same-time drafts are preserved. Legacy records without an order also
+use those captured cutoffs. A tombstone in one backend does not
 hide a surviving draft in the other. Ordinary draft deletion also reserves its
 operation order before the mutation lock, so delayed earlier work stays fenced.
 Expired lock slots are removed after their lease. Tab-scoped new-work

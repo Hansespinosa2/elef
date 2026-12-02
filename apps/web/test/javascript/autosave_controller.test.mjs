@@ -1518,6 +1518,166 @@ test("successful Create retires a matching pre-submit draft despite a higher bac
   }
 })
 
+test("successful Create cleanup falls back to request versions after its new-work fence expires", async () => {
+  const startedAt = Date.now()
+  let now = startedAt
+  const originalDateNow = Date.now
+  Date.now = () => now
+  const key = "document:new:/documents/new:expired-submit-fence"
+  const storageKey = "elef.draft." + key
+  const sequenceKey = "elef.draft-operation." + encodeURIComponent(key)
+  const databaseSequenceKey = "__elef_draft_sequence__:" + encodeURIComponent(key)
+  const oldOrder = {
+    kind: "localStorage",
+    generation: "expired-submit-generation",
+    sequence: 3,
+    reservedAt: startedAt
+  }
+  const oldTimestamp = startedAt - 8 * 24 * 60 * 60 * 1000
+  const tombstone = {
+    key,
+    deleted: true,
+    scope: "all",
+    updatedAt: oldTimestamp,
+    deletedAt: oldTimestamp,
+    operationFence: oldOrder
+  }
+  const localRecords = new Map([
+    [storageKey, JSON.stringify(tombstone)],
+    [sequenceKey, JSON.stringify({ generation: oldOrder.generation, sequence: oldOrder.sequence, updatedAt: startedAt })]
+  ])
+  const databaseRecords = new Map([
+    [key, tombstone],
+    [databaseSequenceKey, { key: databaseSequenceKey, sequence: oldOrder.sequence, updatedAt: startedAt }]
+  ])
+  const database = indexedDbFor(databaseRecords)
+  const listeners = new Map()
+  const form = {
+    addEventListener(name, handler) { listeners.set(name, handler) },
+    removeEventListener(name, handler) {
+      if (listeners.get(name) === handler) listeners.delete(name)
+    }
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      Turbo: {},
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      localStorage: localStorageFor(localRecords),
+      indexedDB: {}
+    }
+  })
+  const controller = new autosave.default()
+  const source = { name: "document[source]", value: "# Submitted" }
+  Object.assign(controller, {
+    element: form,
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [source],
+    snapshot: () => source.value
+  })
+  const reserveDraftOperationOrder = controller.reserveDraftOperationOrder.bind(controller)
+  let firstReservation = true
+  controller.reserveDraftOperationOrder = (...args) => {
+    if (firstReservation) {
+      firstReservation = false
+      return Promise.resolve(oldOrder)
+    }
+    return reserveDraftOperationOrder(...args)
+  }
+
+  try {
+    controller.clearDraftAfterSuccessfulSubmit()
+    const pendingSubmitEnd = controller.pendingSubmitEnd
+    const formSubmission = {}
+    listeners.get("turbo:submit-start")({ detail: { formSubmission } })
+
+    now = startedAt + 8 * 24 * 60 * 60 * 1000
+    await controller.pruneLocalDraftMetadata(true)
+    assert.equal(localRecords.has(storageKey), false)
+    assert.equal(localRecords.has(sequenceKey), false)
+    assert.equal(databaseRecords.has(key), false)
+    assert.equal(databaseRecords.has(databaseSequenceKey), false)
+
+    source.value = "# Post-submit edit"
+    assert.equal(await controller.writeDraftInOrder({
+      key,
+      snapshot: source.value,
+      values: [source.value],
+      updatedAt: now,
+      requestUpdatedAt: now
+    }, Promise.resolve(database)), true)
+    assert.notEqual(JSON.parse(localRecords.get(sequenceKey)).generation, oldOrder.generation)
+
+    listeners.get("turbo:submit-end")({ detail: { success: true, formSubmission } })
+    await pendingSubmitEnd
+
+    assert.equal((await controller.readDraft(key, Promise.resolve(database))).snapshot, "# Post-submit edit",
+      "an expired fence cannot classify a new generation as pre-submit")
+  } finally {
+    Date.now = originalDateNow
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("an expired successful-submit fence preserves an exact draft at the request cutoff", async () => {
+  const now = Date.now()
+  const key = "document:new:/documents/new:ambiguous-submit-fence"
+  const generation = "current-generation"
+  const sequenceKey = "elef.draft-operation." + encodeURIComponent(key)
+  const currentOrder = { kind: "localStorage", generation, sequence: 1, reservedAt: now }
+  const databaseRecords = new Map([[
+    key,
+    {
+      key,
+      snapshot: "# Submitted",
+      values: ["# Submitted"],
+      updatedAt: 2000,
+      requestUpdatedAt: 500,
+      operationOrder: currentOrder
+    }
+  ]])
+  const database = indexedDbFor(databaseRecords)
+  const localRecords = new Map([[sequenceKey, JSON.stringify({ generation, sequence: 1, updatedAt: now })]])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      localStorage: localStorageFor(localRecords),
+      indexedDB: {}
+    }
+  })
+  const controller = new autosave.default()
+  const expiredFence = {
+    kind: "localStorage",
+    generation: "expired-generation",
+    sequence: 4,
+    reservedAt: now - 8 * 24 * 60 * 60 * 1000
+  }
+
+  try {
+    assert.equal(await controller.deleteDraft(key, Promise.resolve(database), () => true, {
+      snapshot: "# Submitted",
+      successfulSubmit: true,
+      updatedAt: 500,
+      storageUpdatedAt: 2000,
+      databaseStorageUpdatedAt: 2000,
+      localStorageUpdatedAt: 2000,
+      operationFence: Promise.resolve(expiredFence)
+    }), true)
+
+    assert.equal(databaseRecords.get(key).deleted, undefined,
+      "an equal request timestamp is ambiguous after the submit sequence expired")
+    assert.equal((await controller.readDraft(key, Promise.resolve(database))).snapshot, "# Submitted")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("a later fractional request wins after an equal-time write gets a storage version", async () => {
   const key = "document:42:fractional-request"
   const storageKey = `elef.draft.${key}`
