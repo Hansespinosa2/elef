@@ -1,181 +1,270 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { extractMarkdownSearchProjection, parsePortableDocumentLinks } from "@elef/work-model"
 import { createTauriHost } from "../src/tauri-host.js"
 
-// Ranking parity with the Rails WorkSearch
-// (apps/web/app/services/work_search.rb): phrase-aware clauses, diacritic-
-// insensitive matching, title 120 / heading 75 / content 40 weights (the
-// desktop keeps no alias store, so the 100-weight alias field stays empty),
-// all-clauses-must-match, 180-char excerpts, and score ordering.
-
 function folder({ id, name, kind = "document", modified_ms = 1_700_000_000_000 }) {
-  return { id, name, kind, modified_ms, warnings: [], notices: [] }
+  return { id, name, kind, modified_ms, source_file: `${kind}.md`, warnings: [] }
 }
 
-function hostWith({ folders, graph = null, snapshots = {} }) {
+test("blank queries do not cross IPC", async () => {
   const calls = []
-  const graphSources =
-    graph ?? folders.filter((entry) => entry.kind === "document").map((entry) => ({ id: entry.id }))
-  const host = createTauriHost({
-    invoke: async (command, payload) => {
-      calls.push([command, payload])
-      if (command === "list_work_folders") return folders
-      if (command === "document_graph") {
-        return graphSources.map((entry) => ({
-          id: entry.id,
-          name: folders.find((folder) => folder.id === entry.id)?.name ?? "",
-          source: entry.source ?? "",
-        }))
-      }
-      if (command === "read_source_snapshot") {
-        if (!(payload.id in snapshots)) throw new Error(`no snapshot for ${payload.id}`)
-        return { source: snapshots[payload.id], content_hash: "h1" }
-      }
-      throw new Error(`unexpected command ${command}`)
-    },
-  })
-  return { host, calls }
-}
-
-function titles(result) {
-  return result.hits.map((hit) => hit.work.title)
-}
-
-test("blank queries return no hits instead of the whole library", async () => {
-  const folders = [folder({ id: "1", name: "Anything", modified_ms: 1 })]
-  const { host } = hostWith({ folders, graph: [{ id: "1", source: "# Anything\n" }] })
-  for (const query of ["", "   ", '""']) {
+  const host = createTauriHost({ invoke: async (...args) => calls.push(args) })
+  for (const query of ["", "   "]) {
     const result = await host.search.search({ requestId: "req-blank", query })
     assert.equal(result.requestId, "req-blank")
     assert.deepEqual(result.hits, [])
   }
+  assert.deepEqual(calls, [])
 })
 
-test("nonsense query finds nothing and the request id echoes", async () => {
-  const folders = [folder({ id: "1", name: "Searchable", modified_ms: 1 })]
-  const { host } = hostWith({ folders, graph: [{ id: "1", source: "# Searchable\n" }] })
-  const found = await host.search.search({ requestId: "req-1", query: "Searchable" })
-  assert.equal(found.requestId, "req-1")
-  assert.deepEqual(titles(found), ["Searchable"])
-  const empty = await host.search.search({ requestId: "req-2", query: "no-such-work-zzz-9f8e7d6c" })
-  assert.equal(empty.requestId, "req-2")
-  assert.deepEqual(empty.hits, [])
-})
-
-test("ranks title matches above headings above content with excerpts", async () => {
-  const folders = [
-    folder({ id: "content", name: "General Notes", modified_ms: 3 }),
-    folder({ id: "heading", name: "Outline", modified_ms: 2 }),
-    folder({ id: "title", name: "RankTerm Guide", modified_ms: 1 }),
-  ]
-  const { host } = hostWith({
-    folders,
-    graph: [
-      { id: "content", source: "# Section\n\nRankTerm here" },
-      { id: "heading", source: "# RankTerm\n\nBody" },
-      { id: "title", source: "# Details\n\nBody" },
-    ],
+test("warm search sends one indexed query and maps ranked hits without source fan-out", async () => {
+  const calls = []
+  const workFolder = folder({ id: "work-a", name: "Café Guide", kind: "presentation" })
+  const host = createTauriHost({
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      if (command === "search_library") {
+        return { status: "complete", hits: [{ work_folder: workFolder, excerpt: "A matched passage" }] }
+      }
+      throw new Error(`unexpected command ${command}`)
+    },
   })
-  const result = await host.search.search({ requestId: "req-rank", query: "RankTerm" })
-  assert.deepEqual(titles(result), ["RankTerm Guide", "Outline", "General Notes"])
-  assert.equal(result.hits[0].excerpt, "RankTerm Guide")
-  assert.ok(result.hits[1].excerpt.includes("RankTerm"))
-  assert.ok(result.hits[2].excerpt.includes("RankTerm"))
+
+  const result = await host.search.search({ requestId: "req-1", query: '"matched passage"' })
+
+  assert.equal(result.requestId, "req-1")
+  assert.deepEqual(result.hits, [
+    {
+      work: {
+        id: "work-a",
+        workspaceId: "local",
+        title: "Café Guide",
+        kind: "presentation",
+        updatedAt: new Date(Number(workFolder.modified_ms)).toISOString(),
+        warnings: [],
+      },
+      excerpt: "A matched passage",
+    },
+  ])
+  assert.deepEqual(calls, [["search_library", { query: '"matched passage"', metadata: [], cursor: 0 }]])
+  assert.equal(calls.some(([command]) => command === "read_source_snapshot"), false)
+  assert.equal(calls.some(([command]) => command === "document_graph"), false)
 })
 
-test("quoted phrases match across line breaks", async () => {
-  const folders = [folder({ id: "1", name: "Survey Notes", modified_ms: 1 })]
-  const { host } = hostWith({
-    folders,
-    graph: [{ id: "1", source: "# Survey\n\nA memorable\nphrase from field research." }],
+test("cold search derives headings and portable aliases in one bounded worker batch", async () => {
+  const calls = []
+  const source = "---\nelef_aliases: [\"Previous title\"]\n---\n# Shared heading\n\nBody"
+  const workFolder = folder({ id: "work-cold", name: "Current title" })
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extract(works) {
+        return works.map(({ source: markdown, mode }) => ({
+          ...extractMarkdownSearchProjection(markdown, mode),
+          aliases: parsePortableDocumentLinks(markdown).aliases,
+        }))
+      },
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      if (command !== "search_library") throw new Error(`unexpected command ${command}`)
+      if (payload.metadata.length === 0) {
+        return {
+          status: "needs_metadata",
+          includePriorMetadata: false,
+          works: [{ workId: "work-cold", title: "Current title", kind: "document", fingerprint: "fingerprint-1", source }],
+        }
+      }
+      return { status: "complete", hits: [{ work_folder: workFolder, excerpt: "Shared heading" }] }
+    },
   })
-  const result = await host.search.search({ requestId: "req-phrase", query: '"memorable phrase"' })
-  assert.deepEqual(titles(result), ["Survey Notes"])
-})
 
-test("matches ignore diacritics and case", async () => {
-  const folders = [folder({ id: "1", name: "Café au Lait Report", modified_ms: 1 })]
-  const { host } = hostWith({
-    folders,
-    graph: [{ id: "1", source: "# Résumé\n\nNotes from Zürich" }],
-  })
-  for (const query of ["cafe", "resume", "zurich", "CAFÉ"]) {
-    const result = await host.search.search({ requestId: "req-dia", query })
-    assert.deepEqual(titles(result), ["Café au Lait Report"], `query ${query} finds the work`)
-  }
-})
+  const result = await host.search.search({ requestId: "req-cold", query: "Shared heading" })
 
-test("requires every clause to match somewhere", async () => {
-  const folders = [folder({ id: "1", name: "Alpha Beta", modified_ms: 1 })]
-  const { host } = hostWith({
-    folders,
-    graph: [{ id: "1", source: "# Gamma\n\nDelta" }],
-  })
-  const found = await host.search.search({ requestId: "req-and", query: "Alpha Delta" })
-  assert.deepEqual(titles(found), ["Alpha Beta"])
-  const missed = await host.search.search({ requestId: "req-and", query: "Alpha Epsilon" })
-  assert.deepEqual(missed.hits, [])
-})
-
-test("content excerpts center the match with ellipses", async () => {
-  const prefix = "The quick brown fox jumps over the lazy dog. ".repeat(3)
-  const suffix = " More trailing details follow at the end of the text.".repeat(3)
-  const folders = [folder({ id: "1", name: "Padded", modified_ms: 1 })]
-  const { host } = hostWith({
-    folders,
-    graph: [{ id: "1", source: `# Doc\n\n${prefix}UniqueAnchor${suffix}` }],
-  })
-  const result = await host.search.search({ requestId: "req-ctx", query: "UniqueAnchor" })
   assert.equal(result.hits.length, 1)
-  assert.ok(result.hits[0].excerpt.startsWith("…"))
-  assert.ok(result.hits[0].excerpt.endsWith("…"))
-  assert.ok(result.hits[0].excerpt.includes("UniqueAnchor"))
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0], ["search_library", { query: "Shared heading", metadata: [], cursor: 0 }])
+  const [update] = calls[1][1].metadata
+  assert.equal(update.workId, "work-cold")
+  assert.equal(update.fingerprint, "fingerprint-1")
+  assert.equal(update.headingText, "# Shared heading")
+  assert.deepEqual(update.headingCheckpoints, [{ headingTextOffset: 0, sourceOffset: source.indexOf("# Shared heading") }])
+  assert.deepEqual(update.aliases, ["Previous title"])
+  assert.equal(calls.some(([command]) => command === "read_source_snapshot"), false)
 })
 
-test("presentation sources match through the snapshot fallback", async () => {
-  const folders = [
-    folder({ id: "doc-1", name: "Doc", modified_ms: 1 }),
-    folder({ id: "pres-1", name: "Slide Deck", kind: "presentation", modified_ms: 2 }),
-  ]
-  const { host, calls } = hostWith({
-    folders,
-    graph: [{ id: "doc-1", source: "# Doc\n" }],
-    snapshots: { "pres-1": "# Deck\n\nprojector lumens calibration" },
+test("metadata batches merge with indexed hits using the Rust ranking tuple", async () => {
+  const partialFolder = folder({ id: "metadata-work", name: "Heading result" })
+  const indexedFolder = folder({ id: "indexed-work", name: "Title result" })
+  const host = createTauriHost({
+      searchHeadingWorker: { async extract(works) { return works.map(() => ({ headingText: "", headingCheckpoints: [], aliases: [] })) } },
+    invoke: async (_command, payload) => {
+      if (payload.metadata.length === 0) {
+        return {
+          status: "needs_metadata",
+          nextCursor: 1,
+          works: [{ workId: "metadata-work", fingerprint: "fingerprint", kind: "document", source: "# Heading result" }],
+          metadataHits: [{
+            work_folder: partialFolder,
+            excerpt: "heading excerpt",
+            ranking: { score: 75, updatedNs: "200", titleSortKey: "68656164696e6720726573756c74", idSortKey: "6d657461646174612d776f726b", originalPosition: 0 },
+          }],
+        }
+      }
+      return {
+        status: "complete",
+        hits: [{
+          work_folder: indexedFolder,
+          excerpt: "title excerpt",
+          ranking: { score: 120, updatedNs: "100", titleSortKey: "7469746c6520726573756c74", idSortKey: "696e64657865642d776f726b", originalPosition: 1 },
+        }],
+        metadataHits: [],
+      }
+    },
   })
-  const result = await host.search.search({ requestId: "req-pres", query: "lumens" })
-  assert.deepEqual(titles(result), ["Slide Deck"])
-  assert.ok(result.hits[0].excerpt.includes("lumens"))
-  const snapshotReads = calls
-    .filter(([command]) => command === "read_source_snapshot")
-    .map(([, payload]) => payload.id)
-  assert.deepEqual(snapshotReads, ["pres-1"])
+
+  const result = await host.search.search({ requestId: "req-merge", query: "result" })
+
+  assert.deepEqual(result.hits.map((hit) => hit.work.id), ["indexed-work", "metadata-work"])
+  assert.deepEqual(result.hits.map((hit) => hit.excerpt), ["title excerpt", "heading excerpt"])
 })
 
-test("newer works win score ties", async () => {
-  const folders = [
-    folder({ id: "old", name: "Tie A", modified_ms: 1_000 }),
-    folder({ id: "new", name: "Tie B", modified_ms: 2_000 }),
-  ]
-  const { host } = hostWith({
-    folders,
-    graph: [
-      { id: "old", source: "# A\n\nTiebreakAnchor here" },
-      { id: "new", source: "# B\n\nTiebreakAnchor here" },
-    ],
+test("metadata hits and cursor restart when the library search epoch changes", async () => {
+  const calls = []
+  const staleFolder = folder({ id: "stale-work", name: "Stale result" })
+  const currentFolder = folder({ id: "current-work", name: "Current result" })
+  let round = 0
+  const host = createTauriHost({
+    searchHeadingWorker: { async extract(works) { return works.map(() => ({ headingText: "", headingCheckpoints: [], aliases: [] })) } },
+    invoke: async (_command, payload) => {
+      calls.push(payload)
+      round += 1
+      if (round === 1) {
+        return {
+          status: "needs_metadata",
+          epoch: 10,
+          nextCursor: 4,
+          works: [{ workId: "stale-work", fingerprint: "stale", kind: "document", source: "# Stale" }],
+          metadataHits: [{ work_folder: staleFolder, excerpt: "stale" }],
+        }
+      }
+      if (round === 2) return { status: "complete", epoch: 11, hits: [] }
+      return { status: "complete", epoch: 11, hits: [{ work_folder: currentFolder, excerpt: "current" }] }
+    },
   })
-  const result = await host.search.search({ requestId: "req-tie", query: "TiebreakAnchor" })
-  assert.deepEqual(titles(result), ["Tie B", "Tie A"])
+
+  const result = await host.search.search({ requestId: "req-epoch", query: "result" })
+
+  assert.deepEqual(result.hits.map((hit) => hit.work.id), ["current-work"])
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[2], { query: "result", metadata: [], cursor: 0 })
 })
 
-test("caps results at thirty like the web caller", async () => {
-  const folders = Array.from({ length: 35 }, (_, index) =>
-    folder({ id: `batch-${index}`, name: `Batch Document ${index}`, modified_ms: index }),
-  )
-  const { host } = hostWith({
-    folders,
-    graph: folders.map((entry) => ({ id: entry.id, source: "# Source\n\nCommonKeyword" })),
+test("fallback search sends each derived metadata batch once", async () => {
+  const calls = []
+  let rounds = 0
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extract(works) {
+        return works.map(() => ({ headingText: "", headingCheckpoints: [], aliases: [] }))
+      },
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      rounds += 1
+      if (rounds === 1) {
+        return {
+          status: "needs_metadata",
+          includePriorMetadata: false,
+          nextCursor: 0,
+          works: [{ workId: "work-a", title: "A", kind: "document", fingerprint: "fingerprint-a", source: "A" }],
+        }
+      }
+      if (rounds === 2) {
+        return {
+          status: "needs_metadata",
+          includePriorMetadata: false,
+          nextCursor: 1,
+          works: [{ workId: "work-b", title: "B", kind: "document", fingerprint: "fingerprint-b", source: "B" }],
+        }
+      }
+      assert.deepEqual(payload.metadata.map(({ workId }) => workId), ["work-b"])
+      return { status: "complete", hits: [] }
+    },
   })
-  const result = await host.search.search({ requestId: "req-limit", query: "CommonKeyword" })
-  assert.equal(result.hits.length, 30)
+
+  const result = await host.search.search({ requestId: "req-fallback", query: "needle" })
+
+  assert.deepEqual(result.hits, [])
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[0][1].metadata, [])
+  assert.deepEqual(calls[1][1].metadata.map(({ workId }) => workId), ["work-a"])
+})
+
+test("metadata search advances its cursor without replaying prior batches", async () => {
+  const calls = []
+  let rounds = 0
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extract(works) {
+        return works.map(() => ({ headingText: "", headingCheckpoints: [], aliases: [] }))
+      },
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      rounds += 1
+      if (rounds === 1) {
+        return {
+          status: "needs_metadata",
+          includePriorMetadata: false,
+          nextCursor: 0,
+          works: [{ workId: "work-a", title: "A", kind: "document", fingerprint: "fingerprint-a", source: "A" }],
+        }
+      }
+      if (rounds === 2) {
+        return {
+          status: "needs_metadata",
+          includePriorMetadata: false,
+          nextCursor: 1,
+          works: [{ workId: "work-b", title: "B", kind: "document", fingerprint: "fingerprint-b", source: "B" }],
+        }
+      }
+      if (rounds === 3) {
+        return {
+          status: "needs_metadata",
+          includePriorMetadata: false,
+          nextCursor: 2,
+          works: [{ workId: "work-c", title: "C", kind: "document", fingerprint: "fingerprint-c", source: "C" }],
+        }
+      }
+      assert.equal(payload.cursor, 2)
+      assert.deepEqual(payload.metadata.map(({ workId }) => workId), ["work-c"])
+      return { status: "complete", hits: [] }
+    },
+  })
+
+  const result = await host.search.search({ requestId: "req-cursor", query: "needle" })
+
+  assert.deepEqual(result.hits, [])
+  assert.deepEqual(calls.map(([, payload]) => payload.cursor), [0, 0, 1, 2])
+  assert.deepEqual(calls.map(([, payload]) => payload.metadata.map(({ workId }) => workId)), [
+    [],
+    ["work-a"],
+    ["work-b"],
+    ["work-c"],
+  ])
+})
+
+test("search errors retain their typed command failure", async () => {
+  const expected = { code: "io_error", message: "Library unavailable", retryable: true }
+  const host = createTauriHost({
+    invoke: async () => {
+      throw expected
+    },
+  })
+  await assert.rejects(host.search.search({ requestId: "req-error", query: "term" }), (error) => {
+    assert.equal(error, expected)
+    return true
+  })
 })

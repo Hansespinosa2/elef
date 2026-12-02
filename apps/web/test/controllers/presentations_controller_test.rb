@@ -16,6 +16,36 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "# One\n\nBody\n---\n# Two", presentation.source
   end
 
+  test "legacy over-limit presentation edit and reader views use a bounded source prefix" do
+    presentation = Presentation.create!(
+      workspace: Workspace.default,
+      title: "Legacy large presentation",
+      source: "# Legacy slide\n\n#{'visible text. ' * 20}PresentationTailMarker"
+    )
+    renderer = Source::JavascriptRenderer
+    original_limit = renderer.const_get(:MAX_RENDER_BYTES)
+    renderer.send(:remove_const, :MAX_RENDER_BYTES)
+    renderer.const_set(:MAX_RENDER_BYTES, 64)
+
+    get edit_presentation_path(presentation)
+    assert_response :success
+    editor_config = editor_host_config
+    assert_equal "source", editor_config.fetch("mode")
+    assert_includes editor_config.fetch("previewHtml"), "Legacy slide"
+    refute_includes editor_config.fetch("previewHtml"), "PresentationTailMarker"
+
+    [presentation_path(presentation), present_presentation_path(presentation), print_presentation_path(presentation)].each do |path|
+      get path
+      assert_response :success
+      assert_select "[role=status]", /bounded prefix/
+      assert_includes response.body, "Legacy slide"
+      refute_includes response.body, "PresentationTailMarker"
+    end
+  ensure
+    renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
+    renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
   test "rename preserves the all-library view and rejects arbitrary destinations" do
     work = presentations(:one)
     patch rename_presentation_path(work), params: { library_view: "all", presentation: { title: "Renamed" } }
@@ -806,6 +836,37 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".lineage-node", count: Presentation.count
     assert_select ".lineage-node[data-lineage-graph-created-at]", count: Presentation.count
     assert_select ".lineage-date-axis"
+  end
+
+  test "presentation index uses materialized lineage thumbnails without MiniRacer calls" do
+    presentation = Presentation.create!(title: "Cached thumbnail", source: "# Cached title\n\nCached body")
+    assert_includes presentation.lineage_preview_html, "Cached body"
+
+    renderer = Source::JavascriptRenderer.singleton_class
+    original_call_renderer = Source::JavascriptRenderer.method(:call_renderer)
+    renderer.define_method(:call_renderer) { |*_args| raise "presentation index invoked MiniRacer" }
+    begin
+      get presentations_path
+    ensure
+      renderer.define_method(:call_renderer, original_call_renderer)
+    end
+
+    assert_response :success
+    assert_select ".lineage-node", text: /Cached thumbnail/
+    assert_select ".lineage-slide-preview .slide", text: /Cached body/
+  end
+
+  test "lineage thumbnails use current workspace appearance after settings change" do
+    workspace = Workspace.default
+    presentation = Presentation.create!(workspace: workspace, title: "Appearance update", source: "# Current appearance\n\nBody")
+    workspace.update_style_defaults(theme: "dark", typography: "technical")
+
+    get presentations_path
+
+    assert_response :success
+    assert_select ".lineage-node[data-lineage-graph-id='#{presentation.id}'] .lineage-slide-preview.slides-theme-dark.slides-typography-technical"
+    assert_select ".lineage-node[data-lineage-graph-id='#{presentation.id}'] .lineage-slide-preview.slides-theme-match", count: 0
+    assert_select ".lineage-node[data-lineage-graph-id='#{presentation.id}'] .lineage-slide-preview.slides-typography-book", count: 0
   end
 
   test "editor exposes the generic typography selector" do

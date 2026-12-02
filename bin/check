@@ -242,6 +242,10 @@ AFFECTED_RAILS_TESTS = (
     "apps/web/test/lib/source/document_test.rb apps/web/test/lib/source/block_renderer_test.rb "
     "apps/web/test/lib/authoring_registry_test.rb apps/web/test/models/presentation_test.rb "
     "apps/web/test/models/document_links_test.rb apps/web/test/models/work_test.rb "
+    "apps/web/test/controllers/documents_controller_test.rb "
+    "apps/web/test/controllers/presentations_controller_test.rb "
+    "apps/web/test/services/work_search_test.rb "
+    "apps/web/test/migrations/add_large_library_search_metadata_test.rb "
     "apps/web/test/services/presentations/pptx_export_test.rb "
     "apps/web/test/controllers/host_api_controller_test.rb"
 )

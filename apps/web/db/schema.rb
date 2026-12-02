@@ -10,9 +10,10 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_10_09_165422) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
+  enable_extension "pg_trgm" if ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
 
   create_table "active_storage_attachments", force: :cascade do |t|
     t.bigint "blob_id", null: false
@@ -68,6 +69,42 @@ ActiveRecord::Schema[8.1].define(version: 2026_10_09_165422) do
     t.index ["work_id"], name: "index_document_details_on_work_id", unique: true
   end
 
+  create_table "document_links", force: :cascade do |t|
+    t.bigint "source_work_id", null: false
+    t.bigint "workspace_id", null: false
+    t.text "target_token", null: false
+    t.text "link_title", null: false
+    t.bigint "start_offset", null: false
+    t.bigint "end_offset", null: false
+    t.string "target_token_digest", limit: 64, null: false
+    t.index ["source_work_id", "start_offset"], name: "index_document_links_on_source_and_offset"
+    t.index ["source_work_id"], name: "index_document_links_on_source_work_id"
+    t.index ["workspace_id", "target_token_digest"], name: "index_document_links_for_backlinks"
+  end
+
+  create_table "work_search_short_grams", id: false, force: :cascade do |t|
+    t.bigint "work_id", null: false
+    t.bigint "workspace_id", null: false
+    t.string "field", null: false
+    t.text "gram", null: false
+    t.index ["work_id"], name: "index_work_search_short_grams_on_work_id"
+    t.index ["workspace_id", "gram", "field", "work_id"], name: "index_work_search_short_grams_lookup"
+  end
+
+  if ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+    create_table "work_search_overflow_chunks", id: false, force: :cascade do |t|
+      t.bigint "work_id", null: false
+      t.integer "lock_version", null: false
+      t.string "field", null: false
+      t.integer "chunk_index", null: false
+      t.bigint "start_byte", null: false
+      t.text "chunk_text", null: false
+      t.boolean "is_last", null: false
+      t.index ["work_id", "lock_version", "field", "chunk_index"], name: "index_work_search_overflow_chunks_lookup", unique: true
+      t.index ["work_id", "lock_version", "field", "start_byte"], name: "index_work_search_overflow_chunks_by_offset"
+    end
+  end
+
   create_table "math_shortcuts", force: :cascade do |t|
     t.text "aliases", default: "[]", null: false
     t.boolean "built_in", default: false, null: false
@@ -77,7 +114,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_10_09_165422) do
     t.string "name", null: false
     t.string "prefix", null: false
     t.datetime "updated_at", null: false
-    t.integer "workspace_id", null: false
+    t.bigint "workspace_id", null: false
     t.index ["workspace_id", "prefix", "name"], name: "index_math_shortcuts_on_workspace_id_and_prefix_and_name", unique: true
     t.index ["workspace_id"], name: "index_math_shortcuts_on_workspace_id"
   end
@@ -102,6 +139,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_10_09_165422) do
     t.bigint "parent_work_id"
     t.datetime "updated_at", null: false
     t.index ["child_work_id"], name: "index_presentation_lineage_edges_on_child_work_id", unique: true
+    t.index ["origin_revision_id"], name: "index_presentation_lineage_edges_on_origin_revision_id"
     t.index ["parent_work_id"], name: "index_presentation_lineage_edges_on_parent_work_id"
   end
 
@@ -153,6 +191,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_10_09_165422) do
     t.bigint "work_id", null: false
     t.bigint "workspace_id", null: false
     t.index ["edit_session_id"], name: "index_work_revisions_on_edit_session_id"
+    t.index ["base_revision_id"], name: "index_work_revisions_on_base_revision_id"
+    t.index ["parent_revision_id"], name: "index_work_revisions_on_parent_revision_id"
     t.index ["work_id", "created_at"], name: "index_work_revisions_on_work_id_and_created_at"
     t.index ["work_id", "source_digest"], name: "index_work_revisions_on_work_id_and_source_digest"
     t.index ["work_id"], name: "index_work_revisions_on_work_id"
@@ -170,10 +210,42 @@ ActiveRecord::Schema[8.1].define(version: 2026_10_09_165422) do
     t.string "title", null: false
     t.datetime "updated_at", null: false
     t.bigint "workspace_id", null: false
+    t.text "search_title", default: "", null: false
+    t.text "search_sort_title", default: "", null: false
+    t.text "search_aliases", default: "", null: false
+    t.text "search_aliases_raw", default: "[]", null: false
+    t.text "search_headings", default: "", null: false
+    t.text "search_headings_raw", default: "", null: false
+    t.text "search_heading_offsets", default: "[]", null: false
+    t.text "search_content", default: "", null: false
+    t.bigint "search_source_bytes", default: 0, null: false
+    t.integer "search_overflow_mask", default: 0, null: false
+    t.integer "search_short_gram_overflow_mask", default: 0, null: false
+    t.integer "search_alias_version", default: 0, null: false
+    t.text "search_offsets", default: "[]", null: false
+    t.text "preview_warnings", default: "[]", null: false
+    t.text "document_link_tokens", default: "[]", null: false
+    t.integer "derived_metadata_version", default: 0, null: false
+    t.text "presentation_card_preview", default: "{}", null: false
     t.index ["kind"], name: "index_works_on_kind"
+    t.index ["latest_checkpoint_id"], name: "index_works_on_latest_checkpoint_id"
+    t.index ["published_release_id"], name: "index_works_on_published_release_id"
     t.index ["sample_id"], name: "index_works_on_sample_id", unique: true
+    t.index ["workspace_id", "kind", "updated_at", "id"], name: "index_works_for_library_order"
+    t.index ["workspace_id", "search_overflow_mask"], name: "index_works_for_search_overflow"
+    t.index ["workspace_id", "search_source_bytes"], name: "index_works_for_search_source_size"
+    t.index ["workspace_id", "search_short_gram_overflow_mask"], name: "index_works_for_search_short_gram_overflow"
     t.index ["workspace_id", "title"], name: "index_works_on_workspace_and_document_title", unique: true, where: "kind = 'document'"
     t.index ["workspace_id"], name: "index_works_on_workspace_id"
+  end
+
+  if ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+    %w[search_title search_aliases search_headings search_content].each do |field|
+      add_column "works", "#{field}_vector", :tsvector
+      add_index "works", ["#{field}_vector"], name: "index_works_#{field}_vector", using: :gin
+      add_index "works", [field], name: "index_works_#{field}_trgm", using: :gin,
+        opclass: { field => :gin_trgm_ops }
+    end
   end
 
   create_table "workspaces", force: :cascade do |t|
@@ -191,6 +263,13 @@ ActiveRecord::Schema[8.1].define(version: 2026_10_09_165422) do
   add_foreign_key "document_aliases", "works"
   add_foreign_key "document_aliases", "workspaces"
   add_foreign_key "document_details", "works"
+  add_foreign_key "document_links", "works", column: "source_work_id", on_delete: :cascade
+  add_foreign_key "document_links", "workspaces", on_delete: :restrict
+  add_foreign_key "work_search_short_grams", "works", on_delete: :cascade
+  add_foreign_key "work_search_short_grams", "workspaces", on_delete: :cascade
+  if ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+    add_foreign_key "work_search_overflow_chunks", "works", column: "work_id", on_delete: :cascade
+  end
   add_foreign_key "math_shortcuts", "workspaces"
   add_foreign_key "presentation_details", "works"
   add_foreign_key "presentation_lineage_edges", "work_revisions", column: "origin_revision_id", on_delete: :nullify

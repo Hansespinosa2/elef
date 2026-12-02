@@ -32,7 +32,17 @@ export {
 } from "@elef/work-model/document-map"
 // The heading extractor is pure string parsing, not link/graph logic, so it
 // ships in the Stable barrel even though document links do not.
-export { extractFirstMarkdownHeading } from "@elef/work-model/heading"
+export {
+  extractFirstMarkdownHeading,
+  extractMarkdownSearchHeadingLines,
+  extractMarkdownSearchHeadings,
+  extractMarkdownSearchProjection
+} from "@elef/work-model/heading"
+export type { SearchHeadingLine } from "@elef/work-model/heading"
+export type { CompactSearchHeadingProjection } from "@elef/work-model/heading"
+export type { SearchHeadingOffsetCheckpoint } from "@elef/work-model/heading"
+export { parsePortableDocumentLinks } from "@elef/work-model/portable-metadata"
+export type { PortableDocumentLinks } from "@elef/work-model/portable-metadata"
 export type {
   EditorMap,
   EditorStructure,

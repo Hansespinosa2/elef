@@ -186,25 +186,65 @@ Capability keys come from the `HostCapabilities` interface
 
 - Capability: none (one `SearchPort` contract, two implementations).
 - Concrete reason: the desktop must search offline with no server to query, so
-  the Tauri adapter ranks adapter-side (`searchPort.search` in `createTauriHost`,
-  `apps/desktop/frontend/src/tauri-host.js`); the web adapter queries
-  the server (`WorkSearch`, `apps/web/app/services/work_search.rb`). Both run
+  one `search_library` IPC command ranks inside `local-store`
+  (`crates/local-store/src/search.rs`); the web adapter queries the server
+  (`WorkSearch`, `apps/web/app/services/work_search.rb`). Both run
   the same ranking: phrase-aware clauses, diacritic-insensitive matching,
   title 120 / alias 100 / heading 75 / content 40 weights,
   all-clauses-must-match, 180-char context excerpts, and score/updated/title/id
-  ordering. The desktop reads document sources from `document_graph` and falls
-  back to `read_source_snapshot` for works the graph omits (presentations), so
-  headings and content match for every kind.
-- Remaining gap (no alias store on desktop): the alias field is always empty in
-  the desktop ranker because the desktop keeps no alias store (web aliases come
-  from the `document_aliases` table, including previous titles recorded on
-  rename). This is the web equivalent of a work with no aliases. Desktop users
-  cannot create aliases, so there is no alias surface on which to disclose
-  this; it is recorded here instead of in UI.
+  ordering. The update-time source is host-specific: web uses Work.updated_at
+  and desktop uses Markdown source modification time at filesystem precision,
+  even though public summaries expose milliseconds. Title ties use a
+  Unicode-lowercase key with bytewise ordering;
+  PostgreSQL uses descending numeric IDs, while desktop uses descending UUID
+  text IDs because its work folders have no numeric database IDs.
+  Desktop search uses the disposable SQLite index described in
+  [architecture](architecture.md#product-boundaries); Markdown remains the
+  source of truth and the index rebuilds from disk. Search no longer transfers
+  each source through a separate IPC call. PostgreSQL uses materialized normalized fields with
+  `pg_trgm` and `tsvector` indexes plus exact one- and two-character short-gram
+  postings; SQLite keeps the same ranking over materialized fields with
+  `LIKE` matching. The rare exact scan for a normalized field that exceeds its
+  disposable index budget streams the authoritative source in bounded chunks
+  on PostgreSQL and SQLite. PostgreSQL materializes one version-checked source
+  value on the server and emits bounded substring rows through binary `COPY`;
+  Ruby cancels and drains the stream once all targets match, without sorting
+  chunk rows or constructing a Ruby copy of the field. SQLite search keeps the
+  version-checked source lookup inline in its recursive chunk query, avoiding a
+  full candidate copy in temporary storage and allowing early matches to stop
+  later chunks. The
+  migration-only SQLite reader for an unloaded oversized legacy row may stage
+  that one source in temporary storage while returning bounded BLOB rows. The
+  desktop matcher scans bounded source windows with fixed-size matcher state so
+  long whitespace, combining-mark, and case-ignorable runs do not expand a
+  whole source into a normalized buffer.
+  Both hosts accept changed/new Markdown sources up to 50 MiB. Legacy sources
+  above that write limit remain searchable up to a shared 256 MiB per-source
+  search ceiling; larger legacy works are excluded from search on both hosts.
+  PostgreSQL backfill and derived link postings are rebuilt from Markdown. For
+  fields beyond the normalized-search limit, PostgreSQL keeps disposable,
+  UTF-8-safe 1 MiB search chunks in `work_search_overflow_chunks`; source saves
+  replace those rows in the same transaction, and `lock_version` prevents a
+  search from reading chunks from an older Work generation. The migration
+  rebuilds the chunks from Markdown, and the overflow scanner streams bounded
+  rows and stops when every query clause has a match; a missing or incomplete
+  chunk generation falls back to Markdown. Normal search uses the indexed
+  normalized fields and does not read the chunk table. SQLite keeps its inline,
+  version-checked source reader and emits bounded BLOB chunks.
+  Derived chunks never replace Markdown work folders as the desktop source of
+  truth.
+  The migration bounds one logical link-scanning line to the same 256 MiB
+  ceiling; an over-budget legacy line is skipped with a preview warning.
+- Remaining alias gap: portable aliases in Markdown elef_aliases front matter
+  are parsed by the shared work-model and ranked on both hosts. Web also retains
+  DocumentAlias history, including previous titles recorded on rename; desktop
+  has no equivalent rename-history store, so those historical aliases remain
+  web-only.
 - Proof: desktop ranking suite
   (`apps/desktop/frontend/tests/tauri-host-search.test.js`) mirrors the server
-  suite (`apps/web/test/services/work_search_test.rb`); contract conformance
-  suite green on rails + desktop adapters.
+  suite (`apps/web/test/services/work_search_test.rb`); local-store search tests
+  cover phrase, field weights, diacritics, all-clause matching, contexts and
+  result caps. Contract conformance exercises the Rails and desktop adapters.
 
 ## Explicitly not entries
 

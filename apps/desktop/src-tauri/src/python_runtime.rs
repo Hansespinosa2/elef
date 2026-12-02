@@ -10,6 +10,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ pub(crate) const PYTHON_RUNTIME_VERSION: &str = "0.27.3-elef1";
 pub(crate) const PYTHON_RUNTIME_CDN_BASE: &str = "https://cdn.jsdelivr.net/pyodide/v0.27.3/full/";
 const MAX_RUNTIME_ARTIFACT_BYTES: usize = 35 * 1024 * 1024;
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
+static CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 const BOOTSTRAP_MANIFEST_BYTES: &[u8] = br#"{
   "version": "0.27.3-elef1",
@@ -181,8 +183,23 @@ fn write_verified_cache_file(
     bytes: &[u8],
 ) -> Result<(), PythonRuntimeError> {
     verify_artifact_bytes(artifact, bytes)?;
+    let _write_guard = CACHE_WRITE_LOCK
+        .lock()
+        .map_err(|_| PythonRuntimeError::Io("Python cache lock is poisoned".into()))?;
     fs::create_dir_all(version_dir).map_err(|err| PythonRuntimeError::Io(err.to_string()))?;
     let target = version_dir.join(artifact.filename);
+    match fs::read(&target) {
+        Ok(existing_bytes) if verify_artifact_bytes(artifact, &existing_bytes).is_ok() => {
+            return Ok(());
+        }
+        Ok(_) => match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(PythonRuntimeError::Io(error.to_string())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(PythonRuntimeError::Io(error.to_string())),
+    }
     let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
     let temp = version_dir.join(format!(
         ".{}.{}.{}.tmp",
@@ -191,61 +208,78 @@ fn write_verified_cache_file(
         nonce
     ));
     fs::write(&temp, bytes).map_err(|err| PythonRuntimeError::Io(err.to_string()))?;
-    fs::rename(&temp, &target).map_err(|err| {
+    if let Err(error) = fs::rename(&temp, &target) {
         let _ = fs::remove_file(&temp);
-        PythonRuntimeError::Io(err.to_string())
-    })?;
+        // On platforms where rename cannot replace an existing destination,
+        // another request may have populated the cache between our initial
+        // read and rename. Treat that verified winner as success.
+        if fs::read(&target)
+            .is_ok_and(|existing_bytes| verify_artifact_bytes(artifact, &existing_bytes).is_ok())
+        {
+            return Ok(());
+        }
+        return Err(PythonRuntimeError::Io(error.to_string()));
+    }
     Ok(())
 }
 
-fn download_pinned_artifact_bytes(filename: &str) -> Result<Vec<u8>, PythonRuntimeError> {
+async fn download_pinned_artifact_bytes(filename: &str) -> Result<Vec<u8>, PythonRuntimeError> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let url = format!("{PYTHON_RUNTIME_CDN_BASE}{filename}");
-    tauri::async_runtime::block_on(async move {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| PythonRuntimeError::FetchFailed(err.to_string()))?;
-        let mut response = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|err| PythonRuntimeError::FetchFailed(err.to_string()))?;
-        if !response.status().is_success() {
-            return Err(PythonRuntimeError::FetchFailed(format!(
-                "HTTP {} for {url}",
-                response.status()
-            )));
-        }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_RUNTIME_ARTIFACT_BYTES as u64)
-        {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|err| PythonRuntimeError::FetchFailed(err.to_string()))?;
+    let mut response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|err| PythonRuntimeError::FetchFailed(err.to_string()))?;
+    if !response.status().is_success() {
+        return Err(PythonRuntimeError::FetchFailed(format!(
+            "HTTP {} for {url}",
+            response.status()
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RUNTIME_ARTIFACT_BYTES as u64)
+    {
+        return Err(PythonRuntimeError::ArtifactTooLarge(filename.to_owned()));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| PythonRuntimeError::FetchFailed(err.to_string()))?
+    {
+        if out.len().saturating_add(chunk.len()) > MAX_RUNTIME_ARTIFACT_BYTES {
             return Err(PythonRuntimeError::ArtifactTooLarge(filename.to_owned()));
         }
-        let mut out = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| PythonRuntimeError::FetchFailed(err.to_string()))?
-        {
-            if out.len().saturating_add(chunk.len()) > MAX_RUNTIME_ARTIFACT_BYTES {
-                return Err(PythonRuntimeError::ArtifactTooLarge(filename.to_owned()));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
-    })
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
+#[cfg(test)]
 pub(crate) fn ensure_cached_artifact(
     cache_root: &Path,
     filename: &str,
     local_pack_dir: Option<&Path>,
 ) -> Result<(Vec<u8>, &'static str), PythonRuntimeError> {
+    ensure_cached_artifact_local(cache_root, filename, local_pack_dir)?.ok_or_else(|| {
+        PythonRuntimeError::FetchFailed("the Python artifact is not cached locally".into())
+    })
+}
+
+fn ensure_cached_artifact_local(
+    cache_root: &Path,
+    filename: &str,
+    local_pack_dir: Option<&Path>,
+) -> Result<Option<(Vec<u8>, &'static str)>, PythonRuntimeError> {
     let artifact = lookup_pinned_artifact(filename)
         .ok_or_else(|| PythonRuntimeError::UnknownArtifact(filename.to_owned()))?;
     let version_dir = cache_root
@@ -255,7 +289,7 @@ pub(crate) fn ensure_cached_artifact(
 
     if let Ok(existing_bytes) = fs::read(&cached_path) {
         if verify_artifact_bytes(artifact, &existing_bytes).is_ok() {
-            return Ok((existing_bytes, artifact.content_type));
+            return Ok(Some((existing_bytes, artifact.content_type)));
         }
         let _ = fs::remove_file(&cached_path);
     }
@@ -264,16 +298,50 @@ pub(crate) fn ensure_cached_artifact(
         let candidate = pack_dir.join(artifact.filename);
         let bytes = fs::read(&candidate).map_err(|err| PythonRuntimeError::Io(err.to_string()))?;
         write_verified_cache_file(&version_dir, artifact, &bytes)?;
-        return Ok((bytes, artifact.content_type));
+        return Ok(Some((bytes, artifact.content_type)));
     }
 
     if let Some(bootstrap) = artifact.bootstrap_bytes {
         write_verified_cache_file(&version_dir, artifact, bootstrap)?;
-        return Ok((bootstrap.to_vec(), artifact.content_type));
+        return Ok(Some((bootstrap.to_vec(), artifact.content_type)));
     }
 
-    let downloaded = download_pinned_artifact_bytes(artifact.filename)?;
-    write_verified_cache_file(&version_dir, artifact, &downloaded)?;
+    Ok(None)
+}
+
+async fn ensure_cached_artifact_async(
+    cache_root: PathBuf,
+    filename: String,
+    local_pack_dir: Option<PathBuf>,
+) -> Result<(Vec<u8>, &'static str), PythonRuntimeError> {
+    let worker_cache_root = cache_root.clone();
+    let worker_filename = filename.clone();
+    let local = tauri::async_runtime::spawn_blocking(move || {
+        ensure_cached_artifact_local(
+            &worker_cache_root,
+            &worker_filename,
+            local_pack_dir.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| PythonRuntimeError::Io(err.to_string()))??;
+    if let Some(local) = local {
+        return Ok(local);
+    }
+
+    let artifact = lookup_pinned_artifact(&filename)
+        .ok_or_else(|| PythonRuntimeError::UnknownArtifact(filename.clone()))?;
+    let downloaded = download_pinned_artifact_bytes(artifact.filename).await?;
+    let write_cache_root = cache_root.clone();
+    let write_bytes = downloaded.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let version_dir = write_cache_root
+            .join("python-runtime")
+            .join(PYTHON_RUNTIME_VERSION);
+        write_verified_cache_file(&version_dir, artifact, &write_bytes)
+    })
+    .await
+    .map_err(|err| PythonRuntimeError::Io(err.to_string()))??;
     Ok((downloaded, artifact.content_type))
 }
 
@@ -284,43 +352,88 @@ fn resolve_cache_root(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_cache_dir().ok()
 }
 
+#[cfg(test)]
 pub(crate) fn python_protocol_response_from_dirs(
     cache_root: &Path,
     local_pack_dir: Option<&Path>,
     request: &ProtocolRequest<Vec<u8>>,
 ) -> ProtocolResponse<Vec<u8>> {
-    if request.method() == tauri::http::Method::OPTIONS {
-        return ProtocolResponse::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
-            .body(Vec::new())
-            .expect("valid python protocol options response");
-    }
-
-    if request.method() != tauri::http::Method::GET {
-        return ProtocolResponse::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(header::ALLOW, "GET, OPTIONS")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(Vec::new())
-            .expect("valid python protocol 405 response");
-    }
-
-    let Some(artifact) = parse_python_protocol_path(request.uri().path()) else {
-        return ProtocolResponse::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(Vec::new())
-            .expect("valid python protocol 404 response");
+    let artifact = match python_protocol_route(request) {
+        Ok(artifact) => artifact,
+        Err(response) => return *response,
     };
+    python_protocol_artifact_response(ensure_cached_artifact(
+        cache_root,
+        artifact.filename,
+        local_pack_dir,
+    ))
+}
 
-    match ensure_cached_artifact(cache_root, artifact.filename, local_pack_dir) {
+async fn python_protocol_response_from_dirs_async(
+    cache_root: &Path,
+    local_pack_dir: Option<&Path>,
+    request: &ProtocolRequest<Vec<u8>>,
+) -> ProtocolResponse<Vec<u8>> {
+    let artifact = match python_protocol_route(request) {
+        Ok(artifact) => artifact,
+        Err(response) => return *response,
+    };
+    let result = ensure_cached_artifact_async(
+        cache_root.to_path_buf(),
+        artifact.filename.to_owned(),
+        local_pack_dir.map(Path::to_path_buf),
+    )
+    .await;
+    python_protocol_artifact_response(result)
+}
+
+fn python_protocol_route(
+    request: &ProtocolRequest<Vec<u8>>,
+) -> Result<&'static PinnedRuntimeArtifact, Box<ProtocolResponse<Vec<u8>>>> {
+    if request.method() == tauri::http::Method::OPTIONS {
+        return Err(Box::new(
+            ProtocolResponse::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
+                .body(Vec::new())
+                .expect("valid python protocol options response"),
+        ));
+    }
+    if request.method() != tauri::http::Method::GET {
+        return Err(Box::new(
+            ProtocolResponse::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ALLOW, "GET, OPTIONS")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("x-content-type-options", "nosniff")
+                .body(Vec::new())
+                .expect("valid python protocol 405 response"),
+        ));
+    }
+    parse_python_protocol_path(request.uri().path()).ok_or_else(|| {
+        Box::new(
+            ProtocolResponse::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("x-content-type-options", "nosniff")
+                .body(Vec::new())
+                .expect("valid python protocol 404 response"),
+        )
+    })
+}
+
+fn python_protocol_artifact_response(
+    result: Result<(Vec<u8>, &'static str), PythonRuntimeError>,
+) -> ProtocolResponse<Vec<u8>> {
+    match result {
         Ok((bytes, content_type)) => ProtocolResponse::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, bytes.len().to_string())
             .header(
                 header::CACHE_CONTROL,
                 "private, max-age=31536000, immutable",
@@ -331,6 +444,7 @@ pub(crate) fn python_protocol_response_from_dirs(
             .expect("valid python protocol 200 response"),
         Err(_) => ProtocolResponse::builder()
             .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_LENGTH, "0")
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header("x-content-type-options", "nosniff")
             .body(Vec::new())
@@ -338,7 +452,7 @@ pub(crate) fn python_protocol_response_from_dirs(
     }
 }
 
-pub(crate) fn python_protocol_response(
+pub(crate) async fn python_protocol_response(
     app: &AppHandle,
     request: &ProtocolRequest<Vec<u8>>,
 ) -> ProtocolResponse<Vec<u8>> {
@@ -350,7 +464,7 @@ pub(crate) fn python_protocol_response(
             .expect("valid python protocol 404 response");
     };
     let pack_dir = std::env::var_os("ELEF_PYTHON_PACK_DIR").map(PathBuf::from);
-    python_protocol_response_from_dirs(&cache_root, pack_dir.as_deref(), request)
+    python_protocol_response_from_dirs_async(&cache_root, pack_dir.as_deref(), request).await
 }
 
 #[cfg(test)]
@@ -443,6 +557,40 @@ mod tests {
     }
 
     #[test]
+    fn verified_cache_write_accepts_a_concurrent_valid_winner() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let version_dir = temp
+            .path()
+            .join("python-runtime")
+            .join(PYTHON_RUNTIME_VERSION);
+        fs::create_dir_all(&version_dir).unwrap();
+        let artifact = lookup_pinned_artifact("runtime-manifest.json").unwrap();
+        let target = version_dir.join(artifact.filename);
+        fs::write(&target, BOOTSTRAP_MANIFEST_BYTES).unwrap();
+
+        write_verified_cache_file(&version_dir, artifact, BOOTSTRAP_MANIFEST_BYTES).unwrap();
+
+        assert_eq!(fs::read(target).unwrap(), BOOTSTRAP_MANIFEST_BYTES);
+    }
+
+    #[test]
+    fn verified_cache_write_replaces_a_corrupt_existing_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let version_dir = temp
+            .path()
+            .join("python-runtime")
+            .join(PYTHON_RUNTIME_VERSION);
+        fs::create_dir_all(&version_dir).unwrap();
+        let artifact = lookup_pinned_artifact("runtime-manifest.json").unwrap();
+        let target = version_dir.join(artifact.filename);
+        fs::write(&target, b"corrupt cached bytes").unwrap();
+
+        write_verified_cache_file(&version_dir, artifact, BOOTSTRAP_MANIFEST_BYTES).unwrap();
+
+        assert_eq!(fs::read(target).unwrap(), BOOTSTRAP_MANIFEST_BYTES);
+    }
+
+    #[test]
     fn protocol_response_serves_verified_assets_and_enforces_method_and_nosniff() {
         let temp = tempfile::TempDir::new().unwrap();
         let cache_root = temp.path().join("cache");
@@ -454,6 +602,14 @@ mod tests {
             .unwrap();
         let res = python_protocol_response_from_dirs(&cache_root, None, &get_req);
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_LENGTH)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            BOOTSTRAP_PYODIDE_MJS_BYTES.len().to_string()
+        );
         assert_eq!(
             res.headers().get("x-content-type-options").unwrap(),
             "nosniff"

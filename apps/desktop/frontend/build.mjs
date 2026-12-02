@@ -185,6 +185,16 @@ await build({
   },
   plugins: [appSourceAlias]
 })
+await build({
+  entryPoints: [path.join(frontendRoot, "src/search-heading-worker.js")],
+  nodePaths: [path.join(frontendRoot, "node_modules")],
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  outfile: path.join(assets, "search-heading-worker.js"),
+  minify: true,
+  plugins: [appSourceAlias]
+})
 
 const desktopHost = await readFile(path.join(repoRoot, "apps/web/app/views/desktop_host.html"), "utf8")
 // The authoring dialog renders through the shared client now (same DOM

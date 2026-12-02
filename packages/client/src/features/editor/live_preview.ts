@@ -1,7 +1,8 @@
-import { StateEffect, StateField } from "@codemirror/state"
-import type { EditorState, Range } from "@codemirror/state"
+import { RangeSet, StateEffect, StateField } from "@codemirror/state"
+import type { ChangeDesc, EditorState, Extension, Range } from "@codemirror/state"
 import { syntaxTree } from "@codemirror/language"
-import { Decoration, EditorView, WidgetType } from "@codemirror/view"
+import { Decoration, EditorView, ViewPlugin, WidgetType } from "@codemirror/view"
+import type { ViewUpdate } from "@codemirror/view"
 import type { DecorationSet } from "@codemirror/view"
 import { MERMAID_ERROR_CLASS, renderMermaidSvg } from "./mermaid_runtime.js"
 import { mountPythonExecutionResult, normalizePythonCode, runPythonCode } from "./python_runtime.js"
@@ -9,6 +10,8 @@ import { parsePythonFenceInfo } from "@elef/work-model/document-map"
 
 export const livePreviewMode = StateEffect.define<boolean>()
 export const pythonFenceRunEffect = StateEffect.define<number>()
+const livePreviewError = StateEffect.define<string | null>()
+const livePreviewLayoutEffect = StateEffect.define<DecorationSet>()
 
 // KaTeX (262K vendored ESM) stays out of the open path: math widgets render a
 // TeX-source placeholder synchronously and swap in MathML once KaTeX
@@ -82,16 +85,27 @@ class PreviewWidget extends WidgetType {
   kind: string;
   value: string;
   attributes: Record<string, string>;
+  codeProvider: (() => string) | undefined;
+  contentIdentity?: unknown;
 
-  constructor(kind: string, value: string, attributes: Record<string, string> = {}) {
+  constructor(
+    kind: string,
+    value: string,
+    attributes: Record<string, string> = {},
+    codeProvider?: () => string,
+    contentIdentity?: unknown
+  ) {
     super()
     this.kind = kind
     this.value = value
     this.attributes = attributes
+    this.codeProvider = codeProvider
+    this.contentIdentity = contentIdentity
   }
 
   eq(other: PreviewWidget) {
-    return other.kind === this.kind && other.value === this.value && JSON.stringify(other.attributes) === JSON.stringify(this.attributes)
+    return other.kind === this.kind && other.value === this.value && this.contentIdentity === other.contentIdentity &&
+      JSON.stringify(other.attributes) === JSON.stringify(this.attributes)
   }
 
   toDOM() {
@@ -128,12 +142,13 @@ class PreviewWidget extends WidgetType {
     }
 
     if (this.kind === "mermaid") {
+      const source = this.codeProvider?.() ?? this.value
       // Mermaid resolves asynchronously, so the placeholder renders
       // synchronously and the SVG is swapped in once it arrives.
       const diagram = document.createElement("div")
       diagram.className = "cm-live-widget cm-live-widget-mermaid"
-      diagram.setAttribute("aria-label", this.value)
-      renderMermaidSvg(this.value, diagram).then(
+      diagram.setAttribute("aria-label", source)
+      renderMermaidSvg(source, diagram).then(
         (svg) => {
           if (diagram.isConnected) diagram.innerHTML = svg
         },
@@ -141,30 +156,31 @@ class PreviewWidget extends WidgetType {
           if (!diagram.isConnected) return
           diagram.classList.add(MERMAID_ERROR_CLASS)
           diagram.setAttribute("title", "Invalid Mermaid diagram")
-          diagram.textContent = this.value
+          diagram.textContent = source
         }
       )
       return diagram
     }
 
     if (this.kind === "python") {
+      const source = this.codeProvider?.() ?? this.value
       const showCode = this.attributes.showCode === "true"
       const block = document.createElement("div")
       block.className = `cm-live-widget cm-live-widget-python elef-python-block${showCode ? " elef-python-show-code" : ""}`
-      block.setAttribute("aria-label", this.value)
+      block.setAttribute("aria-label", source)
       if (showCode) {
         const pre = document.createElement("pre")
         pre.className = "elef-python-code"
         const codeEl = document.createElement("code")
         codeEl.className = "highlight python"
-        codeEl.textContent = this.value
+        codeEl.textContent = source
         pre.appendChild(codeEl)
         block.appendChild(pre)
       }
       const output = document.createElement("div")
       output.className = "elef-python-output"
       block.appendChild(output)
-      runPythonCode(this.value, block).then((result) => {
+      runPythonCode(source, block).then((result) => {
         if (block.isConnected) mountPythonExecutionResult(block, result)
       })
       return block
@@ -173,7 +189,9 @@ class PreviewWidget extends WidgetType {
     if (this.kind === "python-controls") {
       const panel = document.createElement("div")
       panel.className = "cm-live-widget cm-live-widget-python-controls elef-python-editor-controls"
-      panel.dataset.pythonCode = this.value
+      panel.dataset.pythonCode = this.codeProvider?.() ?? this.value
+      panel.dataset.pythonFrom = this.attributes.from ?? ""
+      panel.dataset.pythonTo = this.attributes.to ?? ""
       const toolbar = document.createElement("div")
       toolbar.className = "elef-python-editor-toolbar"
       const runBtn = document.createElement("button")
@@ -189,7 +207,8 @@ class PreviewWidget extends WidgetType {
       const triggerRun = (event?: Event) => {
         event?.preventDefault()
         event?.stopPropagation()
-        const codeToRun = panel.dataset.pythonCode ?? this.value
+        const codeToRun = this.codeProvider?.() ?? panel.dataset.pythonCode ?? this.value
+        panel.dataset.pythonCode = codeToRun
         runPythonCode(codeToRun, panel, { force: true }).then((result) => {
           if (panel.isConnected) mountPythonExecutionResult(panel, result)
         })
@@ -202,7 +221,7 @@ class PreviewWidget extends WidgetType {
       toolbar.append(runBtn, hint)
       panel.append(toolbar, output)
       if (this.attributes.autorun === "true") {
-        runPythonCode(this.value, panel).then((result) => {
+        runPythonCode(this.codeProvider?.() ?? this.value, panel).then((result) => {
           if (panel.isConnected) mountPythonExecutionResult(panel, result)
         })
       }
@@ -253,7 +272,7 @@ function addHidden(decorations: Range<Decoration>[], state: EditorState, from: n
     return
   }
   decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
-  decorations.push(replaceDecoration(widget || new PreviewWidget("syntax", state.sliceDoc(from, to))).range(from, to))
+  decorations.push(replaceDecoration(widget || new PreviewWidget("syntax", state.doc.sliceString(from, to))).range(from, to))
 }
 
 function addMark(decorations: Range<Decoration>[], state: EditorState, from: number, to: number, className: string): void {
@@ -261,40 +280,18 @@ function addMark(decorations: Range<Decoration>[], state: EditorState, from: num
   decorations.push(markDecoration(className).range(from, to))
 }
 
-function inlineRangesOutsideFences(source: string): Array<{ from: number; to: number }> {
-  const ranges: Array<{ from: number; to: number }> = []
-  let offset = 0
-  let rangeStart = 0
-  let fence: { marker: string; length: number } | null = null
-
-  source.split("\n").forEach((line) => {
-    const lineStart = offset
-    const lineEnd = lineStart + line.length
-    const match = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
-
-    if (fence) {
-      const closer = match?.[2] ?? ""
-      const info = match?.[3] ?? ""
-      if (match && fence.marker === closer[0] && closer.length >= fence.length && info.trim() === "") {
-        fence = null
-        rangeStart = lineEnd + (lineEnd < source.length ? 1 : 0)
-      }
-    } else if (match) {
-      if (rangeStart < lineStart) ranges.push({ from: rangeStart, to: lineStart })
-      fence = { marker: match[2]?.[0] ?? "", length: (match[2] ?? "").length }
-    }
-
-    offset = lineEnd + 1
-  })
-
-  if (rangeStart < source.length) ranges.push({ from: rangeStart, to: source.length })
-  return ranges
-}
-
-function addInlineMarkup(decorations: Range<Decoration>[], state: EditorState, source: string, ranges: Array<{ from: number; to: number }>): void {
+function addInlineMarkup(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  source: string,
+  ranges: readonly { from: number; to: number }[],
+  baseOffset = 0,
+  includeMath = true,
+  mathWidgetRanges?: Set<string>
+): void {
   for (const range of ranges) {
     const segment = source.slice(range.from, range.to)
-    const absolute = (offset: number): number => range.from + offset
+    const absolute = (offset: number): number => baseOffset + range.from + offset
     const codeRanges: Array<[number, number]> = []
     const codePattern = /(`+)([^`\r\n]+?)\1/g
 
@@ -346,15 +343,20 @@ function addInlineMarkup(decorations: Range<Decoration>[], state: EditorState, s
       addMark(decorations, state, labelStart, labelEnd, "cm-live-document-link")
     }
 
-    const mathPattern = /(?<!\\)\\\[([\s\S]+?)\\\]|(?<!\\)\$\$([\s\S]+?)\$\$|(?<!\\)\\\(([^\r\n]+?)\\\)|(?<!\$)\$(?!\s)(.+?)(?<!\s)\$(?!\$)/gs
-    for (const match of segment.matchAll(mathPattern)) {
-      const from = absolute(match.index ?? 0)
-      const to = from + (match[0] ?? "").length
-      if (overlapsCode(from, to)) continue
-      const expression = match[1] ?? match[2] ?? match[3] ?? match[4] ?? ""
-      const isDisplay = match[1] !== undefined || match[2] !== undefined
-      const widget = new PreviewWidget(isDisplay ? "math-display" : "math", expression.trim())
-      addHidden(decorations, state, from, to, widget, [from, to])
+    if (includeMath) {
+      const mathPattern = /(?<!\\)\\\[([\s\S]+?)\\\]|(?<!\\)\$\$([\s\S]+?)\$\$|(?<!\\)\\\(([^\r\n]+?)\\\)|(?<!\$)\$(?!\s)(.+?)(?<!\s)\$(?!\$)/gs
+      for (const match of segment.matchAll(mathPattern)) {
+        const from = absolute(match.index ?? 0)
+        const to = from + (match[0] ?? "").length
+        if (overlapsCode(from, to)) continue
+        const key = `${from}:${to}`
+        if (mathWidgetRanges?.has(key)) continue
+        mathWidgetRanges?.add(key)
+        const expression = match[1] ?? match[2] ?? match[3] ?? match[4] ?? ""
+        const isDisplay = match[1] !== undefined || match[2] !== undefined
+        const widget = new PreviewWidget(isDisplay ? "math-display" : "math", expression.trim())
+        addHidden(decorations, state, from, to, widget, [from, to])
+      }
     }
 
     const strongPattern = /(\*\*|__)(?=\S)(.+?)(?<=\S)\1/g
@@ -392,16 +394,22 @@ function fencedDiagramSource(fencedSource: string): string {
   return fencedSource.split("\n").slice(1, -1).join("\n")
 }
 
-function addMermaidFence(decorations: Range<Decoration>[], state: EditorState, from: number, to: number, fencedSource: string): void {
-  const diagramSource = fencedDiagramSource(fencedSource)
-  if (from >= to || !diagramSource.trim()) return
+function addMermaidFence(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  from: number,
+  to: number,
+  codeProvider: () => string,
+  contentIdentity: unknown
+): void {
+  if (from >= to) return
   if (activeRange(state, from, to)) {
     decorations.push(markDecoration("cm-live-active-syntax").range(from, to))
     return
   }
   decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
   decorations.push(
-    Decoration.replace({ widget: new PreviewWidget("mermaid", diagramSource), block: true }).range(from, to)
+    Decoration.replace({ widget: new PreviewWidget("mermaid", "", {}, codeProvider, contentIdentity), block: true }).range(from, to)
   )
 }
 
@@ -410,16 +418,20 @@ function addPythonFence(
   state: EditorState,
   from: number,
   to: number,
-  fencedSource: string,
-  showCode: boolean
+  codeProvider: () => string,
+  showCode: boolean,
+  contentIdentity: unknown
 ): void {
-  const pythonSource = fencedDiagramSource(fencedSource)
-  if (from >= to || !pythonSource.trim()) return
+  if (from >= to) return
   if (activeRange(state, from, to)) {
     decorations.push(markDecoration("cm-live-active-syntax").range(from, to))
     decorations.push(
       Decoration.widget({
-        widget: new PreviewWidget("python-controls", pythonSource, { showCode: String(showCode) }),
+        widget: new PreviewWidget("python-controls", "", {
+          showCode: String(showCode),
+          from: String(from),
+          to: String(to)
+        }, codeProvider, contentIdentity),
         side: 1,
         block: true
       }).range(to)
@@ -429,7 +441,7 @@ function addPythonFence(
   decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
   decorations.push(
     Decoration.replace({
-      widget: new PreviewWidget("python", pythonSource, { showCode: String(showCode) }),
+      widget: new PreviewWidget("python", "", { showCode: String(showCode) }, codeProvider, contentIdentity),
       block: true
     }).range(from, to)
   )
@@ -442,46 +454,55 @@ export interface ExecutablePythonFenceRange {
   showCode: boolean
 }
 
-export function findExecutablePythonFenceAt(state: EditorState, pos: number): ExecutablePythonFenceRange | null {
-  const source = state.doc.toString()
-  const lines = source.split("\n")
-  let offset = 0
-  let fence: { marker: string; length: number; start: number; showCode: boolean } | null = null
+type FenceMarkerMatch = RegExpMatchArray
 
-  for (const line of lines) {
-    const lineStart = offset
-    const lineEnd = lineStart + line.length
-    const fenceMatch = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
-    if (fenceMatch) {
-      if (!fence) {
-        const py = parsePythonFenceInfo(fenceMatch[3] ?? "")
-        if (py.executable) {
-          fence = {
-            marker: fenceMatch[2]?.[0] ?? "",
-            length: (fenceMatch[2] ?? "").length,
-            start: lineStart,
-            showCode: py.showCode
-          }
-        }
-      } else if (
-        fence.marker === fenceMatch[2]?.[0] &&
-        (fenceMatch[2] ?? "").length >= fence.length &&
-        (fenceMatch[3] ?? "").trim() === ""
-      ) {
-        if (pos >= fence.start && pos <= lineEnd) {
-          return {
-            from: fence.start,
-            to: lineEnd,
-            code: fencedDiagramSource(source.slice(fence.start, lineEnd)),
-            showCode: fence.showCode
-          }
-        }
-        fence = null
-      }
+function matchFenceMarker(line: string): FenceMarkerMatch | null {
+  return line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+}
+
+function isClosingFenceLine(
+  opener: FenceMarkerMatch,
+  closer: FenceMarkerMatch | null,
+  isLaterLine: boolean
+): boolean {
+  const marker = opener[2]?.[0] ?? ""
+  const markerLength = (opener[2] ?? "").length
+  return isLaterLine && closer !== null && marker === (closer[2]?.[0] ?? "") &&
+    (closer[2] ?? "").length >= markerLength && (closer[3] ?? "").trim() === ""
+}
+
+export function findExecutablePythonFenceAt(
+  state: EditorState,
+  pos: number,
+  options: { includeCode?: boolean } = {}
+): ExecutablePythonFenceRange | null {
+  const tree = syntaxTree(state)
+  const findFence = (side: -1 | 1): ReturnType<typeof tree.resolveInner> | null => {
+    let node: ReturnType<typeof tree.resolveInner> | null = tree.resolveInner(pos, side)
+    while (node) {
+      if (node.name === "FencedCode") return node
+      node = node.parent
     }
-    offset = lineEnd + 1
+    return null
   }
-  return null
+  const fence = findFence(1) ?? findFence(-1)
+  if (!fence) return null
+
+  const openLine = state.doc.lineAt(fence.from)
+  const closeLine = state.doc.lineAt(Math.max(fence.from, fence.to - 1))
+  if (closeLine.number <= openLine.number || pos < openLine.from || pos > closeLine.to) return null
+  const opener = matchFenceMarker(openLine.text)
+  const closer = matchFenceMarker(closeLine.text)
+  if (!opener || !isClosingFenceLine(opener, closer, closeLine.number > openLine.number)) return null
+
+  const python = parsePythonFenceInfo(opener[3] ?? "")
+  if (!python.executable) return null
+  return {
+    from: openLine.from,
+    to: closeLine.to,
+    code: options.includeCode === false ? "" : fencedDiagramSource(state.doc.sliceString(openLine.from, closeLine.to)),
+    showCode: python.showCode
+  }
 }
 
 export function runActivePythonFence(view: EditorView): boolean {
@@ -491,11 +512,15 @@ export function runActivePythonFence(view: EditorView): boolean {
   const normalizedTarget = normalizePythonCode(fence.code)
   runPythonCode(fence.code, view.dom, { force: true }).then((result) => {
     const controls = view.dom.querySelectorAll<HTMLElement>(".elef-python-editor-controls")
+    let mountedCurrentResult = false
     controls.forEach((panel) => {
-      if (normalizePythonCode(panel.dataset.pythonCode ?? "") === normalizedTarget) {
+      const sameFence = panel.dataset.pythonFrom === String(fence.from) && panel.dataset.pythonTo === String(fence.to)
+      if (sameFence && normalizePythonCode(panel.dataset.pythonCode ?? "") === normalizedTarget) {
         mountPythonExecutionResult(panel, result)
+        mountedCurrentResult = true
       }
     })
+    if (!mountedCurrentResult) return
     view.dom.dispatchEvent(
       new CustomEvent("elef:python-fence-run", {
         bubbles: true,
@@ -509,125 +534,6 @@ export function runActivePythonFence(view: EditorView): boolean {
   return true
 }
 
-function addBlockMarkup(decorations: Range<Decoration>[], state: EditorState, source: string): void {
-  const lines = source.split("\n")
-  let offset = 0
-  let fence: { marker: string; length: number; start: number; language: string; pythonExecutable: boolean; pythonShowCode: boolean } | null = null
-
-  lines.forEach((line, index) => {
-    const lineStart = offset
-    const lineEnd = lineStart + line.length
-    const fenceMatch = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
-    if (fenceMatch) {
-      if (!fence) {
-        const pyInfo = parsePythonFenceInfo(fenceMatch[3] ?? "")
-        fence = {
-          marker: fenceMatch[2]?.[0] ?? "",
-          length: (fenceMatch[2] ?? "").length,
-          start: lineStart,
-          language: fenceLanguage(fenceMatch[3] ?? ""),
-          pythonExecutable: pyInfo.executable,
-          pythonShowCode: pyInfo.showCode
-        }
-        // A Mermaid or executable Python fence becomes a single block widget once its closing
-        // fence arrives, so nothing inside it is decorated line by line.
-        if (fence.language === "mermaid" || fence.pythonExecutable) {
-          offset = lineEnd + 1
-          return
-        }
-        addHidden(
-          decorations,
-          state,
-          lineStart + (fenceMatch[1] ?? "").length,
-          lineStart + (fenceMatch[1] ?? "").length + (fenceMatch[2] ?? "").length,
-          null,
-          [lineStart, lineEnd]
-        )
-        if ((fenceMatch[3] ?? "").trim()) addHidden(decorations, state, lineStart + line.length - (fenceMatch[3] ?? "").length, lineEnd, null, [lineStart, lineEnd])
-        decorations.push(lineDecoration("cm-live-code-fence").range(lineStart))
-      } else if (fence.marker === fenceMatch[2]?.[0] && (fenceMatch[2] ?? "").length >= fence.length && (fenceMatch[3] ?? "").trim() === "") {
-        if (fence.language === "mermaid") {
-          addMermaidFence(decorations, state, fence.start, lineEnd, source.slice(fence.start, lineEnd))
-          fence = null
-          offset = lineEnd + 1
-          return
-        }
-        if (fence.pythonExecutable) {
-          addPythonFence(decorations, state, fence.start, lineEnd, source.slice(fence.start, lineEnd), fence.pythonShowCode)
-          fence = null
-          offset = lineEnd + 1
-          return
-        }
-        addHidden(decorations, state, lineStart + (fenceMatch[1] ?? "").length, lineStart + line.length, null, [lineStart, lineEnd])
-        decorations.push(lineDecoration("cm-live-code-fence").range(lineStart))
-        fence = null
-      }
-      offset = lineEnd + 1
-      return
-    }
-
-    if (fence) {
-      if (fence.language !== "mermaid" && !fence.pythonExecutable) {
-        decorations.push(lineDecoration("cm-live-code-line").range(lineStart))
-      }
-      offset = lineEnd + 1
-      return
-    }
-
-    const heading = line.match(/^(\s{0,3})(#{1,6})(\s+)(.*)$/)
-    if (heading) {
-      const markerStart = lineStart + (heading[1] ?? "").length
-      addMark(
-        decorations,
-        state,
-        markerStart,
-        markerStart + (heading[2] ?? "").length,
-        activeRange(state, lineStart, lineEnd) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
-      )
-      addHidden(decorations, state, markerStart, markerStart + (heading[2] ?? "").length + (heading[3] ?? "").length, null, [lineStart, lineEnd])
-      const headingTextStart = markerStart + (heading[2] ?? "").length + (heading[3] ?? "").length
-      decorations.push(lineDecoration(`cm-live-heading cm-live-heading-${(heading[2] ?? "").length}`).range(lineStart))
-      addMark(decorations, state, headingTextStart, lineEnd, `cm-live-heading-text cm-live-heading-text-${(heading[2] ?? "").length}`)
-      offset = lineEnd + 1
-      return
-    }
-
-    const list = line.match(/^(\s*)([-+*]|\d+[.)])(\s+)/)
-    if (list) {
-      const markerStart = lineStart + (list[1] ?? "").length
-      addHidden(
-        decorations,
-        state,
-        markerStart,
-        markerStart + (list[2] ?? "").length + (list[3] ?? "").length,
-        new PreviewWidget("list-marker", (list[2] ?? "").match(/\d/) ? "1." : "•"),
-        [lineStart, lineEnd]
-      )
-      decorations.push(lineDecoration("cm-live-list-item").range(lineStart))
-    }
-
-    const quote = line.match(/^(\s*>\s?)/)
-    if (quote) {
-      const markerStart = lineStart + (quote[1] ?? "").indexOf(">")
-      addMark(
-        decorations,
-        state,
-        markerStart,
-        markerStart + 1,
-        activeRange(state, lineStart, lineEnd) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
-      )
-      addHidden(decorations, state, markerStart, markerStart + 1, new PreviewWidget("quote-marker", ">"), [lineStart, lineEnd])
-      decorations.push(lineDecoration("cm-live-quote").range(lineStart))
-    }
-
-    if (line.match(/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/)) {
-      addHidden(decorations, state, lineStart, lineEnd, new PreviewWidget("rule", ""), [lineStart, lineEnd])
-    }
-
-    if (index < lines.length - 1) offset = lineEnd + 1
-  })
-}
-
 // Invisible-directive line shapes, mirrored from the work-model owners
 // (document_map align/step parsing, art_source). Only these conceal when
 // inactive; unknown or malformed ::: lines stay visible so broken syntax is
@@ -639,50 +545,382 @@ function invisibleDirectiveLine(line: string): boolean {
   return /^ {0,3}:::[ \t]*$/.test(line)
 }
 
-function addSyntaxTreeHints(decorations: Range<Decoration>[], state: EditorState): void {
+function addSyntaxTreeHints(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  ranges: readonly { readonly from: number; readonly to: number }[]
+): void {
   // The Markdown parser is the authority for fenced regions and inline node
   // boundaries. Regex projections above are intentionally conservative; this
   // traversal adds the same styling to parser-recognized nodes without
   // hiding unknown syntax.
   const tree = syntaxTree(state)
-  tree.iterate({
-    enter(node) {
-      if (node.name === "Blockquote") {
-        decorations.push(lineDecoration("cm-live-quote").range(node.from))
-      } else if (node.name === "ElefMetadata") {
-        if (!invisibleDirectiveLine(state.sliceDoc(node.from, node.to))) {
+  for (const range of ranges) {
+    tree.iterate({
+      from: range.from,
+      to: range.to,
+      enter(node) {
+        if (node.name === "Blockquote") {
+          decorations.push(lineDecoration("cm-live-quote").range(node.from))
+        } else if (node.name === "ElefMetadata") {
+          if (!invisibleDirectiveLine(state.doc.sliceString(node.from, node.to))) {
+            addMark(
+              decorations,
+              state,
+              node.from,
+              node.to,
+              activeRange(state, node.from, node.to) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
+            )
+            return
+          }
+          // Invisible directives occupy no reader output, so inactive lines
+          // collapse entirely (including their line break); entering the line
+          // reveals the source in place.
+          let to = node.to
+          const breakAfter = state.doc.sliceString(to, to + 1)
+          if (breakAfter.startsWith("\n")) to += 1
+          if (activeRange(state, node.from, to)) {
+            addMark(decorations, state, node.from, node.to, "cm-live-active-syntax")
+          } else {
+            decorations.push(Decoration.replace({}).range(node.from, to))
+          }
+        }
+      }
+    })
+  }
+}
+
+interface VisibleFence {
+  readonly from: number
+  readonly to: number
+  readonly opener: { readonly from: number; readonly to: number; readonly text: string; readonly match: RegExpMatchArray }
+  readonly closer: { readonly from: number; readonly to: number; readonly text: string } | null
+  readonly language: string
+  readonly pythonExecutable: boolean
+  readonly pythonShowCode: boolean
+}
+
+export interface LivePreviewFenceCacheEntry {
+  from: number
+  to: number
+  doc: EditorState["doc"]
+  identity: object
+}
+
+export type LivePreviewFenceCache = Map<string, LivePreviewFenceCacheEntry>
+
+const MAX_LIVE_PREVIEW_FENCE_CACHE_ENTRIES = 4_096
+
+function fenceCacheKey(from: number, to: number): string {
+  return `${from}:${to}`
+}
+
+export function rebaseLivePreviewFenceCache(
+  cache: LivePreviewFenceCache,
+  changes: ChangeDesc,
+  doc: EditorState["doc"]
+): void {
+  const entries = [...cache.values()]
+  cache.clear()
+  for (const entry of entries) {
+    let intersects = false
+    changes.iterChangedRanges((from, to) => {
+      if (from === to) intersects ||= from >= entry.from && from <= entry.to
+      else intersects ||= from <= entry.to && to >= entry.from
+    })
+    if (intersects) continue
+
+    entry.from = changes.mapPos(entry.from, 1)
+    entry.to = changes.mapPos(entry.to, -1)
+    entry.doc = doc
+    if (entry.from < entry.to) cache.set(fenceCacheKey(entry.from, entry.to), entry)
+  }
+}
+
+function fenceWidgetContent(
+  state: EditorState,
+  from: number,
+  to: number,
+  cache?: LivePreviewFenceCache
+): { codeProvider: () => string; identity: unknown } {
+  if (!cache) {
+    const source = state.doc.sliceString(from, to)
+    const code = fencedDiagramSource(source)
+    return { codeProvider: () => code, identity: source }
+  }
+
+  const key = fenceCacheKey(from, to)
+  let entry = cache.get(key)
+  if (!entry || entry.doc !== state.doc) entry = { from, to, doc: state.doc, identity: {} }
+  cache.delete(key)
+  cache.set(key, entry)
+  while (cache.size > MAX_LIVE_PREVIEW_FENCE_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value as string | undefined
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+  return {
+    codeProvider: () => fencedDiagramSource(entry.doc.sliceString(entry.from, entry.to)),
+    identity: entry.identity
+  }
+}
+
+function normalizedVisibleRanges(
+  state: EditorState,
+  ranges: readonly { readonly from: number; readonly to: number }[]
+): Array<{ from: number; to: number }> {
+  const length = state.doc.length
+  const expanded = ranges.map(({ from, to }) => {
+    const start = Math.max(0, Math.min(from, length))
+    const end = Math.max(start, Math.min(to, length))
+    const firstLine = state.doc.lineAt(start)
+    const lastLine = state.doc.lineAt(end > start ? end - 1 : end)
+    return { from: firstLine.from, to: lastLine.to }
+  }).filter((range) => range.from < range.to)
+    .sort((left, right) => left.from - right.from)
+  const merged: Array<{ from: number; to: number }> = []
+  for (const range of expanded) {
+    const previous = merged.at(-1)
+    if (previous && range.from <= previous.to) previous.to = Math.max(previous.to, range.to)
+    else merged.push({ ...range })
+  }
+  return merged
+}
+
+function visibleFences(
+  state: EditorState,
+  ranges: readonly { readonly from: number; readonly to: number }[]
+): VisibleFence[] {
+  const tree = syntaxTree(state)
+  const fences: VisibleFence[] = []
+  const seen = new Set<string>()
+  for (const range of ranges) {
+    tree.iterate({
+      from: range.from,
+      to: range.to,
+      enter(node) {
+        if (node.name !== "FencedCode") return
+        const key = `${node.from}:${node.to}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        const openLine = state.doc.lineAt(node.from)
+        const closeLine = state.doc.lineAt(Math.max(node.from, node.to - 1))
+        const openMatch = matchFenceMarker(openLine.text)
+        if (!openMatch) return false
+        const closeMatch = matchFenceMarker(closeLine.text)
+        const closes = isClosingFenceLine(openMatch, closeMatch, closeLine.number > openLine.number)
+        const info = openMatch[3] ?? ""
+        const python = parsePythonFenceInfo(info)
+        fences.push({
+          from: openLine.from,
+          to: closeLine.to,
+          opener: { from: openLine.from, to: openLine.to, text: openLine.text, match: openMatch },
+          closer: closes ? { from: closeLine.from, to: closeLine.to, text: closeLine.text } : null,
+          language: fenceLanguage(info),
+          pythonExecutable: python.executable,
+          pythonShowCode: python.showCode
+        })
+        return false
+      }
+    })
+  }
+  return fences.sort((left, right) => left.from - right.from)
+}
+
+function addVisibleBlockMarkup(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  ranges: readonly { readonly from: number; readonly to: number }[],
+  fences: readonly VisibleFence[],
+  fenceCache?: LivePreviewFenceCache
+): void {
+  let fenceIndex = 0
+  for (const range of ranges) {
+    let line = state.doc.lineAt(range.from)
+    while (line.from < range.to) {
+      while (fenceIndex < fences.length && (fences[fenceIndex]?.to ?? 0) < line.from) fenceIndex += 1
+      const fence = fences[fenceIndex]
+      if (fence && line.from >= fence.from && line.from <= fence.to) {
+        const match = fence.opener.match
+        const indent = match[1] ?? ""
+        const marker = match[2] ?? ""
+        const info = match[3] ?? ""
+        if (fence.language === "mermaid" || fence.pythonExecutable) {
+          // A special fence is projected as one block below. Its source is
+          // read only when that fence intersects the visible ranges.
+        } else if (line.from === fence.opener.from) {
+          const markerStart = line.from + indent.length
+          addHidden(decorations, state, markerStart, markerStart + marker.length, null, [line.from, line.to])
+          if (info.trim()) addHidden(decorations, state, line.to - info.length, line.to, null, [line.from, line.to])
+          decorations.push(lineDecoration("cm-live-code-fence").range(line.from))
+        } else if (fence.closer && line.from === fence.closer.from) {
+          const closeMatch = line.text.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+          if (closeMatch) {
+            const closeStart = line.from + (closeMatch[1] ?? "").length
+            addHidden(decorations, state, closeStart, line.to, null, [line.from, line.to])
+          }
+          decorations.push(lineDecoration("cm-live-code-fence").range(line.from))
+        } else {
+          decorations.push(lineDecoration("cm-live-code-line").range(line.from))
+        }
+      } else {
+        const lineStart = line.from
+        const lineEnd = line.to
+        const text = line.text
+        const heading = text.match(/^(\s{0,3})(#{1,6})(\s+)(.*)$/)
+        if (heading) {
+          const markerStart = lineStart + (heading[1] ?? "").length
           addMark(
             decorations,
             state,
-            node.from,
-            node.to,
-            activeRange(state, node.from, node.to) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
+            markerStart,
+            markerStart + (heading[2] ?? "").length,
+            activeRange(state, lineStart, lineEnd) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
           )
-          return
+          addHidden(decorations, state, markerStart, markerStart + (heading[2] ?? "").length + (heading[3] ?? "").length, null, [lineStart, lineEnd])
+          const headingTextStart = markerStart + (heading[2] ?? "").length + (heading[3] ?? "").length
+          decorations.push(lineDecoration(`cm-live-heading cm-live-heading-${(heading[2] ?? "").length}`).range(lineStart))
+          addMark(decorations, state, headingTextStart, lineEnd, `cm-live-heading-text cm-live-heading-text-${(heading[2] ?? "").length}`)
         }
-        // Invisible directives occupy no reader output, so inactive lines
-        // collapse entirely (including their line break); entering the line
-        // reveals the source in place.
-        let to = node.to
-        const breakAfter = state.sliceDoc(to, to + 2)
-        if (breakAfter.startsWith("\r\n")) to += 2
-        else if (breakAfter.startsWith("\n")) to += 1
-        if (activeRange(state, node.from, to)) {
-          addMark(decorations, state, node.from, node.to, "cm-live-active-syntax")
-        } else {
-          decorations.push(Decoration.replace({}).range(node.from, to))
+
+        const list = text.match(/^(\s*)([-+*]|\d+[.)])(\s+)/)
+        if (list) {
+          const markerStart = lineStart + (list[1] ?? "").length
+          addHidden(
+            decorations,
+            state,
+            markerStart,
+            markerStart + (list[2] ?? "").length + (list[3] ?? "").length,
+            new PreviewWidget("list-marker", (list[2] ?? "").match(/\d/) ? "1." : "•"),
+            [lineStart, lineEnd]
+          )
+          decorations.push(lineDecoration("cm-live-list-item").range(lineStart))
+        }
+
+        const quote = text.match(/^(\s{0,3}>\s?)/)
+        if (quote) {
+          const markerStart = lineStart + (quote[1] ?? "").indexOf(">")
+          addMark(
+            decorations,
+            state,
+            markerStart,
+            markerStart + 1,
+            activeRange(state, lineStart, lineEnd) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
+          )
+          addHidden(decorations, state, markerStart, markerStart + 1, new PreviewWidget("quote-marker", ">"), [lineStart, lineEnd])
+          decorations.push(lineDecoration("cm-live-quote").range(lineStart))
+        }
+
+        if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(text)) {
+          addHidden(decorations, state, lineStart, lineEnd, new PreviewWidget("rule", ""), [lineStart, lineEnd])
         }
       }
+      if (line.number >= state.doc.lines) break
+      line = state.doc.line(line.number + 1)
     }
-  })
+  }
+
+  for (const fence of fences) {
+    const { codeProvider, identity } = fenceWidgetContent(state, fence.from, fence.to, fenceCache)
+    if (fence.language === "mermaid" && fence.closer) {
+      addMermaidFence(decorations, state, fence.from, fence.to, codeProvider, identity)
+    } else if (fence.pythonExecutable && fence.closer) {
+      addPythonFence(
+        decorations,
+        state,
+        fence.from,
+        fence.to,
+        codeProvider,
+        fence.pythonShowCode,
+        identity
+      )
+    }
+  }
 }
 
-function buildDecorations(state: EditorState, enabled: boolean): { decorations: DecorationSet; atomic: DecorationSet; error: string | null } {
+function addVisibleInlineMarkup(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  ranges: readonly { readonly from: number; readonly to: number }[],
+  fences: readonly VisibleFence[],
+  mathWidgetRanges: Set<string>
+): void {
+  for (const range of ranges) {
+    let cursor = range.from
+    for (const fence of fences) {
+      if (fence.to <= cursor || fence.from >= range.to) continue
+      if (cursor < fence.from) {
+        const end = Math.min(fence.from, range.to)
+        const source = state.doc.sliceString(cursor, end)
+        addInlineMarkup(decorations, state, source, [{ from: 0, to: source.length }], cursor, true, mathWidgetRanges)
+      }
+      cursor = Math.max(cursor, fence.to)
+      if (cursor >= range.to) break
+    }
+    if (cursor < range.to) {
+      const source = state.doc.sliceString(cursor, range.to)
+      addInlineMarkup(decorations, state, source, [{ from: 0, to: source.length }], cursor, true, mathWidgetRanges)
+    }
+  }
+}
+
+function mathWidgetParts(source: string): { expression: string; display: boolean } | null {
+  let match = /^\\\[([\s\S]+?)\\\]$/.exec(source)
+  if (match) return { expression: match[1] ?? "", display: true }
+  match = /^\$\$([\s\S]+?)\$\$$/.exec(source)
+  if (match) return { expression: match[1] ?? "", display: true }
+  match = /^\\\(([^\r\n]+?)\\\)$/.exec(source)
+  if (match) return { expression: match[1] ?? "", display: false }
+  match = /^\$([^\r\n]+?)\$$/.exec(source)
+  if (match) return { expression: match[1] ?? "", display: false }
+  return null
+}
+
+function addVisibleMathMarkup(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  ranges: readonly { readonly from: number; readonly to: number }[],
+  mathWidgetRanges: Set<string>
+): void {
+  const tree = syntaxTree(state)
+  const seen = new Set<string>()
+  for (const range of ranges) {
+    tree.iterate({
+      from: range.from,
+      to: range.to,
+      enter(node) {
+        if (node.name !== "InlineMath" && node.name !== "BlockMath") return
+        const key = `${node.from}:${node.to}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        if (mathWidgetRanges.has(key)) return false
+        const parts = mathWidgetParts(state.doc.sliceString(node.from, node.to))
+        if (!parts) return false
+        mathWidgetRanges.add(key)
+        const widget = new PreviewWidget(parts.display ? "math-display" : "math", parts.expression.trim())
+        addHidden(decorations, state, node.from, node.to, widget, [node.from, node.to])
+        return false
+      }
+    })
+  }
+}
+
+function buildDecorations(
+  state: EditorState,
+  enabled: boolean,
+  visibleRanges: readonly { readonly from: number; readonly to: number }[],
+  fenceCache?: LivePreviewFenceCache
+): { decorations: DecorationSet; atomic: DecorationSet; error: string | null } {
   if (!enabled) {
-    const activeFence = findExecutablePythonFenceAt(state, state.selection.main.head)
-    if (activeFence && activeFence.code.trim()) {
+    const activeFence = findExecutablePythonFenceAt(state, state.selection.main.head, { includeCode: false })
+    if (activeFence) {
+      const { codeProvider, identity } = fenceWidgetContent(state, activeFence.from, activeFence.to, fenceCache)
       const controlWidget = Decoration.widget({
-        widget: new PreviewWidget("python-controls", activeFence.code, { showCode: String(activeFence.showCode) }),
+        widget: new PreviewWidget("python-controls", "", {
+          showCode: String(activeFence.showCode),
+          from: String(activeFence.from),
+          to: String(activeFence.to)
+        }, codeProvider, identity),
         side: 1,
         block: true
       }).range(activeFence.to)
@@ -692,11 +930,15 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
   }
 
   try {
-    const source = state.doc.toString()
+    const ranges = normalizedVisibleRanges(state, visibleRanges)
+    if (ranges.length === 0) return { decorations: Decoration.none, atomic: Decoration.none, error: null }
+    const fences = visibleFences(state, ranges)
     const decorations: Range<Decoration>[] = []
-    addBlockMarkup(decorations, state, source)
-    addInlineMarkup(decorations, state, source, inlineRangesOutsideFences(source))
-    addSyntaxTreeHints(decorations, state)
+  const mathWidgetRanges = new Set<string>()
+    addVisibleBlockMarkup(decorations, state, ranges, fences, fenceCache)
+    addVisibleMathMarkup(decorations, state, ranges, mathWidgetRanges)
+    addVisibleInlineMarkup(decorations, state, ranges, fences, mathWidgetRanges)
+    addSyntaxTreeHints(decorations, state, ranges)
     const set = Decoration.set(decorations, true)
     const atomic = Decoration.set(decorations.filter((range) => range.value.spec.widget && range.from < range.to), true)
     return { decorations: set, atomic, error: null }
@@ -711,30 +953,23 @@ function buildDecorations(state: EditorState, enabled: boolean): { decorations: 
 
 export interface LivePreviewValue {
   enabled: boolean;
-  decorations: DecorationSet;
-  atomic: DecorationSet;
   error: string | null;
 }
 
 export const livePreviewField = StateField.define<LivePreviewValue>({
-  create(state) {
-    return { enabled: true, ...buildDecorations(state, true) }
+  create() {
+    return { enabled: true, error: null }
   },
   update(value, transaction) {
     let enabled = value.enabled
-    let forceRebuild = false
+    let error = value.error
     for (const effect of transaction.effects) {
       if (effect.is(livePreviewMode)) enabled = Boolean(effect.value)
-      if (effect.is(pythonFenceRunEffect)) forceRebuild = true
+      if (effect.is(livePreviewError)) error = effect.value
     }
-    if (transaction.docChanged || transaction.selection || enabled !== value.enabled || forceRebuild) {
-      return { enabled, ...buildDecorations(transaction.state, enabled) }
-    }
-    return value
+    return enabled === value.enabled && error === value.error ? value : { enabled, error }
   },
-  provide: (field) => [
-    EditorView.decorations.from(field, (value) => value.decorations),
-    EditorView.atomicRanges.of((view) => view.state.field(field).atomic),
+  provide: () => [
     EditorView.domEventHandlers({
       keydown(event, view) {
         if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === "Enter") {
@@ -748,3 +983,128 @@ export const livePreviewField = StateField.define<LivePreviewValue>({
     })
   ]
 })
+
+// Replacements that hide line breaks and block widgets must be supplied by a
+// direct decoration field. ViewPlugin decorations are computed after the
+// viewport is known and cannot safely change the editor's vertical layout.
+const livePreviewLayoutField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, transaction) {
+    let next = transaction.docChanged ? value.map(transaction.changes) : value
+    for (const effect of transaction.effects) {
+      if (effect.is(livePreviewLayoutEffect)) next = effect.value
+    }
+    return next
+  },
+  provide: (field) => EditorView.decorations.from(field)
+})
+
+export function buildLivePreviewDecorations(
+  state: EditorState,
+  ranges: readonly { readonly from: number; readonly to: number }[] = [{ from: 0, to: state.doc.length }],
+  fenceCache?: LivePreviewFenceCache
+): { decorations: DecorationSet; atomic: DecorationSet; error: string | null } {
+  return buildDecorations(state, state.field(livePreviewField, false)?.enabled ?? true, ranges, fenceCache)
+}
+
+class LivePreviewDecorations {
+  decorations: DecorationSet = Decoration.none
+  layout: DecorationSet = Decoration.none
+  atomic: DecorationSet = Decoration.none
+  pendingError: string | null | undefined
+  errorVersion = 0
+  layoutVersion = 0
+  destroyed = false
+  fenceCache: LivePreviewFenceCache = new Map()
+
+  constructor(view: EditorView) {
+    this.layout = view.state.field(livePreviewLayoutField, false) ?? Decoration.none
+    this.rebuild(view)
+  }
+
+  update(update: ViewUpdate): void {
+    if (update.docChanged) rebaseLivePreviewFenceCache(this.fenceCache, update.changes, update.state.doc)
+    const previousEnabled = update.startState.field(livePreviewField, false)?.enabled ?? true
+    const enabled = update.state.field(livePreviewField, false)?.enabled ?? true
+    const forceRebuild = update.transactions.some((transaction) =>
+      transaction.effects.some((effect) => effect.is(pythonFenceRunEffect))
+    )
+    if (
+      update.docChanged ||
+      update.selectionSet ||
+      previousEnabled !== enabled ||
+      forceRebuild ||
+      syntaxTree(update.startState) !== syntaxTree(update.state) ||
+      (enabled && update.viewportChanged)
+    ) {
+      this.rebuild(update.view)
+    }
+  }
+
+  private rebuild(view: EditorView): void {
+    const enabled = view.state.field(livePreviewField, false)?.enabled ?? true
+    const result = buildDecorations(view.state, enabled, enabled ? view.visibleRanges : [], this.fenceCache)
+    const inlineRanges: Range<Decoration>[] = []
+    const layoutRanges: Range<Decoration>[] = []
+    result.decorations.between(0, view.state.doc.length, (from, to, decoration) => {
+      const replacesLineBreaks = "inclusive" in decoration.spec && from < to &&
+        view.state.doc.sliceString(from, to).includes("\n")
+      const range = { from, to, value: decoration }
+      if (decoration.spec.block === true || replacesLineBreaks) layoutRanges.push(range)
+      else inlineRanges.push(range)
+    })
+    this.decorations = Decoration.set(inlineRanges, true)
+    const layout = Decoration.set(layoutRanges, true)
+    if (!RangeSet.eq([this.layout], [layout])) {
+      this.layout = layout
+      this.publishLayout(view, layout)
+    }
+    this.atomic = result.atomic
+    this.publishError(view, result.error)
+  }
+
+  private publishLayout(view: EditorView, layout: DecorationSet): void {
+    const version = ++this.layoutVersion
+    queueMicrotask(() => {
+      if (this.destroyed || version !== this.layoutVersion) return
+      const current = view.state.field(livePreviewLayoutField, false)
+      if (!current || RangeSet.eq([current], [layout])) return
+      view.dispatch({ effects: livePreviewLayoutEffect.of(layout) })
+    })
+  }
+
+  private publishError(view: EditorView, error: string | null): void {
+    const current = view.state.field(livePreviewField, false)?.error ?? null
+    if (current === error) {
+      this.pendingError = undefined
+      this.errorVersion += 1
+      return
+    }
+    if (this.pendingError === error) return
+    this.pendingError = error
+    const version = ++this.errorVersion
+    queueMicrotask(() => {
+      if (this.destroyed || version !== this.errorVersion || !view.dom.isConnected) return
+      this.pendingError = undefined
+      const actual = view.state.field(livePreviewField, false)?.error ?? null
+      if (actual !== error) view.dispatch({ effects: livePreviewError.of(error) })
+    })
+  }
+
+  destroy(): void {
+    this.destroyed = true
+    this.errorVersion += 1
+    this.layoutVersion += 1
+    this.pendingError = undefined
+  }
+}
+
+export const livePreviewDecorationsPlugin = ViewPlugin.fromClass(LivePreviewDecorations, {
+  decorations: (value) => value.decorations
+})
+
+export const livePreviewViewExtension: Extension = [
+  livePreviewLayoutField,
+  livePreviewDecorationsPlugin,
+  EditorView.atomicRanges.of((view) => view.plugin(livePreviewDecorationsPlugin)?.atomic ?? Decoration.none)
+]

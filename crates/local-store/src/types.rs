@@ -27,6 +27,7 @@ pub struct WorkFolderSummary {
     pub name: String,
     pub path: String,
     pub modified_ms: u128,
+    pub preview_version: String,
     pub source_file: String,
     pub kind: String,
     pub warnings: Vec<String>,
@@ -65,6 +66,73 @@ pub struct WorkFolderPreview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkSearchHit {
+    pub work_folder: WorkFolderSummary,
+    pub excerpt: String,
+    pub ranking: SearchRanking,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRanking {
+    pub score: i64,
+    pub updated_ns: String,
+    pub title_sort_key: String,
+    pub id_sort_key: String,
+    pub original_position: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchWorkMetadata {
+    pub work_id: String,
+    pub fingerprint: String,
+    #[serde(default)]
+    pub heading_text: String,
+    #[serde(default)]
+    pub heading_checkpoints: Vec<SearchHeadingOffsetCheckpoint>,
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHeadingOffsetCheckpoint {
+    pub heading_text_offset: u64,
+    pub source_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchWorkSource {
+    pub work_id: String,
+    pub title: String,
+    pub kind: String,
+    pub fingerprint: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SearchLibraryResult {
+    NeedsMetadata {
+        epoch: u64,
+        works: Vec<SearchWorkSource>,
+        include_prior_metadata: bool,
+        next_cursor: usize,
+        metadata_hits: Vec<WorkSearchHit>,
+    },
+    Complete {
+        epoch: u64,
+        hits: Vec<WorkSearchHit>,
+        metadata_hits: Vec<WorkSearchHit>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SaveResult {
     pub ok: bool,
     pub saved_at_ms: u128,
@@ -100,6 +168,12 @@ pub struct StoredAsset {
     pub digest: String,
     pub content_type: String,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssetOwner {
+    pub work_id: String,
+    pub asset: StoredAsset,
 }
 
 fn default_library_typography() -> String {

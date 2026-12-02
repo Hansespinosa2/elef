@@ -37,8 +37,8 @@ test("the export transport builds the shared model, renders it, and saves bytes 
   const calls = []
   const seen = {}
   const transport = createExportTransport({
-    invoke: async (command, payload) => {
-      calls.push([command, payload])
+    invoke: async (command, payload, options) => {
+      calls.push([command, payload, options])
       if (command === "list_media") {
         return [
           { digest: DIGEST, content_type: "image/png" },
@@ -55,8 +55,8 @@ test("the export transport builds the shared model, renders it, and saves bytes 
 
   assert.equal(saved, true)
   assert.deepEqual(calls, [
-    ["list_media", { id: "work-1" }],
-    ["save_pptx_bytes", { filename: "Talk.pptx", bytes: [1, 2, 3] }]
+    ["list_media", { id: "work-1" }, undefined],
+    ["save_pptx_bytes", new Uint8Array([1, 2, 3]), { headers: { "x-elef-filename": "Talk.pptx" } }]
   ])
   assert.deepEqual(seen.modelInput, {
     source: "# Talk",
@@ -103,8 +103,8 @@ test("both file library transports expose the PPTX export seam", async () => {
   const calls = []
   const seen = {}
   const transport = createBaseFileLibraryTransport({
-    invoke: async (command, payload) => {
-      calls.push([command, payload])
+    invoke: async (command, payload, options) => {
+      calls.push([command, payload, options])
       if (command === "list_media") return []
       if (command === "save_pptx_bytes") return false
       throw new Error(`unexpected command ${command}`)
@@ -116,8 +116,8 @@ test("both file library transports expose the PPTX export seam", async () => {
 
   assert.equal(saved, false)
   assert.deepEqual(calls, [
-    ["list_media", { id: "work-9" }],
-    ["save_pptx_bytes", { filename: "Talk.pptx", bytes: [1, 2, 3] }]
+    ["list_media", { id: "work-9" }, undefined],
+    ["save_pptx_bytes", new Uint8Array([1, 2, 3]), { headers: { "x-elef-filename": "Talk.pptx" } }]
   ])
   assert.equal(typeof createFileLibraryTransport({ invoke: async () => ({}) }).exportPptx, "function")
   assert.equal(typeof createStableFileLibraryTransport({ invoke: async () => ({}) }).exportPptx, "function")
@@ -174,7 +174,7 @@ test("desktop prepareMedia resolves local assets through IPC and passes data URI
   const clip = fakeMediaElement("VIDEO", `elefasset://localhost/work-1/${"b".repeat(64)}`)
   const inline = fakeMediaElement("IMG", PIXEL_DATA_URI)
   const prepareMedia = createDesktopPrepareMedia({
-    invoke: async (command, payload) => {
+    invoke: async (command, payload, options) => {
       calls.push([command, payload])
       if (command === "read_pptx_asset") {
         return payload.digest === DIGEST ? PIXEL_DATA_URI : "data:video/mp4;base64,AAAA"
@@ -222,7 +222,7 @@ test("desktop prepareMedia routes remote images through the policy command", asy
   const https = fakeMediaElement("IMG", "https://example.com/pic.png")
   const protocolRelative = fakeMediaElement("IMG", "//cdn.example.com/pic.png")
   const prepareMedia = createDesktopPrepareMedia({
-    invoke: async (command, payload) => {
+    invoke: async (command, payload, options) => {
       calls.push([command, payload])
       if (command === "fetch_remote_image") return PIXEL_DATA_URI
       throw new Error(`unexpected command ${command}`)
@@ -286,10 +286,10 @@ test("desktop prepareMedia enforces the per-export remote total with the server 
 test("the export transport builds the real shared model for a deck with local and remote images", async () => {
   const seen = {}
   const transport = createExportTransport({
-    invoke: async (command, payload) => {
+    invoke: async (command, payload, options) => {
       if (command === "list_media") return [{ digest: DIGEST, content_type: "image/png" }]
       if (command === "save_pptx_bytes") {
-        seen.saved = payload
+        seen.saved = { payload, options }
         return true
       }
       throw new Error(`unexpected command ${command}`)
@@ -310,7 +310,10 @@ test("the export transport builds the real shared model for a deck with local an
   const html = seen.engineModel.slides.flatMap((slide) => slide.blocks.map((block) => block.html)).join("\n")
   assert.match(html, new RegExp(`elefasset://localhost/work-1/${DIGEST}`))
   assert.match(html, /https:\/\/example\.com\/pic\.png/)
-  assert.deepEqual(seen.saved, { filename: "Talk.pptx", bytes: [9, 9, 9] })
+  assert.deepEqual(seen.saved, {
+    payload: new Uint8Array([9, 9, 9]),
+    options: { headers: { "x-elef-filename": "Talk.pptx" } },
+  })
   assert.equal(typeof seen.prepareMedia, "function")
 })
 

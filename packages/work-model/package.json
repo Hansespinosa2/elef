@@ -41,6 +41,10 @@
     "./heading": {
       "types": "./src/heading.ts",
       "default": "./dist/heading.js"
+    },
+    "./portable-metadata": {
+      "types": "./src/portable_metadata.ts",
+      "default": "./dist/portable-metadata.js"
     }
   },
   "dependencies": {

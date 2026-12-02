@@ -91,7 +91,17 @@ export {
   parseDocumentLinkAt,
   parsePortableDocumentLinks
 } from "@elef/work-model/document-links"
-export { extractFirstMarkdownHeading } from "@elef/work-model/heading"
+export {
+  extractFirstMarkdownHeading,
+  extractMarkdownSearchHeadingLines,
+  extractMarkdownSearchHeadings,
+  extractMarkdownSearchProjection,
+  searchHeadingLinesFromSource,
+  searchHeadingsFromStructure
+} from "@elef/work-model/heading"
+export type { SearchHeadingLine } from "@elef/work-model/heading"
+export type { CompactSearchHeadingProjection } from "@elef/work-model/heading"
+export type { SearchHeadingOffsetCheckpoint } from "@elef/work-model/heading"
 export type {
   DocumentGraph,
   DocumentGraphEdge,

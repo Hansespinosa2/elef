@@ -48,6 +48,7 @@ pin "bug_report_response", to: "bug_report_response.js"
 pin "@elef/work-model", to: "work-model/dist/elef-work-model.js", preload: false # map barrel; open path uses style-vocab only, barrel fetches on demand
 pin "@elef/work-model/document-map", to: "work-model/dist/document-map.js", preload: false # export/library paths only; open path uses style-vocab
 pin "@elef/work-model/document-links", to: "work-model/dist/document-links.js", preload: false # export/library paths only; fetch on demand
+pin "@elef/work-model/heading", to: "work-model/dist/heading.js", preload: false # search heading projection; fetched when the shared work-model barrel loads
 pin "@elef/work-model/document-transforms", to: "work-model/dist/document-transforms.js"
 pin "@elef/work-model/art-source", to: "work-model/dist/art-source.js", preload: false # renderer/export paths only; fetch on demand
 pin "@elef/work-model/slide-position-layout", to: "work-model/dist/slide-position-layout.js", preload: false # export paths only; fetch on demand

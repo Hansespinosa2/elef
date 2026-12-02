@@ -65,6 +65,12 @@ module ApplicationHelper
     source: work.source.to_s,
     title: work.title
   )
+    source_is_limited = source.to_s.bytesize > Source::JavascriptRenderer::MAX_RENDER_BYTES
+    projected_source = if source_is_limited
+      source.to_s.byteslice(0, [Work::MAX_READER_PREVIEW_BYTES, Source::JavascriptRenderer::MAX_RENDER_BYTES].min).to_s.scrub
+    else
+      source
+    end
     workspace = work.workspace || Workspace.default
     documents = Document.where(workspace: workspace)
       .includes(:document_detail, :document_aliases)
@@ -87,14 +93,14 @@ module ApplicationHelper
     document_nodes.select! { |node| linkable_titles.key?(node[:title]) }
 
     margin_settings = if work.presentation?
-      margin = work.document.margin_settings
+      margin = work.reader_preview_document.margin_settings
       { section: margin.section, subsection: margin.subsection, footnote: margin.footnote, slide_count: margin.slide_count }
     else
       {}
     end
 
     Source::JavascriptRenderer.editor_preview(
-      source,
+      projected_source,
       kind: work.document? ? "document" : "presentation",
       title: title,
       work_id: work.id,
@@ -103,7 +109,13 @@ module ApplicationHelper
       style: { theme: work.theme, typography: work.typography },
       margin_settings: margin_settings,
       allow_remote_media: true
-    )
+    ).tap do |projection|
+      if source_is_limited
+        projection[:warnings] = Array(projection[:warnings]) + [
+          "This Work exceeds the 50 MiB source limit. The editor uses source mode; reduce the source below the limit before saving source changes."
+        ]
+      end
+    end
   end
 
   def snippet_category_label(category)

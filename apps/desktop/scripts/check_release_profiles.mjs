@@ -278,7 +278,7 @@ assert.equal(
 const workFoldersSource = readText("apps/desktop/src-tauri/src/work_folders.rs")
 assert.ok(
   workFoldersSource.includes('#[cfg(feature = "desktop-dev")]\n#[tauri::command]\n') &&
-    workFoldersSource.includes("pub(crate) fn document_graph("),
+    workFoldersSource.includes("pub(crate) async fn document_graph("),
   "the graph command must exist only under desktop-dev"
 )
 const nativeSource = readText("apps/desktop/src-tauri/src/lib.rs")

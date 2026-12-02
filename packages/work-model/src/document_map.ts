@@ -1380,7 +1380,7 @@ function headingFor(markdown: string): { level: number; text: string } | null {
   const lines = sourceLines(markdown)
   if (lines.length !== 1) return null
   const first = lines[0]?.text ?? ""
-  const match = /^\s{0,3}(#+)\s+(.+?)\s*#*\s*$/.exec(first)
+  const match = /^[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]{0,3}(#+)[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+(.+?)[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*#*[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*$/.exec(first)
   if (!match) return null
   return { level: (match[1] ?? "").length, text: (match[2] ?? "").trim() }
 }

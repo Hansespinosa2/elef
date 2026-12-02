@@ -37,6 +37,7 @@ export function sameWorks(a: readonly WorkSummary[], b: readonly WorkSummary[]):
       work.title === other.title &&
       work.kind === other.kind &&
       (work.updatedAt ?? null) === (other.updatedAt ?? null) &&
+      (work.previewVersion ?? null) === (other.previewVersion ?? null) &&
       (work.warnings ?? []).join("\n") === (other.warnings ?? []).join("\n")
     );
   });

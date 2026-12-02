@@ -9,16 +9,20 @@ import { createTauriHost, tauriPolicy } from "../../frontend/src/tauri-host.js"
 // export bytes come from the harness ELEF_E2E_EXPORT_PATH file.
 
 async function invoke(command, args, options) {
+  const rawBodyCommands = new Set(["upload_asset", "import_elef_bytes", "save_pptx_bytes"])
+  const payload = rawBodyCommands.has(command) && args instanceof Uint8Array ? Array.from(args) : args
   const result = await browser.execute(
     (cmd, payload, invokeOptions) => {
       let body = payload
-      if (cmd === "upload_asset" && Array.isArray(payload)) body = new Uint8Array(payload)
+      if (["upload_asset", "import_elef_bytes", "save_pptx_bytes"].includes(cmd) && Array.isArray(payload)) {
+        body = new Uint8Array(payload)
+      }
       return window.__TAURI__.core
         .invoke(cmd, body, invokeOptions ?? undefined)
         .catch(error => ({ __elefInvokeError: error ?? { code: "internal" } }))
     },
     command,
-    args,
+    payload,
     options ?? null,
   )
   return result

@@ -1,0 +1,243 @@
+require "test_helper"
+require_relative "../../db/migrate/20261201090000_add_large_library_search_metadata"
+
+class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
+  setup do
+    @migration = AddLargeLibrarySearchMetadata.new
+    @workspace = Workspace.default
+  end
+
+  test "backfill materializes portable search headings aliases and document links" do
+    work = Document.create!(
+      workspace: @workspace,
+      title: "Current title",
+      source: <<~MARKDOWN
+        ---
+        elef_aliases: ["Previous title"]
+        ---
+        # Searchable heading
+
+        See [[Related document]].
+      MARKDOWN
+    )
+
+    @migration.send(:backfill_derived_metadata_for, work)
+    work.reload
+
+    assert_equal 1, work.derived_metadata_version
+    assert_includes work.search_headings_raw, "# Searchable heading"
+    assert_includes work.search_aliases_raw, "Previous title"
+    assert_includes work.search_aliases, WorkSearchText.normalize("Current title")
+    assert_equal 1, DocumentLink.where(source_work_id: work.id).count
+    link = DocumentLink.find_by!(source_work_id: work.id)
+    assert_equal "Related document", link.link_title
+    assert_equal "Related document", link.target_token
+  end
+
+  test "document links restrict direct workspace deletion" do
+    key = ActiveRecord::Base.connection.foreign_keys(:document_links)
+      .find { |foreign_key| foreign_key.to_table == "workspaces" }
+
+    assert_equal :restrict, key&.on_delete
+  end
+
+  test "PostgreSQL link streaming closes source COPY before writing link batches" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    source = Array.new(1_100) { |index| "[[Target #{index}]]" }.join("\n")
+    work = Document.create!(workspace: @workspace, title: "Large link stream", source: source)
+    DocumentLink.where(source_work_id: work.id).delete_all
+
+    complete = nil
+    stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 64) do
+      complete = @migration.send(:write_document_links_streaming, work.id, work.workspace_id)
+    end
+
+    assert complete
+    assert_equal 1_100, DocumentLink.where(source_work_id: work.id).count
+  end
+
+  test "PostgreSQL link source chunks convert once and slice bounded bytea rows" do
+    source_chunks = DocumentLinks::SourceChunks.new(123)
+    sql = source_chunks.send(:postgresql_chunk_copy_sql, '"works"', '"id"', 1024)
+
+    assert_match(/convert_to\(source, 'UTF8'\)/i, sql)
+    assert_match(/substring\(source_value\.value FROM/i, sql)
+    assert_match(/int8send\(chunks\.start\)/i, sql)
+    assert_match(/octet_length\(source_value\.value\)/i, sql)
+    assert_equal 1, sql.scan(/convert_to\(/i).length
+    refute_match(/source_encoded/i, sql)
+    refute_match(/char_length\(|ORDER BY/i, sql)
+  end
+
+  test "PostgreSQL short gram backfill preserves the Work lock version" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    work = Document.create!(workspace: @workspace, title: "Migration lock", source: "# Searchable")
+    lock_version = work.reload.lock_version
+
+    @migration.send(:backfill_derived_metadata_for, work)
+
+    assert_equal lock_version, work.reload.lock_version
+  end
+
+  test "derived metadata write fails closed if the source changed after it was read" do
+    work = Document.create!(workspace: @workspace, title: "Concurrent edit", source: "# Original")
+    Work.where(id: work.id).update_all(source: "# Changed")
+
+    result = @migration.send(:write_derived_metadata, work, {}, [], [], "{}")
+
+    assert_equal false, result
+    assert_equal "# Changed", work.reload.source
+  end
+
+  test "oversized front matter keeps aliases during migration backfill" do
+    renderer = Source::JavascriptRenderer
+    original_limit = renderer.const_get(:MAX_RENDER_BYTES)
+    renderer.send(:remove_const, :MAX_RENDER_BYTES)
+    renderer.const_set(:MAX_RENDER_BYTES, 64)
+    work = Document.create!(
+      workspace: @workspace,
+      title: "Large migration front matter",
+      source: "---\nnotes: #{'x' * 70_000}\nelef_aliases: [\"Large legacy migration title\"]\n---\n# Current title"
+    )
+
+    @migration.send(:backfill_derived_metadata_for, work)
+
+    assert_includes JSON.parse(work.reload.search_aliases_raw), "Large legacy migration title"
+  ensure
+    renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
+    renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
+  test "source above the search budget gets bounded reader metadata without postings" do
+    work = Document.create!(workspace: @workspace, title: "Huge legacy source", source: "small")
+    target = Document.create!(workspace: @workspace, title: "Late target", source: "target")
+    source = "intro\n" + ("x" * 40) + "\n[[Late target]]"
+    Work.where(id: work.id).update_all(source: source)
+
+    stub_const(AddLargeLibrarySearchMetadata, :MAX_SEARCH_SOURCE_BYTES, 8) do
+      stub_const(AddLargeLibrarySearchMetadata, :OVERSIZED_METADATA_PREFIX_CHARS, 16) do
+        stub_const(WorkSearch, :MAX_SEARCH_SOURCE_BYTES, 8) do
+          stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 16) do
+            assert @migration.send(:backfill_work_by_id, work.id)
+          end
+          work.reload
+          assert_equal 1, work.derived_metadata_version
+          assert_equal source.bytesize, work.search_source_bytes
+          assert_equal "", work.search_content
+          assert_equal "", work.search_headings
+          assert_equal 12, work.search_overflow_mask & 12
+          assert_equal ["Late target"], DocumentLink.where(source_work_id: work.id).pluck(:link_title)
+          assert_equal source, work.source
+          assert_includes work.outgoing_link_tokens.map(&:title), "Late target"
+          assert_includes target.incoming_backlinks.map(&:id), work.id
+        end
+      end
+    end
+  end
+
+  test "an over-budget Markdown line leaves a visible incomplete link-index warning" do
+    work = Document.create!(workspace: @workspace, title: "Legacy long line", source: "small")
+    source = "intro\n" + ("x" * 40) + " [[Late target]]"
+    Work.where(id: work.id).update_all(source: source)
+
+    stub_const(AddLargeLibrarySearchMetadata, :MAX_SEARCH_SOURCE_BYTES, 8) do
+      stub_const(AddLargeLibrarySearchMetadata, :OVERSIZED_METADATA_PREFIX_CHARS, 16) do
+        stub_const(DocumentLinks::Parser, :MAX_STREAMING_LINE_BYTES, 16) do
+          stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 16) do
+            assert @migration.send(:backfill_work_by_id, work.id)
+          end
+        end
+      end
+    end
+
+    work.reload
+    assert_empty DocumentLink.where(source_work_id: work.id)
+    assert_includes work.preview_warnings, AddLargeLibrarySearchMetadata::INCOMPLETE_LINK_INDEX_WARNING
+  end
+end
+
+class AddLargeLibrarySearchMetadataUpTest < ActiveSupport::TestCase
+  self.use_transactional_tests = false
+
+  test "up repairs an interrupted index step and backfills existing works" do
+    migration = AddLargeLibrarySearchMetadata.new
+    workspace = Workspace.default
+    work = Document.create!(
+      workspace: workspace,
+      title: "Migration retry alias",
+      source: "---\nelef_aliases: [\"Migration retry legacy title\"]\n---\n# Current migration title"
+    )
+    db = ActiveRecord::Base.connection
+    index_name = db.adapter_name == "PostgreSQL" ?
+      "index_works_search_title_trgm" : "index_works_for_library_order"
+
+    db.remove_index(:works, name: index_name) if db.index_exists?(:works, name: index_name)
+    db.remove_column(:works, :search_sort_title) if db.column_exists?(:works, :search_sort_title)
+    db.schema_cache.clear!
+    Work.reset_column_information
+
+    migration.up
+
+    assert db.index_exists?(:works, name: index_name)
+    assert db.column_exists?(:works, :search_sort_title)
+    Work.reset_column_information
+    assert_equal 1, work.reload.derived_metadata_version
+    assert_includes JSON.parse(work.search_aliases_raw), "Migration retry legacy title"
+  ensure
+    if db
+      db.add_column(:works, :search_sort_title, :text, null: false, default: "") unless db.column_exists?(:works, :search_sort_title)
+      unless db.index_exists?(:works, name: index_name)
+        if db.adapter_name == "PostgreSQL"
+          db.add_index(:works, :search_title, name: index_name, using: :gin, opclass: :gin_trgm_ops)
+        else
+          db.add_index(:works, [:workspace_id, :kind, :updated_at, :id], name: index_name)
+        end
+      end
+      db.schema_cache.clear!
+      Work.reset_column_information
+    end
+    if work&.persisted?
+      DocumentLink.where(source_work_id: work.id).delete_all if ActiveRecord::Base.connection.data_source_exists?("document_links")
+      work.destroy!
+    end
+  end
+
+  test "up retries a Work changed while its derived metadata is being rendered" do
+    migration = AddLargeLibrarySearchMetadata.new
+    workspace = Workspace.default
+    work = Document.create!(workspace: workspace, title: "Migration CAS retry", source: "# Original")
+    target = Document.create!(workspace: workspace, title: "Fresh target", source: "# Target")
+    current_source = "# Current\n\nRacedNeedle [[Fresh target]]"
+    original_writer = migration.method(:write_derived_metadata)
+    attempts = 0
+    migration.define_singleton_method(:write_derived_metadata) do |candidate, *arguments|
+      if candidate.id == work.id
+        attempts += 1
+        if attempts == 1
+          Work.where(id: candidate.id).update_all(
+            source: current_source,
+            lock_version: candidate.lock_version + 1
+          )
+        end
+      end
+      original_writer.call(candidate, *arguments)
+    end
+
+    migration.up
+    Work.reset_column_information
+    work.reload
+
+    assert_operator attempts, :>=, 2
+    assert_equal 1, work.derived_metadata_version
+    assert_includes work.search_content, "racedneedle"
+    link = DocumentLink.find_by!(source_work_id: work.id)
+    assert_equal "Fresh target", link.link_title
+    assert_equal target.id, Work.find_by!(workspace_id: workspace.id, title: link.link_title).id
+  ensure
+    DocumentLink.where(source_work_id: work.id).delete_all if work&.id && ActiveRecord::Base.connection.data_source_exists?("document_links")
+    work&.destroy! if work&.persisted?
+    target&.destroy! if target&.persisted?
+  end
+end

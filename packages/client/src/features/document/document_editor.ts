@@ -58,6 +58,7 @@ export interface DocumentEditorRegion {
   source_range?: DocumentEditorRange
   content_range: DocumentEditorRange
   delimiter_range?: DocumentEditorRange
+  empty_placeholder?: boolean
 }
 
 export interface DocumentEditorSlide {
@@ -186,6 +187,19 @@ interface TableInputSnapshot {
   cells: Array<{ cell: Element; html: string }>
 }
 
+interface BlockFragmentIndex {
+  fragments: Element[]
+  indexes: Map<Element, number>
+  prefixLengths: number[]
+  repeatedHeaderLengths: number[]
+}
+
+// Alignment and visible-text walks are linear in one logical block. Keep
+// those walks bounded in Visual mode; larger blocks remain readable and can
+// be edited in Source mode.
+const MAX_VISUAL_EDIT_BLOCK_CODE_UNITS = 128 * 1024
+const LARGE_VISUAL_BLOCK_TITLE = "This block is too large for Visual editing. Switch to Source mode to edit it."
+
 interface DocumentShiftable {
   id?: string
   block_id?: string
@@ -206,7 +220,16 @@ export class DocumentEditor {
   deps: DocumentEditorDeps
   cachedEditor: DocumentEditorSeam | null
   readyEditor: DocumentEditorSeam | null
-  map: DocumentEditorMap | null | undefined
+  private currentMap: DocumentEditorMap | null | undefined
+  blocksById = new Map<string, DocumentEditorBlock>()
+  regionsByBlockId = new Map<string, DocumentEditorRegion>()
+  slidesByBlockId = new Map<string, DocumentEditorSlide>()
+  indexedBlocks: DocumentEditorBlock[] = []
+  indexedRegions: DocumentEditorRegion[] = []
+  indexedEditableRegions: DocumentEditorRegion[] = []
+  private blockFragmentsById = new Map<string, Element[]>()
+  private blockFragmentIndexesById = new Map<string, BlockFragmentIndex>()
+  private blockFragmentsDirty = true
   editorReady: ((event: any) => void) | undefined
   modeChangedHandler: ((event: any) => void) | undefined
   previewHandler: ((event: any) => void) | undefined
@@ -274,6 +297,55 @@ export class DocumentEditor {
     this.kind = kind
   }
 
+  get map(): DocumentEditorMap | null | undefined {
+    return this.currentMap
+  }
+
+  set map(map: DocumentEditorMap | null | undefined) {
+    this.currentMap = map
+    this.rebuildMapIndexes(map)
+  }
+
+  setMap(map: DocumentEditorMap | null | undefined): void {
+    this.map = map
+  }
+
+  private rebuildMapIndexes(map: DocumentEditorMap | null | undefined): void {
+    this.invalidateBlockFragments()
+    this.blocksById.clear()
+    this.regionsByBlockId.clear()
+    this.slidesByBlockId.clear()
+    this.indexedBlocks = []
+    this.indexedRegions = []
+    this.indexedEditableRegions = []
+    if (!map) return
+
+    const blocks: DocumentEditorBlock[] = []
+    for (const slide of map.slides ?? []) {
+      for (const block of slide.blocks ?? []) {
+        if (!this.blocksById.has(block.id)) {
+          blocks.push(block)
+          this.blocksById.set(block.id, block)
+          this.slidesByBlockId.set(block.id, slide)
+        }
+      }
+    }
+    this.indexedBlocks = blocks.sort((left, right) => left.range.start - right.range.start)
+    const regions = map.editable_regions ?? map.slides?.flatMap((slide) => slide.editable_regions ?? []) ?? []
+    this.indexedRegions = regions
+    this.indexedEditableRegions = regions.filter((region) => region.editable).sort((left, right) =>
+      left.content_range.start - right.content_range.start ||
+      Number(Boolean(left.empty_placeholder)) - Number(Boolean(right.empty_placeholder)) ||
+      left.content_range.end - right.content_range.end ||
+      left.id.localeCompare(right.id)
+    )
+    for (const region of regions) {
+      if (region.block_id && !this.regionsByBlockId.has(region.block_id)) {
+        this.regionsByBlockId.set(region.block_id, region)
+      }
+    }
+  }
+
   get hasProjectionTarget(): boolean {
     return Boolean(this.projection)
   }
@@ -283,7 +355,7 @@ export class DocumentEditor {
   }
 
   connect(): void {
-    this.map = this.readMap()
+    this.setMap(this.readMap())
     this.cachedEditor = this.lookupEditor?.(this.element?.querySelector("[data-controller~='editor']")) ?? null
     this.editorReady = (event) => {
       this.readyEditor = event.detail.editor
@@ -301,6 +373,7 @@ export class DocumentEditor {
     this.previewStaleHandler = (event) => this.previewStale(event.detail)
     this.element.addEventListener("elef:preview-stale", this.previewStaleHandler)
     this.documentPaginatedHandler = () => {
+      this.invalidateBlockFragments()
       if (!this.focusTitle) return
       if (this.initialTitleFocusSettled) return
       // Pagination captures and restores the caret in descended (text, offset)
@@ -639,6 +712,9 @@ export class DocumentEditor {
 
   projectionInput(event: DocumentProjectionEvent): void {
     const tableInput = this.pendingTableInput
+    const targetBlock = (event.target as Element | null | undefined)?.closest?.("[data-editor-block-id]") as HTMLElement | null | undefined
+    if (targetBlock && this.isLargeVisualBlock(targetBlock)) return
+    this.invalidateBlockFragments(targetBlock?.dataset.editorBlockId ?? tableInput?.blockId)
     this.pendingTableInput = null
     if (tableInput && this.editorController && !this.updatingProjection) {
       const editor = this.editorController
@@ -720,8 +796,9 @@ export class DocumentEditor {
       this.element.previewController?.refreshNow?.()
       return
     }
-    const block = this.map?.slides?.flatMap((slide) => slide.blocks || []).find((candidate) => candidate.id === (blockElement as HTMLElement).dataset.editorBlockId)
-    const region = this.map?.editable_regions?.find((candidate) => candidate.block_id === block?.id)
+    const blockId = (blockElement as HTMLElement).dataset.editorBlockId
+    const block = this.blockForId(blockId)
+    const region = this.regionForBlock(blockId)
     if (!block || !region) return
 
     const from = region.content_range.start
@@ -759,6 +836,7 @@ export class DocumentEditor {
       ? (focusNode.nodeType === Node.ELEMENT_NODE ? focusNode : focusNode.parentElement) as Element | null
       : null
     const block = container?.closest?.("[data-editor-block-id]") as HTMLElement | null | undefined
+    if (block && this.isLargeVisualBlock(block)) return null
     const current: { blockId: string | undefined; visibleOffset: number | null | undefined } | undefined = block && this.projectionTarget?.contains(block)
       ? { blockId: block.dataset.editorBlockId, visibleOffset: this.visibleOffsetInBlockGroup(block, focusNode, selection?.focusOffset ?? 0) }
       : this.lastProjectionCaret
@@ -766,6 +844,7 @@ export class DocumentEditor {
 
     const region = this.regionForBlock(current.blockId)
     if (!region) return null
+    if (region.content_range.end - region.content_range.start > MAX_VISUAL_EDIT_BLOCK_CODE_UNITS) return null
     const editor = this.editorController
     if (!editor) return null
     const source = editor.value.slice(region.content_range.start, region.content_range.end)
@@ -832,33 +911,12 @@ export class DocumentEditor {
   // return null so callers degrade to the collapsed head.
   selectionPointForSourceOffset(sourceOffset: number, preferredBlockId: string | null = null): { element: HTMLElement; node: Node; offset: number; visibleOffset: number; blockId: string } | null {
     if (!this.hasProjectionTarget || !this.editorController) return null
-    const regions = this.allRegions().filter((region) => region.editable)
     // Gap offsets (a line ending plus the next block's concealed marker)
-    // belong to no region; the distance fallback below would strand them
-    // on the previous block's end, so Vim motions landing on concealed
-    // markers (w onto "#", G to a line start) never visually advance.
-    // Resolve them to the following region: the marker is concealed, so
-    // the caret shows at that block's start. Regions arrive in document
-    // order from the server map.
-    let gapRegion: DocumentEditorRegion | null = null
-    let prevEnd = -1
-    for (const candidate of regions) {
-      if (sourceOffset > prevEnd && sourceOffset < candidate.content_range.start) {
-        gapRegion = candidate
-        break
-      }
-      prevEnd = candidate.content_range.end
-    }
-    const region = regions.find((candidate) => candidate.block_id === preferredBlockId) ||
-      regions.find((candidate) => sourceOffset >= candidate.content_range.start && sourceOffset <= candidate.content_range.end) ||
-      gapRegion ||
-      regions.reduce((closest, candidate) => {
-        if (!closest) return candidate
-        const distance = Math.min(Math.abs(sourceOffset - candidate.content_range.start), Math.abs(sourceOffset - candidate.content_range.end))
-        const closestDistance = Math.min(Math.abs(sourceOffset - closest.content_range.start), Math.abs(sourceOffset - closest.content_range.end))
-        return distance < closestDistance ? candidate : closest
-      }, null as DocumentEditorRegion | null)
+    // resolve to the next region. The ordered index keeps caret motion
+    // logarithmic as the projection grows.
+    const region = this.regionForSourceOffset(sourceOffset, preferredBlockId)
     if (!region) return null
+    if (region.content_range.end - region.content_range.start > MAX_VISUAL_EDIT_BLOCK_CODE_UNITS) return null
 
     const source = this.editorController.value.slice(region.content_range.start, region.content_range.end)
     const blocks = this.blockFragments(region.block_id)
@@ -961,7 +1019,7 @@ export class DocumentEditor {
       if (this.element.previewController?.projectionFresh === false) this.pendingCaretRestore = { sourceOffset, preferredBlockId }
       return false
     }
-    const region = this.allRegions().find((candidate) => candidate.block_id === point.blockId)
+    const region = this.regionForBlock(point.blockId)
     const fragments = this.blockFragments(point.blockId)
     const fragmentedTable = fragments.length > 1 && fragments.some((fragment) => fragment.querySelector?.("table"))
     const inlinePoint = region && !fragmentedTable ? this.deps.inlinePointForSourceOffset(
@@ -1200,9 +1258,9 @@ export class DocumentEditor {
     const blockElement = node?.closest?.("[data-editor-block-id][contenteditable='true']")
     if (!blockElement || !this.projectionTarget?.contains(blockElement) || this.editableText(blockElement).trim() !== "") return
 
-    const block = this.map?.slides?.flatMap((slide) => slide.blocks || [])
-      .find((candidate) => candidate.id === (blockElement as HTMLElement).dataset.editorBlockId)
-    const region = this.regionForBlock((blockElement as HTMLElement).dataset.editorBlockId)
+    const blockId = (blockElement as HTMLElement).dataset.editorBlockId
+    const block = this.blockForId(blockId)
+    const region = this.regionForBlock(blockId)
     if (!block || !region || region.role === "title" || ["list", "quote"].includes(region.kind)) return
     if (blockElement.querySelector("img, video, iframe, [data-editor-math-source]")) return
 
@@ -1224,11 +1282,70 @@ export class DocumentEditor {
   }
 
   allRegions(): Array<DocumentEditorRegion> {
-    return this.map?.editable_regions || this.map?.slides?.flatMap((slide) => slide.editable_regions || []) || []
+    return this.indexedRegions
   }
 
   regionForBlock(blockId: string | undefined): DocumentEditorRegion | null {
-    return this.allRegions().find((region) => region.block_id === blockId) || null
+    if (!blockId) return null
+    return this.regionsByBlockId.get(blockId) ?? null
+  }
+
+  blockForId(blockId: string | undefined): DocumentEditorBlock | null {
+    if (!blockId) return null
+    return this.blocksById.get(blockId) ?? null
+  }
+
+  slideForBlockId(blockId: string | undefined): DocumentEditorSlide | null {
+    if (!blockId) return null
+    return this.slidesByBlockId.get(blockId) ?? null
+  }
+
+  blockForSourceOffset(sourceOffset: number): DocumentEditorBlock | null {
+    const blocks = this.indexedBlocks
+    let low = 0
+    let high = blocks.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      const block = blocks[middle]
+      if (block && block.range.start <= sourceOffset) low = middle + 1
+      else high = middle
+    }
+    const candidates = [blocks[low - 1], blocks[low]].filter((block): block is DocumentEditorBlock => block !== undefined)
+    return candidates.find((block) => block.empty_placeholder && block.range.start <= sourceOffset && block.range.end >= sourceOffset) ??
+      candidates.find((block) => !block.empty_placeholder && block.range.start <= sourceOffset && block.range.end > sourceOffset) ??
+      candidates.find((block) => !block.empty_placeholder && block.range.end === sourceOffset) ?? null
+  }
+
+  regionForSourceOffset(sourceOffset: number, preferredBlockId: string | null = null): DocumentEditorRegion | null {
+    const preferred = preferredBlockId ? this.regionsByBlockId.get(preferredBlockId) : undefined
+    if (preferred?.editable) return preferred
+    const regions = this.indexedEditableRegions
+    if (regions.length === 0) return null
+
+    let low = 0
+    let high = regions.length
+    while (low < high) {
+      const middle = (low + high) >>> 1
+      const region = regions[middle]
+      if (region && region.content_range.start < sourceOffset) low = middle + 1
+      else high = middle
+    }
+    const next = regions[low]
+    const previous = low > 0 ? regions[low - 1] : undefined
+    if (previous && sourceOffset >= previous.content_range.start && sourceOffset <= previous.content_range.end) return previous
+    if (next && sourceOffset >= next.content_range.start && sourceOffset <= next.content_range.end) return next
+    if (next && previous && sourceOffset > previous.content_range.end && sourceOffset < next.content_range.start) return next
+    if (!previous) return next ?? null
+    if (!next) return previous
+    const previousDistance = Math.min(
+      Math.abs(sourceOffset - previous.content_range.start),
+      Math.abs(sourceOffset - previous.content_range.end)
+    )
+    const nextDistance = Math.min(
+      Math.abs(sourceOffset - next.content_range.start),
+      Math.abs(sourceOffset - next.content_range.end)
+    )
+    return nextDistance < previousDistance ? next : previous
   }
 
   regionRangeForBlock(blockId: string | null): { start: number; end: number } | null {
@@ -1252,7 +1369,7 @@ export class DocumentEditor {
     // start so structural markers resolve (leading # never tokenizes,
     // so inline pairing is unaffected).
     if (region.kind === "heading") {
-      const start = this.map?.slides?.flatMap((slide) => slide.blocks || []).find((candidate) => candidate.id === blockId)?.range.start
+      const start = this.blockForId(blockId)?.range.start
       if (typeof start === "number" && start < region.content_range.start) {
         return value.slice(start, region.content_range.end)
       }
@@ -1261,7 +1378,7 @@ export class DocumentEditor {
   }
 
   blockSourceRange(block: DocumentEditorBlock): { from: number; to: number } {
-    const slide = this.map?.slides?.find((candidate) => candidate.blocks?.some((item) => item.id === block.id))
+    const slide = this.slideForBlockId(block.id)
     // Shared span math (F6); fall back to the block range when the block is
     // not on any slide, exactly as the previous hand-rolled version did.
     return blockOperationRange(block, slide) ?? { from: block.range.start, to: block.range.end }
@@ -1347,9 +1464,9 @@ export class DocumentEditor {
     if (event.altKey || event.ctrlKey || event.metaKey) return
     this.deps.finishMathBeforeEnter(event, this.projectionTarget, () => this.flushPendingProjectionEdits())
 
-    const block = this.map?.slides?.flatMap((slide) => slide.blocks || [])
-      .find((candidate) => candidate.id === (blockElement as HTMLElement).dataset.editorBlockId)
-    const region = this.map?.editable_regions?.find((candidate) => candidate.block_id === block?.id)
+    const blockId = (blockElement as HTMLElement).dataset.editorBlockId
+    const block = this.blockForId(blockId)
+    const region = this.regionForBlock(blockId)
     if (!block || !region) return
 
     const source = this.editorController.value
@@ -1450,11 +1567,11 @@ export class DocumentEditor {
     const map = this.map
     if (!map) return
     const blockId = control.dataset.visualEditorBlockId
-    const block = map.slides?.flatMap((slide) => slide.blocks || []).find((candidate) => candidate.id === blockId)
+    const block = this.blockForId(blockId)
     if (!block || !["", "left", "center", "right"].includes(control.value)) return
 
     const source = this.editorController.value
-    const slide = map.slides?.find((candidate) => candidate.blocks?.some((item) => item.id === block.id))
+    const slide = this.slideForBlockId(block.id)
     if (!slide) return
     const directive = slide?.directives?.find((candidate) => candidate.id === block.position_directive_id)
 
@@ -1569,7 +1686,8 @@ export class DocumentEditor {
   }
 
   previewUpdated(payload: { editor_map?: DocumentEditorMap } | null | undefined): void {
-    if (payload?.editor_map) this.map = payload.editor_map
+    this.invalidateBlockFragments()
+    if (payload?.editor_map) this.setMap(payload.editor_map)
     // The reinstall replaced the DOM under the cached key: reset it so the
     // next caret observation re-syncs against the fresh tree.
     this.lastRevealSyncBlockId = null
@@ -1587,7 +1705,7 @@ export class DocumentEditor {
     // keeps the first keystroke after focusing a block off the O(blocks)
     // sweep (measured 400-850ms inside replaceRange on 100-page fixtures).
     const active = this.focusedProjectionBlock()
-    if (this.element.dataset.editorMode !== "source" && active) {
+    if (this.element.dataset.editorMode !== "source" && active && !this.isLargeVisualBlock(active)) {
       this.deps.setProjectionBlockEditable(active, true, "Editable Markdown block")
       return
     }
@@ -1596,6 +1714,7 @@ export class DocumentEditor {
 
   canEditBlock(blockElement: Element): boolean {
     if (this.element.dataset.editorMode !== "visual") return false
+    if (this.isLargeVisualBlock(blockElement)) return false
     if (this.element.previewController?.projectionFresh !== false) return true
 
     return this.focusedProjectionBlock() === blockElement
@@ -1615,8 +1734,20 @@ export class DocumentEditor {
     const fresh = this.element.previewController?.projectionFresh !== false
     const active = preserveActive ? document.activeElement?.closest?.("[data-editor-block-id]") : null
     projection.querySelectorAll(".document-editor-block[data-editor-block-id]").forEach((block) => {
-      const editable = visual && (fresh || (preserveActive && block === active))
-      this.deps.setProjectionBlockEditable(block, editable, "Editable Markdown block")
+      const tooLarge = this.isLargeVisualBlock(block)
+      const editable = visual && !tooLarge && (fresh || (preserveActive && block === active))
+      this.deps.setProjectionBlockEditable(
+        block,
+        editable,
+        tooLarge ? LARGE_VISUAL_BLOCK_TITLE : "Editable Markdown block"
+      )
+      if (tooLarge) {
+        block.setAttribute("data-editor-visual-edit-limit", "true")
+        block.setAttribute("title", LARGE_VISUAL_BLOCK_TITLE)
+      } else if (block.getAttribute("data-editor-visual-edit-limit") === "true") {
+        block.removeAttribute("data-editor-visual-edit-limit")
+        if (block.getAttribute("title") === LARGE_VISUAL_BLOCK_TITLE) block.removeAttribute("title")
+      }
     })
     projection.querySelectorAll("[data-visual-editor-block-id]").forEach((control) => {
       const target = control as HTMLSelectElement
@@ -1624,6 +1755,11 @@ export class DocumentEditor {
       if (target.disabled !== disabled) target.disabled = disabled
     })
     markStage("editability-sync-end")
+  }
+
+  private isLargeVisualBlock(blockElement: Element): boolean {
+    const region = this.regionForBlock((blockElement as HTMLElement).dataset.editorBlockId)
+    return Boolean(region && region.content_range.end - region.content_range.start > MAX_VISUAL_EDIT_BLOCK_CODE_UNITS)
   }
 
   shiftMapAfterEdit(from: number, to: number, replacementLength: number, editedBlockId: string | null = null): void {
@@ -1798,10 +1934,20 @@ export class DocumentEditor {
       prefix.remove()
     }
 
-    const previousLength = this.blockFragments((element as HTMLElement).dataset.editorBlockId)
-      .slice(0, this.blockFragments((element as HTMLElement).dataset.editorBlockId).indexOf(element))
-      .reduce((sum, fragment) => sum + this.visibleTextLength(fragment), 0)
-    return this.deps.sourceOffsetForVisiblePosition(markdown, this.combinedBlockElement(element), previousLength + visiblePosition)
+    const blockId = (element as HTMLElement).dataset.editorBlockId
+    const index = this.blockFragmentIndex(blockId, element)
+    let previousLength = this.blockFragmentPrefixLength(blockId, index)
+    let localPosition = visiblePosition
+    const repeatedHeader = index > 0 ? element.querySelector("table thead") : null
+    if (repeatedHeader) {
+      if (selection.anchorNode && repeatedHeader.contains(selection.anchorNode)) previousLength = 0
+      else localPosition = Math.max(0, localPosition - this.blockFragmentRepeatedHeaderLength(blockId, index))
+    }
+    return this.deps.sourceOffsetForVisiblePosition(
+      markdown,
+      this.combinedBlockElement(element),
+      previousLength + localPosition
+    )
   }
 
   replaceAndFocus(blockElement: Element, from: number, to: number, replacement: string, caret: { sourceOffset: number; location: string }): void {
@@ -1941,11 +2087,7 @@ export class DocumentEditor {
     }
     if (!this.map) return
 
-    const blocks = this.map.slides?.flatMap((slide) => slide.blocks || []) || []
-    const containsCaret = (block: DocumentEditorBlock): boolean => block.range.start <= pending.sourceOffset && block.range.end >= pending.sourceOffset
-    const candidate = blocks.find((block) => block.empty_placeholder && containsCaret(block)) ||
-      blocks.find((block) => !block.empty_placeholder && block.range.start <= pending.sourceOffset && block.range.end > pending.sourceOffset) ||
-      blocks.find((block) => !block.empty_placeholder && block.range.end === pending.sourceOffset)
+    const candidate = this.blockForSourceOffset(pending.sourceOffset)
     const elements = candidate ? this.blockFragments(candidate.id) : []
     let visibleOffset = candidate ? this.deps.visibleOffsetForSourceOffset(
       this.editorController.value.slice(candidate.range.start, candidate.range.end),
@@ -1993,7 +2135,71 @@ export class DocumentEditor {
   blockFragments(blockId: string | undefined): Array<Element> {
     const projection = this.projectionTarget
     if (!blockId || !projection) return []
-    return [...projection.querySelectorAll(`[data-editor-block-id="${CSS.escape(blockId)}"]`)]
+    if (this.blockFragmentsDirty) {
+      const fragmentsById = new Map<string, Element[]>()
+      projection.querySelectorAll("[data-editor-block-id]").forEach((fragment) => {
+        const id = (fragment as HTMLElement).dataset.editorBlockId
+        if (!id) return
+        const fragments = fragmentsById.get(id)
+        if (fragments) fragments.push(fragment)
+        else fragmentsById.set(id, [fragment])
+      })
+      this.blockFragmentsById = fragmentsById
+      this.blockFragmentIndexesById.clear()
+      this.blockFragmentsDirty = false
+    }
+    return this.blockFragmentsById.get(blockId) ?? []
+  }
+
+  private indexBlockFragments(fragments: Element[]): BlockFragmentIndex {
+    const indexes = new Map<Element, number>()
+    const prefixLengths = [0]
+    const repeatedHeaderLengths: number[] = []
+    fragments.forEach((fragment, index) => {
+      indexes.set(fragment, index)
+      const repeatedHeader = index > 0 ? fragment.querySelector("table thead") : null
+      const repeatedHeaderLength = repeatedHeader ? this.visibleTextLength(repeatedHeader) : 0
+      repeatedHeaderLengths.push(repeatedHeaderLength)
+      const fragmentLength = this.visibleTextLength(fragment)
+      prefixLengths.push(prefixLengths[index]! + Math.max(0, fragmentLength - repeatedHeaderLength))
+    })
+    return { fragments, indexes, prefixLengths, repeatedHeaderLengths }
+  }
+
+  private invalidateBlockFragments(blockId?: string): void {
+    if (blockId && !this.blockFragmentsDirty) {
+      this.blockFragmentIndexesById.delete(blockId)
+      return
+    }
+    this.blockFragmentsDirty = true
+    this.blockFragmentsById.clear()
+    this.blockFragmentIndexesById.clear()
+  }
+
+  private blockFragmentIndex(blockId: string | undefined, fragment: Element): number {
+    if (!blockId) return -1
+    return this.indexedBlockFragments(blockId)?.indexes.get(fragment) ?? -1
+  }
+
+  private blockFragmentPrefixLength(blockId: string | undefined, index: number): number {
+    if (!blockId || index <= 0) return 0
+    return this.indexedBlockFragments(blockId)?.prefixLengths[index] ?? 0
+  }
+
+  private blockFragmentRepeatedHeaderLength(blockId: string | undefined, index: number): number {
+    if (!blockId || index <= 0) return 0
+    return this.indexedBlockFragments(blockId)?.repeatedHeaderLengths[index] ?? 0
+  }
+
+  private indexedBlockFragments(blockId: string): BlockFragmentIndex | undefined {
+    const fragments = this.blockFragments(blockId)
+    if (fragments.length === 0) return undefined
+    let index = this.blockFragmentIndexesById.get(blockId)
+    if (!index) {
+      index = this.indexBlockFragments(fragments)
+      this.blockFragmentIndexesById.set(blockId, index)
+    }
+    return index
   }
 
   combinedBlockForId(blockId: string | undefined): Element | null {
@@ -2029,31 +2235,60 @@ export class DocumentEditor {
 
   mergeAdjacentInlineElements(root: Element): void {
     const inlineTags = new Set(["A", "B", "CODE", "DEL", "EM", "I", "MARK", "S", "SMALL", "SPAN", "STRONG", "SUB", "SUP", "U"])
-    const sameAttributes = (left: Element, right: Element): boolean => left.tagName === right.tagName &&
-      // Spread preserves the host's own NamedNodeMap iteration behavior
-      // exactly (whatever it yields or throws); only the type is asserted.
-      [...(left.attributes as unknown as Iterable<Attr>)].map((attribute) => [attribute.name, attribute.value]).join("\u0000") ===
-      [...(right.attributes as unknown as Iterable<Attr>)].map((attribute) => [attribute.name, attribute.value]).join("\u0000")
+    const stack: Array<{ element: Element; visited: boolean }> = [{ element: root, visited: false }]
+    const signatures = new WeakMap<Element, string>()
+    const signature = (element: Element): string => {
+      const cached = signatures.get(element)
+      if (cached !== undefined) return cached
+      // Preserve the host's NamedNodeMap iteration order used by the prior
+      // implementation, while computing each element signature once.
+      const value = [...(element.attributes as unknown as Iterable<Attr>)]
+        .map((attribute) => [attribute.name, attribute.value])
+        .join("\u0000")
+      signatures.set(element, value)
+      return value
+    }
 
-    root.querySelectorAll("*").forEach((parent) => {
+    while (stack.length > 0) {
+      const entry = stack.pop()
+      if (!entry) continue
+      const { element, visited } = entry
+      if (!visited) {
+        stack.push({ element, visited: true })
+        for (let child = element.lastElementChild; child; child = child.previousElementSibling) {
+          stack.push({ element: child, visited: false })
+        }
+        continue
+      }
+
       let previous: Element | null = null
-      ;[...parent.children].forEach((child) => {
-        this.mergeAdjacentInlineElements(child)
-        if (previous && inlineTags.has(child.tagName) && sameAttributes(previous, child)) {
+      let previousSignature: string | null = null
+      for (let child = element.firstElementChild; child;) {
+        const next = child.nextElementSibling
+        const childSignature = inlineTags.has(child.tagName) ? signature(child) : null
+        if (
+          previous &&
+          childSignature !== null &&
+          previous.tagName === child.tagName &&
+          previousSignature === childSignature
+        ) {
           while (child.firstChild) previous.append(child.firstChild)
           child.remove()
         } else {
           previous = child
+          previousSignature = childSignature
         }
-      })
-    })
+        child = next
+      }
+    }
   }
 
   visibleOffsetInBlockGroup(block: Element, node: Node | null, offset: number): number | null {
     const localOffset = this.deps.visibleOffsetAtPoint(block, node, offset)
     if (localOffset === null) return null
-    const fragments = this.blockFragments((block as HTMLElement).dataset.editorBlockId)
-    const index = fragments.indexOf(block)
+    const blockId = (block as HTMLElement).dataset.editorBlockId
+    const index = this.blockFragmentIndex(blockId, block)
+    const preceding = this.blockFragmentPrefixLength(blockId, index)
     if (index > 0) {
       const header = block.querySelector("table thead")
       if (header) {
@@ -2061,19 +2296,21 @@ export class DocumentEditor {
         // source has only one. A caret in that repeated header maps to the
         // original header; body offsets must exclude all repeated copies.
         if (node && header.contains(node)) return localOffset
-        const preceding = fragments.slice(0, index).reduce((sum, fragment, fragmentIndex) => {
-          const repeatedHeader = fragmentIndex > 0 ? fragment.querySelector("table thead") : null
-          return sum + this.visibleTextLength(fragment) - (repeatedHeader ? this.visibleTextLength(repeatedHeader) : 0)
-        }, 0)
-        return preceding + Math.max(0, localOffset - this.visibleTextLength(header))
+        return preceding + Math.max(0, localOffset - this.blockFragmentRepeatedHeaderLength(blockId, index))
       }
     }
-    return fragments.slice(0, Math.max(0, index)).reduce((sum, fragment) => sum + this.visibleTextLength(fragment), 0) + localOffset
+    return preceding + localOffset
   }
 
   visibleTextLength(element: Element): number {
     if (!element) return 0
-    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+    const ownerDocument = element.ownerDocument ?? (typeof document !== "undefined" ? document : null)
+    const showText = ownerDocument?.defaultView?.NodeFilter?.SHOW_TEXT ??
+      (typeof NodeFilter !== "undefined" ? NodeFilter.SHOW_TEXT : undefined)
+    if (!ownerDocument || showText === undefined) {
+      return (element.textContent ?? "").replace(/[\r\n]/g, "").length
+    }
+    const walker = ownerDocument.createTreeWalker(element, showText)
     let length = 0
     while (walker.nextNode()) {
       const node = walker.currentNode

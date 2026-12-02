@@ -23,6 +23,8 @@ fn main() {
                 "merge_external_change",
                 "upload_asset",
                 "list_media",
+                "search_library",
+                "find_asset_owner",
                 "remove_media",
                 "import_elef_bytes",
                 "export_elef",
