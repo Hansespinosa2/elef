@@ -104,7 +104,7 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
     // WorkFolderSummary carries kind; OpenWorkFolder (create/open) does not, so derive it
     // from the kind-specific source file for those shapes.
     const kind =
-      workFolder.kind ?? (workFolder.source_file === "presentation.md" ? "presentation" : "document");
+      workFolder.kind ?? (workFolder.source_file === "document.md" ? "document" : "presentation");
     const modifiedMs = workFolder.modified_ms ?? workFolder.fingerprint?.modified_ms;
     return {
       id: String(workFolder.id),
@@ -295,12 +295,11 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
       }));
     },
     async addMedia(workId, input) {
-      // Plain array: WebDriver JSON-serializes execute args, so the in-page
-      // invoke wrapper rehydrates bytes into a Uint8Array for the raw body.
-      const uploaded = await call("upload_asset", Array.from(input.bytes), {
+      const rawBytes = input.bytes instanceof Uint8Array ? input.bytes : new Uint8Array(input.bytes);
+      const uploaded = await call("upload_asset", rawBytes, {
         headers: {
           "x-elef-work-id": workId,
-          "x-elef-filename": input.name,
+          "x-elef-filename": encodeURIComponent(input.name || "image"),
           "x-elef-declared-media-type": input.mimeType,
           "x-elef-fit": "contain",
         },
@@ -547,11 +546,6 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
       try {
         const result = await call("import_elef_bytes", { bytes: Array.from(bytes) });
         if (!result) throw new Error("import produced no Work");
-        if (result.name_collision) {
-          const resolved = await call("resolve_import_conflict", { resolution: "keep_both" });
-          if (!resolved) throw new Error("import conflict could not be resolved");
-          return [summary(resolved.work_folder)];
-        }
         return [summary(result.work_folder)];
       } catch (error) {
         if (error?.code !== "import_conflict") throw error;

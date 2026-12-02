@@ -1064,6 +1064,17 @@ export class PresentationEditor {
     let updated: string
 
     const { horizontal, vertical, verticalExplicit } = parseAlignment(alignment)
+    const previousMap = structuredClone(this.map)
+    const mutatedMap = this.map
+    const previousSelectValue = directive
+      ? (block.position?.vertical_explicit && block.position.vertical
+          ? `${block.position.vertical} ${block.position.horizontal}`
+          : (block.position?.horizontal ?? ""))
+      : ""
+    const blockElement = this.canvas()?.querySelector(`[data-editor-block-id="${block.id}"]`)
+    const previousPositionClasses = blockElement
+      ? [...blockElement.classList].filter((name) => name.startsWith("position-"))
+      : []
 
     const caret = this.captureCaret()
     const region = this.regionForBlock(block.id)
@@ -1150,7 +1161,6 @@ export class PresentationEditor {
     }
 
     // Immediately update visual block in presentation DOM
-    const blockElement = this.canvas()?.querySelector(`[data-editor-block-id="${block.id}"]`)
     if (blockElement) {
       blockElement.classList.remove(
         "position-left", "position-center", "position-right",
@@ -1159,16 +1169,47 @@ export class PresentationEditor {
       blockElement.classList.add(`position-${horizontal}`, `position-${vertical}`)
     }
 
+    const rollbackAlignment = () => {
+      if (this.map === mutatedMap) {
+        this.map = previousMap
+      }
+      if (blockElement) {
+        blockElement.classList.remove(
+          "position-left", "position-center", "position-right",
+          "position-top", "position-middle", "position-bottom"
+        )
+        if (previousPositionClasses.length) blockElement.classList.add(...previousPositionClasses)
+      }
+      if (select.options) {
+        for (const option of [...select.options]) {
+          option.selected = option.value === previousSelectValue
+        }
+      }
+      try {
+        select.value = previousSelectValue
+      } catch {
+        // linkedom's HTMLSelectElement.value is getter-only; option.selected above handles it.
+      }
+      this.pendingCaretRestore = undefined
+      this.updatingSource = false
+      this.operationPending = false
+      this.setControlsDisabled(false)
+    }
+
     this.updatingSource = true
     const committed = this.editorController.commitSource
       ? this.editorController.commitSource(updated)
       : (this.editorController.replaceRange(updated, 0, this.editorController.value.length), Promise.resolve(true))
-    void Promise.resolve(committed).then(() => {
+    void Promise.resolve(committed).then((applied) => {
+      if (applied === false) {
+        rollbackAlignment()
+        return
+      }
       this.updatingSource = false
       this.operationPending = false
       this.setControlsDisabled(false)
       this.setStatus("Updating visual preview…")
-    })
+    }, rollbackAlignment)
   }
 
   handleAction(event: ProjectionEvent): void {

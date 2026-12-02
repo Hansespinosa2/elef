@@ -392,3 +392,42 @@ test("pptx model builder keeps a single grouped card on body layout with one ali
   assert.deepEqual(slide.blocks[1]?.position, { horizontal: "center", vertical: "top", vertical_explicit: false });
   assert.match(slide.blocks[1]?.html ?? "", /<h2>Fitzgerald<\/h2>\s*<p>American novelist<\/p>\s*<ul>/);
 });
+
+test("createRenderStage sanitizes untrusted slide markup while keeping frame geometry and work media", () => {
+  const { document } = parseHTML("<!doctype html><html><body></body></html>");
+  const model = {
+    ...testModel(),
+    slides: [
+      {
+        index: 0,
+        layout: "statement",
+        section: null,
+        subsection: null,
+        title_html: '<h1>Safe</h1><script>window.__xss = true</script>',
+        title_position: null,
+        regions: [
+          [
+            {
+              position: null,
+              html: '<img src="elefasset://localhost/work-1/sha" onerror="alert(1)"><a href="javascript:alert(1)">bad</a>',
+            },
+          ],
+        ],
+        blocks: [],
+        footnote_html: '<span onclick="alert(1)">Note</span>',
+      },
+    ],
+  };
+  const stage = createRenderStage(model, document as unknown as Document, "elefasset://localhost/work-1");
+  assert.equal(stage.querySelector("script"), null);
+  const img = stage.querySelector("img");
+  assert.ok(img);
+  assert.equal(img.getAttribute("src"), "elefasset://localhost/work-1/sha");
+  assert.equal(img.hasAttribute("onerror"), false);
+  const link = stage.querySelector("a");
+  assert.equal(link?.hasAttribute("href"), false);
+  assert.equal(stage.querySelector(".slide-margin-footnote-text span")?.hasAttribute("onclick"), false);
+  const frame = stage.querySelector<HTMLElement>(".slide-frame");
+  assert.equal(frame?.style.height, "720px");
+  assert.equal(frame?.style.width, "1280px");
+});

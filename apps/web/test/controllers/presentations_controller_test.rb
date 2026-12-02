@@ -808,6 +808,15 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".lineage-date-axis"
   end
 
+  test "renders lineage timeline without crashing when a presentation has no slides" do
+    Presentation.create!(title: "Empty Deck", source: "")
+
+    get presentations_path
+
+    assert_response :success
+    assert_select ".lineage-node", minimum: 1
+  end
+
   test "editor exposes the generic typography selector" do
     get edit_presentation_path(presentations(:one))
 

@@ -348,6 +348,16 @@ test("Rails and desktop resolve the same Art source semantics", async () => {
   assert.ok(build.includes("manifest.exports?.[subpath]"), "desktop build follows package export maps")
 })
 
+test("openWorkNow restores library visibility if opening a work fails", async () => {
+  const openStart = application.indexOf("async function openWorkNow(")
+  const openEnd = application.indexOf("async function renameWork(", openStart)
+  const openBody = application.slice(openStart, openEnd)
+  const catchIndex = openBody.indexOf("} catch (error) {")
+  assert.ok(catchIndex > 0)
+  const catchBody = openBody.slice(catchIndex)
+  assert.match(catchBody, /restoreLibrary\(\)/)
+})
+
 test("desktop image paste and file drop reach the shared media controller", async () => {
   const workForm = await read("apps/web/app/views/works/_form.html.erb")
   assert.match(workForm, /paste->media#paste:capture/)
