@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
+use sha2::{Digest, Sha256};
 use tempfile::Builder as TempFileBuilder;
 
 use crate::consts::{
@@ -14,11 +15,35 @@ use crate::consts::{
     STALE_TEMP_AGE_SECONDS,
 };
 use crate::derived_index::FileMetadataKey;
-use crate::io::{move_to_trash, read_regular_file_limited, sha256, sync_directory};
+use crate::io::{
+    move_to_trash, read_regular_file_handle, read_regular_file_limited, sha256, sync_directory,
+};
 use crate::library::{AssetOwnerCandidate, AssetOwnerIndex, Library};
 use crate::types::{CoreError, StoredAsset, UploadedAsset};
 
 const MAX_ASSET_OWNER_INDEX_ENTRIES: usize = 1_000_000;
+
+fn verified_asset_key(path: &Path, expected_digest: &str) -> Result<FileMetadataKey, CoreError> {
+    let before = FileMetadataKey::read(path)?;
+    if before.size > MAX_ASSET_BYTES as u64 {
+        return Err(CoreError::TooLarge);
+    }
+    let mut file = read_regular_file_handle(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let after = FileMetadataKey::read(path)?;
+    if before != after || hex::encode(hasher.finalize()) != expected_digest {
+        return Err(CoreError::NotFound);
+    }
+    Ok(after)
+}
 
 pub(crate) fn remove_stale_asset_temps(images_dir: &Path) -> Result<(), CoreError> {
     match fs::symlink_metadata(images_dir) {
@@ -256,7 +281,10 @@ impl Library {
             Err(error) => return Err(CoreError::Io(error)),
         }
 
-        let stored_key = FileMetadataKey::read(&stored_path)?;
+        // Bind the durable fingerprint to bytes read from the same stable
+        // asset version. A sync client can replace a just-written path before
+        // its metadata key is recorded.
+        let stored_key = verified_asset_key(&stored_path, &digest)?;
         self.derived_index
             .cache_hash(stored_key.clone(), digest.clone());
         self.asset_hash_index
@@ -568,7 +596,7 @@ impl Library {
             let Some((digest, extension)) = name.rsplit_once('.') else {
                 continue;
             };
-            if !is_sha256(digest) {
+            if !is_sha256(digest) || digest != digest.to_ascii_lowercase() {
                 continue;
             }
             let Some(content_type) = ASSET_TYPES
@@ -615,12 +643,15 @@ impl Library {
                 Err(error) => return Err(CoreError::Io(error)),
             };
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(CoreError::PathRejected);
+                // Owner discovery spans the whole library. A corrupt media
+                // directory must not prevent unrelated Works from resolving.
+                continue;
             }
-            let canonical_images =
-                fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
+            let Ok(canonical_images) = fs::canonicalize(&images) else {
+                continue;
+            };
             if canonical_images.parent() != Some(record.path.as_path()) {
-                return Err(CoreError::PathRejected);
+                continue;
             }
             for entry in fs::read_dir(canonical_images)? {
                 let entry = entry?;
@@ -628,7 +659,7 @@ impl Library {
                 let Some((digest, extension)) = name.rsplit_once('.') else {
                     continue;
                 };
-                if !is_sha256(digest) {
+                if !is_sha256(digest) || digest != digest.to_ascii_lowercase() {
                     continue;
                 }
                 let Some((_, content_type)) =
@@ -638,7 +669,7 @@ impl Library {
                 };
                 let file_type = entry.file_type()?;
                 if file_type.is_symlink() {
-                    return Err(CoreError::PathRejected);
+                    continue;
                 }
                 if !file_type.is_file() {
                     continue;
@@ -735,14 +766,20 @@ impl Library {
                     Err(error) => return Err(CoreError::Io(error)),
                 };
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(CoreError::PathRejected);
+                    stale = true;
+                    continue;
                 }
-                let canonical_images =
-                    fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
+                let Ok(canonical_images) = fs::canonicalize(&images) else {
+                    stale = true;
+                    continue;
+                };
                 if canonical_images.parent() != Some(record.path.as_path())
                     || candidate.path.parent() != Some(canonical_images.as_path())
                 {
-                    return Err(CoreError::PathRejected);
+                    // The Work may have been renamed after the index snapshot.
+                    // Rebuild once and try the current owner path.
+                    stale = true;
+                    continue;
                 }
                 match fs::symlink_metadata(&candidate.path) {
                     Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
@@ -794,12 +831,13 @@ impl Library {
                 Err(error) => return Err(CoreError::Io(error)),
             };
             if images_metadata.file_type().is_symlink() || !images_metadata.is_dir() {
-                return Err(CoreError::PathRejected);
+                continue;
             }
-            let canonical_images =
-                fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
+            let Ok(canonical_images) = fs::canonicalize(&images) else {
+                continue;
+            };
             if canonical_images.parent() != Some(work_path.as_path()) {
-                return Err(CoreError::PathRejected);
+                continue;
             }
             for (extension, content_type) in ASSET_TYPES {
                 let path = canonical_images.join(format!("{digest}.{extension}"));
@@ -1218,6 +1256,44 @@ mod tests {
                 first.id
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_discovery_skips_uppercase_digest_names_and_invalid_media_directories() {
+        let (_temp, library) = library();
+        let uppercase = library
+            .create_work_folder("A uppercase copy", "document")
+            .unwrap();
+        let valid = library
+            .create_work_folder("Z lowercase copy", "document")
+            .unwrap();
+        let invalid = library
+            .create_work_folder("M invalid images", "document")
+            .unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nowner discovery";
+        let uploaded = library
+            .upload_asset(&valid.id, "diagram.png", "image/png", bytes, "contain")
+            .unwrap();
+
+        let uppercase_images = library.record(&uppercase.id).unwrap().path.join("images");
+        fs::create_dir_all(&uppercase_images).unwrap();
+        fs::write(
+            uppercase_images.join(format!("{}.png", uploaded.digest.to_ascii_uppercase())),
+            bytes,
+        )
+        .unwrap();
+        let invalid_images = library.record(&invalid.id).unwrap().path.join("images");
+        if invalid_images.exists() {
+            fs::remove_dir_all(&invalid_images).unwrap();
+        }
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &invalid_images).unwrap();
+
+        let owner = library.find_asset_owner(&uploaded.digest).unwrap();
+
+        assert_eq!(owner.work_id, valid.id);
+        assert!(library.list_assets(&uppercase.id).unwrap().is_empty());
     }
 
     #[test]

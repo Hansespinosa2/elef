@@ -42,7 +42,7 @@ class Document < Work
 
   def self.resolve_link(token, workspace: Workspace.default)
     token = token.to_s
-    if (key = token[/\A(?:document|id):(.+)\z/, 1])
+    if (key = document_key_token(token))
       joins(:document_detail).find_by(document_details: { document_key: key })
     else
       alias_record = DocumentAlias.find_by(workspace: workspace, alias_name: token)
@@ -50,12 +50,17 @@ class Document < Work
     end
   end
 
+  def self.document_key_token(token)
+    prefix, key = token.to_s.split(":", 2)
+    key if %w[document id].include?(prefix) && key && !key.empty?
+  end
+
   def outgoing_link_tokens
-    if self[:derived_metadata_version].to_i == 1 && !cached_document_link_tokens_omitted?
+    if materialized_document_links? && !cached_document_link_tokens_omitted?
       cached_document_link_tokens.map do |token|
         DocumentLinks::Parser::Token.new(title: token.fetch("title"), start: token.fetch("start"), end: token.fetch("end"))
       end
-    elsif self[:derived_metadata_version].to_i == 1
+    elsif materialized_document_links?
       DocumentLink.where(source_work_id: id).order(:start_offset)
         .pluck(:link_title, :start_offset, :end_offset)
         .map { |title, start_offset, end_offset| DocumentLinks::Parser::Token.new(title:, start: start_offset, end: end_offset) }
@@ -93,6 +98,11 @@ class Document < Work
   def incoming_backlinks
     key = document_key
     tokens = [title, key, "document:#{key}", "id:#{key}", *document_aliases.map(&:alias_name)].compact_blank.uniq
+    tokens = resolve_link_targets(tokens).filter_map do |token, document|
+      token if document&.id == id
+    end
+    return self.class.none if tokens.empty?
+
     digests = tokens.map { |token| Digest::SHA256.hexdigest(token) }
     ids = DocumentLink.where(workspace_id: workspace_id, target_token_digest: digests)
       .where.not(source_work_id: id).distinct.pluck(:source_work_id)
@@ -110,17 +120,15 @@ class Document < Work
   end
 
   def resolved_outgoing_tokens
-    return @resolved_outgoing_tokens if @resolved_outgoing_tokens
-
     tokens = outgoing_link_tokens
     targets = resolve_link_targets(tokens.map { |token| DocumentLinks::Parser.target_token(token.title) })
-    @resolved_outgoing_tokens = tokens.map do |token|
+    tokens.map do |token|
       [token, targets[DocumentLinks::Parser.target_token(token.title)]]
     end
   end
 
   def linked_context_targets(limit)
-    if self[:derived_metadata_version].to_i == 1
+    if materialized_document_links?
       relation = DocumentLink.where(source_work_id: id).group(:target_token).order(:target_token)
       relation = relation.limit(limit) if limit
       return relation.pluck(:target_token, Arel.sql("MIN(link_title)"))
@@ -143,25 +151,20 @@ class Document < Work
     targets = targets.uniq
     names = targets
     aliases = DocumentAlias.where(workspace_id: workspace_id, alias_name: names).pluck(:alias_name, :work_id).to_h
-    document_keys = names.filter_map do |name|
-      if name.start_with?("document:")
-        name.delete_prefix("document:")
-      elsif name.start_with?("id:")
-        name.delete_prefix("id:")
-      end
-    end
+    document_keys = names.filter_map { |name| self.class.document_key_token(name) }
     keyed = document_keys.empty? ? {} : self.class.joins(:document_detail)
       .where(document_details: { document_key: document_keys }).pluck("document_details.document_key", "works.id").to_h
     documents = self.class.select(:id, :workspace_id, :title, :kind)
       .where(id: (aliases.values + keyed.values).uniq).index_by(&:id)
     targets.to_h do |name|
-      id = if name.start_with?("document:") || name.start_with?("id:")
-        keyed[name.split(":", 2).last]
-      else
-        aliases[name]
-      end
+      key = self.class.document_key_token(name)
+      id = key ? keyed[key] : aliases[name]
       [name, documents[id]]
     end
+  end
+
+  def materialized_document_links?
+    self[:derived_metadata_version].to_i == 1 && !will_save_change_to_source?
   end
 
   def portable_document_key_is_unique

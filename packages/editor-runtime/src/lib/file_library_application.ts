@@ -1499,6 +1499,10 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         return
       }
       showError(error)
+    } finally {
+      // OS-opened archives stay queued while the import gate is held. Resume
+      // draining after the menu import succeeds, is canceled, or fails.
+      void processOpenedFiles()
     }
   }
 
@@ -1510,6 +1514,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       void processOpenedFiles()
     } catch (error) {
       showError(error)
+      // Native resolution restores the pending archive if it could not be
+      // committed. Keep the retry and discard actions available.
+      if (!elements.importConflictDialog.open) elements.importConflictDialog.showModal()
     }
   }
 

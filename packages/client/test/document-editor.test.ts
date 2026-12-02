@@ -120,12 +120,12 @@ test("projection input reindexes only the edited block in a large projection", (
 
   editor.blockFragments("block-0");
   editor.blockFragments("block-299");
-  assert.equal(visibleLengthScans, blocks.length);
+  assert.equal(visibleLengthScans, 0);
   const scansAfterProjectionIndex = visibleLengthScans;
 
   target.textContent = "updated content";
   editor.projectionInput({ target, preventDefault() {} });
-  assert.equal(visibleLengthScans, scansAfterProjectionIndex + 1);
+  assert.equal(visibleLengthScans, scansAfterProjectionIndex);
   editor.visibleOffsetInBlockGroup(target, null, 2);
   assert.equal(visibleLengthScans, scansAfterProjectionIndex + 1);
 });

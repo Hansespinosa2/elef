@@ -77,7 +77,8 @@ class PostgresqlBinaryCopySingleTextColumn
         return if @buffer.empty?
 
         length = [@remaining, @buffer.bytesize].min
-        yield consume(length) if block_given?
+        bytes = consume(length)
+        yield bytes if block_given?
         @remaining -= length
         @bytes_written += length
         @state = :row_count if @remaining.zero?

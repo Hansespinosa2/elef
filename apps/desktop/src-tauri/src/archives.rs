@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use local_store::diagnostics::EventCode;
@@ -49,6 +50,13 @@ impl<'a> PendingImportRestore<'a> {
 
     fn disarm(&mut self) {
         self.pending.take();
+    }
+
+    fn update_existing_name(&mut self, existing_name: String) {
+        self.pending
+            .as_mut()
+            .expect("pending import restore is armed")
+            .existing_name = Some(existing_name);
     }
 }
 
@@ -344,7 +352,13 @@ fn complete_pending_import(
             false,
         ));
     }
-    let result = library.import_elef(&pending.path, Some(choice))?;
+    let result = library.import_elef_with_expected_existing_name(
+        &pending.path,
+        Some(choice),
+        (choice == ImportResolution::Replace)
+            .then_some(pending.existing_name.as_deref())
+            .flatten(),
+    )?;
     discard_pending_import(pending);
     Ok(Some(result))
 }
@@ -360,7 +374,10 @@ fn complete_pending_import_for_active_library(
         .read()
         .expect("library binding lock poisoned");
     let active_library = state.current_library()?;
-    if active_library.root() != pending.library_root || active_library.root() != library.root() {
+    if active_library.root() != pending.library_root
+        || active_library.root() != library.root()
+        || !std::ptr::eq(Arc::as_ref(&active_library), library)
+    {
         store_pending_import(
             state,
             pending.path.clone(),
@@ -465,14 +482,11 @@ async fn resolve_import_conflict_inner(
     let library = state.current_library()?;
     let mut pending_restore =
         PendingImportRestore::new(&state, take_pending_import_for_library(&state, &library)?);
-    let pending = pending_restore.pending().clone();
+    let mut pending = pending_restore.pending().clone();
     if choice == ImportResolution::Replace {
         let preview_app = app.clone();
         let pending_root = pending.library_root.clone();
-        let existing_name = pending
-            .existing_name
-            .clone()
-            .unwrap_or_else(|| "the existing Work".to_owned());
+        let pending_path = pending.path.clone();
         let preview = crate::error::run_blocking(move || {
             let state = preview_app.state::<DesktopState>();
             let _binding = state
@@ -487,9 +501,13 @@ async fn resolve_import_conflict_inner(
                     false,
                 ));
             }
-            Ok(existing_name)
+            preview_library
+                .import_conflict_existing_name(pending_path)?
+                .ok_or_else(|| CommandError::from(CoreError::NotFound))
         })
         .await?;
+        pending.existing_name = Some(preview.clone());
+        pending_restore.update_existing_name(preview.clone());
         let confirmed = confirm_native_action(
             app,
             format!("Move “{preview}” to the system Trash and replace it with the imported Work?"),
@@ -935,4 +953,46 @@ mod tests {
         }
         discard_pending_import(&take_pending_import(&state).unwrap());
     }
+}
+
+#[test]
+fn pending_import_reselection_of_the_same_root_does_not_use_a_retired_handle() {
+    use std::io::Cursor;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    let state = DesktopState::default();
+    state.use_library(root.clone()).unwrap();
+    let first_library = state.current_library().unwrap();
+    let work = first_library
+        .create_work_folder("Same root import", "document")
+        .unwrap();
+    let mut archive = Cursor::new(Vec::new());
+    first_library.export_elef(&work.id, &mut archive).unwrap();
+    let error = import_elef_bytes_impl(&state, &archive.into_inner()).unwrap_err();
+    assert_eq!(error.code, "import_conflict");
+    let pending = take_pending_import(&state).unwrap();
+
+    state.use_library(root).unwrap();
+    let replacement_library = state.current_library().unwrap();
+    assert_eq!(replacement_library.root(), first_library.root());
+    assert!(!std::ptr::eq(
+        Arc::as_ref(&replacement_library),
+        first_library.as_ref()
+    ));
+
+    let error = complete_pending_import_for_active_library(
+        &state,
+        &first_library,
+        &pending,
+        ImportResolution::KeepBoth,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code, "conflict");
+    assert_eq!(first_library.list_work_folders().unwrap().len(), 1);
+    assert_eq!(replacement_library.list_work_folders().unwrap().len(), 1);
+    let restored = take_pending_import(&state).expect("the staged archive remains available");
+    discard_pending_import(&restored);
 }

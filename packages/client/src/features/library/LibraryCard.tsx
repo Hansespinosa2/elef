@@ -57,6 +57,7 @@ interface PreviewState {
 }
 
 const previewCache = new WeakMap<ElefHost, Map<string, PreviewState>>();
+const previewLoads = new WeakMap<ElefHost, Map<string, Promise<PreviewState>>>();
 const previewListeners = new WeakMap<ElefHost, Set<() => void>>();
 const PREVIEW_CACHE_LIMIT = 64;
 const PREVIEW_CACHE_MAX_CHARACTERS = 8 * 1024 * 1024;
@@ -76,7 +77,7 @@ function previewCacheKey(
   nodes: readonly unknown[],
   mediaBaseUrl: string,
 ): string {
-  return `${work.id}:${work.previewVersion ?? work.updatedAt ?? ""}:${work.title}:${documentNodeRevision(nodes)}:${mediaBaseUrl}`;
+  return `${work.kind}:${work.id}:${work.previewVersion ?? work.updatedAt ?? ""}:${work.title}:${documentNodeRevision(nodes)}:${mediaBaseUrl}`;
 }
 
 function previewCharacters(state: PreviewState): number {
@@ -93,6 +94,11 @@ function readPreviewCache(host: ElefHost, key: string): PreviewState | undefined
 }
 
 function cachePreview(host: ElefHost, key: string, state: PreviewState): void {
+  // An entry larger than the entire budget can never become reusable. Keep it
+  // with the active view's state instead of flushing every smaller preview
+  // and notifying listeners that would immediately request it again.
+  if (previewCharacters(state) > PREVIEW_CACHE_MAX_CHARACTERS) return;
+
   let map = previewCache.get(host);
   if (map === undefined) {
     map = new Map();
@@ -116,6 +122,59 @@ function previewMessage(error: unknown): string {
   return code === "too_large"
     ? "Preview unavailable for large source files."
     : "Preview unavailable.";
+}
+
+function loadPreview(
+  host: ElefHost,
+  key: string,
+  work: WorkSummary,
+  documentNodes: readonly unknown[],
+  mediaBaseUrl: string,
+): Promise<PreviewState> {
+  const cached = readPreviewCache(host, key);
+  if (cached?.phase === "ready" || cached?.phase === "unavailable") return Promise.resolve(cached);
+
+  let loads = previewLoads.get(host);
+  if (loads === undefined) {
+    loads = new Map();
+    previewLoads.set(host, loads);
+  }
+  const pending = loads.get(key);
+  if (pending) return pending;
+
+  const load = (async (): Promise<PreviewState> => {
+    try {
+      const [previewSource, previewCore] = await Promise.all([
+        host.works.getWorkPreview
+          ? host.works.getWorkPreview(work.id)
+          : host.works.getWork(work.id).then(({ text }) => ({ text: text.slice(0, 262_144) })),
+        import("@elef/client/preview-core"),
+      ]);
+      const rendered = previewCore.renderPreviewCore({
+        source: previewSource.text,
+        kind: work.kind,
+        title: work.title,
+        workId: work.id,
+        mediaBaseUrl,
+        documentNodes,
+      });
+      return {
+        phase: "ready",
+        html: rendered.html,
+        theme: rendered.style.theme,
+        typography: rendered.style.typography,
+      };
+    } catch (error) {
+      return { phase: "unavailable", message: previewMessage(error) };
+    }
+  })().then((state) => {
+    cachePreview(host, key, state);
+    return state;
+  }).finally(() => {
+    if (loads?.get(key) === load) loads.delete(key);
+  });
+  loads.set(key, load);
+  return load;
 }
 
 // Preview loads wait for the list to paint first: a large work renders on
@@ -509,36 +568,9 @@ export function CardPreview({
       await afterIdle();
       if (!mounted.current || loadKey.current !== key) return;
       if (standDown()) return;
-      try {
-        const [previewSource, previewCore] = await Promise.all([
-          host.works.getWorkPreview?.(work.id) ?? Promise.reject(new Error("Preview unavailable.")),
-          import("@elef/client/preview-core"),
-        ]);
-        if (!mounted.current || loadKey.current !== key) return;
-        // The library may have hidden (the editor opened) while the snapshot
-        // and renderer loaded: re-check before spending the render.
-        if (standDown()) return;
-        const rendered = previewCore.renderPreviewCore({
-          source: previewSource.text,
-          kind: work.kind,
-          title: work.title,
-          workId: work.id,
-          mediaBaseUrl: options.resolveMediaBaseUrl?.(work) ?? "",
-          documentNodes,
-        });
-        const readyState: PreviewState = {
-          phase: "ready",
-          html: rendered.html,
-          theme: rendered.style.theme,
-          typography: rendered.style.typography,
-        };
-        cachePreview(host, key, readyState);
-        commit(readyState);
-      } catch (error) {
-        const failedState: PreviewState = { phase: "unavailable", message: previewMessage(error) };
-        cachePreview(host, key, failedState);
-        commit(failedState);
-      }
+      const readyState = await loadPreview(host, key, work, documentNodes, mediaBaseUrl);
+      if (!mounted.current || loadKey.current !== key || standDown()) return;
+      commit(readyState);
     }
     void load();
   }, [started, key, host, work.kind, work.title, documentNodes, options]);
@@ -612,7 +644,8 @@ export function StagePreview({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mediaBaseUrl = options.resolveMediaBaseUrl?.(work) ?? "";
   const key = previewCacheKey(work, documentNodes, mediaBaseUrl);
-  const [, setVersion] = useState(0);
+  const [cacheRevision, setVersion] = useState(0);
+  const [localPreview, setLocalPreview] = useState<{ readonly key: string; readonly state: PreviewState } | null>(null);
 
   useSlideScale(containerRef as RefObject<HTMLElement | null>, work.kind === "document" ? { width: 794, height: 1123 } : {});
 
@@ -629,7 +662,34 @@ export function StagePreview({
     };
   }, [host]);
 
-  const cached = readPreviewCache(host, key);
+  useEffect(() => {
+    // A one-off preview can exceed the shared cache budget. Keep displaying
+    // that result for this stage instead of refetching it on unrelated cache
+    // eviction notifications.
+    if (localPreview?.key === key) return;
+    const cached = readPreviewCache(host, key);
+    if (cached?.phase === "ready" || cached?.phase === "unavailable") return;
+    let active = true;
+    void afterIdle().then(async () => {
+      if (!active) return;
+      const state = await loadPreview(host, key, work, documentNodes, mediaBaseUrl);
+      if (active && readPreviewCache(host, key) === undefined) {
+        setLocalPreview({ key, state });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [host, key, work, documentNodes, mediaBaseUrl, cacheRevision, localPreview]);
+
+  const sanitize = useCallback((container: Element, html: string) => {
+    sanitizePreview(container, html, {
+      interactive: false,
+      documentPagination: work.kind === "document",
+      mediaBaseUrl,
+    });
+  }, [work.kind, mediaBaseUrl]);
+  const cached = readPreviewCache(host, key) ?? (localPreview?.key === key ? localPreview.state : undefined);
   if (cached?.phase !== "ready" || cached.html === undefined) {
     return (
       <div ref={containerRef} className="library-preview">
@@ -649,13 +709,6 @@ export function StagePreview({
     work.kind === "presentation"
       ? `library-preview-stage presentation-surface work-surface slides slides-theme-${theme} slides-typography-${typography} slides-presentation-${presentationTheme(theme, typography)} work-theme-${theme} work-typography-${typography}`
       : `library-preview-page document-reader document-theme-${theme} document-typography-${typography} work-theme-${theme} work-typography-${typography}`;
-  const sanitize = useCallback((container: Element, html: string) => {
-    sanitizePreview(container, html, {
-      interactive: false,
-      documentPagination: work.kind === "document",
-      mediaBaseUrl,
-    });
-  }, [work.kind, mediaBaseUrl]);
   const sanitized = (
     <SafeHtml
       {...(work.kind === "document" ? { className: "document-surface", documentPageSurface: true } : { className: stageClass })}

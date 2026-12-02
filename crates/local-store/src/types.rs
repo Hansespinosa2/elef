@@ -119,12 +119,14 @@ pub struct SearchWorkSource {
 )]
 pub enum SearchLibraryResult {
     NeedsMetadata {
+        epoch: u64,
         works: Vec<SearchWorkSource>,
         include_prior_metadata: bool,
         next_cursor: usize,
         metadata_hits: Vec<WorkSearchHit>,
     },
     Complete {
+        epoch: u64,
         hits: Vec<WorkSearchHit>,
         metadata_hits: Vec<WorkSearchHit>,
     },

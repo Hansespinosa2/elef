@@ -130,6 +130,37 @@ test("metadata batches merge with indexed hits using the Rust ranking tuple", as
   assert.deepEqual(result.hits.map((hit) => hit.excerpt), ["title excerpt", "heading excerpt"])
 })
 
+test("metadata hits and cursor restart when the library search epoch changes", async () => {
+  const calls = []
+  const staleFolder = folder({ id: "stale-work", name: "Stale result" })
+  const currentFolder = folder({ id: "current-work", name: "Current result" })
+  let round = 0
+  const host = createTauriHost({
+    searchHeadingWorker: { async extract(works) { return works.map(() => ({ headingText: "", headingCheckpoints: [], aliases: [] })) } },
+    invoke: async (_command, payload) => {
+      calls.push(payload)
+      round += 1
+      if (round === 1) {
+        return {
+          status: "needs_metadata",
+          epoch: 10,
+          nextCursor: 4,
+          works: [{ workId: "stale-work", fingerprint: "stale", kind: "document", source: "# Stale" }],
+          metadataHits: [{ work_folder: staleFolder, excerpt: "stale" }],
+        }
+      }
+      if (round === 2) return { status: "complete", epoch: 11, hits: [] }
+      return { status: "complete", epoch: 11, hits: [{ work_folder: currentFolder, excerpt: "current" }] }
+    },
+  })
+
+  const result = await host.search.search({ requestId: "req-epoch", query: "result" })
+
+  assert.deepEqual(result.hits.map((hit) => hit.work.id), ["current-work"])
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[2], { query: "result", metadata: [], cursor: 0 })
+})
+
 test("fallback search sends each derived metadata batch once", async () => {
   const calls = []
   let rounds = 0

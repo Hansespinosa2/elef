@@ -4,6 +4,7 @@ class WorkSearch
   MAX_QUERY_CHARS = 2_048
   MAX_QUERY_CLAUSES = 16
   MAX_SEARCH_SOURCE_BYTES = 256 * 1024 * 1024
+  POSTGRES_SOURCE_CHUNK_CHARS = 16_384
   WORK_TYPES = {
     "document" => "document",
     "documents" => "document",
@@ -222,7 +223,10 @@ class WorkSearch
           context = context_for_overflow_column(
             work.id,
             column,
-            offsets&.at(3),
+            # Anchor the bounded excerpt at the match. The normalized context
+            # point can be thousands of source characters earlier when a
+            # single collapsed whitespace run separates it from the match.
+            offsets&.at(2),
             expected_lock_version: work[:lock_version]
           )
         else
@@ -295,18 +299,33 @@ class WorkSearch
       column_name = connection.quote_column_name(column)
       id_column = connection.quote_column_name(Work.primary_key)
       version_column = connection.quote_column_name("lock_version")
-      query = "SELECT convert_to(#{column_name}, 'UTF8') FROM #{table} WHERE #{id_column} = #{connection.quote(work_id)} " \
-        "AND #{version_column} = #{connection.quote(expected_lock_version)}"
+      query = <<~SQL.squish
+        WITH source_value AS MATERIALIZED (
+          SELECT #{column_name} AS value
+          FROM #{table}
+          WHERE #{id_column} = #{connection.quote(work_id)}
+            AND #{version_column} = #{connection.quote(expected_lock_version)}
+        )
+        SELECT substring(source_value.value FROM chunks.start + 1 FOR #{POSTGRES_SOURCE_CHUNK_CHARS})
+        FROM source_value
+        CROSS JOIN LATERAL generate_series(
+          0,
+          char_length(source_value.value) - 1,
+          #{POSTGRES_SOURCE_CHUNK_CHARS}
+        ) AS chunks(start)
+        ORDER BY chunks.start
+      SQL
       copy_sql = "COPY (#{query}) TO STDOUT WITH (FORMAT binary)"
       scanner = WorkSearchText::OverflowSearchScanner.new(clauses)
       decoder = PostgresqlBinaryCopySingleTextColumn.new
-      connection.raw_connection.copy_data(copy_sql) do |copy_connection|
-        while (chunk = copy_connection.get_copy_data)
+      raw_connection = connection.raw_connection
+      raw_connection.copy_data(copy_sql) do
+        while (chunk = raw_connection.get_copy_data)
           decoder.feed(chunk) { |source_bytes| scanner.feed_bytes(source_bytes) }
         end
       end
       rows = decoder.finish
-      return {} unless rows == 1 && decoder.bytes_written.positive?
+      return {} unless rows.positive? && decoder.bytes_written.positive?
 
       scanner.finish
     else
@@ -405,7 +424,10 @@ class WorkSearch
       offsets = field == "search_content" ? offsets_by_id[[id, lock_version]] : heading_offsets_by_id[[id, lock_version]]
       next unless offsets
 
-      checkpoint = parse_source_offsets(offsets).reverse.find { |_source, normalized, _pending| normalized <= target }
+      # Anchor the bounded source read at the match. A match can normalize
+      # close to the start of the field even when a long whitespace run puts
+      # its source bytes far away from the earlier context checkpoint.
+      checkpoint = parse_source_offsets(offsets).reverse.find { |_source, normalized, _pending| normalized <= position }
       source_offset, normalized_base, pending_space = checkpoint || [0, 0, false]
       [id, lock_version, field, position, source_offset, normalized_base, pending_space]
     end
@@ -462,7 +484,8 @@ class WorkSearch
       initial_pending_space: indexed_context.fetch(:pending_space)
     )
     snippet, has_more = collapse_context(text, start_byte, 180)
-    "#{target.positive? ? '…' : ''}#{snippet}#{has_more ? '…' : ''}"
+    prefix = target.positive? || indexed_context.fetch(:source_base).positive?
+    "#{prefix ? '…' : ''}#{snippet}#{has_more ? '…' : ''}"
   end
 
   def context_for_indexed_overflow_candidate(work_id, field, normalized_position, expected_lock_version:)

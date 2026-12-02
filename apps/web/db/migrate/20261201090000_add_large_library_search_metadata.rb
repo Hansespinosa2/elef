@@ -121,7 +121,11 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     unless foreign_key_exists?(:document_links, :works, column: :source_work_id)
       add_foreign_key :document_links, :works, column: :source_work_id, on_delete: :cascade
     end
-    add_foreign_key :document_links, :workspaces unless foreign_key_exists?(:document_links, :workspaces)
+    workspace_foreign_key = foreign_keys(:document_links).find { |key| key.to_table == "workspaces" }
+    if workspace_foreign_key&.on_delete != :restrict
+      remove_foreign_key :document_links, :workspaces if workspace_foreign_key
+      add_foreign_key :document_links, :workspaces, on_delete: :restrict
+    end
   end
 
   def create_derived_indexes
@@ -393,7 +397,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
 
       if postgresql?
         vector_updates = SEARCH_FIELDS.map do |field|
-          "#{field}_vector = to_tsvector('simple', #{field})"
+          "#{field}_vector = #{WorkSearchText.postgres_tsvector_expression(field)}"
         end
         Work.unscoped.where(id: work.id).update_all(vector_updates.join(", "))
       end
@@ -405,7 +409,8 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
           unless links_complete
             warnings = Array(warnings) + [INCOMPLETE_LINK_INDEX_WARNING]
             Work.unscoped.where(id: work.id, lock_version: work.lock_version).update_all(
-              preview_warnings: JSON.generate(warnings)
+              preview_warnings: JSON.generate(warnings),
+              lock_version: work.lock_version
             )
           end
         else

@@ -250,7 +250,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
   add_foreign_key "document_aliases", "workspaces"
   add_foreign_key "document_details", "works"
   add_foreign_key "document_links", "works", column: "source_work_id", on_delete: :cascade
-  add_foreign_key "document_links", "workspaces"
+  add_foreign_key "document_links", "workspaces", on_delete: :restrict
   add_foreign_key "work_search_short_grams", "works", on_delete: :cascade
   add_foreign_key "work_search_short_grams", "workspaces", on_delete: :cascade
   add_foreign_key "math_shortcuts", "workspaces"

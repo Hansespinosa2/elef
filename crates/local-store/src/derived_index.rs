@@ -734,21 +734,37 @@ fn is_cased(character: char) -> bool {
     character.is_lowercase() || character.is_uppercase()
 }
 
-fn is_case_ignorable(character: char) -> bool {
-    unicode_normalization::char::is_combining_mark(character)
-        || matches!(
-            character,
-            '\'' | '\u{00ad}'
-                | '\u{034f}'
-                | '\u{061c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{2019}'
-        )
-        || ('\u{02b0}'..='\u{02ff}').contains(&character)
+pub(crate) fn is_case_ignorable(character: char) -> bool {
+    use regex_syntax::hir::{Class, HirKind};
+    use std::cmp::Ordering;
+    use std::sync::OnceLock;
+
+    static CASE_IGNORABLE: OnceLock<Class> = OnceLock::new();
+    let class = CASE_IGNORABLE.get_or_init(|| {
+        let expression = regex_syntax::Parser::new()
+            .parse(r"\p{Case_Ignorable}")
+            .expect("the Unicode Case_Ignorable property is supported");
+        match expression.kind() {
+            HirKind::Class(class) => class.clone(),
+            _ => unreachable!("a Unicode property compiles to a character class"),
+        }
+    });
+    let Class::Unicode(ranges) = class else {
+        return false;
+    };
+    let code_point = character as u32;
+    ranges
+        .ranges()
+        .binary_search_by(|range| {
+            if (range.end() as u32) < code_point {
+                Ordering::Less
+            } else if range.start() as u32 > code_point {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 #[derive(Default)]

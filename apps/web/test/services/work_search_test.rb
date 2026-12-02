@@ -347,12 +347,39 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_operator doc.search_heading_offsets.bytesize, :>, 2
   end
 
+  test "indexed content excerpts retain matches beyond long collapsed whitespace runs" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Whitespace excerpt",
+      source: "needle#{' ' * 20_000}tail"
+    )
+
+    result = WorkSearch.call("tail", workspace: @workspace).sole
+
+    assert_equal doc.id, result[:id]
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context], "tail"
+  end
+
   test "lowercases Greek final sigma with the same contextual rule as desktop" do
     doc = Document.create!(workspace: @workspace, title: "Greek source", source: "ΟΣ")
 
     assert_equal "ος", WorkSearchText.normalize("ΟΣ")
+    assert_equal "οσ:α", WorkSearchText.normalize("ΟΣ:Α")
     assert_equal [doc.id], WorkSearch.call("ος", workspace: @workspace).map { |result| result[:id] }
     assert_empty WorkSearch.call("οσ", workspace: @workspace)
+  end
+
+  test "overflow matching preserves order around Unicode case-ignorable characters" do
+    source = "AΣ'B"
+    scanner = WorkSearchText::OverflowSearchScanner.new(["aσ'b", "a'σb"])
+    source.b.bytes.each_slice(2) { |bytes| scanner.feed_bytes(bytes.pack("C*")) }
+    offsets = scanner.finish
+
+    assert_equal "aσ'b", WorkSearchText.normalize(source)
+    assert offsets.key?("aσ'b")
+    refute offsets.key?("a'σb")
+    assert_equal "οσ:α", WorkSearchText.normalize("ΟΣ:Α")
   end
 
   test "escapes backslash and SQL LIKE metacharacters as literal search text" do
@@ -418,6 +445,21 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_includes content_result[:context], "OverflowNeedleTail"
     assert_equal 160, mixed_result[:score]
     assert_equal document.id, mixed_result[:id]
+  end
+
+  test "overflow excerpts anchor their bounded read at the match after collapsed whitespace" do
+    document = Document.create!(workspace: @workspace, title: "Overflow whitespace", source: "# Initial")
+    source = "needle#{' ' * 20_000}tail"
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: "",
+      search_overflow_mask: 8
+    )
+
+    result = WorkSearch.call("tail", workspace: @workspace).sole
+
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context], "tail"
   end
 
   test "overflow excerpts keep the earliest clause match when later clauses span another window" do
@@ -569,7 +611,7 @@ class WorkSearchTest < ActiveSupport::TestCase
 
     search = WorkSearch.new("qz", workspace: @workspace, limit: 12, type: nil)
     scope = search.send(:constrain_short_clause_candidates, Work.where(workspace_id: @workspace.id), "qz")
-    plan = scope.explain
+    plan = scope.explain.inspect
 
     assert_match(/index_work_search_short_grams_lookup/, plan)
   end

@@ -35,6 +35,8 @@ pub struct Library {
     #[cfg(test)]
     pub(crate) search_after_list_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    pub(crate) search_fields_after_read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     pub(crate) asset_hash_read_count: AtomicU64,
     pub(crate) asset_owner_index: Mutex<Option<AssetOwnerIndex>>,
     pub(crate) asset_owner_index_epoch: Arc<AtomicU64>,
@@ -102,6 +104,8 @@ impl Library {
             #[cfg(test)]
             search_after_list_hook: Mutex::new(None),
             #[cfg(test)]
+            search_fields_after_read_hook: Mutex::new(None),
+            #[cfg(test)]
             asset_hash_read_count: AtomicU64::new(0),
             asset_owner_index: Mutex::new(None),
             asset_owner_index_epoch: Arc::new(AtomicU64::new(0)),
@@ -161,27 +165,65 @@ impl Library {
         )))
     }
 
-    pub(crate) fn cached_search_fields(
+    pub(crate) fn cached_search_fields_for_fingerprint(
         &self,
         path: &Path,
         heading_text: &str,
         heading_checkpoints: &[crate::types::SearchHeadingOffsetCheckpoint],
         aliases: &[String],
-    ) -> Result<(SearchFields, FileMetadataKey), CoreError> {
+        expected_fingerprint: &str,
+    ) -> Result<Option<(SearchFields, FileMetadataKey)>, CoreError> {
+        self.calculate_search_fields(
+            path,
+            heading_text,
+            heading_checkpoints,
+            aliases,
+            Some(expected_fingerprint),
+        )
+    }
+
+    fn calculate_search_fields(
+        &self,
+        path: &Path,
+        heading_text: &str,
+        heading_checkpoints: &[crate::types::SearchHeadingOffsetCheckpoint],
+        aliases: &[String],
+        expected_fingerprint: Option<&str>,
+    ) -> Result<Option<(SearchFields, FileMetadataKey)>, CoreError> {
         for _ in 0..2 {
             let key = FileMetadataKey::read(path)?;
+            if expected_fingerprint.is_some_and(|expected| {
+                serde_json::to_string(&key).is_ok_and(|fingerprint| fingerprint != expected)
+            }) {
+                return Ok(None);
+            }
             if let Some(fields) = self.derived_index.cached_search_fields(&key) {
-                return Ok(((*fields).clone(), key));
+                return Ok(Some(((*fields).clone(), key)));
             }
             let bytes = read_regular_file_limited(path, MAX_SEARCH_SOURCE_BYTES)?;
             let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;
             let fields = build_search_fields(source, heading_text, heading_checkpoints, aliases);
+            #[cfg(test)]
+            if let Some(hook) = self
+                .search_fields_after_read_hook
+                .lock()
+                .expect("search fields hook lock poisoned")
+                .take()
+            {
+                hook();
+            }
             let current_key = FileMetadataKey::read(path)?;
-            if key == current_key && fields.source.len() as u64 == key.size {
+            let fingerprint_matches = expected_fingerprint.is_none_or(|expected| {
+                serde_json::to_string(&current_key).is_ok_and(|fingerprint| fingerprint == expected)
+            });
+            if key == current_key && fields.source.len() as u64 == key.size && fingerprint_matches {
                 let result = fields.clone();
                 self.derived_index
                     .cache_search_fields(key.clone(), fields.clone());
-                return Ok((result, current_key));
+                return Ok(Some((result, current_key)));
+            }
+            if !fingerprint_matches {
+                return Ok(None);
             }
         }
         Err(CoreError::Io(std::io::Error::other(

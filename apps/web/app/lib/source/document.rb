@@ -124,7 +124,7 @@ module Source
       body_start, = large_source_front_matter(text)
       fence = nil
       offset = 0
-      text.each_line do |raw_line|
+      each_source_line(text) do |raw_line|
         line_start = offset
         offset += raw_line.length
         next if line_start < body_start
@@ -160,7 +160,7 @@ module Source
       normalized_title = ecmascript_trim(title.to_s.gsub(/[\r\n]/, " ").gsub(ECMASCRIPT_WHITESPACE, " ").gsub(/ +/, " "))
       fence = nil
       offset = 0
-      text.each_line do |raw_line|
+      each_source_line(text) do |raw_line|
         line_start = offset
         offset += raw_line.length
         next if line_start < body_start
@@ -200,7 +200,7 @@ module Source
       return text if within_renderer_limit?(text)
       return "" unless text.start_with?("---", "\uFEFF---")
 
-      lines = text.each_line
+      lines = each_source_line(text)
       opening = lines.next
       opening_text = opening.delete_suffix("\n").delete_suffix("\r").sub(/\A\uFEFF/, "")
       return "" unless ecmascript_trim_end(opening_text) == "---"
@@ -226,7 +226,7 @@ module Source
       values = {}
       first_line = true
       closed = false
-      source.each_line do |raw_line|
+      each_source_line(source) do |raw_line|
         line = raw_line.delete_suffix("\n").delete_suffix("\r")
         if first_line
           first_line = false
@@ -270,13 +270,13 @@ module Source
     def large_source_front_matter(source)
       return [0, nil] unless source.start_with?("---", "\uFEFF---")
 
-      lines = source.each_line
+      lines = each_source_line(source)
       opening = lines.next
       opening_text = opening.delete_suffix("\n").delete_suffix("\r").sub(/\A\uFEFF/, "")
       return [0, nil] unless ecmascript_trim_end(opening_text) == "---"
 
       offset = opening.length
-      eol = opening[/\r\n|\n|\r\z/]
+      eol = opening[/ (\r\n|\n|\r) \z/x, 1]
       has_metadata = false
       loop do
         begin
@@ -298,6 +298,30 @@ module Source
       value.to_s.sub(/[#{ECMASCRIPT_WHITESPACE_CLASS}]+\z/, "")
     end
 
+    # Ruby's default each_line only recognizes LF. Work sources may use LF,
+    # CRLF, or bare CR, so oversized-source fallbacks share this iterator to
+    # preserve the original terminator and offset for each line.
+    def each_source_line(source)
+      return enum_for(__method__, source) unless block_given?
+
+      text = source.to_s
+      start = 0
+      while start < text.length
+        line_feed = text.index("\n", start)
+        carriage_return = text.index("\r", start)
+        ending_start = [line_feed, carriage_return].compact.min
+        unless ending_start
+          yield text[start..]
+          break
+        end
+
+        ending_length = text[ending_start] == "\r" && text[ending_start + 1] == "\n" ? 2 : 1
+        finish = ending_start + ending_length
+        yield text[start...finish]
+        start = finish
+      end
+    end
+
     def ecmascript_trim(value)
       ecmascript_trim_end(value.to_s.sub(/\A[#{ECMASCRIPT_WHITESPACE_CLASS}]+/, ""))
     end
@@ -315,7 +339,7 @@ module Source
       ending = eol || (source.include?("\r\n") ? "\r\n" : source.include?("\r") ? "\r" : "\n")
       matching = nil
       line_start = 0
-      header.each_line do |line|
+      each_source_line(header) do |line|
         line_text = line.delete_suffix("\n").delete_suffix("\r")
         if line_start.positive? && line_text.match?(/\A\s*#{Regexp.escape(key)}\s*:/)
           matching = [line_start, line_start + line.length, line]
@@ -326,10 +350,10 @@ module Source
 
       if matching
         start, finish, line = matching
-        if remove && header.each_line.count == 3
+        if remove && each_source_line(header).count == 3
           return source[body_start..].to_s.sub(/\A\r?\n/, "")
         end
-        line_ending = line[/\r\n|\n|\r\z/].to_s
+        line_ending = line[/ (\r\n|\n|\r) \z/x, 1].to_s
         replacement = remove ? "" : "#{key}: #{value}#{line_ending}"
         return source[0...start] + replacement + source[finish..].to_s
       end

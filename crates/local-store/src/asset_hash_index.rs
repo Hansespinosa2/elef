@@ -9,7 +9,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use sha2::{Digest, Sha256};
 
 use crate::derived_index::FileMetadataKey;
@@ -22,6 +24,7 @@ const MAX_DATABASE_PAGES: i64 = (MAX_DATABASE_BYTES / 4096) as i64;
 const PENDING_BATCH_SIZE: usize = 512;
 const MAX_PROCESS_VERIFIED_ENTRIES: usize = 250_000;
 const PRUNE_HEADROOM_ENTRIES: usize = 10_000;
+const MAX_CACHE_OPEN_ATTEMPTS: usize = 4;
 
 struct PendingHash {
     path: String,
@@ -63,8 +66,8 @@ impl AssetHashIndex {
             }
         }
 
-        let connection = Connection::open_in_memory().map_err(sql_error)?;
-        initialize(&connection).map_err(sql_error)?;
+        let mut connection = Connection::open_in_memory().map_err(sql_error)?;
+        initialize(&mut connection).map_err(sql_error)?;
         Ok(Self::from_connection(connection, MAX_ENTRIES))
     }
 
@@ -234,42 +237,65 @@ impl AssetHashIndex {
     }
 
     fn flush_pending(&mut self) -> Result<(), rusqlite::Error> {
-        let transaction = self.connection.transaction()?;
-        for (cache_key, entry) in &self.pending_hashes {
-            let integrity = integrity_for(cache_key, &entry.path, &entry.digest);
-            let inserted = transaction.execute(
-                "INSERT OR IGNORE INTO asset_hashes(cache_key, path, digest, integrity, last_used)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    cache_key,
-                    entry.path,
-                    entry.digest,
-                    integrity,
-                    entry.last_used
-                ],
-            )?;
-            if inserted == 0 {
-                transaction.execute(
-                    "UPDATE asset_hashes SET path = ?2, digest = ?3, integrity = ?4, last_used = ?5
-                     WHERE cache_key = ?1",
-                    params![
-                        cache_key,
-                        entry.path,
-                        entry.digest,
-                        integrity,
-                        entry.last_used
-                    ],
-                )?;
-            }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Per-connection clocks cannot order writes from two simultaneously
+        // open Libraries. Allocate durable LRU positions under SQLite's write
+        // transaction so a stale connection can never move an entry backward.
+        let mut durable_clock = transaction.query_row(
+            "SELECT COALESCE(MAX(last_used), 0) FROM asset_hashes",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        enum Change<'a> {
+            Hash(&'a str, &'a PendingHash),
+            Touch(&'a str),
         }
-        for (cache_key, last_used) in &self.pending_touches {
-            if self.pending_hashes.contains_key(cache_key) {
-                continue;
+        let mut changes = self
+            .pending_hashes
+            .iter()
+            .map(|(cache_key, entry)| {
+                (
+                    entry.last_used,
+                    cache_key.as_str(),
+                    Change::Hash(cache_key, entry),
+                )
+            })
+            .chain(self.pending_touches.keys().filter_map(|cache_key| {
+                (!self.pending_hashes.contains_key(cache_key)).then_some((
+                    self.pending_touches[cache_key],
+                    cache_key.as_str(),
+                    Change::Touch(cache_key),
+                ))
+            }))
+            .collect::<Vec<_>>();
+        changes.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+        for (_, _, change) in changes {
+            durable_clock = durable_clock.saturating_add(1);
+            match change {
+                Change::Hash(cache_key, entry) => {
+                    let integrity = integrity_for(cache_key, &entry.path, &entry.digest);
+                    let inserted = transaction.execute(
+                        "INSERT OR IGNORE INTO asset_hashes(cache_key, path, digest, integrity, last_used)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![cache_key, entry.path, entry.digest, integrity, durable_clock],
+                    )?;
+                    if inserted == 0 {
+                        transaction.execute(
+                            "UPDATE asset_hashes SET path = ?2, digest = ?3, integrity = ?4, last_used = ?5
+                             WHERE cache_key = ?1",
+                            params![cache_key, entry.path, entry.digest, integrity, durable_clock],
+                        )?;
+                    }
+                }
+                Change::Touch(cache_key) => {
+                    transaction.execute(
+                        "UPDATE asset_hashes SET last_used = ?2 WHERE cache_key = ?1",
+                        params![cache_key, durable_clock],
+                    )?;
+                }
             }
-            transaction.execute(
-                "UPDATE asset_hashes SET last_used = ?2 WHERE cache_key = ?1",
-                params![cache_key, last_used],
-            )?;
         }
         let current_count = transaction.query_row(
             "SELECT entry_count FROM asset_hash_index_state WHERE id = 1",
@@ -290,6 +316,7 @@ impl AssetHashIndex {
         }
         transaction.commit()?;
         self.entry_count = entry_count;
+        self.clock = self.clock.max(durable_clock);
         #[cfg(test)]
         if pruned {
             self.prune_count = self.prune_count.saturating_add(1);
@@ -372,20 +399,29 @@ impl AssetHashIndex {
 }
 
 fn open_persistent_connection(path: &std::path::Path) -> Option<Connection> {
-    let connection = Connection::open(path).ok()?;
-    match initialize(&connection) {
-        Ok(()) => Some(connection),
-        Err(error) if is_cache_corruption(&error) => {
-            drop(connection);
-            remove_cache_files(path);
-            let connection = Connection::open(path).ok()?;
-            initialize(&connection).ok()?;
-            Some(connection)
+    let mut connection = Connection::open(path).ok()?;
+    for attempt in 0..MAX_CACHE_OPEN_ATTEMPTS {
+        match initialize(&mut connection) {
+            Ok(()) => return Some(connection),
+            Err(error) if is_cache_corruption(&error) => {
+                drop(connection);
+                remove_cache_files(path);
+                let mut connection = Connection::open(path).ok()?;
+                initialize(&mut connection).ok()?;
+                return Some(connection);
+            }
+            Err(error) if is_transient_lock(&error) && attempt + 1 < MAX_CACHE_OPEN_ATTEMPTS => {
+                // Several Libraries can start against the same sidecar at
+                // once. Initialization is atomic, so a busy result is safe
+                // to retry before falling back to an in-memory cache.
+                std::thread::sleep(Duration::from_millis(10_u64 << attempt));
+            }
+            // Full, permission, and I/O errors leave shared cache files
+            // untouched. The caller falls back to memory and can rehash.
+            Err(_) => return None,
         }
-        // Busy, full, permission, and I/O errors leave the shared cache files
-        // untouched. The caller falls back to memory and can rehash safely.
-        Err(_) => None,
     }
+    None
 }
 
 fn is_cache_corruption(error: &rusqlite::Error) -> bool {
@@ -396,20 +432,29 @@ fn is_cache_corruption(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn initialize(connection: &Connection) -> Result<(), rusqlite::Error> {
+fn is_transient_lock(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(code.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn initialize(connection: &mut Connection) -> Result<(), rusqlite::Error> {
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-    let version =
-        connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if version != SCHEMA_VERSION {
-        connection.execute_batch(
-            "DROP TABLE IF EXISTS asset_hashes;
-             DROP TABLE IF EXISTS asset_hash_index_state;",
-        )?;
-        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    }
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS asset_hashes (
+    {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version =
+            transaction.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if version != SCHEMA_VERSION {
+            transaction.execute_batch(
+                "DROP TABLE IF EXISTS asset_hashes;
+                 DROP TABLE IF EXISTS asset_hash_index_state;",
+            )?;
+        }
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS asset_hashes (
            cache_key TEXT PRIMARY KEY NOT NULL,
            path TEXT NOT NULL,
            digest TEXT NOT NULL,
@@ -433,9 +478,12 @@ fn initialize(connection: &Connection) -> Result<(), rusqlite::Error> {
              UPDATE asset_hash_index_state SET entry_count = MAX(0, entry_count - 1) WHERE id = 1;
            END;
          CREATE INDEX IF NOT EXISTS index_asset_hashes_by_path ON asset_hashes(path);
-         CREATE INDEX IF NOT EXISTS index_asset_hashes_by_lru ON asset_hashes(last_used, cache_key);
-         PRAGMA temp_store = MEMORY;",
-    )?;
+         CREATE INDEX IF NOT EXISTS index_asset_hashes_by_lru ON asset_hashes(last_used, cache_key);",
+        )?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.commit()?;
+    }
+    connection.execute_batch("PRAGMA temp_store = MEMORY;")?;
     connection.pragma_update(None, "max_page_count", MAX_DATABASE_PAGES)?;
     Ok(())
 }
@@ -696,6 +744,71 @@ mod tests {
                 )
                 .unwrap(),
             i64::try_from(first.entry_count()).unwrap()
+        );
+    }
+
+    #[test]
+    fn durable_lru_touches_from_stale_connections_keep_the_latest_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_config = directory.path().join("cache.json");
+        let mut writer = AssetHashIndex::open(Some(cache_config.clone())).unwrap();
+        let mut stale_writer = AssetHashIndex::open(Some(cache_config)).unwrap();
+        writer.set_max_entries(20);
+        stale_writer.set_max_entries(20);
+        let keys = (0..21).map(key).collect::<Vec<_>>();
+
+        for (index, cache_key) in keys.iter().take(20).enumerate() {
+            writer.cache_hash(cache_key.clone(), format!("{index:064x}"));
+            writer.flush();
+        }
+        let most_recent = &keys[19];
+        assert_eq!(
+            stale_writer.cached_hash(most_recent, false),
+            Some(format!("{:064x}", 19))
+        );
+        stale_writer.flush();
+
+        writer.cache_hash(keys[20].clone(), format!("{:064x}", 20));
+        writer.flush();
+
+        assert_eq!(
+            stale_writer.cached_hash(most_recent, false),
+            Some(format!("{:064x}", 19))
+        );
+        assert!(stale_writer.cached_hash(&keys[0], false).is_none());
+    }
+
+    #[test]
+    fn concurrent_cache_open_initializes_schema_and_count_in_one_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_config = directory.path().join("cache.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers = (0..8)
+            .map(|index| {
+                let path = cache_config.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut cache = AssetHashIndex::open(Some(path)).unwrap();
+                    cache.cache_hash(key(index), format!("{index:064x}"));
+                    cache.flush();
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let index = AssetHashIndex::open(Some(cache_config)).unwrap();
+
+        assert_eq!(index.entry_count(), 8);
+        assert_eq!(
+            index
+                .connection
+                .query_row("SELECT COUNT(*) FROM asset_hashes", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            8
         );
     }
 }

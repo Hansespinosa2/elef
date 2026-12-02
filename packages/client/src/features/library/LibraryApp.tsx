@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, JSX, MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import type { ElefHost, WorkKind, WorkSummary } from "@elef/contracts";
@@ -194,7 +194,8 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
     const view = rootRef.current?.ownerDocument.defaultView;
     if (!view) return;
     const refresh = (event: Event): void => {
-      if (event.type === "storage" && (event as StorageEvent).key !== LIBRARY_VIM_NAV_STORAGE_KEY) return;
+      const storageKey = (event as StorageEvent).key;
+      if (event.type === "storage" && storageKey !== null && storageKey !== LIBRARY_VIM_NAV_STORAGE_KEY) return;
       setVimNavEnabled(readLibraryVimNav());
     };
     view.addEventListener("storage", refresh);
@@ -309,7 +310,9 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
   );
 
   const keyboardStateRef = useRef({ paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled });
-  keyboardStateRef.current = { paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled };
+  useLayoutEffect(() => {
+    keyboardStateRef.current = { paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled };
+  }, [paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled]);
 
   useEffect(() => {
     const doc = rootRef.current?.ownerDocument;

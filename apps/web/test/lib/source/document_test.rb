@@ -103,6 +103,24 @@ class SourceDocumentTest < ActiveSupport::TestCase
     assert_equal "modern", Source::Document.typography_from_source("---\r\ntypography: modern\r\n---\r\n# Title")
   end
 
+  test "oversized source fallbacks preserve bare CR line boundaries" do
+    renderer = Source::JavascriptRenderer
+    original_limit = renderer.const_get(:MAX_RENDER_BYTES)
+    renderer.send(:remove_const, :MAX_RENDER_BYTES)
+    renderer.const_set(:MAX_RENDER_BYTES, 16)
+    source = "---\relef_aliases: [\"Older title\"]\r---\r# Current title\r" + ("x" * 80)
+
+    assert_equal({ document_key: nil, aliases: ["Older title"] },
+      Source::Document.portable_document_link_metadata(source))
+    assert_equal "Current title", Source::Document.extract_first_h1(source)
+    updated = Source::Document.replace_first_h1(source, "Renamed title")
+    assert_includes updated, "# Renamed title\r"
+    assert updated.end_with?("x" * 80)
+  ensure
+    renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
+    renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
   test "style front matter tolerates a byte order mark before the delimiter" do
     assert_equal "dark", Source::Document.theme_from_source("\uFEFF---\ntheme: dark\n---\n# Title")
     assert_equal "modern", Source::Document.typography_from_source("\uFEFF---\ntypography: modern\n---\n# Title")

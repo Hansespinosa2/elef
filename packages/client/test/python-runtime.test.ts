@@ -86,6 +86,31 @@ test("large Python source does not become an unbounded execution-cache key", asy
   }
 });
 
+test("Python execution still runs when digest-based cache key generation fails", async () => {
+  clearPythonExecutionCache();
+  const { root } = setupDom("");
+  const originalCrypto = globalThis.crypto;
+  let executions = 0;
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    value: { subtle: { digest: async () => { throw new Error("digest unavailable"); } } },
+  });
+  setPythonExecutorForTests(async () => {
+    executions += 1;
+    return { ok: true, frames: [], slider: null, error: null };
+  });
+
+  try {
+    const result = await runPythonCode("print('still runs')", root);
+    assert.equal(result.ok, true);
+    assert.equal(executions, 1);
+    assert.equal(getPythonExecutionCacheStatsForTests().entries, 0);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: originalCrypto });
+    setPythonExecutorForTests(null);
+  }
+});
+
 test("matplotlib plots and pandas dataframes are captured with theme colors", async () => {
   clearPythonExecutionCache();
   setPythonExecutorForTests(null);

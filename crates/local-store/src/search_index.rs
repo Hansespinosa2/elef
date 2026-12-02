@@ -518,19 +518,28 @@ impl SearchIndex {
     }
 
     /// Raw display aliases are read only for final alias excerpts.
-    pub(crate) fn raw_aliases(&self, work_id: &str) -> Result<String, CoreError> {
+    pub(crate) fn raw_aliases(&mut self, work_id: &str) -> Result<String, CoreError> {
         if !self.enabled {
             return Ok(String::new());
         }
-        self.connection
+        let aliases = self
+            .connection
             .query_row(
                 "SELECT aliases_raw FROM search_documents WHERE work_id = ?1",
                 [work_id],
                 |row| row.get(0),
             )
             .optional()
-            .map(|value| value.unwrap_or_default())
-            .map_err(sql_error)
+            .map(|value| value.unwrap_or_default());
+        match aliases {
+            Ok(aliases) => Ok(aliases),
+            Err(_) => {
+                // This display-only read comes from a disposable sidecar. A
+                // damaged cache must not fail the search result itself.
+                self.enabled = false;
+                Ok(String::new())
+            }
+        }
     }
 
     /// Maps a matched normalized content position back to a nearby byte
@@ -560,10 +569,10 @@ impl SearchIndex {
         else {
             return Ok(None);
         };
-        Ok(
-            nearest_encoded_offset(&source_offsets, normalized_position.saturating_sub(70))
-                .map(|(_, source)| source),
-        )
+        // The excerpt read is byte-bounded, so start near the match itself.
+        // A context checkpoint can be far away in raw Markdown when a long
+        // whitespace run collapses to one normalized separator.
+        Ok(nearest_encoded_offset(&source_offsets, normalized_position).map(|(_, source)| source))
     }
 
     /// Returns a bounded slice of the shared heading projection around its
@@ -960,6 +969,18 @@ fn sql_error(error: rusqlite::Error) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_alias_display_failure_disables_the_disposable_index() {
+        let mut index = SearchIndex::open(None).unwrap();
+        index
+            .connection
+            .execute("DROP TABLE search_documents", [])
+            .unwrap();
+
+        assert_eq!(index.raw_aliases("work-1").unwrap(), "");
+        assert!(!index.is_enabled());
+    }
 
     #[test]
     fn schema_version_and_postings_survive_reopen() {

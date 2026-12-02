@@ -340,49 +340,64 @@ export function createTauriHost({
     async search(input) {
       const query = String(input.query ?? "").trim();
       if (query === "") return { requestId: input.requestId, hits: [] };
-      const metadataHits = [];
-      let cursor = 0;
-      let metadata = [];
-      let response = await call("search_library", { query, metadata, cursor });
-      while (response?.status === "needs_metadata") {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const metadataHits = [];
+        let cursor = 0;
+        let metadata = [];
+        let epoch = null;
+        let response = await call("search_library", { query, metadata, cursor });
+        let restart = false;
+        while (response?.status === "needs_metadata") {
+          const responseEpoch = Number.isSafeInteger(response.epoch) ? response.epoch : null;
+          if (epoch !== null && responseEpoch !== epoch) {
+            restart = true;
+            break;
+          }
+          if (responseEpoch !== null) epoch = responseEpoch;
+          if (Array.isArray(response.metadataHits)) {
+            metadataHits.splice(0, metadataHits.length, ...mergeSearchHits(metadataHits, response.metadataHits));
+          }
+          const works = Array.isArray(response.works) ? response.works : [];
+          if (works.length === 0) {
+            throw { code: "invalid_response", message: "Search metadata request was empty.", retryable: false };
+          }
+          const parsed = await searchHeadingClient.extract(works.map((work) => ({
+            source: String(work.source ?? ""),
+            mode: work.kind === "presentation" ? "presentation" : "document",
+          })));
+          metadata = works.map((work, index) => {
+            const derived = parsed[index] ?? { headingText: "", headingCheckpoints: [], aliases: [] };
+            return {
+              workId: String(work.workId),
+              fingerprint: String(work.fingerprint),
+              headingText: String(derived.headingText ?? ""),
+              headingCheckpoints: Array.isArray(derived.headingCheckpoints) ? derived.headingCheckpoints : [],
+              aliases: derived.aliases ?? [],
+            };
+          });
+          if (Number.isSafeInteger(response.nextCursor) && response.nextCursor >= 0) {
+            cursor = response.nextCursor;
+          }
+          response = await call("search_library", { query, metadata, cursor });
+        }
+        if (restart) continue;
+        const responseEpoch = Number.isSafeInteger(response?.epoch) ? response.epoch : null;
+        if (epoch !== null && responseEpoch !== epoch) continue;
+        if (responseEpoch !== null) epoch = responseEpoch;
+        if (response?.status !== "complete" || !Array.isArray(response.hits)) {
+          throw { code: "invalid_response", message: "Search returned an unrecognized result.", retryable: false };
+        }
         if (Array.isArray(response.metadataHits)) {
           metadataHits.splice(0, metadataHits.length, ...mergeSearchHits(metadataHits, response.metadataHits));
         }
-        const works = Array.isArray(response.works) ? response.works : [];
-        if (works.length === 0) {
-          throw { code: "invalid_response", message: "Search metadata request was empty.", retryable: false };
-        }
-        const parsed = await searchHeadingClient.extract(works.map((work) => ({
-          source: String(work.source ?? ""),
-          mode: work.kind === "presentation" ? "presentation" : "document",
-        })));
-        metadata = works.map((work, index) => {
-          const derived = parsed[index] ?? { headingText: "", headingCheckpoints: [], aliases: [] };
-          return {
-            workId: String(work.workId),
-            fingerprint: String(work.fingerprint),
-            headingText: String(derived.headingText ?? ""),
-            headingCheckpoints: Array.isArray(derived.headingCheckpoints) ? derived.headingCheckpoints : [],
-            aliases: derived.aliases ?? [],
-          };
-        });
-        if (Number.isSafeInteger(response.nextCursor) && response.nextCursor >= 0) {
-          cursor = response.nextCursor;
-        }
-        response = await call("search_library", { query, metadata, cursor });
+        const results = mergeSearchHits(response.hits, metadataHits);
+        const hits = results.map((result) => ({
+          work: summary(result.work_folder),
+          excerpt: String(result.excerpt ?? ""),
+        }));
+        return { requestId: input.requestId, hits };
       }
-      if (Array.isArray(response?.metadataHits)) {
-        metadataHits.splice(0, metadataHits.length, ...mergeSearchHits(metadataHits, response.metadataHits));
-      }
-      if (response?.status !== "complete" || !Array.isArray(response.hits)) {
-        throw { code: "invalid_response", message: "Search returned an unrecognized result.", retryable: false };
-      }
-      const results = mergeSearchHits(response.hits, metadataHits);
-      const hits = results.map((result) => ({
-        work: summary(result.work_folder),
-        excerpt: String(result.excerpt ?? ""),
-      }));
-      return { requestId: input.requestId, hits };
+      throw { code: "search_changed", message: "Library changed while search was running.", retryable: true };
     },
   };
 

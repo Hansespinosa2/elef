@@ -227,7 +227,8 @@ export class DocumentEditor {
   indexedBlocks: DocumentEditorBlock[] = []
   indexedRegions: DocumentEditorRegion[] = []
   indexedEditableRegions: DocumentEditorRegion[] = []
-  private blockFragmentsById = new Map<string, BlockFragmentIndex>()
+  private blockFragmentsById = new Map<string, Element[]>()
+  private blockFragmentIndexesById = new Map<string, BlockFragmentIndex>()
   private blockFragmentsDirty = true
   editorReady: ((event: any) => void) | undefined
   modeChangedHandler: ((event: any) => void) | undefined
@@ -2143,10 +2144,11 @@ export class DocumentEditor {
         if (fragments) fragments.push(fragment)
         else fragmentsById.set(id, [fragment])
       })
-      this.blockFragmentsById = new Map([...fragmentsById].map(([id, fragments]) => [id, this.indexBlockFragments(fragments)]))
+      this.blockFragmentsById = fragmentsById
+      this.blockFragmentIndexesById.clear()
       this.blockFragmentsDirty = false
     }
-    return this.blockFragmentsById.get(blockId)?.fragments ?? []
+    return this.blockFragmentsById.get(blockId) ?? []
   }
 
   private indexBlockFragments(fragments: Element[]): BlockFragmentIndex {
@@ -2166,30 +2168,38 @@ export class DocumentEditor {
 
   private invalidateBlockFragments(blockId?: string): void {
     if (blockId && !this.blockFragmentsDirty) {
-      const cached = this.blockFragmentsById.get(blockId)
-      if (cached) this.blockFragmentsById.set(blockId, this.indexBlockFragments(cached.fragments))
+      this.blockFragmentIndexesById.delete(blockId)
       return
     }
     this.blockFragmentsDirty = true
     this.blockFragmentsById.clear()
+    this.blockFragmentIndexesById.clear()
   }
 
   private blockFragmentIndex(blockId: string | undefined, fragment: Element): number {
     if (!blockId) return -1
-    this.blockFragments(blockId)
-    return this.blockFragmentsById.get(blockId)?.indexes.get(fragment) ?? -1
+    return this.indexedBlockFragments(blockId)?.indexes.get(fragment) ?? -1
   }
 
   private blockFragmentPrefixLength(blockId: string | undefined, index: number): number {
     if (!blockId || index <= 0) return 0
-    this.blockFragments(blockId)
-    return this.blockFragmentsById.get(blockId)?.prefixLengths[index] ?? 0
+    return this.indexedBlockFragments(blockId)?.prefixLengths[index] ?? 0
   }
 
   private blockFragmentRepeatedHeaderLength(blockId: string | undefined, index: number): number {
     if (!blockId || index <= 0) return 0
-    this.blockFragments(blockId)
-    return this.blockFragmentsById.get(blockId)?.repeatedHeaderLengths[index] ?? 0
+    return this.indexedBlockFragments(blockId)?.repeatedHeaderLengths[index] ?? 0
+  }
+
+  private indexedBlockFragments(blockId: string): BlockFragmentIndex | undefined {
+    const fragments = this.blockFragments(blockId)
+    if (fragments.length === 0) return undefined
+    let index = this.blockFragmentIndexesById.get(blockId)
+    if (!index) {
+      index = this.indexBlockFragments(fragments)
+      this.blockFragmentIndexesById.set(blockId, index)
+    }
+    return index
   }
 
   combinedBlockForId(blockId: string | undefined): Element | null {

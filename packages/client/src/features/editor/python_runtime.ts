@@ -329,7 +329,13 @@ export function normalizePythonCode(code: string): string {
 async function cacheKeyFor(normalizedCode: string, theme: PythonThemeConfig): Promise<string | null> {
   const cryptoApi = globalThis.crypto
   if (!cryptoApi?.subtle || typeof TextEncoder === "undefined") return null
-  const digest = new Uint8Array(await cryptoApi.subtle.digest("SHA-256", new TextEncoder().encode(normalizedCode)))
+  let rawDigest: ArrayBuffer
+  try {
+    rawDigest = await cryptoApi.subtle.digest("SHA-256", new TextEncoder().encode(normalizedCode))
+  } catch {
+    return null
+  }
+  const digest = new Uint8Array(rawDigest)
   const hash = [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("")
   return `${hash}\0${theme.darkMode ? "dark" : "light"}\0${theme.surface}\0${theme.accent}`
 }

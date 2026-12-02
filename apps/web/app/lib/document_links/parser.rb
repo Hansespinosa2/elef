@@ -347,7 +347,7 @@ module DocumentLinks
       end
 
       def utf8_character_count(bytes)
-        bytes.bytes.count { |byte| (byte & 0b1100_0000) != 0b1000_0000 }
+        bytes.each_byte.count { |byte| (byte & 0b1100_0000) != 0b1000_0000 }
       end
 
       def whitespace_chunk?(bytes)

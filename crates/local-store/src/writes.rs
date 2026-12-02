@@ -97,6 +97,8 @@ impl Library {
                 return Err(CoreError::TooLarge);
             }
             let fingerprint = fingerprint_bytes(&disk_bytes, &record.source_path)?;
+            record.persisted_source = Some(source.to_owned());
+            self.refresh_record(record);
             return Ok(SaveResult {
                 ok: true,
                 saved_at_ms: now_ms(),

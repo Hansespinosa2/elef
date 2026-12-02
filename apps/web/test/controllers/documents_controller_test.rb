@@ -68,6 +68,7 @@ class DocumentsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_select "[role=status]", /bounded preview/
     assert_includes response.body, "Legacy reader"
+    assert_select ".document-surface", text: /visible text/
     refute_includes response.body, "ReaderTailMarker"
   ensure
     renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer

@@ -1,4 +1,4 @@
-import { StateEffect, StateField } from "@codemirror/state"
+import { RangeSet, StateEffect, StateField } from "@codemirror/state"
 import type { ChangeDesc, EditorState, Extension, Range } from "@codemirror/state"
 import { syntaxTree } from "@codemirror/language"
 import { Decoration, EditorView, ViewPlugin, WidgetType } from "@codemirror/view"
@@ -11,6 +11,7 @@ import { parsePythonFenceInfo } from "@elef/work-model/document-map"
 export const livePreviewMode = StateEffect.define<boolean>()
 export const pythonFenceRunEffect = StateEffect.define<number>()
 const livePreviewError = StateEffect.define<string | null>()
+const livePreviewLayoutEffect = StateEffect.define<DecorationSet>()
 
 // KaTeX (262K vendored ESM) stays out of the open path: math widgets render a
 // TeX-source placeholder synchronously and swap in MathML once KaTeX
@@ -188,7 +189,7 @@ class PreviewWidget extends WidgetType {
     if (this.kind === "python-controls") {
       const panel = document.createElement("div")
       panel.className = "cm-live-widget cm-live-widget-python-controls elef-python-editor-controls"
-      panel.dataset.pythonCode = this.value
+      panel.dataset.pythonCode = this.codeProvider?.() ?? this.value
       panel.dataset.pythonFrom = this.attributes.from ?? ""
       panel.dataset.pythonTo = this.attributes.to ?? ""
       const toolbar = document.createElement("div")
@@ -271,7 +272,7 @@ function addHidden(decorations: Range<Decoration>[], state: EditorState, from: n
     return
   }
   decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
-  decorations.push(replaceDecoration(widget || new PreviewWidget("syntax", state.sliceDoc(from, to))).range(from, to))
+  decorations.push(replaceDecoration(widget || new PreviewWidget("syntax", state.doc.sliceString(from, to))).range(from, to))
 }
 
 function addMark(decorations: Range<Decoration>[], state: EditorState, from: number, to: number, className: string): void {
@@ -453,6 +454,23 @@ export interface ExecutablePythonFenceRange {
   showCode: boolean
 }
 
+type FenceMarkerMatch = RegExpMatchArray
+
+function matchFenceMarker(line: string): FenceMarkerMatch | null {
+  return line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+}
+
+function isClosingFenceLine(
+  opener: FenceMarkerMatch,
+  closer: FenceMarkerMatch | null,
+  isLaterLine: boolean
+): boolean {
+  const marker = opener[2]?.[0] ?? ""
+  const markerLength = (opener[2] ?? "").length
+  return isLaterLine && closer !== null && marker === (closer[2]?.[0] ?? "") &&
+    (closer[2] ?? "").length >= markerLength && (closer[3] ?? "").trim() === ""
+}
+
 export function findExecutablePythonFenceAt(
   state: EditorState,
   pos: number,
@@ -473,19 +491,16 @@ export function findExecutablePythonFenceAt(
   const openLine = state.doc.lineAt(fence.from)
   const closeLine = state.doc.lineAt(Math.max(fence.from, fence.to - 1))
   if (closeLine.number <= openLine.number || pos < openLine.from || pos > closeLine.to) return null
-  const opener = openLine.text.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
-  const closer = closeLine.text.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
-  if (!opener || !closer) return null
-  const marker = opener[2]?.[0] ?? ""
-  const markerLength = (opener[2] ?? "").length
-  if (marker !== (closer[2]?.[0] ?? "") || (closer[2] ?? "").length < markerLength || (closer[3] ?? "").trim() !== "") return null
+  const opener = matchFenceMarker(openLine.text)
+  const closer = matchFenceMarker(closeLine.text)
+  if (!opener || !isClosingFenceLine(opener, closer, closeLine.number > openLine.number)) return null
 
   const python = parsePythonFenceInfo(opener[3] ?? "")
   if (!python.executable) return null
   return {
     from: openLine.from,
     to: closeLine.to,
-    code: options.includeCode === false ? "" : fencedDiagramSource(state.sliceDoc(openLine.from, closeLine.to)),
+    code: options.includeCode === false ? "" : fencedDiagramSource(state.doc.sliceString(openLine.from, closeLine.to)),
     showCode: python.showCode
   }
 }
@@ -497,13 +512,15 @@ export function runActivePythonFence(view: EditorView): boolean {
   const normalizedTarget = normalizePythonCode(fence.code)
   runPythonCode(fence.code, view.dom, { force: true }).then((result) => {
     const controls = view.dom.querySelectorAll<HTMLElement>(".elef-python-editor-controls")
+    let mountedCurrentResult = false
     controls.forEach((panel) => {
-        const sameFence = panel.dataset.pythonFrom === String(fence.from) && panel.dataset.pythonTo === String(fence.to)
-        if (sameFence && !panel.dataset.pythonCode) panel.dataset.pythonCode = fence.code
-        if (normalizePythonCode(panel.dataset.pythonCode ?? "") === normalizedTarget) {
+      const sameFence = panel.dataset.pythonFrom === String(fence.from) && panel.dataset.pythonTo === String(fence.to)
+      if (sameFence && normalizePythonCode(panel.dataset.pythonCode ?? "") === normalizedTarget) {
         mountPythonExecutionResult(panel, result)
+        mountedCurrentResult = true
       }
     })
+    if (!mountedCurrentResult) return
     view.dom.dispatchEvent(
       new CustomEvent("elef:python-fence-run", {
         bubbles: true,
@@ -546,7 +563,7 @@ function addSyntaxTreeHints(
         if (node.name === "Blockquote") {
           decorations.push(lineDecoration("cm-live-quote").range(node.from))
         } else if (node.name === "ElefMetadata") {
-          if (!invisibleDirectiveLine(state.sliceDoc(node.from, node.to))) {
+          if (!invisibleDirectiveLine(state.doc.sliceString(node.from, node.to))) {
             addMark(
               decorations,
               state,
@@ -560,9 +577,8 @@ function addSyntaxTreeHints(
           // collapse entirely (including their line break); entering the line
           // reveals the source in place.
           let to = node.to
-          const breakAfter = state.sliceDoc(to, to + 2)
-          if (breakAfter.startsWith("\r\n")) to += 2
-          else if (breakAfter.startsWith("\n")) to += 1
+          const breakAfter = state.doc.sliceString(to, to + 1)
+          if (breakAfter.startsWith("\n")) to += 1
           if (activeRange(state, node.from, to)) {
             addMark(decorations, state, node.from, node.to, "cm-live-active-syntax")
           } else {
@@ -628,7 +644,7 @@ function fenceWidgetContent(
   cache?: LivePreviewFenceCache
 ): { codeProvider: () => string; identity: unknown } {
   if (!cache) {
-    const source = state.sliceDoc(from, to)
+    const source = state.doc.sliceString(from, to)
     const code = fencedDiagramSource(source)
     return { codeProvider: () => code, identity: source }
   }
@@ -689,15 +705,10 @@ function visibleFences(
         seen.add(key)
         const openLine = state.doc.lineAt(node.from)
         const closeLine = state.doc.lineAt(Math.max(node.from, node.to - 1))
-        const openMatch = openLine.text.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+        const openMatch = matchFenceMarker(openLine.text)
         if (!openMatch) return false
-        const closeMatch = closeLine.text.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
-        const marker = openMatch[2]?.[0] ?? ""
-        const markerLength = (openMatch[2] ?? "").length
-        const closes = closeLine.number > openLine.number && closeMatch !== null &&
-          marker === (closeMatch[2]?.[0] ?? "") &&
-          (closeMatch[2] ?? "").length >= markerLength &&
-          (closeMatch[3] ?? "").trim() === ""
+        const closeMatch = matchFenceMarker(closeLine.text)
+        const closes = isClosingFenceLine(openMatch, closeMatch, closeLine.number > openLine.number)
         const info = openMatch[3] ?? ""
         const python = parsePythonFenceInfo(info)
         fences.push({
@@ -840,14 +851,14 @@ function addVisibleInlineMarkup(
       if (fence.to <= cursor || fence.from >= range.to) continue
       if (cursor < fence.from) {
         const end = Math.min(fence.from, range.to)
-        const source = state.sliceDoc(cursor, end)
+        const source = state.doc.sliceString(cursor, end)
         addInlineMarkup(decorations, state, source, [{ from: 0, to: source.length }], cursor, true, mathWidgetRanges)
       }
       cursor = Math.max(cursor, fence.to)
       if (cursor >= range.to) break
     }
     if (cursor < range.to) {
-      const source = state.sliceDoc(cursor, range.to)
+      const source = state.doc.sliceString(cursor, range.to)
       addInlineMarkup(decorations, state, source, [{ from: 0, to: source.length }], cursor, true, mathWidgetRanges)
     }
   }
@@ -883,7 +894,7 @@ function addVisibleMathMarkup(
         if (seen.has(key)) return false
         seen.add(key)
         if (mathWidgetRanges.has(key)) return false
-        const parts = mathWidgetParts(state.sliceDoc(node.from, node.to))
+        const parts = mathWidgetParts(state.doc.sliceString(node.from, node.to))
         if (!parts) return false
         mathWidgetRanges.add(key)
         const widget = new PreviewWidget(parts.display ? "math-display" : "math", parts.expression.trim())
@@ -973,6 +984,21 @@ export const livePreviewField = StateField.define<LivePreviewValue>({
   ]
 })
 
+// Replacements that hide line breaks and block widgets must be supplied by a
+// direct decoration field. ViewPlugin decorations are computed after the
+// viewport is known and cannot safely change the editor's vertical layout.
+const livePreviewLayoutField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, transaction) {
+    let next = transaction.docChanged ? value.map(transaction.changes) : value
+    for (const effect of transaction.effects) {
+      if (effect.is(livePreviewLayoutEffect)) next = effect.value
+    }
+    return next
+  },
+  provide: (field) => EditorView.decorations.from(field)
+})
+
 export function buildLivePreviewDecorations(
   state: EditorState,
   ranges: readonly { readonly from: number; readonly to: number }[] = [{ from: 0, to: state.doc.length }],
@@ -983,12 +1009,16 @@ export function buildLivePreviewDecorations(
 
 class LivePreviewDecorations {
   decorations: DecorationSet = Decoration.none
+  layout: DecorationSet = Decoration.none
   atomic: DecorationSet = Decoration.none
   pendingError: string | null | undefined
   errorVersion = 0
+  layoutVersion = 0
+  destroyed = false
   fenceCache: LivePreviewFenceCache = new Map()
 
   constructor(view: EditorView) {
+    this.layout = view.state.field(livePreviewLayoutField, false) ?? Decoration.none
     this.rebuild(view)
   }
 
@@ -1004,6 +1034,7 @@ class LivePreviewDecorations {
       update.selectionSet ||
       previousEnabled !== enabled ||
       forceRebuild ||
+      syntaxTree(update.startState) !== syntaxTree(update.state) ||
       (enabled && update.viewportChanged)
     ) {
       this.rebuild(update.view)
@@ -1013,9 +1044,33 @@ class LivePreviewDecorations {
   private rebuild(view: EditorView): void {
     const enabled = view.state.field(livePreviewField, false)?.enabled ?? true
     const result = buildDecorations(view.state, enabled, enabled ? view.visibleRanges : [], this.fenceCache)
-    this.decorations = result.decorations
+    const inlineRanges: Range<Decoration>[] = []
+    const layoutRanges: Range<Decoration>[] = []
+    result.decorations.between(0, view.state.doc.length, (from, to, decoration) => {
+      const replacesLineBreaks = "inclusive" in decoration.spec && from < to &&
+        view.state.doc.sliceString(from, to).includes("\n")
+      const range = { from, to, value: decoration }
+      if (decoration.spec.block === true || replacesLineBreaks) layoutRanges.push(range)
+      else inlineRanges.push(range)
+    })
+    this.decorations = Decoration.set(inlineRanges, true)
+    const layout = Decoration.set(layoutRanges, true)
+    if (!RangeSet.eq([this.layout], [layout])) {
+      this.layout = layout
+      this.publishLayout(view, layout)
+    }
     this.atomic = result.atomic
     this.publishError(view, result.error)
+  }
+
+  private publishLayout(view: EditorView, layout: DecorationSet): void {
+    const version = ++this.layoutVersion
+    queueMicrotask(() => {
+      if (this.destroyed || version !== this.layoutVersion) return
+      const current = view.state.field(livePreviewLayoutField, false)
+      if (!current || RangeSet.eq([current], [layout])) return
+      view.dispatch({ effects: livePreviewLayoutEffect.of(layout) })
+    })
   }
 
   private publishError(view: EditorView, error: string | null): void {
@@ -1029,11 +1084,18 @@ class LivePreviewDecorations {
     this.pendingError = error
     const version = ++this.errorVersion
     queueMicrotask(() => {
-      if (version !== this.errorVersion || !view.dom.isConnected) return
+      if (this.destroyed || version !== this.errorVersion || !view.dom.isConnected) return
       this.pendingError = undefined
       const actual = view.state.field(livePreviewField, false)?.error ?? null
       if (actual !== error) view.dispatch({ effects: livePreviewError.of(error) })
     })
+  }
+
+  destroy(): void {
+    this.destroyed = true
+    this.errorVersion += 1
+    this.layoutVersion += 1
+    this.pendingError = undefined
   }
 }
 
@@ -1042,6 +1104,7 @@ export const livePreviewDecorationsPlugin = ViewPlugin.fromClass(LivePreviewDeco
 })
 
 export const livePreviewViewExtension: Extension = [
+  livePreviewLayoutField,
   livePreviewDecorationsPlugin,
   EditorView.atomicRanges.of((view) => view.plugin(livePreviewDecorationsPlugin)?.atomic ?? Decoration.none)
 ]

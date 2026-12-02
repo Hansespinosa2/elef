@@ -268,6 +268,97 @@ pub(crate) fn map_zip_error(error: zip::result::ZipError) -> CoreError {
 }
 
 impl Library {
+    /// Reads the manifest identity from an archive without extracting media,
+    /// then returns the current folder name if that identity is still present.
+    /// This keeps the replacement confirmation current for large archives.
+    pub fn import_conflict_existing_name(
+        &self,
+        archive_path: impl AsRef<Path>,
+    ) -> Result<Option<String>, CoreError> {
+        let archive_path = archive_path.as_ref();
+        let archive_metadata = fs::symlink_metadata(archive_path)?;
+        if !archive_metadata.is_file() || archive_metadata.file_type().is_symlink() {
+            return Err(CoreError::PathRejected);
+        }
+        if archive_metadata.len() > MAX_ARCHIVE_FILE_BYTES {
+            return Err(CoreError::TooLarge);
+        }
+        let archive_file = open_regular_file(archive_path)?;
+        let mut archive = ZipArchive::new(archive_file).map_err(|_| CoreError::InvalidInput)?;
+        if archive.is_empty() || archive.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(if archive.len() > MAX_ARCHIVE_ENTRIES {
+                CoreError::TooLarge
+            } else {
+                CoreError::InvalidInput
+            });
+        }
+
+        let mut members = Vec::with_capacity(archive.len());
+        let mut seen = HashSet::new();
+        for index in 0..archive.len() {
+            let file = archive
+                .by_index(index)
+                .map_err(|_| CoreError::InvalidInput)?;
+            if file.encrypted() || file.is_symlink() {
+                return Err(CoreError::PathRejected);
+            }
+            let raw_name =
+                std::str::from_utf8(file.name_raw()).map_err(|_| CoreError::InvalidInput)?;
+            let is_directory = file.is_dir() || raw_name.ends_with('/');
+            let name = validate_archive_path(raw_name, is_directory)?;
+            if !seen.insert(normalized_name(&name)) {
+                return Err(CoreError::InvalidInput);
+            }
+            members.push(ArchiveMember {
+                index,
+                name,
+                is_directory,
+                size: file.size(),
+            });
+        }
+        let wrapper = single_wrapper_name(&members);
+        let manifest_name = wrapper
+            .map(|name| format!("{name}/elef.json"))
+            .unwrap_or_else(|| "elef.json".to_owned());
+        let Some(member) = members
+            .iter()
+            .find(|member| member.name == manifest_name && !member.is_directory)
+        else {
+            return Ok(None);
+        };
+        if member.size > 64 * 1024 {
+            return Err(CoreError::TooLarge);
+        }
+        let manifest_file = archive
+            .by_index(member.index)
+            .map_err(|_| CoreError::InvalidInput)?;
+        let mut manifest_bytes = Vec::with_capacity(member.size as usize);
+        manifest_file
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut manifest_bytes)?;
+        if manifest_bytes.len() > 64 * 1024 {
+            return Err(CoreError::TooLarge);
+        }
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_bytes).map_err(|_| CoreError::InvalidInput)?;
+        let Some(id) = manifest
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+        else {
+            return Err(CoreError::InvalidInput);
+        };
+
+        self.list_work_folders()?;
+        Ok(self
+            .records
+            .read()
+            .expect("work folder index lock poisoned")
+            .values()
+            .find(|record| record.id == id.to_string())
+            .map(|record| file_name(&record.path)))
+    }
+
     pub fn export_elef<W: Write + Seek>(&self, id: &str, destination: W) -> Result<(), CoreError> {
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
@@ -310,6 +401,18 @@ impl Library {
         &self,
         archive_path: impl AsRef<Path>,
         resolution: Option<ImportResolution>,
+    ) -> Result<ImportResult, CoreError> {
+        self.import_elef_with_expected_existing_name(archive_path, resolution, None)
+    }
+
+    /// Imports an archive only if a replacement target still has the name the
+    /// user confirmed. A concurrent rename returns a fresh conflict so the
+    /// desktop can ask again before moving the folder to Trash.
+    pub fn import_elef_with_expected_existing_name(
+        &self,
+        archive_path: impl AsRef<Path>,
+        resolution: Option<ImportResolution>,
+        expected_existing_name: Option<&str>,
     ) -> Result<ImportResult, CoreError> {
         let archive_path = archive_path.as_ref();
         let archive_metadata = fs::symlink_metadata(archive_path)?;
@@ -354,6 +457,12 @@ impl Library {
                 .find(|record| record.id == manifest.id.to_string())
                 .cloned()
         });
+        if matches!(resolution, Some(ImportResolution::Replace))
+            && expected_existing_name.is_some()
+            && collision.is_none()
+        {
+            return Err(CoreError::NotFound);
+        }
         if let Some(existing) = &collision
             && resolution.is_none()
         {
@@ -395,6 +504,13 @@ impl Library {
         let destination_name = if let Some(id) = replace_id.as_deref() {
             let fresh = self.record(id)?;
             self.validate_work_folder_path(&fresh.path)?;
+            let fresh_name = file_name(&fresh.path);
+            if expected_existing_name.is_some_and(|expected| expected != fresh_name) {
+                return Err(CoreError::ImportConflict {
+                    incoming_name: incoming_name.clone(),
+                    existing_name: fresh_name,
+                });
+            }
             // The replacement reuses this source path. Remove persisted derived
             // metadata before the old folder leaves the library so a cache
             // keyed only by coarse mtime and size cannot survive the replace.
@@ -405,7 +521,7 @@ impl Library {
                 .write()
                 .expect("work folder index lock poisoned")
                 .remove(id);
-            file_name(&fresh.path)
+            fresh_name
         } else {
             self.available_work_folder_name(&incoming_name)?
         };

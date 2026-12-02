@@ -7,7 +7,7 @@
 
 use crate::consts::MAX_SEARCH_SOURCE_BYTES;
 use crate::derived_index::{
-    SearchFields, find_normalized_search_context_offset,
+    SearchFields, build_search_fields, find_normalized_search_context_offset,
     find_normalized_search_offsets_for_clauses, is_ecmascript_whitespace, lowercase_unicode,
     normalize_search_text,
 };
@@ -30,6 +30,7 @@ const MAX_QUERY_CHARS: usize = 2_048;
 const MAX_QUERY_CLAUSES: usize = 16;
 const MAX_EXCERPT_SOURCE_BYTES: usize = 32 * 1024;
 const MAX_SEARCH_SOURCE_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const SEARCH_DISCOVERY_CHANGED: &str = "library changed before search index reconciliation";
 const FIELD_WEIGHTS: [(SearchField, i64); 4] = [
     (SearchField::Title, 120),
     (SearchField::Aliases, 100),
@@ -152,6 +153,7 @@ impl Library {
                 SearchLibraryResult::Complete {
                     hits,
                     metadata_hits,
+                    ..
                 } => {
                     partial_hits.extend(metadata_hits);
                     return Ok(merge_search_hits(hits, partial_hits, limit));
@@ -195,15 +197,30 @@ impl Library {
         metadata: &[SearchWorkMetadata],
         cursor: usize,
     ) -> Result<SearchLibraryResult, CoreError> {
-        match self.search_work_folders_with_metadata_inner(query, limit, metadata, cursor) {
-            Err(error) if is_transient_search_disappearance(&error) => {
-                // A rename/delete can land between the library snapshot and
-                // the source stat. Refresh the authoritative folder list and
-                // retry once so a transient path race cannot fail the query.
-                self.list_work_folders()?;
-                self.search_work_folders_with_metadata_inner(query, limit, metadata, 0)
+        let mut retries = 0;
+        let mut current_cursor = cursor;
+        loop {
+            match self.search_work_folders_with_metadata_inner(
+                query,
+                limit,
+                metadata,
+                current_cursor,
+            ) {
+                Err(error)
+                    if retries < 2
+                        && (is_transient_search_disappearance(&error)
+                            || is_search_discovery_changed(&error)) =>
+                {
+                    // A rename/delete or a newer discovery can land between
+                    // the library snapshot and index reconciliation. Refresh
+                    // the authoritative folder list and retry from its start.
+                    self.list_work_folders()?;
+                    retries += 1;
+                    current_cursor = 0;
+                    continue;
+                }
+                result => return result,
             }
-            result => result,
         }
     }
 
@@ -216,6 +233,9 @@ impl Library {
     ) -> Result<SearchLibraryResult, CoreError> {
         if query.chars().count() > MAX_QUERY_CHARS {
             return Ok(SearchLibraryResult::Complete {
+                epoch: self
+                    .search_watch_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
                 hits: Vec::new(),
                 metadata_hits: Vec::new(),
             });
@@ -223,6 +243,9 @@ impl Library {
         let clauses = query_clauses(query);
         if clauses.is_empty() || clauses.len() > MAX_QUERY_CLAUSES {
             return Ok(SearchLibraryResult::Complete {
+                epoch: self
+                    .search_watch_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
                 hits: Vec::new(),
                 metadata_hits: Vec::new(),
             });
@@ -271,6 +294,8 @@ impl Library {
         };
         let summaries = summaries_arc.as_slice();
         let mut metadata_hits = Vec::<WorkSearchHit>::new();
+        let title_only_fields = build_search_fields(String::new(), "", &[], &[]);
+        let mut invalid_source_ids = std::collections::HashSet::new();
         let verification_cursor = !reset_metadata_cursor && cursor > summaries.len();
         let verification_offset = if verification_cursor {
             cursor.saturating_sub(summaries.len() + 1)
@@ -304,6 +329,17 @@ impl Library {
             .search_index
             .lock()
             .expect("search index lock poisoned");
+        if summary_snapshot.is_none()
+            && self
+                .search_watch_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != scan_epoch
+        {
+            drop(index);
+            return Err(CoreError::Io(std::io::Error::other(
+                SEARCH_DISCOVERY_CHANGED,
+            )));
+        }
         if summary_snapshot.is_none() {
             let live_ids = summaries
                 .iter()
@@ -335,6 +371,15 @@ impl Library {
                 if metadata_key.size > MAX_SEARCH_SOURCE_BYTES {
                     index.remove_work_for_fallback(&summary.id);
                     unindexed.insert(summary.id.clone());
+                    if let Some(hit) = partial_hit_from_fields(
+                        summary,
+                        &title_only_fields,
+                        &clauses,
+                        metadata_key.modified_ns,
+                        position,
+                    ) {
+                        push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                    }
                     scan_cursor = position + 1;
                     continue;
                 }
@@ -365,29 +410,63 @@ impl Library {
                     Some(((*fields).clone(), metadata_key.clone()))
                 } else if let Some(entry) = provided {
                     let heading_text = entry.heading_text.as_str();
-                    let (fields, current_key) = self.cached_search_fields(
+                    match self.cached_search_fields_for_fingerprint(
                         &record.source_path,
                         heading_text,
                         &entry.heading_checkpoints,
                         &entry.aliases,
-                    )?;
-                    if serde_json::to_string(&current_key)
-                        .map_err(|error| CoreError::Io(std::io::Error::other(error.to_string())))?
-                        == entry.fingerprint
-                    {
-                        Some((fields, current_key))
-                    } else {
-                        None
+                        &entry.fingerprint,
+                    ) {
+                        Ok(fields_and_key) => fields_and_key,
+                        Err(CoreError::InvalidInput) => {
+                            index.remove_work_for_fallback(&summary.id);
+                            unindexed.insert(summary.id.clone());
+                            invalid_source_ids.insert(summary.id.clone());
+                            if let Some(hit) = partial_hit_from_fields(
+                                summary,
+                                &title_only_fields,
+                                &clauses,
+                                metadata_key.modified_ns,
+                                position,
+                            ) {
+                                push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                            }
+                            scan_cursor = position + 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     }
                 } else {
                     None
                 };
                 let Some((fields, current_key)) = fields_and_key else {
-                    if !pending_sources.is_empty() && pending_bytes >= MAX_SEARCH_SOURCE_BATCH_BYTES
+                    if !pending_sources.is_empty()
+                        && pending_bytes.saturating_add(metadata_key.size as usize)
+                            > MAX_SEARCH_SOURCE_BATCH_BYTES
                     {
                         break;
                     }
-                    let work = read_search_source(summary, &record.source_path, &metadata_key)?;
+                    let work = match read_search_source(summary, &record.source_path, &metadata_key)
+                    {
+                        Ok(work) => work,
+                        Err(CoreError::InvalidInput) => {
+                            index.remove_work_for_fallback(&summary.id);
+                            unindexed.insert(summary.id.clone());
+                            invalid_source_ids.insert(summary.id.clone());
+                            if let Some(hit) = partial_hit_from_fields(
+                                summary,
+                                &title_only_fields,
+                                &clauses,
+                                metadata_key.modified_ns,
+                                position,
+                            ) {
+                                push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                            }
+                            scan_cursor = position + 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     pending_bytes = pending_bytes.saturating_add(work.source.len());
                     pending_sources.push(work);
                     first_pending_cursor.get_or_insert(position);
@@ -452,13 +531,14 @@ impl Library {
             drop(index);
             self.remember_search_progress(Arc::clone(&summaries_arc), unindexed, scan_epoch);
             return Ok(SearchLibraryResult::NeedsMetadata {
+                epoch: scan_epoch,
                 works: pending_sources,
                 include_prior_metadata: false,
                 next_cursor,
                 metadata_hits,
             });
         }
-        if snapshot.is_none() {
+        if index.is_enabled() {
             let indexed_ids = index.indexed_work_ids()?;
             unindexed.retain(|work_id| !indexed_ids.contains(work_id));
             unindexed.extend(
@@ -467,7 +547,9 @@ impl Library {
                     .filter(|summary| !indexed_ids.contains(&summary.id))
                     .map(|summary| summary.id.clone()),
             );
+        }
 
+        if snapshot.is_none() {
             // Without a filesystem watcher, the progress snapshot only avoids
             // rediscovering folders between metadata batches. Revalidate each
             // indexed source once at the end of the cold scan before caching a
@@ -484,6 +566,15 @@ impl Library {
                     if key.size > MAX_SEARCH_SOURCE_BYTES {
                         index.remove_work_for_fallback(&summary.id);
                         unindexed.insert(summary.id.clone());
+                        if let Some(hit) = partial_hit_from_fields(
+                            summary,
+                            &title_only_fields,
+                            &clauses,
+                            key.modified_ns,
+                            position,
+                        ) {
+                            push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                        }
                         continue;
                     }
                     let fingerprint = serde_json::to_string(&key)
@@ -492,14 +583,31 @@ impl Library {
                     if index.is_current(&summary.id, &fingerprint, &title)? {
                         continue;
                     }
-                    if !stale.is_empty() && stale_bytes >= MAX_SEARCH_SOURCE_BATCH_BYTES {
+                    if !stale.is_empty()
+                        && stale_bytes.saturating_add(key.size as usize)
+                            > MAX_SEARCH_SOURCE_BATCH_BYTES
+                    {
                         break;
                     }
                     stale_bytes = stale_bytes.saturating_add(key.size as usize);
-                    stale.push((
-                        position,
-                        read_search_source(summary, &record.source_path, &key)?,
-                    ));
+                    match read_search_source(summary, &record.source_path, &key) {
+                        Ok(work) => stale.push((position, work)),
+                        Err(CoreError::InvalidInput) => {
+                            index.remove_work_for_fallback(&summary.id);
+                            unindexed.insert(summary.id.clone());
+                            invalid_source_ids.insert(summary.id.clone());
+                            if let Some(hit) = partial_hit_from_fields(
+                                summary,
+                                &title_only_fields,
+                                &clauses,
+                                key.modified_ns,
+                                position,
+                            ) {
+                                push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 if !stale.is_empty() {
                     let next_cursor = stale[0].0;
@@ -510,6 +618,7 @@ impl Library {
                         scan_epoch,
                     );
                     return Ok(SearchLibraryResult::NeedsMetadata {
+                        epoch: scan_epoch,
                         works: stale.into_iter().map(|(_, work)| work).collect(),
                         include_prior_metadata: false,
                         next_cursor,
@@ -590,6 +699,15 @@ impl Library {
             let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
             if key.size > MAX_SEARCH_SOURCE_BYTES {
                 index.remove_work_for_fallback(&summary.id);
+                if let Some(hit) = partial_hit_from_fields(
+                    summary,
+                    &title_only_fields,
+                    &clauses,
+                    key.modified_ns,
+                    position,
+                ) {
+                    push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                }
                 continue;
             }
             if self.derived_index.cached_search_fields(&key).is_some() {
@@ -601,31 +719,70 @@ impl Library {
             });
             if let Some(entry) = provided {
                 let heading_text = entry.heading_text.as_str();
-                let (fields, current_key) = self.cached_search_fields(
+                let result = self.cached_search_fields_for_fingerprint(
                     &record.source_path,
                     heading_text,
                     &entry.heading_checkpoints,
                     &entry.aliases,
-                )?;
-                if serde_json::to_string(&current_key)
-                    .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
-                    && let Some(hit) = partial_hit_from_fields(
-                        summary,
-                        &fields,
-                        &clauses,
-                        current_key.modified_ns,
-                        position,
-                    )
-                {
+                    &entry.fingerprint,
+                );
+                let Some((fields, current_key)) = (match result {
+                    Ok(result) => result,
+                    Err(CoreError::InvalidInput) => {
+                        index.remove_work_for_fallback(&summary.id);
+                        unindexed.insert(summary.id.clone());
+                        invalid_source_ids.insert(summary.id.clone());
+                        if let Some(hit) = partial_hit_from_fields(
+                            summary,
+                            &title_only_fields,
+                            &clauses,
+                            key.modified_ns,
+                            position,
+                        ) {
+                            push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }) else {
+                    continue;
+                };
+                if let Some(hit) = partial_hit_from_fields(
+                    summary,
+                    &fields,
+                    &clauses,
+                    current_key.modified_ns,
+                    position,
+                ) {
                     push_top_metadata_hit(&mut metadata_hits, hit, limit);
                 }
                 continue;
             }
-            if !metadata_needed.is_empty() && metadata_needed_bytes >= MAX_SEARCH_SOURCE_BATCH_BYTES
+            if !metadata_needed.is_empty()
+                && metadata_needed_bytes.saturating_add(key.size as usize)
+                    > MAX_SEARCH_SOURCE_BATCH_BYTES
             {
                 break;
             }
-            let work = read_search_source(summary, &record.source_path, &key)?;
+            let work = match read_search_source(summary, &record.source_path, &key) {
+                Ok(work) => work,
+                Err(CoreError::InvalidInput) => {
+                    index.remove_work_for_fallback(&summary.id);
+                    unindexed.insert(summary.id.clone());
+                    invalid_source_ids.insert(summary.id.clone());
+                    if let Some(hit) = partial_hit_from_fields(
+                        summary,
+                        &title_only_fields,
+                        &clauses,
+                        key.modified_ns,
+                        position,
+                    ) {
+                        push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             metadata_needed_bytes = metadata_needed_bytes.saturating_add(work.source.len());
             next_candidate_position.get_or_insert(position);
             metadata_needed.push(work);
@@ -634,6 +791,7 @@ impl Library {
             drop(index);
             self.remember_search_progress(Arc::clone(&summaries_arc), unindexed, scan_epoch);
             return Ok(SearchLibraryResult::NeedsMetadata {
+                epoch: scan_epoch,
                 works: metadata_needed,
                 include_prior_metadata: false,
                 next_cursor: summaries.len()
@@ -643,7 +801,10 @@ impl Library {
             });
         }
         let mut ranked = Vec::new();
-        for mut hit in indexed_hits {
+        'indexed_hits: for mut hit in indexed_hits {
+            if invalid_source_ids.contains(&hit.work_id) {
+                continue;
+            }
             let Some((original_position, summary)) = summary_by_id.get(hit.work_id.as_str()) else {
                 continue;
             };
@@ -651,6 +812,15 @@ impl Library {
             let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
             if key.size > MAX_SEARCH_SOURCE_BYTES {
                 index.remove_work_for_fallback(&hit.work_id);
+                if let Some(hit) = partial_hit_from_fields(
+                    summary,
+                    &title_only_fields,
+                    &clauses,
+                    key.modified_ns,
+                    *original_position,
+                ) {
+                    push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                }
                 continue;
             }
             let source_fields = field_bit(SearchField::Headings) | field_bit(SearchField::Content);
@@ -726,15 +896,37 @@ impl Library {
                                     })
                             {
                                 let heading_text = entry.heading_text.as_str();
-                                let (fields, current_key) = self.cached_search_fields(
+                                let result = self.cached_search_fields_for_fingerprint(
                                     &record.source_path,
                                     heading_text,
                                     &entry.heading_checkpoints,
                                     &entry.aliases,
-                                )?;
-                                if serde_json::to_string(&current_key)
-                                    .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
-                                {
+                                    &entry.fingerprint,
+                                );
+                                let result = match result {
+                                    Ok(result) => result,
+                                    Err(CoreError::InvalidInput) => {
+                                        index.remove_work_for_fallback(&hit.work_id);
+                                        unindexed.insert(hit.work_id.clone());
+                                        invalid_source_ids.insert(hit.work_id.clone());
+                                        if let Some(title_hit) = partial_hit_from_fields(
+                                            summary,
+                                            &title_only_fields,
+                                            &clauses,
+                                            key.modified_ns,
+                                            *original_position,
+                                        ) {
+                                            push_top_metadata_hit(
+                                                &mut metadata_hits,
+                                                title_hit,
+                                                limit,
+                                            );
+                                        }
+                                        continue 'indexed_hits;
+                                    }
+                                    Err(error) => return Err(error),
+                                };
+                                if let Some((fields, _current_key)) = result {
                                     fields_for_verification = Some(fields);
                                 }
                             }
@@ -834,6 +1026,15 @@ impl Library {
             let record = self.record(&summary.id)?;
             let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
             if key.size > MAX_SEARCH_SOURCE_BYTES {
+                if let Some(hit) = partial_hit_from_fields(
+                    summary,
+                    &title_only_fields,
+                    &clauses,
+                    key.modified_ns,
+                    original_position,
+                ) {
+                    push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                }
                 continue;
             }
             let fields = if let Some(fields) = self.derived_index.cached_search_fields(&key) {
@@ -843,18 +1044,29 @@ impl Library {
                     .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
             }) {
                 let heading_text = entry.heading_text.as_str();
-                let (fields, current_key) = self.cached_search_fields(
+                let result = self.cached_search_fields_for_fingerprint(
                     &record.source_path,
                     heading_text,
                     &entry.heading_checkpoints,
                     &entry.aliases,
-                )?;
-                if serde_json::to_string(&current_key)
-                    .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
-                {
-                    fields
-                } else {
-                    continue;
+                    &entry.fingerprint,
+                );
+                match result {
+                    Ok(Some((fields, _current_key))) => fields,
+                    Ok(None) => continue,
+                    Err(CoreError::InvalidInput) => {
+                        if let Some(hit) = partial_hit_from_fields(
+                            summary,
+                            &title_only_fields,
+                            &clauses,
+                            key.modified_ns,
+                            original_position,
+                        ) {
+                            push_top_metadata_hit(&mut metadata_hits, hit, limit);
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 }
             } else {
                 // Earlier unindexed Works were ranked from their worker batch
@@ -1009,6 +1221,7 @@ impl Library {
             })
             .collect::<Result<Vec<_>, CoreError>>()
             .map(|hits| SearchLibraryResult::Complete {
+                epoch: scan_epoch,
                 hits,
                 metadata_hits,
             })
@@ -1018,6 +1231,10 @@ impl Library {
 fn is_transient_search_disappearance(error: &CoreError) -> bool {
     matches!(error, CoreError::NotFound)
         || matches!(error, CoreError::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn is_search_discovery_changed(error: &CoreError) -> bool {
+    matches!(error, CoreError::Io(error) if error.to_string() == SEARCH_DISCOVERY_CHANGED)
 }
 
 fn read_search_source(
@@ -1511,6 +1728,7 @@ mod tests {
                 SearchLibraryResult::Complete {
                     hits,
                     metadata_hits,
+                    ..
                 } => {
                     partial_hits.extend(metadata_hits);
                     return merge_search_hits(hits, partial_hits, 30);
@@ -1571,6 +1789,7 @@ mod tests {
     #[test]
     fn needs_metadata_uses_camel_case_for_host_batch_replay() {
         let value = serde_json::to_value(SearchLibraryResult::NeedsMetadata {
+            epoch: 0,
             works: Vec::new(),
             include_prior_metadata: true,
             next_cursor: 4,
@@ -1664,11 +1883,17 @@ mod tests {
             "Z replacement",
             "# Notes\n\nOther replacement body",
         );
+        let first = library.search_work_folders("EvictionNeedle", 30).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].work_folder.id, evicted);
+
+        // A warm summary snapshot starts with the scan cursor at the end. A
+        // bounded index eviction must still discover the omitted earlier row.
         library
             .search_index
             .lock()
             .unwrap()
-            .set_max_bytes_for_tests(1);
+            .remove_work_for_fallback(&evicted);
 
         let results = library.search_work_folders("EvictionNeedle", 30).unwrap();
 
@@ -1691,6 +1916,20 @@ mod tests {
 
         assert_eq!(results[0].work_folder.id, id);
         assert!(results[0].excerpt.contains("NeedleTail"));
+        assert!(results[0].excerpt.len() < 240);
+    }
+
+    #[test]
+    fn bounded_content_excerpt_keeps_a_match_after_a_long_collapsed_whitespace_run() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let source = format!("needle{}tail", " ".repeat(64 * 1024));
+        let id = add_work(&library, "Whitespace excerpt", &source);
+
+        let results = library.search_work_folders("tail", 30).unwrap();
+
+        assert_eq!(results[0].work_folder.id, id);
+        assert!(results[0].excerpt.contains("tail"));
         assert!(results[0].excerpt.len() < 240);
     }
 
@@ -1725,6 +1964,26 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].work_folder.id, work.id);
         assert!(results[0].excerpt.contains("LegacyOverLimitSearchNeedle"));
+    }
+
+    #[test]
+    fn oversized_source_keeps_title_only_search_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let work = library
+            .create_work_folder("Quarterly Review", "document")
+            .unwrap();
+        let source_path = library.record(&work.id).unwrap().source_path;
+        File::create(&source_path)
+            .unwrap()
+            .set_len(MAX_SEARCH_SOURCE_BYTES + 1)
+            .unwrap();
+
+        let results = library.search_work_folders("Quarterly Review", 30).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].work_folder.id, work.id);
+        assert!(results[0].excerpt.contains("Quarterly Review"));
     }
 
     #[test]
@@ -2044,6 +2303,7 @@ mod tests {
         assert_eq!(normalize_search_text("ΟΣ"), "ος");
         assert_eq!(normalize_search_text("ΟΣΑ"), "οσα");
         assert_eq!(normalize_search_text("ΟΣ'"), "ος'");
+        assert_eq!(normalize_search_text("ΟΣ:Α"), "οσ:α");
 
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
@@ -2055,6 +2315,17 @@ mod tests {
             id
         );
         assert!(library.search_work_folders("οσ", 30).unwrap().is_empty());
+    }
+
+    #[test]
+    fn case_ignorable_characters_keep_their_order_after_pending_sigma() {
+        use crate::derived_index::is_case_ignorable;
+
+        assert!(is_case_ignorable(':'));
+        assert!(is_case_ignorable('\u{02b0}'));
+        assert!(!is_case_ignorable('A'));
+        assert_eq!(normalize_search_text("AΣ'B"), "aσ'b");
+        assert_eq!(normalize_search_text("AΣ:B"), "aσ:b");
     }
 
     #[test]
@@ -2261,6 +2532,53 @@ mod tests {
     }
 
     #[test]
+    fn worker_projection_is_not_cached_under_a_newer_source_fingerprint() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let work_id = add_work(&library, "Revision race", "# Old heading\n\nOldBody");
+        let path = library.record(&work_id).unwrap().source_path;
+        library.derived_index.invalidate_path(&path);
+        let old_key = crate::derived_index::FileMetadataKey::read(&path).unwrap();
+        let old_fingerprint = serde_json::to_string(&old_key).unwrap();
+        let changed_path = path.clone();
+        *library.search_fields_after_read_hook.lock().unwrap() = Some(Box::new(move || {
+            fs::write(&changed_path, "# New heading\n\nNewBody").unwrap();
+        }));
+
+        let stale_projection = library
+            .cached_search_fields_for_fingerprint(
+                &path,
+                "# Old heading",
+                &[],
+                &[],
+                &old_fingerprint,
+            )
+            .unwrap();
+        assert!(stale_projection.is_none());
+
+        let current_key = crate::derived_index::FileMetadataKey::read(&path).unwrap();
+        assert!(
+            library
+                .derived_index
+                .cached_search_fields(&current_key)
+                .is_none()
+        );
+        let current_fingerprint = serde_json::to_string(&current_key).unwrap();
+        let current_projection = library
+            .cached_search_fields_for_fingerprint(
+                &path,
+                "# New heading",
+                &[],
+                &[],
+                &current_fingerprint,
+            )
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(current_projection.headings.as_ref(), "# New heading");
+    }
+
+    #[test]
     fn unavailable_disposable_cache_falls_back_to_authoritative_markdown() {
         let root = tempfile::tempdir().unwrap();
         let library_root = root.path().join("portable-library");
@@ -2338,6 +2656,7 @@ mod tests {
                 SearchLibraryResult::Complete {
                     hits,
                     metadata_hits: final_metadata_hits,
+                    ..
                 } => {
                     assert!(
                         rounds >= 3,
@@ -2393,6 +2712,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn metadata_batches_check_the_next_source_before_crossing_the_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let first = add_work(&library, "Batch 1", &"a".repeat(3_500_000));
+        add_work(&library, "Batch 2", &"b".repeat(1_000_000));
+
+        let SearchLibraryResult::NeedsMetadata { works, .. } = library
+            .search_work_folders_with_metadata("no-match", 30, &[])
+            .unwrap()
+        else {
+            panic!("a cold library should request source metadata");
+        };
+
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].work_id, first);
+        assert!(works[0].source.len() < MAX_SEARCH_SOURCE_BATCH_BYTES);
+    }
+
+    #[test]
+    fn a_single_source_larger_than_the_metadata_budget_is_sent_by_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let large = add_work(&library, "Batch 1", &"a".repeat(4_500_000));
+        add_work(&library, "Batch 2", &"b".repeat(1_000_000));
+
+        let SearchLibraryResult::NeedsMetadata { works, .. } = library
+            .search_work_folders_with_metadata("no-match", 30, &[])
+            .unwrap()
+        else {
+            panic!("a cold library should request source metadata");
+        };
+
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].work_id, large);
+        assert!(works[0].source.len() > MAX_SEARCH_SOURCE_BATCH_BYTES);
     }
 
     #[test]
@@ -2534,7 +2891,11 @@ mod tests {
         let first = library
             .search_work_folders_with_metadata("late-search-needle", 30, &[])
             .unwrap();
-        assert!(matches!(first, SearchLibraryResult::Complete { ref hits, .. } if hits.is_empty()));
+        assert!(matches!(
+            first,
+            SearchLibraryResult::NeedsMetadata { ref works, .. }
+                if works.iter().any(|work| work.source.contains("late-search-needle"))
+        ));
         assert!(library.cached_search_snapshot().is_none());
 
         let hits = library
@@ -2542,6 +2903,37 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].work_folder.name, "Created during search");
+    }
+
+    #[test]
+    fn unreadable_source_does_not_block_healthy_results_and_is_retried_after_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let unreadable = add_work(&library, "A unreadable title", "# A unreadable title");
+        let healthy = add_work(
+            &library,
+            "Healthy document",
+            "# Healthy document\n\nHealthyNeedle",
+        );
+        let unreadable_path = root.path().join("A unreadable title").join("document.md");
+        fs::write(&unreadable_path, [0xff, 0xfe, 0xfd]).unwrap();
+
+        let healthy_hits = library.search_work_folders("HealthyNeedle", 30).unwrap();
+        assert!(healthy_hits.iter().any(|hit| hit.work_folder.id == healthy));
+        let title_hits = library.search_work_folders("unreadable", 30).unwrap();
+        assert!(
+            title_hits
+                .iter()
+                .any(|hit| hit.work_folder.id == unreadable)
+        );
+
+        fs::write(&unreadable_path, "# A unreadable title\n\nRepairedNeedle").unwrap();
+        let repaired_hits = library.search_work_folders("RepairedNeedle", 30).unwrap();
+        assert!(
+            repaired_hits
+                .iter()
+                .any(|hit| hit.work_folder.id == unreadable)
+        );
     }
 
     #[test]

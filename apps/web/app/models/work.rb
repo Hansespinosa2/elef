@@ -220,7 +220,12 @@ class Work < ApplicationRecord
     return reader_preview_document.margin_settings unless self[:derived_metadata_version].to_i == 1
 
     preview = JSON.parse(self[:presentation_card_preview].presence || "{}", symbolize_names: true)
-    Source::Document.margin_settings_from_structure(preview[:margin_settings] || {})
+    settings = preview[:margin_settings]
+    required = %i[section subsection footnote slide_count]
+    return reader_preview_document.margin_settings unless settings.is_a?(Hash) &&
+      required.all? { |key| settings.key?(key) && !settings[key].nil? }
+
+    Source::Document.margin_settings_from_structure(settings)
   rescue JSON::ParserError, TypeError
     reader_preview_document.margin_settings
   end
@@ -300,6 +305,16 @@ class Work < ApplicationRecord
   def source=(value)
     @parsed_document = nil
     clear_derived_source_caches
+    super
+  end
+
+  def workspace=(value)
+    @workspace_style_defaults = nil
+    super
+  end
+
+  def workspace_id=(value)
+    @workspace_style_defaults = nil
     super
   end
 
@@ -390,29 +405,7 @@ class Work < ApplicationRecord
   end
 
   def metadata_source_for(value)
-    return value if value.bytesize <= Source::JavascriptRenderer::MAX_RENDER_BYTES
-
-    lines = value.each_line
-    opening = lines.next rescue nil
-    opening_text = opening&.delete_suffix("\n")&.delete_suffix("\r")&.sub(/\A\uFEFF/, "")
-    return "" unless opening_text && Source::Document.ecmascript_trim_end(opening_text) == "---"
-
-    front_matter = +opening
-    max_bytes = Source::JavascriptRenderer::MAX_RENDER_BYTES
-    return "" if front_matter.bytesize > max_bytes
-    loop do
-      begin
-        line = lines.next
-      rescue StopIteration
-        break
-      end
-      front_matter << line
-      return "" if front_matter.bytesize > max_bytes
-
-      line_text = line.delete_suffix("\n").delete_suffix("\r")
-      return front_matter if Source::Document.ecmascript_trim_end(line_text) == "---"
-    end
-    ""
+    Source::Document.renderer_metadata_source(value)
   end
 
   def build_presentation_card_preview(structure, metadata, source_within_renderer_limit)
@@ -426,10 +419,13 @@ class Work < ApplicationRecord
     # The outer lineage wrapper receives current workspace styles at render
     # time. Keep this derived fragment structural so a workspace settings
     # change does not require rendering every presentation again.
-    lineage_card_html = lineage_card_html.gsub(
-      /\b(?:slides-theme|slides-typography|slides-presentation|work-theme|work-typography)-[a-z0-9-]+/,
-      ""
-    )
+    lineage_card_html = lineage_card_html.sub(/\A(<div class=")([^"]*)(")/) do
+      prefix, classes, suffix = Regexp.last_match.captures
+      wrapper_classes = classes.split.reject do |class_name|
+        class_name.match?(/\A(?:slides-theme|slides-typography|slides-presentation|work-theme|work-typography)-[a-z0-9-]+\z/)
+      end
+      "#{prefix}#{wrapper_classes.join(" ")}#{suffix}"
+    end
     lineage_card_html = lineage_card_html.gsub(WorkAssets::PREVIEW_WORK_ID_PLACEHOLDER, id.to_s) if id.present?
     preview = {
       slide: first_slide,
@@ -604,6 +600,8 @@ class Work < ApplicationRecord
   end
 
   def materialize_search_fields
+    lock_current_search_alias_snapshot if persisted? && has_attribute?(:search_alias_version)
+
     source_metadata_changed = new_record? || will_save_change_to_source? || will_save_change_to_kind?
     raw_headings = if source_metadata_changed
       raise "shared search headings were not materialized" unless @materialized_search_source == source.to_s
@@ -719,7 +717,7 @@ class Work < ApplicationRecord
     assignments = fields.uniq.filter_map do |field|
       next unless WorkSearchShortGrams::FIELDS.key?(field)
 
-      "#{field}_vector = to_tsvector('simple', #{field})"
+      "#{field}_vector = #{WorkSearchText.postgres_tsvector_expression(field)}"
     end
     return if assignments.empty?
 
@@ -733,6 +731,14 @@ class Work < ApplicationRecord
     fields << "search_headings" if saved_change_to_search_headings?
     fields << "search_content" if saved_change_to_search_content?
     fields
+  end
+
+  def lock_current_search_alias_snapshot
+    snapshot = Work.unscoped.where(id: id).lock
+      .pick(:search_aliases_raw, :search_alias_version)
+    return unless snapshot
+
+    self[:search_aliases_raw], self[:search_alias_version] = snapshot
   end
 
   def sync_document_links

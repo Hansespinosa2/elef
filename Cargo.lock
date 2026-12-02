@@ -2127,6 +2127,7 @@ dependencies = [
  "junkyard",
  "libc",
  "notify",
+ "regex-syntax",
  "rusqlite",
  "serde",
  "serde_json",

@@ -6,8 +6,12 @@ module WorkSearchText
   SOURCE_OFFSET_STRIDE = 16_384
   NORMALIZATION_CHUNK_BYTES = 64 * 1024
   MAX_NORMALIZED_SEARCH_BYTES = 64 * 1024 * 1024
+  # PostgreSQL tsvector is an optional candidate accelerator. Keep its input
+  # far below the vector size ceiling; larger fields still use exact matching
+  # and short-gram candidates over the full normalized value.
+  MAX_POSTGRES_TSVECTOR_INPUT_BYTES = 64 * 1024
   CASED_PATTERN = /\A(?:\p{Lowercase}|\p{Uppercase})\z/.freeze
-  CASE_IGNORABLE_PATTERN = /\A(?:\p{M}|\u00ad|\u034f|\u061c|\u180e|[\u200b-\u200f]|[\u202a-\u202e]|[\u2060-\u206f]|\ufeff|\u2019|[\u02b0-\u02ff]|')\z/.freeze
+  CASE_IGNORABLE_PATTERN = /\A\p{Case_Ignorable}\z/.freeze
   MARK_PATTERN = /\p{M}/.freeze
   ASCII_WHITESPACE_RUN_PATTERN = /[ \t\n\v\f\r]+/.freeze
 
@@ -30,6 +34,7 @@ module WorkSearchText
       @nfkd_character_cache = {}
       @pending_space = false
       @pending_sigma_offset = nil
+      @pending_sigma_ignorables = []
       @has_cased_before = false
       build_matcher
     end
@@ -67,10 +72,7 @@ module WorkSearchText
     def finish
       raise ArgumentError, "search source ended inside a UTF-8 character" unless @pending_utf8.empty?
 
-      if @pending_sigma_offset
-        emit("ς", @pending_sigma_offset[0], @pending_sigma_offset[1])
-      end
-      @pending_sigma_offset = nil
+      resolve_pending_sigma(nil, next_is_cased: false)
       @offsets
     end
 
@@ -111,12 +113,16 @@ module WorkSearchText
       return if MARK_PATTERN.match?(character)
 
       if WHITESPACE_PATTERN.match?(character)
-        resolve_pending_sigma(character)
+        resolve_pending_sigma(character) unless CASE_IGNORABLE_PATTERN.match?(character)
         @pending_space = @normalized_offset.positive?
-        @has_cased_before = false
+        @has_cased_before = false unless CASE_IGNORABLE_PATTERN.match?(character)
         return
       end
 
+      if @pending_sigma_offset && CASE_IGNORABLE_PATTERN.match?(character)
+        @pending_sigma_ignorables << [character, source_offset, source_character_offset]
+        return
+      end
       unless @pending_sigma_offset.nil? || CASE_IGNORABLE_PATTERN.match?(character)
         resolve_pending_sigma(character)
       end
@@ -144,8 +150,12 @@ module WorkSearchText
         return
       end
 
-      case_ignorable = byte == 39
+      case_ignorable = CASE_IGNORABLE_PATTERN.match?(character)
       cased = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+      if @pending_sigma_offset && case_ignorable
+        @pending_sigma_ignorables << [character, source_byte_offset, source_character_offset]
+        return
+      end
       resolve_pending_sigma(nil, next_is_cased: cased) if @pending_sigma_offset && !case_ignorable
       if @pending_space
         emit(" ", source_byte_offset, source_character_offset)
@@ -163,6 +173,10 @@ module WorkSearchText
       next_is_cased = CASED_PATTERN.match?(next_character) if next_is_cased.nil?
       lowercase_sigma = next_is_cased ? "σ" : "ς"
       emit(lowercase_sigma, @pending_sigma_offset[0], @pending_sigma_offset[1])
+      @pending_sigma_ignorables.each do |character, byte_offset, char_offset|
+        emit(character, byte_offset, char_offset)
+      end
+      @pending_sigma_ignorables.clear
       @pending_sigma_offset = nil
     end
 
@@ -246,6 +260,16 @@ module WorkSearchText
       byte_limit: byte_limit
     )
     byte_limit ? result : [result, false]
+  end
+
+  def postgres_tsvector_expression(field)
+    column = field.to_s
+    unless %w[search_title search_aliases search_headings search_content].include?(column)
+      raise ArgumentError, "unsupported PostgreSQL search field"
+    end
+
+    "CASE WHEN octet_length(#{column}) <= #{MAX_POSTGRES_TSVECTOR_INPUT_BYTES} " \
+      "THEN to_tsvector('simple', #{column}) ELSE ''::tsvector END"
   end
 
   # Search an overflow field in bounded normalization windows. The raw

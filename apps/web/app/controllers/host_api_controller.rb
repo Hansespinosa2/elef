@@ -1,7 +1,7 @@
 class HostApiController < ApplicationController
   MAX_PREVIEW_CHARS = 65_536
 
-  before_action :set_work, only: %i[show update rename destroy media_index media_destroy preview]
+  before_action :set_work, only: %i[show update rename destroy media_index media_destroy]
 
   # JSON surface for the Phase 01 host/client contract conformance suite.
   # Every action reuses an existing model/service path; no new product
@@ -33,7 +33,10 @@ class HostApiController < ApplicationController
   end
 
   def preview
-    source = Work.unscoped.where(id: @work.id)
+    work_id = host_workspace.works.where(id: params[:id]).select(:id).pick(:id)
+    return head :not_found unless work_id
+
+    source = Work.unscoped.where(id: work_id)
       .pick(Arel.sql("substr(source, 1, #{MAX_PREVIEW_CHARS})"))
     render json: { text: source.to_s }
   end

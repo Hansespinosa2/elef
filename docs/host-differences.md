@@ -198,13 +198,10 @@ Capability keys come from the `HostCapabilities` interface
   Unicode-lowercase key with bytewise ordering;
   PostgreSQL uses descending numeric IDs, while desktop uses descending UUID
   text IDs because its work folders have no numeric database IDs.
-  Desktop search uses a bounded SQLite FTS5 trigram sidecar plus exact one- and
-  two-character postings. It verifies changed or evicted works from Markdown.
-  Heading excerpts use bounded windows from the worker-produced shared heading
-  projection; content excerpts use sparse source offsets and bounded Markdown
-  reads. The disposable index lives outside portable work data; a cache miss or
-  changed source rebuilds it from disk. Search no longer transfers each source
-  through a separate IPC call. PostgreSQL uses materialized normalized fields with
+  Desktop search uses the disposable SQLite index described in
+  [architecture](architecture.md#product-boundaries); Markdown remains the
+  source of truth and the index rebuilds from disk. Search no longer transfers
+  each source through a separate IPC call. PostgreSQL uses materialized normalized fields with
   `pg_trgm` and `tsvector` indexes plus exact one- and two-character short-gram
   postings; SQLite keeps the same ranking over materialized fields with
   `LIKE` matching. The rare exact scan for a normalized field that exceeds its

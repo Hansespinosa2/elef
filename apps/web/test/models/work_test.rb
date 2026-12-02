@@ -90,6 +90,17 @@ class WorkTest < ActiveSupport::TestCase
     assert_includes document.search_aliases, "renamed title"
   end
 
+  test "title saves use the latest aliases on an already loaded Work" do
+    document = Document.create!(workspace: Workspace.default, title: "Initial title", source: "# Initial title")
+    stale_document = Document.find(document.id)
+    document.document_aliases.create!(workspace: document.workspace, alias_name: "Concurrent alias")
+
+    stale_document.update!(title: "Renamed title")
+
+    assert_includes JSON.parse(stale_document.reload.search_aliases_raw), "Concurrent alias"
+    assert_equal document.id, WorkSearch.call("Concurrent alias", workspace: document.workspace).sole[:id]
+  end
+
   test "large documents derive titles and portable keys without sending full source through V8" do
     renderer = Source::JavascriptRenderer
     original_limit = renderer.const_get(:MAX_RENDER_BYTES)
@@ -183,7 +194,7 @@ class WorkTest < ActiveSupport::TestCase
       source: "repeated body content\n" * 8_000
     )
     content_grams = WorkSearchShortGram.where(work_id: document.id, field: "search_content").pluck(:gram)
-    content_vector = document[:search_content_vector]
+    content_vector = document.reload[:search_content_vector]
     original_insert = WorkSearchShortGrams.method(:insert_for_work!)
     rebuilt_fields = []
     WorkSearchShortGrams.define_singleton_method(:insert_for_work!) do |**arguments|
@@ -198,6 +209,22 @@ class WorkTest < ActiveSupport::TestCase
     assert_equal content_vector, document.reload[:search_content_vector]
   ensure
     WorkSearchShortGrams.define_singleton_method(:insert_for_work!, original_insert) if original_insert
+  end
+
+  test "PostgreSQL saves skip oversized optional tsvectors and retain exact search" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    last_term = nil
+    source = Array.new(100_000) do |index|
+      last_term = "word#{index.to_s(36).rjust(8, '0')}"
+    end.join(" ")
+    document = Document.create!(workspace: Workspace.default, title: "Large vector document", source: source)
+
+    document.reload
+    assert_empty document[:search_content_vector]
+    result = WorkSearch.call(last_term, workspace: document.workspace).sole
+    assert_equal document.id, result[:id]
+    assert_equal "content", result[:matched_in]
   end
 
   test "source writes use the shared bound while legacy title edits remain available" do

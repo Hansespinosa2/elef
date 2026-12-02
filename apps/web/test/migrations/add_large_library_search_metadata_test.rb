@@ -34,6 +34,26 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     assert_equal "Related document", link.target_token
   end
 
+  test "document links restrict direct workspace deletion" do
+    key = ActiveRecord::Base.connection.foreign_keys(:document_links)
+      .find { |foreign_key| foreign_key.to_table == "workspaces" }
+
+    assert_equal :restrict, key&.on_delete
+  end
+
+  test "PostgreSQL link streaming closes source COPY before writing link batches" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    source = Array.new(1_100) { |index| "[[Target #{index}]]" }.join("\n")
+    work = Document.create!(workspace: @workspace, title: "Large link stream", source: source)
+    DocumentLink.where(source_work_id: work.id).delete_all
+
+    complete = @migration.send(:write_document_links_streaming, work.id, work.workspace_id)
+
+    assert complete
+    assert_equal 1_100, DocumentLink.where(source_work_id: work.id).count
+  end
+
   test "PostgreSQL short gram backfill preserves the Work lock version" do
     skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
 
@@ -150,6 +170,18 @@ class AddLargeLibrarySearchMetadataUpTest < ActiveSupport::TestCase
     assert_equal 1, work.reload.derived_metadata_version
     assert_includes JSON.parse(work.search_aliases_raw), "Migration retry legacy title"
   ensure
+    if db
+      db.add_column(:works, :search_sort_title, :text, null: false, default: "") unless db.column_exists?(:works, :search_sort_title)
+      unless db.index_exists?(:works, name: index_name)
+        if db.adapter_name == "PostgreSQL"
+          db.add_index(:works, :search_title, name: index_name, using: :gin, opclass: :gin_trgm_ops)
+        else
+          db.add_index(:works, [:workspace_id, :kind, :updated_at, :id], name: index_name)
+        end
+      end
+      db.schema_cache.clear!
+      Work.reset_column_information
+    end
     if work&.persisted?
       DocumentLink.where(source_work_id: work.id).delete_all if ActiveRecord::Base.connection.data_source_exists?("document_links")
       work.destroy!

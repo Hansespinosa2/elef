@@ -358,53 +358,15 @@ pub(crate) fn python_protocol_response_from_dirs(
     local_pack_dir: Option<&Path>,
     request: &ProtocolRequest<Vec<u8>>,
 ) -> ProtocolResponse<Vec<u8>> {
-    if request.method() == tauri::http::Method::OPTIONS {
-        return ProtocolResponse::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
-            .body(Vec::new())
-            .expect("valid python protocol options response");
-    }
-
-    if request.method() != tauri::http::Method::GET {
-        return ProtocolResponse::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(header::ALLOW, "GET, OPTIONS")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(Vec::new())
-            .expect("valid python protocol 405 response");
-    }
-
-    let Some(artifact) = parse_python_protocol_path(request.uri().path()) else {
-        return ProtocolResponse::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(Vec::new())
-            .expect("valid python protocol 404 response");
+    let artifact = match python_protocol_route(request) {
+        Ok(artifact) => artifact,
+        Err(response) => return *response,
     };
-
-    match ensure_cached_artifact(cache_root, artifact.filename, local_pack_dir) {
-        Ok((bytes, content_type)) => ProtocolResponse::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type)
-            .header(
-                header::CACHE_CONTROL,
-                "private, max-age=31536000, immutable",
-            )
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(bytes)
-            .expect("valid python protocol 200 response"),
-        Err(_) => ProtocolResponse::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(Vec::new())
-            .expect("valid python protocol error response"),
-    }
+    python_protocol_artifact_response(ensure_cached_artifact(
+        cache_root,
+        artifact.filename,
+        local_pack_dir,
+    ))
 }
 
 async fn python_protocol_response_from_dirs_async(
@@ -412,39 +374,62 @@ async fn python_protocol_response_from_dirs_async(
     local_pack_dir: Option<&Path>,
     request: &ProtocolRequest<Vec<u8>>,
 ) -> ProtocolResponse<Vec<u8>> {
-    if request.method() == tauri::http::Method::OPTIONS {
-        return ProtocolResponse::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
-            .body(Vec::new())
-            .expect("valid python protocol options response");
-    }
-    if request.method() != tauri::http::Method::GET {
-        return ProtocolResponse::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(header::ALLOW, "GET, OPTIONS")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(Vec::new())
-            .expect("valid python protocol 405 response");
-    }
-    let Some(artifact) = parse_python_protocol_path(request.uri().path()) else {
-        return ProtocolResponse::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header("x-content-type-options", "nosniff")
-            .body(Vec::new())
-            .expect("valid python protocol 404 response");
+    let artifact = match python_protocol_route(request) {
+        Ok(artifact) => artifact,
+        Err(response) => return *response,
     };
-
-    match ensure_cached_artifact_async(
+    let result = ensure_cached_artifact_async(
         cache_root.to_path_buf(),
         artifact.filename.to_owned(),
         local_pack_dir.map(Path::to_path_buf),
     )
-    .await
-    {
+    .await;
+    python_protocol_artifact_response(result)
+}
+
+fn python_protocol_route(
+    request: &ProtocolRequest<Vec<u8>>,
+) -> Result<&'static PinnedRuntimeArtifact, Box<ProtocolResponse<Vec<u8>>>> {
+    if request.method() == tauri::http::Method::OPTIONS {
+        return Err(Box::new(
+            ProtocolResponse::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
+                .body(Vec::new())
+                .expect("valid python protocol options response"),
+        ));
+    }
+    if request.method() != tauri::http::Method::GET {
+        return Err(Box::new(
+            ProtocolResponse::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ALLOW, "GET, OPTIONS")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("x-content-type-options", "nosniff")
+                .body(Vec::new())
+                .expect("valid python protocol 405 response"),
+        ));
+    }
+    parse_python_protocol_path(request.uri().path()).ok_or_else(|| {
+        Box::new(
+            ProtocolResponse::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("x-content-type-options", "nosniff")
+                .body(Vec::new())
+                .expect("valid python protocol 404 response"),
+        )
+    })
+}
+
+fn python_protocol_artifact_response(
+    result: Result<(Vec<u8>, &'static str), PythonRuntimeError>,
+) -> ProtocolResponse<Vec<u8>> {
+    match result {
         Ok((bytes, content_type)) => ProtocolResponse::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
@@ -459,6 +444,7 @@ async fn python_protocol_response_from_dirs_async(
             .expect("valid python protocol 200 response"),
         Err(_) => ProtocolResponse::builder()
             .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_LENGTH, "0")
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header("x-content-type-options", "nosniff")
             .body(Vec::new())
@@ -616,6 +602,14 @@ mod tests {
             .unwrap();
         let res = python_protocol_response_from_dirs(&cache_root, None, &get_req);
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_LENGTH)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            BOOTSTRAP_PYODIDE_MJS_BYTES.len().to_string()
+        );
         assert_eq!(
             res.headers().get("x-content-type-options").unwrap(),
             "nosniff"

@@ -29,4 +29,16 @@ class PostgreSQLBinaryCopySingleTextColumnTest < ActiveSupport::TestCase
     assert_equal "".b, decoded
     assert_equal 0, decoder.bytes_written
   end
+
+  test "consumes the field when the caller does not request decoded bytes" do
+    source = "discarded field".b
+    stream = PostgresqlBinaryCopySingleTextColumn::SIGNATURE + [0, 0].pack("NN") +
+      [1].pack("s>") + [source.bytesize].pack("l>") + source + [-1].pack("s>")
+    decoder = PostgresqlBinaryCopySingleTextColumn.new
+
+    stream.bytes.each_slice(4) { |bytes| decoder.feed(bytes.pack("C*")) }
+
+    assert_equal 1, decoder.finish
+    assert_equal source.bytesize, decoder.bytes_written
+  end
 end

@@ -1,6 +1,7 @@
 //! Work folder open/read/create/rename/delete and name rules.
 
 use std::fs;
+use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 
@@ -15,7 +16,8 @@ use crate::consts::{
 };
 use crate::discovery::{choose_source_file, path_id};
 use crate::io::{
-    file_name, fingerprint_bytes, move_to_trash, read_regular_file_limited, sha256, write_new_file,
+    file_name, fingerprint_bytes, move_to_trash, read_regular_file_handle,
+    read_regular_file_limited, sha256, write_new_file,
 };
 use crate::library::Library;
 use crate::manifest::write_manifest_atomic;
@@ -180,9 +182,20 @@ impl Library {
     pub fn read_work_folder_preview(&self, id: &str) -> Result<WorkFolderPreview, CoreError> {
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let bytes =
-            read_regular_file_limited(&record.source_path, MAX_LIBRARY_PREVIEW_SOURCE_BYTES)?;
-        let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;
+        let mut bytes = Vec::with_capacity(MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize);
+        read_regular_file_handle(&record.source_path)?
+            .take(MAX_LIBRARY_PREVIEW_SOURCE_BYTES)
+            .read_to_end(&mut bytes)?;
+        let source = match String::from_utf8(bytes) {
+            Ok(source) => source,
+            Err(error) if error.utf8_error().error_len().is_none() => {
+                let valid_up_to = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                bytes.truncate(valid_up_to);
+                String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?
+            }
+            Err(_) => return Err(CoreError::InvalidInput),
+        };
         Ok(WorkFolderPreview {
             source,
             source_file: record.source_file,
@@ -486,15 +499,15 @@ mod tests {
         assert_eq!(preview.source_file, "talk.md");
         assert!(!work_folder.join(MANIFEST_FILE).exists());
 
-        fs::write(
-            work_folder.join("talk.md"),
-            vec![b'x'; MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize + 1],
-        )
-        .unwrap();
-        assert!(matches!(
-            library.read_work_folder_preview(&id),
-            Err(CoreError::TooLarge)
-        ));
+        let mut large_source = vec![b'x'; MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize - 1];
+        large_source.extend_from_slice("é trailing".as_bytes());
+        fs::write(work_folder.join("talk.md"), large_source).unwrap();
+        let truncated = library.read_work_folder_preview(&id).unwrap();
+        assert_eq!(
+            truncated.source.len(),
+            MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize - 1
+        );
+        assert!(truncated.source.is_char_boundary(truncated.source.len()));
     }
 
     #[test]
