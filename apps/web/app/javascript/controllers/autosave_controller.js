@@ -29,6 +29,7 @@ export default class extends Controller {
   connect() {
     if (typeof this.pendingSubmitWasInert === "boolean") this.restorePendingSubmitInput()
     this.active = true
+    this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Date.now())
     this.pendingSubmit = null
     this.pendingSubmitActive = false
     this.pendingSubmitWaitsOnly = false
@@ -724,7 +725,7 @@ export default class extends Controller {
       key: this.localDraftKey,
       snapshot,
       values: this.fieldTargets.map(field => field.value),
-      updatedAt: Date.now()
+      updatedAt: this.nextDraftUpdatedAt()
     }
     const session = this.flow
     const database = this.database
@@ -737,6 +738,17 @@ export default class extends Controller {
       .finally(() => this.pendingDraftWrites.delete(pendingWrite))
     this.pendingDraftWrites.add(pendingWrite)
     return pendingWrite
+  }
+
+  nextDraftUpdatedAt(minimum = 0) {
+    // Date.now has millisecond resolution; keep same-turn writes ordered too.
+    const updatedAt = Math.max(
+      Date.now(),
+      (Number(this.lastDraftUpdatedAt) || 0) + 1,
+      Number(minimum) || 0
+    )
+    this.lastDraftUpdatedAt = updatedAt
+    return updatedAt
   }
 
   clearLocalDraft(session = this.flow, key = this.localDraftKey, database = this.database, expectedSnapshot = null, { allowStaleSession = false } = {}) {
@@ -774,8 +786,9 @@ export default class extends Controller {
     const draftKey = this.localDraftKey
     const database = this.database
     const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
+    const expectedVersion = { snapshot, updatedAt: this.nextDraftUpdatedAt() }
     if (typeof window.Turbo === "undefined" || !form?.addEventListener) {
-      this.clearLocalDraft(session, draftKey, database, snapshot)
+      this.clearLocalDraft(session, draftKey, database, expectedVersion)
       return
     }
     const attempt = {
@@ -783,6 +796,7 @@ export default class extends Controller {
       draftKey,
       database,
       snapshot,
+      expectedVersion,
       formSubmission: null,
       finish: null,
       startTimeout: null
@@ -855,7 +869,7 @@ export default class extends Controller {
       return
     }
     try {
-      Promise.resolve(this.clearLocalDraft(attempt.session, attempt.draftKey, attempt.database, attempt.snapshot)).then(finish, finish)
+      Promise.resolve(this.clearLocalDraft(attempt.session, attempt.draftKey, attempt.database, attempt.expectedVersion)).then(finish, finish)
     } catch {
       finish()
     }
@@ -874,7 +888,9 @@ export default class extends Controller {
     if (!this.isCurrentSession(session)) return null
     if (!legacy) return null
     try {
-      const copied = await this.writeDraft({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
+      const copied = await this.writeDraft(
+        { ...legacy, key: draftKey }, database, () => this.isCurrentSession(session), { preserveTimestamp: true }
+      )
       if (copied) {
         // A successful IndexedDB commit remains useful after this editor
         // disconnects. Remove only the legacy version that was copied, while
@@ -1029,15 +1045,19 @@ export default class extends Controller {
       localRecord = null
     }
 
-    if (!databaseRecord) return localRecord
-    if (!localRecord) return databaseRecord
-    return Number(localRecord.updatedAt || 0) > Number(databaseRecord.updatedAt || 0)
+    let record
+    if (!databaseRecord) record = localRecord
+    else if (!localRecord) record = databaseRecord
+    else record = Number(localRecord.updatedAt || 0) > Number(databaseRecord.updatedAt || 0)
       ? localRecord
       : databaseRecord
+    this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(record?.updatedAt) || 0)
+    return record
   }
 
-  async writeDraft(record, databasePromise = this.database, canWrite = () => true) {
+  async writeDraft(record, databasePromise = this.database, canWrite = () => true, { preserveTimestamp = false } = {}) {
     let database
+    let writeRecord = record
     try {
       database = await databasePromise
     } catch (_error) {
@@ -1052,10 +1072,38 @@ export default class extends Controller {
           const transaction = database.transaction(STORE_NAME, "readwrite")
           transaction.oncomplete = () => resolve(true)
           transaction.onabort = transaction.onerror = () => resolve(false)
-          transaction.objectStore(STORE_NAME).put(record)
+          const store = transaction.objectStore(STORE_NAME)
+          const request = store.get(record.key)
+          request.onsuccess = () => {
+            if (!canWrite()) {
+              try { transaction.abort() } catch { resolve(false) }
+              return
+            }
+            const existing = request.result
+            const existingUpdatedAt = Number(existing?.updatedAt || 0)
+            if (preserveTimestamp && existing) {
+              this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, existingUpdatedAt)
+            }
+            if (preserveTimestamp && existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) {
+              return
+            }
+            if (preserveTimestamp) {
+              this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(writeRecord.updatedAt) || 0)
+            } else {
+              const nextUpdatedAt = Math.max(Number(writeRecord.updatedAt || 0), existingUpdatedAt + 1)
+              writeRecord = {
+                ...writeRecord,
+                updatedAt: this.nextDraftUpdatedAt(nextUpdatedAt)
+              }
+            }
+            store.put(writeRecord)
+          }
+          request.onerror = () => {
+            try { transaction.abort() } catch { resolve(false) }
+          }
         })
         if (committed) {
-          this.removeSupersededLocalDraft(record)
+          this.removeSupersededLocalDraft(writeRecord)
           // Return storage-commit status separately from owner freshness. A
           // completed copy may still need its captured legacy key cleaned up.
           return true
@@ -1067,7 +1115,28 @@ export default class extends Controller {
 
     try {
       if (!canWrite()) return false
-      window.localStorage.setItem(this.storageKey(record.key), JSON.stringify(record))
+      const localStorageKey = this.storageKey(record.key)
+      let existing = null
+      try {
+        existing = JSON.parse(window.localStorage.getItem(localStorageKey) || "null")
+      } catch (_error) {
+        // Replace an unreadable fallback record with the current draft.
+      }
+      const existingUpdatedAt = Number(existing?.updatedAt || 0)
+      if (preserveTimestamp && existing) {
+        this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, existingUpdatedAt)
+      }
+      if (preserveTimestamp && existing && existingUpdatedAt >= Number(writeRecord.updatedAt || 0)) return true
+      if (preserveTimestamp) {
+        this.lastDraftUpdatedAt = Math.max(Number(this.lastDraftUpdatedAt) || 0, Number(writeRecord.updatedAt) || 0)
+      } else {
+        const nextUpdatedAt = Math.max(Number(writeRecord.updatedAt || 0), existingUpdatedAt + 1)
+        writeRecord = {
+          ...writeRecord,
+          updatedAt: this.nextDraftUpdatedAt(nextUpdatedAt)
+        }
+      }
+      window.localStorage.setItem(localStorageKey, JSON.stringify(writeRecord))
       return true
     } catch (_error) {
       // Private browsing, blocked storage, or a full quota should not disable editing.

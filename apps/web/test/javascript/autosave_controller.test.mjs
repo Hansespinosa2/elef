@@ -186,6 +186,14 @@ test("disconnect keeps an already-requested recovery write alive until it commit
     transaction() {
       const transaction = {}
       transaction.objectStore = () => ({
+        get() {
+          const request = {}
+          queueMicrotask(() => {
+            request.result = null
+            request.onsuccess()
+          })
+          return request
+        },
         put(record) {
           writtenRecord = record
           queueMicrotask(() => transaction.oncomplete())
@@ -299,6 +307,14 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
     transaction() {
       const transaction = {}
       const store = {
+        get() {
+          const request = {}
+          queueMicrotask(() => {
+            request.result = null
+            request.onsuccess()
+          })
+          return request
+        },
         put(record) {
           queueMicrotask(() => {
             controller.active = false
@@ -484,6 +500,99 @@ test("draft cleanup removes submitted and older copies from both backends but ke
     assert.equal(expiredDatabase.current(), null, "the exact expired IndexedDB version is removed")
     assert.equal((await controller.readDraft(key, Promise.resolve(expiredDatabase))).snapshot, "# Newer local draft")
   } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("successful Create cleanup removes older drafts and preserves post-submit edits", async () => {
+  const key = "document:new:/documents/new:tab-1"
+  const storageKey = `elef.draft.${key}`
+  const localRecords = new Map()
+  let databaseRecord = { key, snapshot: "# Earlier edit", values: ["# Earlier edit"], updatedAt: 100 }
+  let attemptedWrite
+  const listeners = new Map()
+  const database = {
+    transaction() {
+      const transaction = {}
+      const store = {
+        get() {
+          const request = {}
+          queueMicrotask(() => {
+            request.result = databaseRecord
+            request.onsuccess()
+            queueMicrotask(() => transaction.oncomplete?.())
+          })
+          return request
+        },
+        put(record) {
+          attemptedWrite = record
+          queueMicrotask(() => transaction.onabort?.())
+        },
+        delete() { databaseRecord = null }
+      }
+      transaction.objectStore = () => store
+      return transaction
+    }
+  }
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousNow = Date.now
+  Date.now = () => 100
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      Turbo: {},
+      localStorage: {
+        getItem: storageKey => localRecords.get(storageKey) || null,
+        removeItem: storageKey => localRecords.delete(storageKey),
+        setItem: (storageKey, value) => localRecords.set(storageKey, value)
+      }
+    }
+  })
+  const field = { value: "# Submitted edit" }
+  const controller = new autosave.default()
+  const form = {
+    addEventListener(name, listener) { listeners.set(name, listener) },
+    removeEventListener(name, listener) {
+      if (listeners.get(name) === listener) listeners.delete(name)
+    }
+  }
+  Object.assign(controller, {
+    element: form,
+    active: true,
+    flow: {},
+    fieldTargets: [field],
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    lastDraftUpdatedAt: 100,
+    snapshot() { return field.value }
+  })
+
+  try {
+    assert.equal(await controller.persistLocalDraft(), true)
+    const fallbackRecord = JSON.parse(localRecords.get(storageKey))
+    assert.equal(fallbackRecord.snapshot, "# Submitted edit")
+    assert.ok(attemptedWrite.updatedAt > 100)
+    assert.ok(fallbackRecord.updatedAt > attemptedWrite.updatedAt)
+
+    controller.clearDraftAfterSuccessfulSubmit()
+    const submitEnd = controller.pendingSubmitEnd
+    const submissionCutoff = controller.pendingCreateSubmissions[0].expectedVersion.updatedAt
+    field.value = "# Edit after submitting"
+    assert.equal(await controller.persistLocalDraft(), true)
+    const laterRecord = JSON.parse(localRecords.get(storageKey))
+    assert.equal(laterRecord.snapshot, "# Edit after submitting")
+    assert.ok(laterRecord.updatedAt > submissionCutoff)
+
+    const formSubmission = {}
+    listeners.get("turbo:submit-start")({ detail: { formSubmission } })
+    listeners.get("turbo:submit-end")({ detail: { success: true, formSubmission } })
+    await submitEnd
+
+    assert.equal(databaseRecord, null, "the older IndexedDB version is removed")
+    assert.equal(JSON.parse(localRecords.get(storageKey)).snapshot, "# Edit after submitting", "the later fallback edit survives")
+  } finally {
+    Date.now = previousNow
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
   }
@@ -1640,7 +1749,10 @@ test("a failed superseded create attempt does not consume the later cleanup list
 
     fixture.form.dispatch("turbo:submit-end", { detail: { success: true, formSubmission: secondSubmission } })
     await Promise.resolve()
-    assert.deepEqual(fixture.deletedKeys, [{ key: "document:new:/documents/new:tab-1", expectedVersion: "# Second draft" }])
+    assert.equal(fixture.deletedKeys.length, 1)
+    assert.equal(fixture.deletedKeys[0].key, "document:new:/documents/new:tab-1")
+    assert.equal(fixture.deletedKeys[0].expectedVersion.snapshot, "# Second draft")
+    assert.ok(fixture.deletedKeys[0].expectedVersion.updatedAt > 0)
   } finally {
     globalThis.window = originalWindow
   }
@@ -1750,7 +1862,8 @@ test("a delayed successful submit cleanup cannot delete a reconnected draft", as
 
     assert.equal(started.key, "document:new:/documents/new:tab-1")
     assert.equal(started.database, oldDatabase)
-    assert.equal(started.expectedSnapshot, "# Submitted version")
+    assert.equal(started.expectedSnapshot.snapshot, "# Submitted version")
+    assert.ok(started.expectedSnapshot.updatedAt > 0)
     assert.deepEqual(removed, [])
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
