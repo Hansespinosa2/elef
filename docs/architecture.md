@@ -148,11 +148,14 @@ slots; if localStorage is unavailable or cannot claim a slot, an IndexedDB
 lock is checked in the same transaction as each mutation. IndexedDB-locked
 mutations stay in IndexedDB. Mutations fail closed if no safe storage path can
 be established. Operations reserve a per-key order through the active shared
-lock and retain their start timestamp before awaiting storage. Successful-submit
-tombstones compare that timestamp before the backend sequence, fencing an
-earlier writer even when its IndexedDB connection opens later. If two contexts'
-start timestamps are equal at the available timer precision, the serialized
-backend sequence decides the order so a later committed edit remains recoverable.
+lock and retain their start timestamp before awaiting storage. When the
+IndexedDB lock is needed because Web Locks and localStorage coordination are
+unavailable, a Rails-owned SharedWorker assigns that order before the IndexedDB
+connection is awaited. Successful-submit tombstones compare distinct start
+timestamps first and use the shared sequence when timer precision makes starts
+equal, so an earlier writer stays fenced even when its database open finishes
+later. If SharedWorker is unsupported or cannot start, the fallback uses its
+available IndexedDB sequence and timestamps.
 Content-free deletion tombstones preserve the durable per-key storage
 high-water mark across deletion and recreation. Request times are compared
 separately from that storage version, so synthetic version

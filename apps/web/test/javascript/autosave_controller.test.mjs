@@ -6,9 +6,13 @@ const autosaveEntry = new URL("../../app/javascript/controllers/autosave_control
 const autosaveAliases = {
   "@hotwired/stimulus": { path: new URL("./shared/fixtures/stimulus.mjs", import.meta.url) },
   "@elef/editor-runtime": { path: new URL("./shared/fixtures/autosave_editor_runtime.ts", import.meta.url) },
+  "draft_operation_order_client": { path: new URL("./shared/fixtures/draft_operation_order_client.mjs", import.meta.url) },
 }
 const loadAutosaveModule = () => importTestModule(autosaveEntry, { aliases: autosaveAliases })
 const autosave = await loadAutosaveModule()
+const operationOrderClientEntry = new URL("../../app/javascript/draft_operation_order_client.js", import.meta.url)
+const operationOrderClient = await importTestModule(operationOrderClientEntry)
+const operationOrderWorkerEntry = new URL("../../app/javascript/workers/draft_operation_order_worker.js", import.meta.url)
 
 function deferred() {
   let resolve
@@ -1702,10 +1706,19 @@ test("cleanup fences a pre-submit write delayed while its IndexedDB connection o
   const database = indexedDbFor(databaseRecords)
   const delayedDatabase = deferred()
   let elapsed = 100
-  let writerSequence = null
+  const sharedSequences = new Map()
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
-  Object.defineProperty(globalThis, "window", { configurable: true, value: {} })
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      reserveDraftOperationOrder(key) {
+        const sequence = (sharedSequences.get(key) || 0) + 1
+        sharedSequences.set(key, sequence)
+        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", sequence })
+      }
+    }
+  })
   Object.defineProperty(globalThis, "performance", {
     configurable: true,
     value: { timeOrigin: 1000, now: () => elapsed }
@@ -1717,12 +1730,6 @@ test("cleanup fences a pre-submit write delayed while its IndexedDB connection o
     fieldTargets: [{ value: "# Pre-submit write awaiting database open" }],
     lastDraftRequestAt: 100
   })
-  const nextSequence = writer.nextIndexedDbDraftOperationOrder.bind(writer)
-  writer.nextIndexedDbDraftOperationOrder = async (...args) => {
-    const operationOrder = await nextSequence(...args)
-    writerSequence = operationOrder.sequence
-    return operationOrder
-  }
   const cleaner = new secondAutosave.default()
   Object.assign(cleaner, {
     localDraftKey: key,
@@ -1733,15 +1740,15 @@ test("cleanup fences a pre-submit write delayed while its IndexedDB connection o
 
   try {
     const delayedWrite = writer.persistLocalDraft()
-    elapsed = 200
     const cleanup = cleaner.clearDraftAfterSuccessfulSubmit()
+    assert.equal(elapsed, 100, "writer and submit cleanup start within the same timer tick")
     assert.equal(await cleanup, true, "submit cleanup writes its tombstone while the older database open is pending")
     assert.equal(databaseRecords.get(key).deleted, true)
 
     elapsed = 300
     delayedDatabase.resolve(database)
     assert.equal(await delayedWrite, false, "the pre-submit operation timestamp keeps the delayed write behind the fence")
-    assert.ok(writerSequence > 1, "the delayed writer receives a later IndexedDB sequence than cleanup")
+    assert.equal(sharedSequences.get(key), 3, "the earlier write and submit fence are ordered before cleanup's lock operation")
     assert.equal(databaseRecords.get(key).deleted, true)
     assert.equal(await cleaner.readDraft(key, Promise.resolve(database)), null)
   } finally {
@@ -1750,6 +1757,75 @@ test("cleanup fences a pre-submit write delayed while its IndexedDB connection o
     else delete globalThis.window
     if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
     else delete globalThis.performance
+  }
+})
+
+test("the shared draft order client returns worker-issued key sequences", async () => {
+  let messageListener
+  let posted
+  const port = {
+    addEventListener(type, listener) { if (type === "message") messageListener = listener },
+    start() {},
+    postMessage(message) { posted = message }
+  }
+  const worker = {
+    port,
+    addEventListener() {}
+  }
+  const reserve = operationOrderClient.createDraftOperationOrderClient(() => worker)
+
+  const pendingOrder = reserve("document:42:shared-worker")
+  assert.deepEqual(posted, { id: 1, key: "document:42:shared-worker" })
+  messageListener({ data: { id: posted.id, order: { generation: "worker-1", sequence: 7 } } })
+
+  assert.deepEqual(await pendingOrder, {
+    kind: "sharedWorker",
+    generation: "worker-1",
+    sequence: 7
+  })
+})
+
+test("the shared draft worker orders each key across connected contexts", async () => {
+  const previousSelf = Object.getOwnPropertyDescriptor(globalThis, "self")
+  let connect
+  Object.defineProperty(globalThis, "self", {
+    configurable: true,
+    value: { addEventListener(type, listener) { if (type === "connect") connect = listener } }
+  })
+
+  const workerListeners = new Map()
+  const clientListeners = new Map()
+  const clientPort = {
+    addEventListener(type, listener) { clientListeners.set(type, listener) },
+    start() {},
+    postMessage(data) { workerListeners.get("message")?.({ data }) }
+  }
+  const workerPort = {
+    addEventListener(type, listener) { workerListeners.set(type, listener) },
+    start() {},
+    postMessage(data) { clientListeners.get("message")?.({ data }) }
+  }
+
+  try {
+    await importTestModule(operationOrderWorkerEntry)
+    connect({ ports: [workerPort] })
+    const reserve = operationOrderClient.createDraftOperationOrderClient(() => ({
+      port: clientPort,
+      addEventListener() {}
+    }))
+
+    const first = await reserve("document:one")
+    const otherKey = await reserve("document:two")
+    const second = await reserve("document:one")
+
+    assert.equal(first.generation, otherKey.generation)
+    assert.equal(first.generation, second.generation)
+    assert.equal(first.sequence, 1)
+    assert.equal(otherKey.sequence, 1)
+    assert.equal(second.sequence, 2)
+  } finally {
+    if (previousSelf) Object.defineProperty(globalThis, "self", previousSelf)
+    else delete globalThis.self
   }
 })
 

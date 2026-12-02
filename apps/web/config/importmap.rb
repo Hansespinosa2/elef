@@ -1,6 +1,8 @@
 # Pin npm packages by running ./bin/importmap
 
 pin "application"
+pin "draft_operation_order_client", to: "draft_operation_order_client.js", preload: false # recovery fallback ordering only
+pin "workers/draft_operation_order_worker", to: "workers/draft_operation_order_worker.js", preload: false # SharedWorker started only when IndexedDB fallback locking is required
 pin "bug_report_events", to: "bug_report_events.js"
 pin "@hotwired/turbo-rails", to: "turbo.min.js"
 pin "@hotwired/stimulus", to: "stimulus.min.js" # @3.2.2

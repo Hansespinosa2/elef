@@ -1,0 +1,75 @@
+const REQUEST_TIMEOUT_MS = 500
+const WORKER_SPECIFIER = "workers/draft_operation_order_worker"
+
+export function createDraftOperationOrderClient(createWorker, timeoutMs = REQUEST_TIMEOUT_MS) {
+  let port = null
+  let unavailable = false
+  let nextRequestId = 0
+  const pending = new Map()
+
+  const settle = (id, order) => {
+    const resolve = pending.get(id)
+    if (!resolve) return
+    pending.delete(id)
+    resolve(order)
+  }
+
+  const failPending = () => {
+    unavailable = true
+    for (const resolve of pending.values()) resolve(null)
+    pending.clear()
+    port = null
+  }
+
+  const connect = () => {
+    if (port || unavailable) return port
+    try {
+      const worker = createWorker()
+      port = worker.port
+      port.addEventListener("message", event => {
+        const reply = event.data
+        if (typeof reply?.id !== "number") return
+        const order = reply.order
+        settle(reply.id, order && typeof order.generation === "string" &&
+          Number.isSafeInteger(order.sequence) && order.sequence > 0
+          ? order
+          : null)
+      })
+      port.addEventListener("messageerror", failPending)
+      worker.addEventListener("error", failPending)
+      port.start?.()
+      return port
+    } catch (_error) {
+      unavailable = true
+      return null
+    }
+  }
+
+  return key => {
+    const channel = connect()
+    if (!channel || typeof key !== "string" || key.length === 0) return Promise.resolve(null)
+    const id = ++nextRequestId
+    return new Promise(resolve => {
+      const timer = setTimeout(() => settle(id, null), timeoutMs)
+      pending.set(id, order => {
+        clearTimeout(timer)
+        resolve(order ? { kind: "sharedWorker", ...order } : null)
+      })
+      try {
+        channel.postMessage({ id, key })
+      } catch (_error) {
+        settle(id, null)
+      }
+    })
+  }
+}
+
+const reserveWithSharedWorker = createDraftOperationOrderClient(() => {
+  const workerUrl = import.meta.resolve(WORKER_SPECIFIER)
+  return new SharedWorker(workerUrl, { name: "elef-draft-operation-order", type: "module" })
+})
+
+export function reserveSharedDraftOperationOrder(key) {
+  if (typeof globalThis.SharedWorker !== "function") return Promise.resolve(null)
+  return reserveWithSharedWorker(key)
+}

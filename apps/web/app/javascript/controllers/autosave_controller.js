@@ -4,6 +4,7 @@ import { editorFor } from "@elef/editor-runtime"
 import { applyEditorSource } from "@elef/editor-runtime"
 import { waitForEditorController } from "@elef/editor-runtime"
 import { presentConflictDialog } from "@elef/editor-runtime"
+import { reserveSharedDraftOperationOrder } from "draft_operation_order_client"
 
 const DATABASE_NAME = "elef-drafts"
 const DATABASE_VERSION = 1
@@ -85,6 +86,10 @@ function compareDraftOperationOrder(left, right) {
     const difference = Number(left.ticket) - Number(right.ticket)
     if (!Number.isFinite(difference)) return null
     return difference || String(left.writerId).localeCompare(String(right.writerId))
+  }
+  if (left.kind === "sharedWorker" && left.generation === right.generation) {
+    const difference = Number(left.sequence) - Number(right.sequence)
+    return Number.isFinite(difference) ? difference : null
   }
   return null
 }
@@ -1531,6 +1536,9 @@ export default class extends Controller {
   }
 
   async withIndexedDbDraftLock(key, callback, databasePromise = this.database) {
+    // Reserve the cross-context order before an IndexedDB connection can delay
+    // this operation behind a later submit cleanup.
+    const sharedOperationOrder = await reserveSharedDraftOperationOrder(key).catch(() => null)
     let database
     try {
       database = await databasePromise
@@ -1570,7 +1578,7 @@ export default class extends Controller {
     })
 
     let acquired = false
-    const operationOrder = await this.nextIndexedDbDraftOperationOrder(key, database)
+    const operationOrder = sharedOperationOrder || await this.nextIndexedDbDraftOperationOrder(key, database)
     while (Date.now() < deadline) {
       const requestedExpiry = Date.now() + DRAFT_WRITE_LOCK_LEASE_MS
       acquired = await updateLock((store, current) => {
