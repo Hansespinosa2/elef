@@ -124,6 +124,12 @@ function submitEvent(submitter) {
   }
 }
 
+function assertDraftOperationOrder(order, kind, sequence) {
+  assert.equal(order?.kind, kind)
+  assert.equal(order?.sequence, sequence)
+  assert.ok(Number.isFinite(order?.startedAt), "draft operation order keeps its pre-storage start timestamp")
+}
+
 function submitForm(submitted) {
   const listeners = new Map()
   const form = {
@@ -421,13 +427,14 @@ test("legacy adoption removes the copied version after its IndexedDB write commi
   try {
     const adopted = await controller.adoptLegacyDraft(session)
 
-    assert.deepEqual(adopted, {
+    const { operationOrder, ...adoptedRecord } = adopted
+    assert.deepEqual(adoptedRecord, {
       ...legacy,
       key: tabKey,
       requestUpdatedAt: 123,
-      requestContextId: adopted.requestContextId,
-      operationOrder: { kind: "localStorage", sequence: 1 }
+      requestContextId: adopted.requestContextId
     })
+    assertDraftOperationOrder(operationOrder, "localStorage", 1)
     assert.equal(typeof adopted.requestContextId, "string")
     assert.equal(controller.active, false)
     assert.equal(deleteCall.key, legacyKey)
@@ -1176,7 +1183,7 @@ test("successful Create cleanup preserves a newer localStorage draft below the I
   try {
     await submittingController.readDraft(key, Promise.resolve(database))
     const operationFence = await submittingController.reserveDraftOperationOrder(key, Promise.resolve(database))
-    assert.deepEqual(operationFence, { kind: "localStorage", sequence: 1 })
+    assertDraftOperationOrder(operationFence, "localStorage", 1)
 
     assert.equal(await otherContext.writeDraftInOrder({
       key,
@@ -1667,7 +1674,7 @@ test("cleanup fences a delayed pre-submit IndexedDB write that enters after it",
     const delayedWrite = writer.persistLocalDraft()
     await sequenceReserved.promise
     const operationFence = await cleaner.reserveDraftOperationOrder(key, Promise.resolve(database))
-    assert.deepEqual(operationFence, { kind: "indexedDB", sequence: 2 })
+    assertDraftOperationOrder(operationFence, "indexedDB", 2)
     assert.equal(await cleaner.deleteDraft(key, Promise.resolve(database), () => true, {
       snapshot: "# Submitted",
       updatedAt: 100,
@@ -1685,6 +1692,64 @@ test("cleanup fences a delayed pre-submit IndexedDB write that enters after it",
     releaseWriter.resolve()
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
+  }
+})
+
+test("cleanup fences a pre-submit write delayed while its IndexedDB connection opens", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const key = "document:42:cleanup-before-delayed-database-open"
+  const databaseRecords = new Map()
+  const database = indexedDbFor(databaseRecords)
+  const delayedDatabase = deferred()
+  let elapsed = 100
+  let writerSequence = null
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} })
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { timeOrigin: 1000, now: () => elapsed }
+  })
+  const writer = new autosave.default()
+  Object.assign(writer, {
+    localDraftKey: key,
+    database: delayedDatabase.promise,
+    fieldTargets: [{ value: "# Pre-submit write awaiting database open" }],
+    lastDraftRequestAt: 100
+  })
+  const nextSequence = writer.nextIndexedDbDraftOperationOrder.bind(writer)
+  writer.nextIndexedDbDraftOperationOrder = async (...args) => {
+    const operationOrder = await nextSequence(...args)
+    writerSequence = operationOrder.sequence
+    return operationOrder
+  }
+  const cleaner = new secondAutosave.default()
+  Object.assign(cleaner, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [],
+    lastDraftRequestAt: 100
+  })
+
+  try {
+    const delayedWrite = writer.persistLocalDraft()
+    elapsed = 200
+    const cleanup = cleaner.clearDraftAfterSuccessfulSubmit()
+    assert.equal(await cleanup, true, "submit cleanup writes its tombstone while the older database open is pending")
+    assert.equal(databaseRecords.get(key).deleted, true)
+
+    elapsed = 300
+    delayedDatabase.resolve(database)
+    assert.equal(await delayedWrite, false, "the pre-submit operation timestamp keeps the delayed write behind the fence")
+    assert.ok(writerSequence > 1, "the delayed writer receives a later IndexedDB sequence than cleanup")
+    assert.equal(databaseRecords.get(key).deleted, true)
+    assert.equal(await cleaner.readDraft(key, Promise.resolve(database)), null)
+  } finally {
+    delayedDatabase.resolve(database)
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
+    else delete globalThis.performance
   }
 })
 

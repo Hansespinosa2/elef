@@ -148,7 +148,9 @@ slots; if localStorage is unavailable or cannot claim a slot, an IndexedDB
 lock is checked in the same transaction as each mutation. IndexedDB-locked
 mutations stay in IndexedDB. Mutations fail closed if no safe storage path can
 be established. Operations reserve a per-key order through the active shared
-lock, and successful-submit tombstones fence queued pre-submit writes.
+lock and retain their start timestamp before awaiting storage. Successful-submit
+tombstones fence queued pre-submit writes even when a writer's IndexedDB
+connection opens later and receives a higher storage sequence.
 Content-free deletion tombstones preserve the durable per-key storage
 high-water mark across deletion and recreation. Request times are compared
 separately from that storage version, so synthetic version

@@ -27,6 +27,7 @@ const draftRequestUpdatedAtByKey = new Map()
 const draftDatabaseUpdatedAtByKey = new Map()
 const draftLocalStorageUpdatedAtByKey = new Map()
 const draftOperationFenceByKey = new Map()
+const draftOperationStartedAtByKey = new Map()
 const draftWriteQueuesByKey = new Map()
 const pendingDraftWorkByKey = new Map()
 const FALLBACK_NEW_WORK_DRAFT_TOKEN = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -37,6 +38,15 @@ function draftClockNow() {
   const elapsed = Number(performanceClock?.now?.())
   const preciseTime = timeOrigin + elapsed
   return Number.isFinite(timeOrigin) && Number.isFinite(elapsed) ? preciseTime : Date.now()
+}
+
+function nextDraftOperationStartedAt(key) {
+  const startedAt = Math.max(
+    draftClockNow(),
+    (Number(draftOperationStartedAtByKey.get(key)) || 0) + 0.001
+  )
+  draftOperationStartedAtByKey.set(key, startedAt)
+  return startedAt
 }
 
 function draftRequestUpdatedAt(record) {
@@ -56,7 +66,18 @@ function draftStorageVersion(record) {
 }
 
 function compareDraftOperationOrder(left, right) {
-  if (!left || !right || left.kind !== right.kind) return null
+  if (!left || !right) return null
+  const leftStartedAt = Number(left.startedAt)
+  const rightStartedAt = Number(right.startedAt)
+  if (Number.isFinite(leftStartedAt) && Number.isFinite(rightStartedAt)) {
+    const difference = leftStartedAt - rightStartedAt
+    if (difference !== 0) return difference
+    // Equal high-resolution start times do not prove that a write began after
+    // a submit fence, so keep the boundary closed instead of guessing from a
+    // backend sequence that may have been allocated after an async open.
+    return 0
+  }
+  if (left.kind !== right.kind) return null
   if (left.kind === "localStorage" || left.kind === "indexedDB") {
     const difference = Number(left.sequence) - Number(right.sequence)
     return Number.isFinite(difference) ? difference : null
@@ -866,7 +887,8 @@ export default class extends Controller {
       key: this.localDraftKey,
       snapshot,
       values: this.fieldTargets.map(field => field.value),
-      updatedAt: this.nextDraftRequestUpdatedAt()
+      updatedAt: this.nextDraftRequestUpdatedAt(),
+      operationStartedAt: nextDraftOperationStartedAt(this.localDraftKey)
     }
     const database = this.database
     this.pendingDraftWrites ??= new Set()
@@ -934,6 +956,7 @@ export default class extends Controller {
     const session = this.flow
     const draftKey = this.localDraftKey
     const database = this.database
+    const operationStartedAt = draftKey ? nextDraftOperationStartedAt(draftKey) : null
     const snapshot = Array.isArray(this.fieldTargets) ? this.snapshot() : null
     const expectedVersion = {
       snapshot,
@@ -948,7 +971,9 @@ export default class extends Controller {
       requestContextId: DRAFT_WRITE_CONTEXT_ID
     }
     Object.defineProperty(expectedVersion, "operationFence", {
-      value: draftKey ? this.reserveDraftOperationOrder(draftKey, database).catch(() => null) : Promise.resolve(null)
+      value: draftKey
+        ? this.reserveDraftOperationOrder(draftKey, database, operationStartedAt).catch(() => null)
+        : Promise.resolve(null)
     })
     const pendingDraftWrites = Array.from(this.pendingDraftWrites || [])
     if (typeof window.Turbo === "undefined" || !form?.addEventListener) {
@@ -1346,6 +1371,7 @@ export default class extends Controller {
   }
 
   async writeDraftInOrder(record, databasePromise = this.database, canWrite = () => true) {
+    const operationStartedAt = Number(record.operationStartedAt) || nextDraftOperationStartedAt(record.key)
     return this.withDraftWriteLock(record.key, async (isLockOwner = () => true) => {
       const canWriteLocked = () => canWrite() && isLockOwner()
       if (isLockOwner.databaseLock) canWriteLocked.databaseLock = isLockOwner.databaseLock
@@ -1354,6 +1380,8 @@ export default class extends Controller {
       const existing = await this.readDraft(record.key, databasePromise)
       if (!canWriteLocked()) return false
       const operationOrder = isLockOwner.operationOrder
+        ? { ...isLockOwner.operationOrder, startedAt: operationStartedAt }
+        : null
       if (draftWriteIsFenced(operationOrder, draftOperationFenceByKey.get(record.key))) return false
 
       const existingUpdatedAt = Number(existing?.updatedAt || 0)
@@ -1472,8 +1500,11 @@ export default class extends Controller {
     }
   }
 
-  reserveDraftOperationOrder(key, databasePromise = this.database) {
-    return this.withDraftWriteLock(key, isLockOwner => isLockOwner.operationOrder || null, databasePromise)
+  reserveDraftOperationOrder(key, databasePromise = this.database, operationStartedAt = nextDraftOperationStartedAt(key)) {
+    return this.withDraftWriteLock(key, isLockOwner => {
+      if (!isLockOwner.operationOrder) return null
+      return { ...isLockOwner.operationOrder, startedAt: operationStartedAt }
+    }, databasePromise)
   }
 
   async withFallbackDraftWriteLock(key, callback, databasePromise = this.database) {
