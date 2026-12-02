@@ -301,6 +301,50 @@ test("discarding a conflict clears the captured local draft after accepting disk
   assert.deepEqual(deleted[0].expectedVersion, { snapshot: "# Projection changes before discard" })
 })
 
+test("a delayed conflict discard can clear its captured version after reconnect", async () => {
+  let releaseDelete
+  let markDeleteStarted
+  const deleteGate = new Promise(resolve => { releaseDelete = resolve })
+  const deleteStarted = new Promise(resolve => { markDeleteStarted = resolve })
+  const field = { name: "document[source]", value: "# Local version" }
+  const oldSession = {
+    async useDiskVersion() {
+      field.value = "# Disk version"
+      return true
+    }
+  }
+  const newSession = {}
+  const oldDatabase = Promise.resolve({ id: "old draft database" })
+  const removed = []
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    flow: oldSession,
+    fieldTargets: [field],
+    localDraftKey: "document:1:legacy",
+    database: oldDatabase,
+    materializeEditorEdits() { field.value = "# Projection changes before discard" },
+    async deleteDraft(key, database, canDelete, expectedVersion) {
+      markDeleteStarted({ key, database, expectedVersion })
+      await deleteGate
+      if (canDelete()) removed.push(key)
+      return true
+    }
+  })
+
+  const pendingDiscard = controller.discardLocal()
+  const started = await deleteStarted
+  controller.flow = newSession
+  controller.database = Promise.resolve({ id: "new draft database" })
+  field.value = "# Disk version"
+  releaseDelete()
+  await pendingDiscard
+
+  assert.equal(started.key, "document:1:legacy")
+  assert.equal(started.database, oldDatabase)
+  assert.deepEqual(started.expectedVersion, { snapshot: "# Projection changes before discard" })
+  assert.deepEqual(removed, ["document:1:legacy"])
+})
+
 test("draft cleanup removes submitted and older copies from both backends but keeps newer edits", async () => {
   const key = "document:new:/documents/new:tab-1"
   const storageKey = `elef.draft.${key}`

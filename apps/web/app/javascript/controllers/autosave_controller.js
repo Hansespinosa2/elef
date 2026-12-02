@@ -250,7 +250,7 @@ export default class extends Controller {
     if (!result) return false
     return Promise.resolve(result).then(applied => {
       if (!applied) return false
-      return this.clearLocalDraft(session, key, database, { snapshot: discardedSnapshot })
+      return this.clearLocalDraft(session, key, database, { snapshot: discardedSnapshot }, { allowStaleSession: true })
     })
   }
 
@@ -726,10 +726,10 @@ export default class extends Controller {
     return this.writeDraft(record, database, () => this.isCurrentSession(session))
   }
 
-  clearLocalDraft(session = this.flow, key = this.localDraftKey, database = this.database, expectedSnapshot = null) {
+  clearLocalDraft(session = this.flow, key = this.localDraftKey, database = this.database, expectedSnapshot = null, { allowStaleSession = false } = {}) {
     if (!key) return Promise.resolve(false)
     const snapshot = typeof expectedSnapshot === "string" ? expectedSnapshot : expectedSnapshot?.snapshot
-    const canDelete = () => this.flow === session || (
+    const canDelete = () => allowStaleSession || this.flow === session || (
       snapshot !== null && snapshot !== undefined && this.localDraftKey === key && this.snapshot() === snapshot
     )
     return this.deleteDraft(key, database, canDelete, expectedSnapshot)
