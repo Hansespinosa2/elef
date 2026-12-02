@@ -134,10 +134,13 @@ Each mutable state has exactly one owner; anything else reads it through that ow
 `removed` notification means the backing source disappeared while the current
 editor text remains available for recovery. Session implementations serialize
 flush writes, coalesce requests covered by the same text snapshot, and report
-typed failures while isolating disposed subscribers. A flush result describes
-the snapshot handled by its persistence attempt; newer edits can leave the
-session dirty. Destructive transitions block further edits while flushing or
-verify the latest status before disposing the session.
+typed failures while isolating disposed subscribers. Local edit methods return
+promises so editor adapters can apply changes asynchronously; callers await an
+edit before using its resulting text, and a flush waits for edits already in
+flight before selecting its snapshot. A flush result describes the snapshot
+handled by its persistence attempt; newer edits can leave the session dirty.
+Destructive transitions block further edits while flushing or verify the
+latest status before disposing the session.
 The editor runtime's `PrintFreezeListeners` owns browser print and interaction
 recovery listeners; preview and pagination controllers retain their separate
 post-unfreeze refresh policies.

@@ -39,13 +39,16 @@ export async function createPortSession(
   let inFlight: ActiveFlush | null = null
   let conflictResult: FlushResult | null = null
   let latestStatus: SessionStatus = { kind: "clean" }
+  let statusVersion = 0
   const statusHandlers = new Set<(status: SessionStatus) => void>()
   const externalHandlers = new Set<(snapshot: WorkSnapshot) => void>()
 
   function emitStatus(status: SessionStatus): void {
     if (disposed) return
     latestStatus = status
+    const version = ++statusVersion
     for (const handler of statusHandlers) {
+      if (disposed || version !== statusVersion) return
       try {
         handler(status)
       } catch {
@@ -81,6 +84,17 @@ export async function createPortSession(
     }
   }
 
+  function sameSnapshot(left: WorkSnapshot, right: WorkSnapshot): boolean {
+    return left.id === right.id
+      && left.workspaceId === right.workspaceId
+      && left.title === right.title
+      && left.kind === right.kind
+      && left.text === right.text
+      && left.baseline.revision === right.baseline.revision
+      && left.sourceFile === right.sourceFile
+      && left.removed === right.removed
+  }
+
   function cancelledFlushResult(): FlushResult {
     return {
       kind: "failed",
@@ -105,13 +119,27 @@ export async function createPortSession(
     try {
       const live = await ports.getWork(workId)
       if (disposed) return finish(cancelledFlushResult())
-      if (live.text === capturedText && live.baseline.revision === revision) {
+      if (live.text === capturedText) {
+        revision = live.baseline.revision
+        conflictResult = null
         const result: FlushResult = { kind: "clean", baseline: live.baseline }
         finish(result)
         emitStatus(generation === capturedGeneration ? { kind: "clean" } : { kind: "dirty" })
         return result
       }
+      if (live.baseline.revision !== revision) {
+        const result: FlushResult = { kind: "conflict", current: live }
+        const previous = conflictResult
+        conflictResult = result
+        finish(result)
+        if (!previous || previous.kind !== "conflict" || !sameSnapshot(previous.current, live)) {
+          notifyExternal(live)
+        }
+        emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
+        return result
+      }
       emitStatus({ kind: "saving" })
+      if (disposed) return finish(cancelledFlushResult())
       const result = await ports.saveWork(workId, capturedText, { revision })
       // The host operation cannot be cancelled by dispose(). Preserve its
       // committed result for this snapshot's callers, while the cleared
@@ -119,13 +147,17 @@ export async function createPortSession(
       if (disposed) return finish(result)
       if (result.kind === "saved") {
         revision = result.baseline.revision
+        conflictResult = null
         finish(result)
         emitStatus(generation === capturedGeneration ? { kind: "clean" } : { kind: "dirty" })
         return result
       }
+      const previous = conflictResult
       conflictResult = result
       finish(result)
-      notifyExternal(result.current)
+      if (!previous || previous.kind !== "conflict" || !sameSnapshot(previous.current, result.current)) {
+        notifyExternal(result.current)
+      }
       emitStatus({ kind: "error", error: { category: "conflict", message: "Work changed outside this session.", retryable: false } })
       return result
     } catch (error) {
@@ -182,7 +214,6 @@ export async function createPortSession(
 
   function flush(): Promise<FlushResult> {
     if (disposed) return Promise.resolve(cancelledFlushResult())
-    if (conflictResult) return Promise.resolve(conflictResult)
     const requestedGeneration = generation
     if (inFlight && requestedGeneration <= inFlight.generation) {
       return inFlight.promise
@@ -208,13 +239,13 @@ export async function createPortSession(
     getText() {
       return text
     },
-    applyLocalChange(change: TextChange) {
+    async applyLocalChange(change: TextChange): Promise<void> {
       if (disposed) throw new Error("Session is disposed.")
       text = text.slice(0, change.from) + change.insert + text.slice(change.to)
       generation += 1
       emitStatus({ kind: "dirty" })
     },
-    replaceText(next: string) {
+    async replaceText(next: string): Promise<void> {
       if (disposed) throw new Error("Session is disposed.")
       text = next
       generation += 1

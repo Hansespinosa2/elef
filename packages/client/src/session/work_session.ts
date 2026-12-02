@@ -187,6 +187,7 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     forced: boolean
   }
   let flushInFlight: FlushOperation | null = null
+  let editorEditInFlight: Promise<void> | null = null
   const externalHandlers = new Set<(snapshot: SessionSnapshotNotification) => void>()
   const statusHandlers = new Set<(status: SessionStatus) => void>()
 
@@ -443,28 +444,69 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     return () => { statusHandlers.delete(handler) }
   }
 
-  async function replaceText(text: string): Promise<void> {
-    if (typeof text !== "string") throw new TypeError("replaceText requires a string.")
+  function queueEditorEdit(operation: () => Promise<void>): Promise<void> {
+    const previous = editorEditInFlight
+    const pending = (previous ? previous.catch(() => {}) : Promise.resolve()).then(operation)
+    editorEditInFlight = pending
+    void pending.then(
+      () => {
+        if (editorEditInFlight === pending) editorEditInFlight = null
+      },
+      () => {
+        if (editorEditInFlight === pending) editorEditInFlight = null
+      }
+    )
+    // Keep an unawaited adapter failure observable to an awaiting caller
+    // without surfacing it as an unhandled rejection when a host ignores the
+    // returned promise.
+    void pending.catch(() => {})
+    return pending
+  }
+
+  async function applyEditorReplacement(text: string, expectedSource: string): Promise<void> {
     if (disposed) throw new Error("Session is disposed.")
     if (typeof setText !== "function") throw new Error("Session policy does not support replaceText.")
-    materializeEdits()
-    const applied = await setText(text, { id: workId, expectedSource: getText() })
+    const applied = await setText(text, { id: workId, expectedSource })
+    if (disposed) throw new Error("Session is disposed.")
     if (applied === false) throw new Error("Text replacement was not applied.")
     flow.noteChange()
   }
 
+  function replaceText(text: string): Promise<void> {
+    if (typeof text !== "string") return Promise.reject(new TypeError("replaceText requires a string."))
+    try {
+      materializeEdits()
+      const expectedSource = getText()
+      return queueEditorEdit(() => applyEditorReplacement(text, expectedSource))
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
   function applyLocalChange(change: { from?: unknown; to?: unknown; insert?: unknown } | null | undefined): Promise<void> {
+    const requested = change == null ? change : {
+      from: change.from,
+      to: change.to,
+      insert: change.insert
+    }
     const current = getText()
-    const from = change?.from
-    const to = change?.to
-    const insert = change?.insert
+    const from = requested?.from
+    const to = requested?.to
+    const insert = requested?.insert
     if (typeof from !== "number" || !Number.isInteger(from) || typeof to !== "number" || !Number.isInteger(to) || typeof insert !== "string") {
-      throw new TypeError("applyLocalChange requires { from, to, insert }.")
+      return Promise.reject(new TypeError("applyLocalChange requires { from, to, insert }."))
     }
     if (from < 0 || to < from || to > current.length) {
-      throw new RangeError("applyLocalChange range is outside the current text.")
+      return Promise.reject(new RangeError("applyLocalChange range is outside the current text."))
     }
-    return replaceText(current.slice(0, from) + insert + current.slice(to))
+    try {
+      materializeEdits()
+      const expectedSource = getText()
+      const replacement = current.slice(0, from) + insert + current.slice(to)
+      return queueEditorEdit(() => applyEditorReplacement(replacement, expectedSource))
+    } catch (error) {
+      return Promise.reject(error)
+    }
   }
 
   async function runFlush(options?: { force?: boolean }): Promise<SessionFlushResult> {
@@ -531,11 +573,11 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
 
   function queueFlushAfter(
     previous: FlushOperation,
-    options: { force?: boolean } | undefined,
     revision: number,
     snapshot: string | null,
     forced: boolean
   ): Promise<SessionFlushResult> {
+    const options = forced ? { force: true } : undefined
     const promise = previous.promise.then(
       () => runFlush(options),
       () => runFlush(options)
@@ -544,16 +586,30 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     return promise
   }
 
-  function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
-    const force = options?.force === true
+  function flushAfterEditorEdits(force: boolean): Promise<SessionFlushResult> {
+    const pending = editorEditInFlight
+    if (!pending) return flushReady(force)
+    return pending.then(
+      () => flush(force ? { force: true } : undefined),
+      (error: unknown) => {
+        if (editorEditInFlight && editorEditInFlight !== pending) return flushAfterEditorEdits(force)
+        if (disposed) {
+          return { kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } }
+        }
+        return { kind: "failed", error: toElefError(error) }
+      }
+    )
+  }
+
+  function flushReady(force: boolean): Promise<SessionFlushResult> {
     const requestedRevision = flow.revision
     const requestedSnapshot = currentFlushSnapshot()
     if (flushInFlight) {
       const current = flushInFlight
-      const sameSnapshot = requestedSnapshot !== null && requestedSnapshot === current.snapshot
+      const sameSnapshot = requestedRevision === current.revision && requestedSnapshot !== null && requestedSnapshot === current.snapshot
       const sameUnknownSnapshot = requestedSnapshot === null && current.snapshot === null && requestedRevision === current.revision
       if ((sameSnapshot || sameUnknownSnapshot) && (!force || current.forced)) return current.promise
-      return queueFlushAfter(current, options, requestedRevision, requestedSnapshot, force)
+      return queueFlushAfter(current, requestedRevision, requestedSnapshot, force)
     }
     let resolveActive!: (result: SessionFlushResult) => void
     let rejectActive!: (error: unknown) => void
@@ -563,8 +619,17 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     })
     const active = { promise, revision: requestedRevision, snapshot: requestedSnapshot, forced: force }
     trackFlushOperation(active)
-    void runFlush(options).then(resolveActive, rejectActive)
+    void runFlush(force ? { force: true } : undefined).then(resolveActive, rejectActive)
     return promise
+  }
+
+  function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
+    const force = options?.force === true
+    if (disposed) {
+      return Promise.resolve({ kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } })
+    }
+    if (editorEditInFlight) return flushAfterEditorEdits(force)
+    return flushReady(force)
   }
 
   function dispose(): void {

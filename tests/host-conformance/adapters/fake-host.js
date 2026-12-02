@@ -120,11 +120,11 @@ export function createFakeHost() {
       getText() {
         return this.text;
       },
-      applyLocalChange(change) {
+      async applyLocalChange(change) {
         this.text = this.text.slice(0, change.from) + change.insert + this.text.slice(change.to);
         this.setStatus({ kind: "dirty" });
       },
-      replaceText(text) {
+      async replaceText(text) {
         this.text = text;
         this.setStatus({ kind: "dirty" });
       },

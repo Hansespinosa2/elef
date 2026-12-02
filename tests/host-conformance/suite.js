@@ -152,7 +152,7 @@ export const CASES = [
       const seen = [];
       const offStatus = session.onStatus((status) => seen.push(status.kind));
       const offExternal = session.onExternalChange(() => {});
-      session.applyLocalChange({
+      await session.applyLocalChange({
         from: session.getText().length,
         to: session.getText().length,
         insert: "More.\n",

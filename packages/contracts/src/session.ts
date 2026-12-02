@@ -48,8 +48,10 @@ export interface WorkSession {
   readonly workId: WorkId;
   readonly kind: WorkKind;
   getText(): string;
-  applyLocalChange(change: TextChange): void;
-  replaceText(text: string): void;
+  /** Apply a local edit; await before flushing when the host editor is asynchronous. */
+  applyLocalChange(change: TextChange): Promise<void>;
+  /** Replace the editor text; await before flushing when the host editor is asynchronous. */
+  replaceText(text: string): Promise<void>;
   onExternalChange(h: (snapshot: WorkSnapshot) => void): () => void;
   onStatus(h: (status: SessionStatus) => void): () => void;
   /**

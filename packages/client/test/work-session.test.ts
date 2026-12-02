@@ -37,7 +37,9 @@ test("forced flush runs after an early in-flight flush blocked by retry or failu
       assert.equal(saveCount, 1)
 
       const early = session.flush()
-      const forced = session.flush({ force: true })
+      const forceOptions = { force: true }
+      const forced = session.flush(forceOptions)
+      forceOptions.force = false
       assert.notEqual(early, forced)
       assert.equal((await early).kind, "failed")
       assert.equal((await forced).kind, "saved")
@@ -45,6 +47,96 @@ test("forced flush runs after an early in-flight flush blocked by retry or failu
     } finally {
       session.dispose()
     }
+  }
+})
+
+test("flush waits for an asynchronous local editor edit", async () => {
+  let source = "original"
+  let releaseEdit!: () => void
+  let editStarted!: () => void
+  const editGate = new Promise<void>((resolve) => { releaseEdit = resolve })
+  const started = new Promise<void>((resolve) => { editStarted = resolve })
+  const saves: string[] = []
+  const work = { id: "work-1", content_hash: "hash-1", source }
+  const session = createWorkSession({
+    transport: {
+      async saveSource(_id, next) {
+        saves.push(next)
+        return { content_hash: `hash-${saves.length + 1}` }
+      },
+      acceptDiskVersion() {},
+    },
+    policy: {
+      workId: work.id,
+      work,
+      getText: () => source,
+      async setText(next) {
+        editStarted()
+        await editGate
+        source = next
+        return true
+      },
+    },
+  })
+
+  try {
+    const edit = session.replaceText("edited")
+    await started
+    const flushing = session.flush()
+    assert.deepEqual(saves, [])
+    releaseEdit()
+    await edit
+    assert.equal((await flushing).kind, "saved")
+    assert.deepEqual(saves, ["edited"])
+  } finally {
+    session.dispose()
+  }
+})
+
+test("an identical text snapshot at a newer revision queues a distinct flush", async () => {
+  let source = "original"
+  let releaseSave!: () => void
+  let saveStarted!: () => void
+  const saveGate = new Promise<void>((resolve) => { releaseSave = resolve })
+  const started = new Promise<void>((resolve) => { saveStarted = resolve })
+  let saveCount = 0
+  const work = { id: "work-1", content_hash: "hash-1", source }
+  const session = createWorkSession({
+    transport: {
+      async saveSource(_id, next) {
+        saveCount += 1
+        if (saveCount === 1) {
+          saveStarted()
+          await saveGate
+        }
+        return { content_hash: `hash-${saveCount + 1}` }
+      },
+      acceptDiskVersion() {},
+    },
+    policy: {
+      workId: work.id,
+      work,
+      getText: () => source,
+      setText(next) {
+        source = next
+        return true
+      },
+    },
+  })
+
+  try {
+    await session.replaceText("same text")
+    const first = session.flush()
+    await started
+    await session.replaceText("same text")
+    const second = session.flush()
+    assert.notEqual(first, second)
+    releaseSave()
+    assert.equal((await first).kind, "saved")
+    assert.equal((await second).kind, "clean")
+  } finally {
+    releaseSave()
+    session.dispose()
   }
 })
 

@@ -51,7 +51,7 @@ test("port session reports dirty and persists local changes", async () => {
   const session = await createPortSession(ports, ws("work-1"));
   const seen: string[] = [];
   const off = session.onStatus((status) => seen.push(status.kind));
-  session.applyLocalChange({ from: session.getText().length, to: session.getText().length, insert: "More.\n" });
+  await session.applyLocalChange({ from: session.getText().length, to: session.getText().length, insert: "More.\n" });
   assert.ok(seen.includes("dirty"));
   const flushed = await session.flush();
   assert.equal(flushed.kind, "saved");
@@ -66,7 +66,7 @@ test("port session surfaces conflicts to external subscribers", async () => {
   const session = await createPortSession(ports, ws("work-1"));
   const events: WorkSnapshot[] = [];
   session.onExternalChange((snapshot) => events.push(snapshot));
-  session.replaceText("stale attempt\n");
+  await session.replaceText("stale attempt\n");
   ports.text.current = "# work\n\nOutside.\n";
   ports.revision.current = "rev-outside";
   const flushed = await session.flush();
@@ -96,7 +96,7 @@ test("concurrent port-session flushes share one save", async () => {
     return originalSave(...args);
   };
   const session = await createPortSession(ports, ws("work-1"));
-  session.replaceText("one edit\n");
+  await session.replaceText("one edit\n");
 
   const first = session.flush();
   const second = session.flush();
@@ -165,7 +165,7 @@ test("a clean read keeps newer edits dirty while their flush is queued", async (
 
   const first = session.flush();
   await firstStarted;
-  session.replaceText("newer local edit\n");
+  await session.replaceText("newer local edit\n");
   const second = session.flush();
   assert.notEqual(first, second);
   releaseFirstRead();
@@ -206,13 +206,13 @@ test("flush requests made during a write serialize later text generations", asyn
     return originalSave(...args);
   };
   const session = await createPortSession(ports, ws("work-1"));
-  session.replaceText("first generation\n");
+  await session.replaceText("first generation\n");
 
   const first = session.flush();
   await firstStarted;
-  session.replaceText("second generation\n");
+  await session.replaceText("second generation\n");
   const second = session.flush();
-  session.replaceText("latest generation\n");
+  await session.replaceText("latest generation\n");
   const third = session.flush();
   assert.notEqual(first, second);
   assert.notEqual(second, third);
@@ -241,6 +241,12 @@ test("flush requests made during a write serialize later text generations", asyn
 
 test("a conflict settles queued generations without retrying the stale baseline", async () => {
   const ports = memoryPorts();
+  const originalGet = ports.getWork.bind(ports);
+  let readCount = 0;
+  ports.getWork = async (...args) => {
+    readCount += 1;
+    return originalGet(...args);
+  };
   const originalSave = ports.saveWork.bind(ports);
   let saveCount = 0;
   let releaseSave!: () => void;
@@ -254,10 +260,11 @@ test("a conflict settles queued generations without retrying the stale baseline"
     return originalSave(...args);
   };
   const session = await createPortSession(ports, ws("work-1"));
-  session.replaceText("stale local edit\n");
+  readCount = 0;
+  await session.replaceText("stale local edit\n");
   const first = session.flush();
   await started;
-  session.replaceText("newer local edit\n");
+  await session.replaceText("newer local edit\n");
   const queued = session.flush();
   ports.text.current = "external edit\n";
   ports.revision.current = "rev-external";
@@ -270,6 +277,7 @@ test("a conflict settles queued generations without retrying the stale baseline"
   assert.equal(saveCount, 1);
   assert.equal((await session.flush()).kind, "conflict");
   assert.equal(saveCount, 1);
+  assert.equal(readCount, 2, "a later explicit flush rechecks the host snapshot");
   session.dispose();
 });
 
@@ -281,11 +289,11 @@ test("a port-session flush reports its captured generation when newer edits rema
   ports.saveWork = async (...args) => {
     saveCount += 1;
     const result = await originalSave(...args);
-    if (saveCount <= 3) session.replaceText(`edit ${saveCount}\n`);
+    if (saveCount <= 3) await session.replaceText(`edit ${saveCount}\n`);
     return result;
   };
   session = await createPortSession(ports, ws("work-1"));
-  session.replaceText("initial edit\n");
+  await session.replaceText("initial edit\n");
   const statuses: string[] = [];
   session.onStatus((status) => statuses.push(status.kind));
 
@@ -307,7 +315,7 @@ test("port-session persistence failures resolve as typed error results", async (
   const session = await createPortSession(ports, ws("work-1"));
   const statuses: string[] = [];
   session.onStatus((status) => statuses.push(status.kind));
-  session.replaceText("edited\n");
+  await session.replaceText("edited\n");
 
   const result = await session.flush();
   assert.deepEqual(result, {
@@ -320,7 +328,7 @@ test("port-session persistence failures resolve as typed error results", async (
 
 test("late port-session status subscribers receive the latest dirty and error status", async () => {
   const dirtySession = await createPortSession(memoryPorts(), ws("dirty-work"));
-  dirtySession.replaceText("edited\n");
+  await dirtySession.replaceText("edited\n");
   const dirtyStatuses: string[] = [];
   dirtySession.onStatus((status) => dirtyStatuses.push(status.kind));
   assert.deepEqual(dirtyStatuses, ["dirty"]);
@@ -331,7 +339,7 @@ test("late port-session status subscribers receive the latest dirty and error st
     throw { category: "storage_unavailable", message: "disk unavailable", retryable: true };
   };
   const errorSession = await createPortSession(errorPorts, ws("error-work"));
-  errorSession.replaceText("edited\n");
+  await errorSession.replaceText("edited\n");
   assert.equal((await errorSession.flush()).kind, "failed");
   const errorStatuses: Array<{ kind: string; error?: { category: string } }> = [];
   errorSession.onStatus((status) => errorStatuses.push(status));
@@ -355,7 +363,7 @@ test("disposed port sessions suppress callbacks from an in-flight flush", async 
   };
   let callbackCount = 0;
   session.onStatus(() => { callbackCount += 1; });
-  session.replaceText("edited\n");
+  await session.replaceText("edited\n");
   const pending = session.flush();
   await started;
   session.dispose();
@@ -381,10 +389,10 @@ test("disposing during a host save preserves its result and cancels queued gener
   const session = await createPortSession(ports, ws("work-1"));
   const statuses: string[] = [];
   session.onStatus((status) => statuses.push(status.kind));
-  session.replaceText("committed edit\n");
+  await session.replaceText("committed edit\n");
   const pending = session.flush();
   await started;
-  session.replaceText("queued edit\n");
+  await session.replaceText("queued edit\n");
   const queued = session.flush();
   session.dispose();
   const statusCountAtDispose = statuses.length;
@@ -410,13 +418,13 @@ test("disposing from the clean notification preserves the completed host save re
     statuses.push(status.kind);
     if (armed && status.kind === "clean") {
       armed = false;
-      session.replaceText("later edit\n");
+      void session.replaceText("later edit\n");
       void session.flush();
       session.dispose();
       statusCountAtDispose = statuses.length;
     }
   });
-  session.replaceText("committed edit\n");
+  await session.replaceText("committed edit\n");
   armed = true;
 
   const result = await session.flush();
@@ -441,11 +449,11 @@ test("a clean-status subscriber starts a new flush for its edit", async () => {
   session.onStatus((status) => {
     if (armed && status.kind === "clean" && !editedFromCleanStatus) {
       editedFromCleanStatus = true;
-      session.replaceText("second edit\n");
+      void session.replaceText("second edit\n");
       subscriberFlush = session.flush();
     }
   });
-  session.replaceText("first edit\n");
+  await session.replaceText("first edit\n");
   armed = true;
 
   const firstResult = await session.flush();
@@ -477,11 +485,11 @@ test("a clean read subscriber can start a flush for its newer edit", async () =>
   session.onStatus((status) => {
     if (armed && status.kind === "clean") {
       armed = false;
-      session.replaceText("second edit\n");
+      void session.replaceText("second edit\n");
       subscriberFlush = session.flush();
     }
   });
-  session.replaceText("first edit\n");
+  await session.replaceText("first edit\n");
   armed = true;
 
   const firstResult = await session.flush();
@@ -510,12 +518,12 @@ test("a deferred clean-status edit starts a fresh flush after the prior save com
     if (armed && status.kind === "clean" && !scheduled) {
       scheduled = true;
       void Promise.resolve().then(() => {
-        session.replaceText("second edit\n");
+        void session.replaceText("second edit\n");
         deferredFlush = session.flush();
       });
     }
   });
-  session.replaceText("first edit\n");
+  await session.replaceText("first edit\n");
   armed = true;
 
   const firstResult = await session.flush();
@@ -525,5 +533,79 @@ test("a deferred clean-status edit starts a fresh flush after the prior save com
   assert.equal(secondResult?.kind, "saved");
   assert.equal(saveCount, 2);
   assert.equal(ports.text.current, "second edit\n");
+  session.dispose();
+});
+
+test("nested status notifications do not deliver a stale clean status", async () => {
+  const session = await createPortSession(memoryPorts(), ws("nested-status"));
+  const first: string[] = [];
+  const second: string[] = [];
+  let reenter = false;
+  session.onStatus((status) => {
+    first.push(status.kind);
+    if (reenter && status.kind === "clean") {
+      reenter = false;
+      void session.replaceText("new local edit\n");
+    }
+  });
+  session.onStatus((status) => second.push(status.kind));
+  first.length = 0;
+  second.length = 0;
+  reenter = true;
+
+  const result = await session.flush();
+
+  assert.equal(result.kind, "clean");
+  assert.deepEqual(first, ["clean", "dirty"]);
+  assert.deepEqual(second, ["dirty"]);
+  const late: string[] = [];
+  session.onStatus((status) => late.push(status.kind));
+  assert.deepEqual(late, ["dirty"]);
+  session.dispose();
+});
+
+test("disposing from a saving subscriber prevents the host write", async () => {
+  const ports = memoryPorts();
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("dispose-before-save"));
+  await session.replaceText("edited\n");
+  session.onStatus((status) => {
+    if (status.kind === "saving") session.dispose();
+  });
+
+  const result = await session.flush();
+
+  assert.equal(result.kind, "failed");
+  assert.equal(saveCount, 0);
+});
+
+test("a later flush recovers after the host returns to the compatible baseline", async () => {
+  const ports = memoryPorts();
+  const originalText = ports.text.current;
+  const originalRevision = ports.revision.current;
+  const originalSave = ports.saveWork.bind(ports);
+  let saveCount = 0;
+  ports.saveWork = async (...args) => {
+    saveCount += 1;
+    return originalSave(...args);
+  };
+  const session = await createPortSession(ports, ws("conflict-recovery"));
+  await session.replaceText("local edit\n");
+  ports.text.current = "external edit\n";
+  ports.revision.current = "rev-external";
+
+  assert.equal((await session.flush()).kind, "conflict");
+  assert.equal(saveCount, 0, "stale baselines are rejected before attempting a write");
+
+  ports.text.current = originalText;
+  ports.revision.current = originalRevision;
+  assert.equal((await session.flush()).kind, "saved");
+  assert.equal(saveCount, 1);
+  assert.equal(ports.text.current, "local edit\n");
   session.dispose();
 });
