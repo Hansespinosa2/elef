@@ -72,10 +72,9 @@ function compareDraftOperationOrder(left, right) {
   if (Number.isFinite(leftStartedAt) && Number.isFinite(rightStartedAt)) {
     const difference = leftStartedAt - rightStartedAt
     if (difference !== 0) return difference
-    // Equal high-resolution start times do not prove that a write began after
-    // a submit fence, so keep the boundary closed instead of guessing from a
-    // backend sequence that may have been allocated after an async open.
-    return 0
+    // Timer precision can make starts in separate contexts equal. Use the
+    // serialized backend order for that ambiguous case so a later committed
+    // edit is not discarded merely because both contexts saw the same tick.
   }
   if (left.kind !== right.kind) return null
   if (left.kind === "localStorage" || left.kind === "indexedDB") {

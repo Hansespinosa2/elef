@@ -1753,6 +1753,51 @@ test("cleanup fences a pre-submit write delayed while its IndexedDB connection o
   }
 })
 
+test("equal cross-context start timestamps preserve the later serialized draft write", async () => {
+  const secondAutosave = await loadAutosaveModule()
+  const thirdAutosave = await loadAutosaveModule()
+  const key = "document:42:equal-start-timestamp-post-submit-write"
+  const databaseRecords = new Map()
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} })
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { timeOrigin: 1000, now: () => 100 }
+  })
+  const cleaner = new secondAutosave.default()
+  Object.assign(cleaner, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [],
+    lastDraftRequestAt: 100
+  })
+  const writer = new thirdAutosave.default()
+  Object.assign(writer, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [{ value: "# New edit after submit" }],
+    lastDraftRequestAt: 100
+  })
+
+  try {
+    assert.equal(await cleaner.clearDraftAfterSuccessfulSubmit(), true)
+    assert.equal(databaseRecords.get(key).deleted, true)
+
+    assert.equal(await writer.persistLocalDraft(), true, "backend sequence resolves equal cross-context timestamps in commit order")
+    const storedDraft = databaseRecords.get(key)
+    assert.equal(storedDraft.snapshot, "# New edit after submit")
+    assert.equal(storedDraft.operationOrder.sequence, 3, "the post-submit write follows both cleanup sequence reservations")
+    assert.equal((await writer.readDraft(key, Promise.resolve(database))).snapshot, "# New edit after submit")
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
+    else delete globalThis.performance
+  }
+})
+
 test("fallback draft writes stop when their lock is superseded before commit", async () => {
   const key = "document:42:lock-loss"
   const storageKey = `elef.draft.${key}`
