@@ -142,8 +142,10 @@ test("disconnect closes the IndexedDB connection after its open request settles"
   assert.equal(controller.database, null)
 })
 
-test("disconnect keeps IndexedDB open through legacy draft adoption", async () => {
+test("disconnect leaves a legacy draft intact when its restore session becomes stale", async () => {
   let closed = 0
+  let writes = 0
+  let deletes = 0
   let releaseLegacyRead
   let markLegacyReadStarted
   const legacyReadStarted = new Promise(resolve => { markLegacyReadStarted = resolve })
@@ -169,13 +171,11 @@ test("disconnect keeps IndexedDB open through legacy draft adoption", async () =
       return legacyRead
     },
     writeDraft: async () => {
-      assert.notEqual(controller.database, null)
-      assert.equal(closed, 0)
+      writes += 1
       return true
     },
     deleteDraft: async () => {
-      assert.notEqual(controller.database, null)
-      assert.equal(closed, 0)
+      deletes += 1
       return true
     }
   })
@@ -190,6 +190,8 @@ test("disconnect keeps IndexedDB open through legacy draft adoption", async () =
   await controller.restorePromise
   await new Promise(resolve => setTimeout(resolve, 0))
 
+  assert.equal(writes, 0)
+  assert.equal(deletes, 0)
   assert.equal(closed, 1)
   assert.equal(controller.database, null)
 })
@@ -310,6 +312,131 @@ test("Rails autosave rebuilds its payload after recovery storage finishes", asyn
     assert.equal(requestBody.get(titleField.name), "After")
     assert.equal(result.snapshot, "# After\u001fAfter")
   } finally {
+    globalThis.fetch = originalFetch
+    globalThis.FormData = originalFormData
+    globalThis.document = originalDocument
+    globalThis.CustomEvent = originalCustomEvent
+  }
+})
+
+test("a save paused in recovery storage cannot continue into a reconnected session", async () => {
+  const recovery = deferred()
+  const oldSession = {}
+  const newSession = {}
+  const sourceField = { name: "document[source]", value: "# Old" }
+  const status = []
+  let fetches = 0
+  let revisionUpdates = 0
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: {
+      action: "/documents/1/autosave",
+      querySelector: selector => selector === '[name$="[source]"]' ? sourceField : null,
+      dispatchEvent() {}
+    },
+    fieldTargets: [sourceField],
+    flow: oldSession,
+    flowWorkId: "work-1",
+    active: true,
+    saveEnabledValue: true,
+    currentRevisionBaseline: () => "old-baseline",
+    currentSource: () => sourceField.value,
+    sourceField: () => sourceField,
+    materializeEditorEdits() {},
+    persistDraftBeforeSave: () => recovery.promise,
+    setStatus: text => status.push(text),
+    updateRevisionTokens: () => { revisionUpdates += 1 }
+  })
+
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    fetches += 1
+    return { ok: true, status: 200, json: async () => ({}) }
+  }
+
+  try {
+    const saving = controller.saveToRails("# Old", "# Old", oldSession)
+    controller.active = false
+    controller.flow = newSession
+    controller.active = true
+    sourceField.value = "# New"
+    recovery.resolve(true)
+
+    const result = await saving
+    assert.equal(result.content_hash, "old-baseline")
+    assert.equal(result.source, "# Old")
+    assert.equal(fetches, 0)
+    assert.deepEqual(status, [])
+    assert.equal(revisionUpdates, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("a stale save response cannot clear the reconnected session request handles", async () => {
+  const response = deferred()
+  let markRequestStarted
+  const requestStarted = new Promise(resolve => { markRequestStarted = resolve })
+  const oldSession = {}
+  const newSession = {}
+  const sourceField = { name: "document[source]", value: "# Old" }
+  let revisionUpdates = 0
+  let dispatched = 0
+  const form = {
+    action: "/documents/1/autosave",
+    querySelector: selector => selector === '[name$="[source]"]' ? sourceField : null,
+    dispatchEvent() { dispatched += 1 }
+  }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    element: form,
+    fieldTargets: [sourceField],
+    flow: oldSession,
+    flowWorkId: "work-1",
+    active: true,
+    saveEnabledValue: true,
+    timeoutValue: 10_000,
+    persistDraftBeforeSave: async () => true,
+    materializeEditorEdits() {},
+    currentRevisionBaseline: () => "old-baseline",
+    currentSource: () => sourceField.value,
+    sourceField: () => sourceField,
+    setStatus() {},
+    updateRevisionTokens: () => { revisionUpdates += 1 },
+    synchronizeCanonicalSource() {}
+  })
+
+  const originalFetch = globalThis.fetch
+  const originalFormData = globalThis.FormData
+  const originalDocument = globalThis.document
+  const originalCustomEvent = globalThis.CustomEvent
+  globalThis.fetch = async () => {
+    markRequestStarted()
+    return response.promise
+  }
+  globalThis.FormData = class { set() {} }
+  globalThis.document = { querySelector: () => null }
+  globalThis.CustomEvent = class { constructor(type) { this.type = type } }
+
+  const newerTimeout = setTimeout(() => {}, 10_000)
+  const newerRequestController = new AbortController()
+  try {
+    const saving = controller.saveToRails("# Old", "# Old", oldSession)
+    await requestStarted
+    controller.active = false
+    controller.flow = newSession
+    controller.active = true
+    controller.requestTimeout = newerTimeout
+    controller.requestController = newerRequestController
+    response.resolve({ ok: true, status: 200, json: async () => ({ revision_token: "r2" }) })
+
+    await saving
+    assert.equal(controller.requestTimeout, newerTimeout)
+    assert.equal(controller.requestController, newerRequestController)
+    assert.equal(revisionUpdates, 0)
+    assert.equal(dispatched, 0)
+  } finally {
+    clearTimeout(newerTimeout)
     globalThis.fetch = originalFetch
     globalThis.FormData = originalFormData
     globalThis.document = originalDocument
@@ -715,6 +842,74 @@ test("draft recovery leaves edits made while the editor connects untouched", asy
 
   assert.equal(sourceField.value, "# New user edit")
   assert.deepEqual(sourceField.dispatched, [])
+  assert.deepEqual(status, [])
+})
+
+test("a draft read from a disconnected session cannot restore into a reconnected form", async () => {
+  const draftRead = deferred()
+  const oldSession = {}
+  const newSession = {}
+  const sourceField = {
+    name: "document[source]",
+    value: "# Original",
+    dispatched: [],
+    dispatchEvent(event) { this.dispatched.push(event.type) }
+  }
+  const editorHost = { editorController: {}, dataset: {} }
+  const scheduled = []
+  const status = []
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: oldSession,
+    localDraftKey: "document:1:identity",
+    fieldTargets: [sourceField],
+    element: { querySelector: () => editorHost },
+    snapshot: () => sourceField.value,
+    readDraft: () => draftRead.promise,
+    scheduleSave: delay => scheduled.push(delay),
+    setStatus: text => status.push(text)
+  })
+
+  const restoring = controller.restoreLocalDraft(oldSession)
+  controller.active = false
+  controller.flow = newSession
+  controller.active = true
+  draftRead.resolve({
+    key: "document:1:identity",
+    snapshot: "# Offline edit",
+    values: ["# Offline edit"],
+    updatedAt: Date.now()
+  })
+  await restoring
+
+  assert.equal(sourceField.value, "# Original")
+  assert.deepEqual(sourceField.dispatched, [])
+  assert.deepEqual(scheduled, [])
+  assert.deepEqual(status, [])
+})
+
+test("stale session conflict and error callbacks leave current controller state alone", () => {
+  const staleSession = {}
+  const currentSession = {}
+  const events = []
+  const status = []
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: currentSession,
+    element: { dispatchEvent: event => events.push(event.type) },
+    hasConflictTarget: false,
+    setStatus: text => status.push(text),
+    showConflict() {}
+  })
+
+  controller.handleSaveConflict({ message: "stale conflict" }, staleSession)
+  controller.handleSaveError(new Error("stale error"), staleSession)
+
+  assert.equal(controller.conflictPayload, undefined)
+  assert.equal(controller.lastSaveError, undefined)
+  assert.deepEqual(events, [])
   assert.deepEqual(status, [])
 })
 

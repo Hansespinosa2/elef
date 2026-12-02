@@ -71,7 +71,7 @@ export default class extends Controller {
     // activated: one session per edited work, disposed on disconnect).
     this.flow = this.createSession()
     this.attachSessionToEditor()
-    this.restorePromise = this.restoreLocalDraft()
+    this.restorePromise = this.restoreLocalDraft(this.flow)
   }
 
   disconnect() {
@@ -241,37 +241,52 @@ export default class extends Controller {
 
   createSession() {
     let session = null
+    const flowWorkId = this.flowWorkId
+    const initialSource = this.currentSource()
+    const initialSnapshot = this.snapshot()
+    const initialRevisionBaseline = this.currentRevisionBaseline()
     session = createWorkSession({
       transport: {
-        saveSource: (_id, source, { snapshot }) => this.saveToRails(source, snapshot),
+        saveSource: (_id, source, { snapshot }) => this.saveToRails(source, snapshot, session),
         acceptDiskVersion: (_id, baseline) => {
+          if (!this.isCurrentSession(session)) return
           this.updateRevisionTokens(this.conflictPayload?.current || { revision_token: baseline })
         }
       },
       policy: {
-        workId: this.flowWorkId,
+        workId: flowWorkId,
         kind: this.hasWorkKindValue ? this.workKindValue : "presentation",
         work: {
-          id: this.flowWorkId,
-          source: this.currentSource(),
+          id: flowWorkId,
+          source: initialSource,
           source_file: "",
-          content_hash: this.currentRevisionBaseline()
+          content_hash: initialRevisionBaseline
         },
-        getText: () => this.currentSource(),
-        setText: (source, options) => this.applyExternalSource(source, options),
-        getSnapshot: () => this.snapshot(),
-        getConflictSnapshot: details => this.snapshotForConflict(details.current),
+        getText: () => this.isCurrentSession(session) ? this.currentSource() : initialSource,
+        setText: (source, options) => this.isCurrentSession(session)
+          ? this.applyExternalSource(source, options, session, flowWorkId)
+          : false,
+        getSnapshot: () => this.isCurrentSession(session) ? this.snapshot() : initialSnapshot,
+        getConflictSnapshot: details => this.isCurrentSession(session)
+          ? this.snapshotForConflict(details.current)
+          : initialSnapshot,
         getConflictBaseline: details => details.current?.revision_token ||
           (details.current?.lock_version === undefined ? null : String(details.current.lock_version)),
         isValidConflictBaseline: value => typeof value === "string" && value.length > 0,
         saveDelay: this.delayValue,
         onState: (state, details) => this.handleSaveState(state, details, session),
-        onConflict: conflict => this.handleSaveConflict(conflict),
-        onError: error => { this.lastSaveError = error },
-        materializeEdits: () => this.materializeEditorEdits()
+        onConflict: conflict => this.handleSaveConflict(conflict, session),
+        onError: error => this.handleSaveError(error, session),
+        materializeEdits: () => {
+          if (this.isCurrentSession(session)) this.materializeEditorEdits()
+        }
       }
     })
     return session
+  }
+
+  isCurrentSession(session) {
+    return session === this.flow && this.active !== false
   }
 
   currentRevisionBaseline() {
@@ -293,21 +308,23 @@ export default class extends Controller {
     editor?.projectionController?.()?.flushPendingProjectionEdits?.()
   }
 
-  async saveToRails(source, _snapshot) {
-    if (!this.active || !this.saveEnabledValue) {
+  async saveToRails(source, _snapshot, session = this.flow) {
+    if (!this.active || !this.isCurrentSession(session) || !this.saveEnabledValue) {
       throw Object.assign(new Error("This work is no longer available for autosave."), { code: "not_found", retryable: false })
     }
 
     this.materializeEditorEdits()
-    const recoveryCopySaved = await this.persistDraftBeforeSave()
-    if (!this.active) return { content_hash: this.currentRevisionBaseline(), source, snapshot: _snapshot }
+    const initialRevisionBaseline = this.currentRevisionBaseline()
+    const recoveryCopySaved = await this.persistDraftBeforeSave(session)
+    if (!this.isCurrentSession(session)) return { content_hash: initialRevisionBaseline, source, snapshot: _snapshot }
     this.materializeEditorEdits()
+    const form = this.element
     const fieldValues = this.fieldTargets.map(field => field.value)
     const sourceField = this.sourceField()
     const sourceIndex = this.fieldTargets.indexOf(sourceField)
     const currentSource = sourceField ? this.currentSource() : source
     const currentSnapshot = this.snapshot()
-    const formData = new FormData(this.element)
+    const formData = new FormData(form)
     if (sourceField?.name) formData.set(sourceField.name, currentSource)
     this.setStatus(recoveryCopySaved ? "Saving…" : "Saving… Browser recovery is unavailable.")
 
@@ -317,15 +334,16 @@ export default class extends Controller {
     let requestTimedOut = false
     const timeoutError = Object.assign(new Error("Save timed out"), { code: "timeout", retryable: true })
     const timeoutFailure = new Promise((_, reject) => { timeoutReject = reject })
-    this.requestTimeout = setTimeout(() => {
+    const requestTimeout = setTimeout(() => {
       requestTimedOut = true
       timeoutReject(timeoutError)
       requestController.abort()
     }, this.timeoutValue)
+    this.requestTimeout = requestTimeout
 
     try {
       const request = (async () => {
-        const response = await fetch(this.element.action, {
+        const response = await fetch(form.action, {
           method: "PATCH",
           headers: {
             Accept: "application/json",
@@ -338,6 +356,15 @@ export default class extends Controller {
         return { response, payload }
       })()
       const { response, payload } = await Promise.race([request, timeoutFailure])
+      if (!this.isCurrentSession(session)) {
+        return {
+          ...payload,
+          content_hash: payload.revision_token ||
+            (payload.lock_version === undefined ? initialRevisionBaseline : String(payload.lock_version)),
+          source: typeof payload.source === "string" ? payload.source : currentSource,
+          snapshot: currentSnapshot
+        }
+      }
 
       if (response.status === 409) {
         throw Object.assign(new Error(payload.message || "A newer version is active; your draft was preserved."), {
@@ -352,18 +379,19 @@ export default class extends Controller {
       }
 
       const contentHash = payload.revision_token ||
-        (payload.lock_version === undefined ? this.currentRevisionBaseline() : String(payload.lock_version))
-      if (!this.active) return { content_hash: contentHash, source: currentSource, snapshot: currentSnapshot }
+        (payload.lock_version === undefined ? initialRevisionBaseline : String(payload.lock_version))
+      if (!this.isCurrentSession(session)) return { content_hash: contentHash, source: currentSource, snapshot: currentSnapshot }
       this.updateRevisionTokens(payload)
       this.hasSavedSinceConnect = true
       const savedSource = typeof payload.source === "string" ? payload.source : currentSource
       if (this.currentSource() === currentSource && typeof payload.source === "string") this.synchronizeCanonicalSource(savedSource)
+      if (!this.isCurrentSession(session)) return { content_hash: contentHash, source: currentSource, snapshot: currentSnapshot }
       // The browser's textarea value is always LF-normalized, while a saved
       // Markdown file may retain CRLF. Keep the flow snapshot in the same
       // representation as `snapshot()` so a successful save does not loop.
       if (sourceIndex >= 0) fieldValues[sourceIndex] = savedSource.replace(/\r\n?/g, "\n")
       const savedSnapshot = fieldValues.join("\u001f")
-      this.element.dispatchEvent(new CustomEvent("autosave:saved", { detail: { snapshot: savedSnapshot, payload } }))
+      form.dispatchEvent(new CustomEvent("autosave:saved", { detail: { snapshot: savedSnapshot, payload } }))
       return {
         ...payload,
         content_hash: contentHash,
@@ -371,6 +399,7 @@ export default class extends Controller {
         snapshot: savedSnapshot
       }
     } catch (error) {
+      if (!this.isCurrentSession(session)) throw error
       if (requestTimedOut || error?.code === "timeout") {
         error = Object.assign(new Error("Save timed out; your changes remain in the editor."), {
           code: "timeout",
@@ -387,14 +416,14 @@ export default class extends Controller {
       }
       throw error
     } finally {
-      clearTimeout(this.requestTimeout)
-      this.requestTimeout = null
+      clearTimeout(requestTimeout)
+      if (this.requestTimeout === requestTimeout) this.requestTimeout = null
       if (this.requestController === requestController) this.requestController = null
     }
   }
 
   handleSaveState(state, details, session = this.flow) {
-    if (session !== this.flow) return
+    if (!this.isCurrentSession(session)) return
     const resolvingConflict = Boolean(this.conflictPayload && !details.conflict)
     const failed = state.startsWith("Save failed") || state.startsWith("Save timed out")
     const status = failed && this.lastSaveError?.message ? this.lastSaveError.message : state
@@ -505,7 +534,8 @@ export default class extends Controller {
     }
   }
 
-  handleSaveConflict(conflict) {
+  handleSaveConflict(conflict, session = this.flow) {
+    if (!this.isCurrentSession(session)) return
     this.conflictPayload = {
       message: conflict.message,
       current: conflict.current,
@@ -516,40 +546,50 @@ export default class extends Controller {
     this.setStatus(this.conflictStatusMessage(this.conflictPayload), "conflict")
   }
 
+  handleSaveError(error, session = this.flow) {
+    if (!this.isCurrentSession(session)) return
+    this.lastSaveError = error
+  }
+
   conflictStatusMessage(payload) {
     const recoveryId = payload?.recovery_revision_id ? ` Recovery revision ${payload.recovery_revision_id} is available.` : ""
     return `${payload?.message || "A newer version is active; your draft was preserved."}${recoveryId}`
   }
 
-  async persistDraftBeforeSave() {
+  async persistDraftBeforeSave(session = this.flow) {
     let timeout
     const pending = Promise.resolve()
-      .then(() => this.persistLocalDraft(this.snapshot()))
+      .then(() => this.isCurrentSession(session) && this.persistLocalDraft(this.snapshot()))
       .catch(() => false)
     const recoveryCopySaved = await Promise.race([
       pending,
       new Promise(resolve => { timeout = setTimeout(() => resolve(false), this.recoveryTimeoutValue) })
     ])
     clearTimeout(timeout)
-    return recoveryCopySaved === true
+    return this.isCurrentSession(session) && recoveryCopySaved === true
   }
 
-  async applyExternalSource(source, { id, expectedSource, preserveMetadata = false }) {
+  async applyExternalSource(source, { id, expectedSource, preserveMetadata = false }, session = this.flow, flowWorkId = this.flowWorkId) {
+    if (!this.isCurrentSession(session)) return false
     const editorHost = this.element.querySelector(".source-field")
     const current = this.conflictPayload?.current
     const applied = await applyEditorSource(source, {
       id,
       expectedSource,
-      getWorkId: () => this.flowWorkId,
-      getSource: () => this.currentSource(),
+      getWorkId: () => this.isCurrentSession(session) ? flowWorkId : null,
+      getSource: () => this.isCurrentSession(session) ? this.currentSource() : null,
       waitForEditor: () => waitForEditorController(editorHost, editorFor),
-      materializeEdits: () => this.materializeEditorEdits(),
+      materializeEdits: () => {
+        if (this.isCurrentSession(session)) this.materializeEditorEdits()
+      },
       setFallback: value => {
+        if (!this.isCurrentSession(session)) return
         const field = this.sourceField()
         field.value = value
         field.dispatchEvent(new Event("input", { bubbles: true }))
       }
     })
+    if (!this.isCurrentSession(session)) return false
     if (preserveMetadata || !applied || typeof current?.source !== "string" || current.source !== source) return applied
 
     for (const field of this.fieldTargets) {
@@ -637,7 +677,9 @@ export default class extends Controller {
       values: this.fieldTargets.map(field => field.value),
       updatedAt: Date.now()
     }
-    return this.writeDraft(record)
+    const session = this.flow
+    const database = this.database
+    return this.writeDraft(record, database, () => this.isCurrentSession(session))
   }
 
   clearLocalDraft() {
@@ -688,21 +730,31 @@ export default class extends Controller {
   // One-time migration from the pre-tab-scoping global new-work key. Returns
   // the adopted record (or null); restore proceeds from it regardless of
   // whether the re-key write succeeds.
-  async adoptLegacyDraft() {
-    if (!this.legacyLocalDraftKey) return null
-    const legacy = await this.readDraft(this.legacyLocalDraftKey)
+  async adoptLegacyDraft(session = this.flow, {
+    draftKey = this.localDraftKey,
+    legacyDraftKey = this.legacyLocalDraftKey,
+    database = this.database
+  } = {}) {
+    if (!legacyDraftKey || !this.isCurrentSession(session)) return null
+    const legacy = await this.readDraft(legacyDraftKey, database)
+    if (!this.isCurrentSession(session)) return null
     if (!legacy) return null
     try {
-      await this.writeDraft({ ...legacy, key: this.localDraftKey })
-      await this.deleteDraft(this.legacyLocalDraftKey)
+      await this.writeDraft({ ...legacy, key: draftKey }, database, () => this.isCurrentSession(session))
+      if (!this.isCurrentSession(session)) return legacy
+      await this.deleteDraft(legacyDraftKey, database, () => this.isCurrentSession(session))
     } catch {
       // Fall through: the legacy record below still restores this visit.
     }
     return legacy
   }
 
-  async restoreLocalDraft() {
-    if (!this.localDraftKey) return
+  async restoreLocalDraft(session = this.flow) {
+    if (!this.localDraftKey || !this.isCurrentSession(session)) return
+    const draftKey = this.localDraftKey
+    const legacyDraftKey = this.legacyLocalDraftKey
+    const database = this.database
+    const isNewWork = this.isNewWork
     // New-work forms restore unsent drafts exactly like persisted works.
     // A navigation-type heuristic cannot detect a "fresh" Turbo Drive visit
     // (Turbo creates no navigation entries), and silently discarding the
@@ -710,47 +762,53 @@ export default class extends Controller {
     // a successful create is handled by submit(), which clears the draft on
     // success, and abandonment is bounded by the new-work TTL below.
     const initialSnapshot = this.snapshot()
-    let record = await this.readDraft(this.localDraftKey)
-    if (!record && this.isNewWork) record = await this.adoptLegacyDraft()
-    if (this.isNewWork && record && typeof record.updatedAt === "number" && Date.now() - record.updatedAt > NEW_WORK_DRAFT_TTL_MS) {
-      this.clearLocalDraft()
+    let record = await this.readDraft(draftKey, database)
+    if (!this.isCurrentSession(session)) return
+    if (!record && isNewWork) {
+      record = await this.adoptLegacyDraft(session, { draftKey, legacyDraftKey, database })
+      if (!this.isCurrentSession(session)) return
+    }
+    if (isNewWork && record && typeof record.updatedAt === "number" && Date.now() - record.updatedAt > NEW_WORK_DRAFT_TTL_MS) {
+      await this.deleteDraft(draftKey, database, () => this.isCurrentSession(session))
       return
     }
-    if (!this.active || !record || typeof record.snapshot !== "string" || !Array.isArray(record.values) || record.snapshot === this.snapshot()) return
+    if (!this.isCurrentSession(session) || !record || typeof record.snapshot !== "string" || !Array.isArray(record.values) || record.snapshot === this.snapshot()) return
 
     const editorHost = this.element.querySelector(".source-field")
     await this.waitForEditorReady(editorHost)
-    if (!this.active || this.snapshot() !== initialSnapshot || record.snapshot === this.snapshot()) return
+    if (!this.isCurrentSession(session) || this.snapshot() !== initialSnapshot || record.snapshot === this.snapshot()) return
 
     const sourceField = this.fieldTargets.find(field => field.name?.endsWith("[source]"))
     const sourceIndex = sourceField ? this.fieldTargets.indexOf(sourceField) : -1
     if (sourceField && typeof record.values[sourceIndex] !== "string") return
-    if (sourceField && !editorHost?.editorController && editorHost) {
+    if (this.isCurrentSession(session) && sourceField && !editorHost?.editorController && editorHost) {
       editorHost.dataset.editorInitialSourceValue = JSON.stringify(record.values[sourceIndex])
     }
 
     record.values.forEach((value, index) => {
+      if (!this.isCurrentSession(session)) return
       const field = this.fieldTargets[index]
       if (typeof value !== "string" || !field || field.value === value) return
       field.value = value
       field.dispatchEvent(new Event("input", { bubbles: true }))
     })
-    if (!this.active) return
+    if (!this.isCurrentSession(session)) return
     this.scheduleSave(this.delayValue)
     this.setStatus("Recovered unsent changes", "recovered")
   }
 
-  attachSessionToEditor() {
+  attachSessionToEditor(session = this.flow) {
+    if (!this.isCurrentSession(session)) return
     const editorHost = this.element.querySelector(".source-field")
     if (!editorHost) return
     const ready = editorFor(editorHost)
     if (ready?.editorReady) {
-      ready.attachSession(this.flow)
+      if (this.isCurrentSession(session)) ready.attachSession(session)
       return
     }
     waitForEditorController(editorHost, editorFor).then(
       editor => {
-        if (this.active && editor && !editor.destroyed) editor.attachSession(this.flow)
+        if (this.isCurrentSession(session) && editor && !editor.destroyed) editor.attachSession(session)
       },
       () => {}
     )
@@ -803,10 +861,10 @@ export default class extends Controller {
     }
   }
 
-  async readDraft(key) {
+  async readDraft(key, databasePromise = this.database) {
     let databaseRecord = null
     try {
-      const database = await this.database
+      const database = await databasePromise
       if (database) {
         databaseRecord = await new Promise((resolve) => {
           const transaction = database.transaction(STORE_NAME, "readonly")
@@ -833,22 +891,25 @@ export default class extends Controller {
       : databaseRecord
   }
 
-  async writeDraft(record) {
+  async writeDraft(record, databasePromise = this.database, canWrite = () => true) {
     let database
     try {
-      database = await this.database
+      database = await databasePromise
     } catch (_error) {
       database = null
     }
+    if (!canWrite()) return false
 
     if (database) {
       try {
+        if (!canWrite()) return false
         const committed = await new Promise((resolve) => {
           const transaction = database.transaction(STORE_NAME, "readwrite")
           transaction.oncomplete = () => resolve(true)
           transaction.onabort = transaction.onerror = () => resolve(false)
           transaction.objectStore(STORE_NAME).put(record)
         })
+        if (!canWrite()) return false
         if (committed) {
           try {
             window.localStorage.removeItem(this.storageKey(record.key))
@@ -863,6 +924,7 @@ export default class extends Controller {
     }
 
     try {
+      if (!canWrite()) return false
       window.localStorage.setItem(this.storageKey(record.key), JSON.stringify(record))
       return true
     } catch (_error) {
@@ -871,11 +933,13 @@ export default class extends Controller {
     }
   }
 
-  async deleteDraft(key) {
+  async deleteDraft(key, databasePromise = this.database, canDelete = () => true) {
     let deleted = true
     try {
-      const database = await this.database
+      const database = await databasePromise
+      if (!canDelete()) return false
       if (database) {
+        if (!canDelete()) return false
         const transaction = database.transaction(STORE_NAME, "readwrite")
         const completed = new Promise((resolve) => {
           transaction.oncomplete = () => resolve(true)
@@ -889,6 +953,7 @@ export default class extends Controller {
     }
 
     try {
+      if (!canDelete()) return false
       window.localStorage.removeItem(this.storageKey(key))
     } catch (_error) {
       deleted = false
