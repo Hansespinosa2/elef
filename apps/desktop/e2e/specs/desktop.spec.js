@@ -27,7 +27,7 @@ import { artRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/ar
 import { pythonRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/python-rendering.js"
 import { richRenderingMediaWorkflow } from "../../../../apps/web/test/e2e/scenarios/rich-rendering-media.js"
 import { setupRichRenderingWork, teardownRichRenderingWork } from "../seed-rich-rendering.mjs"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { answerMacNativeDialog } from "../mac-native-dialog.js"
 
 async function openDesktopAuthoringSettings() {
@@ -2756,6 +2756,17 @@ describe("desktop binary workflows and native boundaries", () => {
 
       await browser.setWindowSize(910, 660)
       await assertListScrolls()
+      await browser.execute(selector => { document.querySelector(selector).scrollTop = 0 }, list)
+      const cardMenu = $(".library-card .library-card-menu-trigger")
+      await cardMenu.click()
+      const menuFits = await browser.execute(selector => {
+        const scrollport = document.querySelector(selector)
+        const left = scrollport.getBoundingClientRect().left
+        const menu = document.querySelector(".library-card-menu[open] .library-card-menu-options").getBoundingClientRect()
+        return menu.left >= left && menu.right <= left + scrollport.clientWidth
+      }, list)
+      assert.equal(menuFits, true)
+      await cardMenu.click()
       const toolbarToggle = $("label.app-toolbar-toggle")
       await toolbarToggle.click()
       try {

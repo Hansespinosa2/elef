@@ -397,6 +397,9 @@ p.release-state ::selection { background-color: var(--oradia-vim-selection); col
   margin: 0;
 }
 .library-rail .library-card {
+  --library-card-thumbnail-width: 5.5rem;
+  --library-card-control-size: 1.5rem;
+  --library-card-controls-inset: 0.2rem;
   align-items: center;
   background: transparent;
   border: 1px solid transparent;
@@ -404,7 +407,7 @@ p.release-state ::selection { background-color: var(--oradia-vim-selection); col
   box-shadow: none;
   display: grid;
   gap: 0.6rem;
-  grid-template-columns: 5.5rem minmax(0, 1fr);
+  grid-template-columns: var(--library-card-thumbnail-width) minmax(0, 1fr);
   padding: 0.4rem 0.5rem;
   position: relative;
 }
@@ -421,8 +424,10 @@ p.release-state ::selection { background-color: var(--oradia-vim-selection); col
   z-index: 30;
 }
 .library-rail .library-card-menu-options {
-  left: 0;
+  /* Align with the thumbnail's left edge so the menu fits the scrollport. */
+  left: calc(var(--library-card-control-size) + var(--library-card-controls-inset) - var(--library-card-thumbnail-width));
   right: auto;
+  width: min(15rem, calc(var(--desktop-library-rail-width, 100vw) - 2rem));
 }
 .library-rail .library-card.is-selected {
   background: color-mix(in srgb, var(--ink, #fff) 10%, transparent);
@@ -451,16 +456,16 @@ p.release-state ::selection { background-color: var(--oradia-vim-selection); col
 }
 .library-rail .library-card-controls {
   gap: 0.2rem;
-  inset: 0.2rem;
+  inset: var(--library-card-controls-inset);
   opacity: 1;
   padding: 0;
 }
 .library-rail .library-card-preview-button,
 .library-rail .library-card-menu-trigger {
-  height: 1.5rem;
-  min-width: 1.5rem;
+  height: var(--library-card-control-size);
+  min-width: var(--library-card-control-size);
   padding: 0 0.25rem;
-  width: 1.5rem;
+  width: var(--library-card-control-size);
 }
 .library-stage {
   background: var(--panel, var(--oradia-slate-900));
