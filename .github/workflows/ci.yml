@@ -65,7 +65,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -186,7 +186,7 @@ jobs:
       - name: Verify the shared Tailwind artifact is current
         run: git diff --exit-code -- apps/web/app/assets/builds/tailwind.css
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -231,7 +231,7 @@ jobs:
         working-directory: apps/web
         run: bin/rails tailwindcss:build
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -276,7 +276,7 @@ jobs:
         working-directory: apps/web
         run: bin/rails tailwindcss:build
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -334,7 +334,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -523,7 +523,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -599,7 +599,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -740,7 +740,7 @@ jobs:
           working-directory: apps/web
           bundler-cache: true
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -803,7 +803,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -875,7 +875,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
       - name: Re-verify the Gate A wiring and record the source SHA
