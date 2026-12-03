@@ -228,6 +228,8 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     get media_asset_presentation_path(presentation, digest)
     assert_response :success
     assert_equal "image/png", response.media_type
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_match(/\Ainline;/, response.headers["Content-Disposition"])
     assert_equal bytes, response.body.b
 
     video_bytes = "mp4 test bytes".b
@@ -259,6 +261,72 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     end
     assert_response :unprocessable_content
     assert_equal "Choose an image or MP4 video.", response.parsed_body["error"]
+
+    Tempfile.create(["active-svg", ".svg"]) do |file|
+      file.write('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+      file.rewind
+      svg = Rack::Test::UploadedFile.new(file.path, "image/svg+xml")
+      post upload_asset_presentation_path(presentation), params: { file: svg }, headers: { "Accept" => "application/json" }
+    end
+    assert_response :unprocessable_content
+    assert_equal "Choose an image or MP4 video.", response.parsed_body["error"]
+
+    Tempfile.create(["spoofed-svg", ".png"]) do |file|
+      file.write('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+      file.rewind
+      spoofed_svg = Rack::Test::UploadedFile.new(file.path, "image/png")
+      post upload_asset_presentation_path(presentation), params: { file: spoofed_svg }, headers: { "Accept" => "application/json" }
+    end
+    assert_response :unprocessable_content
+    assert_equal "Choose an image or MP4 video.", response.parsed_body["error"]
+  end
+
+  test "untrusted stored media is served as a sandboxed attachment" do
+    presentation = Presentation.create!(title: "Untrusted media", source: "# Media")
+    svg_bytes = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'.b
+    presentation.assets.attach(io: StringIO.new(svg_bytes), filename: "active.svg", content_type: "image/svg+xml")
+    svg_blob = presentation.assets.blobs.last
+    svg_digest = WorkAssets.digest(svg_blob)
+
+    get media_asset_presentation_path(presentation, svg_digest)
+
+    assert_response :success
+    assert_equal "application/octet-stream", response.media_type
+    assert_match(/\Aattachment;/, response.headers["Content-Disposition"])
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_includes response.headers["Content-Security-Policy"], "sandbox"
+    assert_equal svg_bytes, response.body.b
+
+    poisoned_bytes = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'.b
+    presentation.assets.attach(
+      io: StringIO.new(poisoned_bytes),
+      filename: "legacy-poisoned.png",
+      content_type: "image/png",
+      identify: false
+    )
+    poisoned_blob = presentation.assets.blobs.last
+
+    get media_asset_presentation_path(presentation, WorkAssets.digest(poisoned_blob))
+
+    assert_response :success
+    assert_equal "image/png", response.media_type
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_includes response.headers["Content-Security-Policy"], "sandbox"
+    assert_equal poisoned_bytes, response.body.b
+
+    html_bytes = '<!doctype html><script>alert(document.domain)</script>'.b
+    presentation.assets.attach(io: StringIO.new(html_bytes), filename: "active.html", content_type: "text/html")
+    html_blob = presentation.assets.blobs.last
+    html_digest = WorkAssets.digest(html_blob)
+
+    get pptx_asset_presentation_path(id: presentation, digest: html_digest, version: "draft")
+
+    assert_response :success
+    assert_equal "application/octet-stream", response.media_type
+    assert_match(/\Aattachment;/, response.headers["Content-Disposition"])
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_includes response.headers["Content-Security-Policy"], "sandbox"
+    assert_equal html_bytes, response.body.b
   end
 
   test "copies an uploaded asset to the presentation folder before its Markdown is saved" do
@@ -806,6 +874,15 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".lineage-node", count: Presentation.count
     assert_select ".lineage-node[data-lineage-graph-created-at]", count: Presentation.count
     assert_select ".lineage-date-axis"
+  end
+
+  test "renders lineage timeline without crashing when a presentation has no slides" do
+    Presentation.create!(title: "Empty Deck", source: "")
+
+    get presentations_path
+
+    assert_response :success
+    assert_select ".lineage-node", minimum: 1
   end
 
   test "editor exposes the generic typography selector" do

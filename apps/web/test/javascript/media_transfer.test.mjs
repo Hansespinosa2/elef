@@ -169,6 +169,72 @@ test("urlFromTransfer extracts plain text URLs", () => {
   assert.equal(urlFromTransfer(transfer), "https://example.com/logo.webp")
 })
 
+test("data image drops decode locally under a strict connect-src policy", async () => {
+  const media = new mediaModule.default()
+  const originalFetch = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    throw new Error("data image drops must not use fetch")
+  }
+
+  try {
+    const dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+i9MwAAAAASUVORK5CYII="
+    const file = await media.fileFromUrl(dataUrl)
+    assert.ok(file instanceof File)
+    assert.equal(file.type, "image/png")
+    const uploadFile = await media.fileForSourceUpload(file)
+    assert.equal(uploadFile?.name, "dropped-image.png")
+    assert.ok((await file.arrayBuffer()).byteLength > 0)
+    assert.equal(await media.fileFromUrl("data:image/svg+xml,<svg></svg>"), null)
+    assert.equal(await media.fileFromUrl("data:text/html,<script>alert(1)</script>"), null)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("remote image URL drops enforce a byte limit with and without Content-Length", async () => {
+  const smallResponse = new Response(new Uint8Array([1, 2, 3]), {
+    headers: { "content-length": "3", "content-type": "image/png" }
+  })
+  const smallBlob = await mediaModule.readBoundedResponseBlob(smallResponse, 4)
+  assert.equal(smallBlob?.type, "image/png")
+  assert.equal(smallBlob?.size, 3)
+
+  let declaredLengthReads = 0
+  let declaredLengthCancelled = false
+  const declaredLengthResponse = {
+    headers: new Headers({ "content-length": "5", "content-type": "image/png" }),
+    body: {
+      cancel() {
+        declaredLengthCancelled = true
+      },
+      getReader() {
+        declaredLengthReads += 1
+        throw new Error("oversized declared body should not be read")
+      }
+    }
+  }
+  assert.equal(await mediaModule.readBoundedResponseBlob(declaredLengthResponse, 4), null)
+  assert.equal(declaredLengthReads, 0, "an oversized declared body should be rejected before reading")
+  assert.equal(declaredLengthCancelled, true, "an oversized declared body should be cancelled immediately")
+
+  let cancelled = false
+  const streamedResponse = new Response(new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3]))
+    },
+    cancel() {
+      cancelled = true
+    }
+  }), {
+    headers: { "content-type": "image/png" }
+  })
+  assert.equal(await mediaModule.readBoundedResponseBlob(streamedResponse, 4), null)
+  assert.equal(cancelled, true, "an oversized streamed body should be cancelled when it crosses the limit")
+})
+
 test("urlFromTransfer ignores non-URL plain text", () => {
   const transfer = {
     getData: (type) => (type === "text/plain" ? "Just ordinary notes." : "")
@@ -182,7 +248,7 @@ test("imageTypeForFilename detects common image extensions", () => {
   assert.equal(imageTypeForFilename("photo.jpg"), "image/jpeg")
   assert.equal(imageTypeForFilename("photo.jpeg"), "image/jpeg")
   assert.equal(imageTypeForFilename("photo.webp"), "image/webp")
-  assert.equal(imageTypeForFilename("vector.svg"), "image/svg+xml")
+  assert.equal(imageTypeForFilename("vector.svg"), null)
   assert.equal(imageTypeForFilename("animation.gif"), "image/gif")
   assert.equal(imageTypeForFilename("document.pdf"), null)
   assert.equal(imageTypeForFilename("notes.txt"), null)

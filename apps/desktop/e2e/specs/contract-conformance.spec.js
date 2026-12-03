@@ -9,6 +9,7 @@ import { createTauriHost, tauriPolicy } from "../../frontend/src/tauri-host.js"
 // export bytes come from the harness ELEF_E2E_EXPORT_PATH file.
 
 async function invoke(command, args, options) {
+  const serializableArgs = args instanceof Uint8Array ? Array.from(args) : args
   const result = await browser.execute(
     (cmd, payload, invokeOptions) => {
       let body = payload
@@ -18,7 +19,7 @@ async function invoke(command, args, options) {
         .catch(error => ({ __elefInvokeError: error ?? { code: "internal" } }))
     },
     command,
-    args,
+    serializableArgs,
     options ?? null,
   )
   return result

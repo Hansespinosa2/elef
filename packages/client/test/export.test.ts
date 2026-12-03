@@ -308,6 +308,42 @@ test("pptx model builder ports the server slide payload onto work-model and rend
   assert.deepEqual(Object.keys(model.margin_settings).sort(), ["footnote", "section", "slide_count", "subsection"]);
 });
 
+test("pptx projection preserves executable Python fences and keeps comment-spliced fences static", () => {
+  const executable = buildPptxModel({ source: "```python run\nprint(1 + 1)\n```", title: "Run" });
+  const executableHtml = executable.slides[0]?.blocks[0]?.html ?? "";
+  assert.match(executableHtml, /elef-python-block/);
+
+  const commentSpliced = buildPptxModel({
+    source: "<!-- draft -->```python run\nprint(1 + 1)\n```",
+    title: "Static"
+  });
+  const staticHtml = commentSpliced.slides[0]?.blocks[0]?.html ?? "";
+  assert.doesNotMatch(staticHtml, /elef-python-block/);
+  assert.match(staticHtml, /<pre><code class=\"highlight python\">/);
+});
+
+test("pptx Python fence mapping ignores empty editor placeholders", () => {
+  const model = buildPptxModel({
+    source: [
+      "Intro",
+      "",
+      "",
+      "```python run",
+      "print(1 + 1)",
+      "```",
+      "",
+      "<!-- draft -->```python run",
+      "print(2 + 2)",
+      "```"
+    ].join("\n"),
+    title: "Mapped fences"
+  });
+  const html = model.slides[0]?.blocks.map((block) => block.html) ?? [];
+
+  assert.equal(html.filter((block) => block.includes("elef-python-block")).length, 1);
+  assert.ok(html.some((block) => block.includes('<pre><code class=\"highlight python\">') && block.includes("hljs-built_in")));
+});
+
 test("pptx model builder sanitizes filenames like the server", () => {
   assert.equal(normalizeExportFilename("  Quarterly / Forecast?  "), "Quarterly Forecast");
   assert.equal(normalizeExportFilename(""), "Presentation");
@@ -355,4 +391,43 @@ test("pptx model builder keeps a single grouped card on body layout with one ali
   assert.equal(slide.blocks.length, 2);
   assert.deepEqual(slide.blocks[1]?.position, { horizontal: "center", vertical: "top", vertical_explicit: false });
   assert.match(slide.blocks[1]?.html ?? "", /<h2>Fitzgerald<\/h2>\s*<p>American novelist<\/p>\s*<ul>/);
+});
+
+test("createRenderStage sanitizes untrusted slide markup while keeping frame geometry and work media", () => {
+  const { document } = parseHTML("<!doctype html><html><body></body></html>");
+  const model = {
+    ...testModel(),
+    slides: [
+      {
+        index: 0,
+        layout: "statement",
+        section: null,
+        subsection: null,
+        title_html: '<h1>Safe</h1><script>window.__xss = true</script>',
+        title_position: null,
+        regions: [
+          [
+            {
+              position: null,
+              html: '<img src="elefasset://localhost/work-1/sha" onerror="alert(1)"><a href="javascript:alert(1)">bad</a>',
+            },
+          ],
+        ],
+        blocks: [],
+        footnote_html: '<span onclick="alert(1)">Note</span>',
+      },
+    ],
+  };
+  const stage = createRenderStage(model, document as unknown as Document, "elefasset://localhost/work-1");
+  assert.equal(stage.querySelector("script"), null);
+  const img = stage.querySelector("img");
+  assert.ok(img);
+  assert.equal(img.getAttribute("src"), "elefasset://localhost/work-1/sha");
+  assert.equal(img.hasAttribute("onerror"), false);
+  const link = stage.querySelector("a");
+  assert.equal(link?.hasAttribute("href"), false);
+  assert.equal(stage.querySelector(".slide-margin-footnote-text span")?.hasAttribute("onclick"), false);
+  const frame = stage.querySelector<HTMLElement>(".slide-frame");
+  assert.equal(frame?.style.height, "720px");
+  assert.equal(frame?.style.width, "1280px");
 });

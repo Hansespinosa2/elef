@@ -6,6 +6,7 @@
 // apps/web/test/system/pptx_export_test.rb and the engine unit tests.
 import { presentationTheme } from "@elef/work-model/style-vocab"
 import { slidePositionClasses, slidePositionLayout } from "@elef/work-model/slide-position-layout"
+import { sanitizePreview } from "../../ui/sanitize.js"
 
 export type PptxConstructor = new () => any
 
@@ -72,6 +73,7 @@ export interface PptxAssets {
 
 export interface PptxExportSeams {
   libraryUrl?: string
+  mediaBaseUrl?: string
   loadLibrary?: (url: string) => Promise<unknown>
   PptxGenJS?: PptxConstructor
   document?: Document
@@ -120,7 +122,7 @@ export async function exportPptxModel(model: PptxModel, seams: PptxExportSeams =
 
   await loadLibrary(seams.libraryUrl as string)
   const pptx = createPresentation(model, PptxGenJS)
-  const stage = createRenderStage(model, hostDocument)
+  const stage = createRenderStage(model, hostDocument, seams.mediaBaseUrl)
   hostDocument.body.append(stage)
   let assets: PptxAssets | undefined
   try {
@@ -187,7 +189,11 @@ export function primaryFont(stack: string | undefined): string {
   return first.replace(/^['"]|['"]$/g, "") || REMOTE_FONT_FALLBACK
 }
 
-export function createRenderStage(model: PptxModel, hostDocument: Document = globalThis.document): HTMLDivElement {
+export function createRenderStage(
+  model: PptxModel,
+  hostDocument: Document = globalThis.document,
+  mediaBaseUrl = "",
+): HTMLDivElement {
   const stage = hostDocument.createElement("div")
   stage.className = [
     "pptx-render-stage presentation-surface",
@@ -198,7 +204,12 @@ export function createRenderStage(model: PptxModel, hostDocument: Document = glo
     `slides-presentation-${presentationTheme(model.presentation.theme, model.presentation.typography)}`
   ].join(" ")
   stage.style.cssText = "position:fixed;left:-20000px;top:0;width:1280px;z-index:-1;opacity:0;pointer-events:none;"
-  stage.innerHTML = model.slides.map((slide) => slideMarkup(slide, model)).join("")
+  const html = model.slides.map((slide) => slideMarkup(slide, model)).join("")
+  sanitizePreview(stage, html, { interactive: false, mediaBaseUrl, allowRemoteMedia: true })
+  for (const frame of stage.querySelectorAll<HTMLElement>(".slide-frame")) {
+    frame.style.height = "720px"
+    frame.style.width = "1280px"
+  }
   return stage
 }
 

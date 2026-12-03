@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises"
 import { parseHTML } from "linkedom"
 import { renderPreviewCore } from "@elef/renderer"
 import { editorChrome } from "@elef/editor-runtime/editor-chrome"
-import { buildEditorStructure } from "@elef/work-model"
+import { buildEditorStructure } from "@elef/renderer"
 import { sanitizePreview as installSanitizedPreview } from "@elef/client/sanitize"
 
 const renderPreview = input => renderPreviewCore(input, { chrome: editorChrome })

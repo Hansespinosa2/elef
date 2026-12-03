@@ -87,6 +87,53 @@ test("preview timeout also bounds reading the JSON response body", async () => {
   }
 })
 
+test("an explicit preview refresh cancels an already queued debounce", async () => {
+  const originalFetch = globalThis.fetch
+  const originalDocument = globalThis.document
+  const originalCustomEvent = globalThis.CustomEvent
+  let fetchCount = 0
+  const source = "# Notes"
+  const controller = new preview.default()
+  Object.assign(controller, {
+    element: {
+      dataset: {},
+      dispatchEvent() {},
+      querySelector: () => ({ editorController: { sourceValue: source } })
+    },
+    containerTarget: { setAttribute() {}, removeAttribute() {} },
+    requestFields: [{ name: "document[source]", value: source }],
+    requestId: 0,
+    active: true,
+    projectionFresh: false,
+    pendingProjection: null,
+    timer: null,
+    delayValue: 20,
+    urlValue: "/documents/1/preview",
+    renderWarnings() {},
+    hideRetry() {},
+    setStatus() {},
+    installProjection() {}
+  })
+
+  globalThis.fetch = async () => {
+    fetchCount += 1
+    return { ok: true, json: async () => ({ html: "<p>Notes</p>", warnings: [] }) }
+  }
+  globalThis.document = { querySelector: () => null, activeElement: null }
+  globalThis.CustomEvent = class { constructor(type, options) { this.type = type; this.options = options } }
+
+  try {
+    controller.schedule()
+    assert.equal(await controller.refresh(), true)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(fetchCount, 1, "the queued debounce must not issue a second preview request")
+  } finally {
+    globalThis.fetch = originalFetch
+    globalThis.document = originalDocument
+    globalThis.CustomEvent = originalCustomEvent
+  }
+})
+
 test("finishEditing blurs a focused visual projection block", () => {
   const originalDocument = globalThis.document
   const controller = new preview.default()

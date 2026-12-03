@@ -1,12 +1,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { loadPackageSource } from "./shared/package_source.mjs"
+import { markdownCommentProjectionUrl } from "./shared/markdown_comment_projection.mjs"
+import { loadPackageBundle, loadPackageSource } from "./shared/package_source.mjs"
 
-// math_source.ts is import-free, so the suite runs the real module from
-// source through a data: URL instead of resolving the work-model bundle.
-const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageSource("packages/work-model/src/math_source.ts")).toString("base64")}`
+const mathSourceUrl = `data:text/javascript;base64,${Buffer.from(await loadPackageBundle("packages/work-model/src/math_source.ts")).toString("base64")}`
+const markdownComments = await import(markdownCommentProjectionUrl)
 const originalModuleSource = await loadPackageSource("packages/editor-runtime/src/controllers/editor_markdown.ts")
-const moduleSource = originalModuleSource.replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
+const moduleSource = originalModuleSource
+  .replaceAll('"@elef/work-model/math-source"', JSON.stringify(mathSourceUrl))
+  .replaceAll('"@elef/work-model/markdown-comments"', JSON.stringify(markdownCommentProjectionUrl))
 assert.match(moduleSource, /^import \{ cachedKatex, loadKatex \} from "\.\.\/lib\/katex_loader\.js";/)
 assert.doesNotMatch(moduleSource, /globalThis\.katex/)
 const source = moduleSource.replace('import { cachedKatex, loadKatex } from "../lib/katex_loader.js"', "const cachedKatex = () => ({ renderToString: () => '<span class=katex>x^2</span>' }); const loadKatex = () => Promise.resolve(cachedKatex())")
@@ -80,6 +82,106 @@ test("insertions on both sides of a protected atom commit without leaking marker
     const block = document.querySelector("div")
     const result = editorMarkdown.markdownForVisibleText("Inline math:$E = mc^2$", "", "paragraph", block, { documentMode: true })
     assert.equal(result, "Inline math: $E = mc^2$.")
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test("comments at the end of inline math keep atom counts and later edits aligned", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div>A <span data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">x</span> tail!</div>'
+  )
+  const source = "A $x<!-- note -->$ tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "A x tail!", "paragraph", block, { documentMode: true }),
+      "A $x<!-- note -->$ tail!"
+    )
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test("commented math before an empty active math keeps atom recovery aligned", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div><span data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">x</span> <span data-editor-math-active="true" data-editor-math-open="$$" data-editor-math-close="$$">$$$$</span> tail!</div>'
+  )
+  const source = "$x<!-- note $phantom$ -->$ $$$$ tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "x $$$$ tail!", "paragraph", block, { documentMode: true }),
+      "$x<!-- note $phantom$ -->$ $$$$ tail!"
+    )
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test("an empty active inline-math span recovers delimiters split by a hidden note", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div>A <span data-editor-math-active="true" data-editor-math-open="$" data-editor-math-close="$">$$</span> tail</div>'
+  )
+  const source = "A $<!-- note -->$ tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "A $$ tail!", "paragraph", block, { documentMode: true }),
+      "A $<!-- note -->$ tail!"
+    )
+    assert.equal(editorMarkdown.sourceOffsetForVisiblePosition(source, block, 4), source.indexOf(" tail"))
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test("math atom counting descends through formats using original commented source", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div><strong><span data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">x</span></strong> tail!</div>'
+  )
+  const source = "**$x<!-- note -->$** tail"
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    assert.equal(
+      editorMarkdown.markdownForVisibleText(source, "x tail!", "paragraph", block, { documentMode: true }),
+      "**$x<!-- note -->$** tail!"
+    )
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+test("segmented edits keep a leading source note before a protected math atom", async () => {
+  const { parseHTML } = await import("linkedom")
+  const { document } = parseHTML(
+    '<div><span class="katex" data-editor-math-source="x" data-editor-math-open="$" data-editor-math-close="$" contenteditable="false">rendered</span> tail</div>'
+  )
+  const previousDocument = globalThis.document
+  globalThis.document = document
+  try {
+    const block = document.querySelector("div")
+    const source = "<!-- note -->$x$ tail"
+    const changed = editorMarkdown.markdownForVisibleText(source, "", "paragraph", block)
+    assert.equal(changed, source)
+    assert.equal(markdownComments.projectMarkdownComments(changed).text, "$x$ tail")
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument

@@ -5,7 +5,6 @@ import {
   addSlide,
   blockOperationRange,
   blockOperationStart,
-  buildEditorMap,
   deleteSlide,
   directiveLineSpan,
   exciseRanges,
@@ -15,9 +14,11 @@ import {
   mediaInsertText,
   moveBlock,
   moveSlide,
+  omitMarkdownComments,
   parseAlignment,
   removeBlock
 } from "../src/index.js"
+import { buildEditorMap } from "./support/markdown.js"
 import type { MapSlide } from "../src/index.js"
 
 const TWO_SLIDES = "# One\n\nBody one.\n\n---\n\n# Two\n\nBody two.\n"
@@ -46,6 +47,14 @@ test("slide deletion removes the slide plus its delimiter", () => {
   assert.equal(deleteSlide(TWO_SLIDES, slides, 7), null)
 })
 
+test("deleting a slide keeps an unfinished quote note separate from the next quote", () => {
+  const source = "A\n\n> <!-- draft\n\n---\n> B\n\n<!-- later -->"
+  const updated = deleteSlide(source, mapOf(source), 0)
+  assert.ok(updated)
+  assert.match(updated, /> <!-- draft\n\n> B/)
+  assert.match(omitMarkdownComments(updated), /> B/)
+})
+
 test("slide moves keep front matter and reflow trailing blank lines with the section", () => {
   const moved = moveSlide(TWO_SLIDES, { slides: mapOf(TWO_SLIDES) }, 0, 1)
   assert.equal(moved, "\n# Two\n\nBody two.\n\n---\n# One\n\nBody one.\n")
@@ -57,6 +66,19 @@ test("slide moves keep front matter and reflow trailing blank lines with the sec
     moveSlide(withFrontMatter, frontMap, 0, 1),
     "---\ntitle: Work\n---\nB\n---\nA\n"
   )
+})
+
+test("slide moves do not place a separator inside a fence exposed by comment removal", () => {
+  const source = "A\n---\n ~~~text\ncode"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 2)
+  assert.equal(moveSlide(source, map, 1, 0), null)
+
+  const finalFence = "A\n---\nB\n---\n~~~text\ncode"
+  const finalFenceMap = buildEditorMap(finalFence)
+  const moved = moveSlide(finalFence, finalFenceMap, 0, 1)
+  assert.ok(moved)
+  assert.equal(buildEditorMap(moved).slides.length, 3)
 })
 
 test("block insertion honors directive starts and delimiter-aware appends", () => {

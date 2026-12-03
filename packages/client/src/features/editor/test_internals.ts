@@ -9,7 +9,7 @@ export {
   renderPythonBlock,
   renderPythonBlocks,
   mountPythonExecutionResult,
-  sanitizePythonSvg,
+  mountPythonRunButton,
   sanitizePythonTable,
   clearPythonExecutionCache,
   setPythonExecutorForTests,

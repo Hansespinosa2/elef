@@ -27,7 +27,7 @@
   "fixtures": {
     "mixed": {
       "file": "elef-visual-100-mixed.md",
-      "sha256": "2a2ef60c9d6d8d0c9d5aa065ca7c50430979d1f9093ae8f095195d011060da26",
+      "sha256": "cd4b0ce2bd85d4a0b12854c96d4aa8f5959a9db5d32b870d386653b23e860623",
       "source_bytes": 107065,
       "source_lines": 2259,
       "words": 17310,
@@ -65,13 +65,13 @@
     }
   },
   "assets": {
-    "assets/perf-1.svg": "6d6c56ea36c72205d7e682dfeba19881e319a9623fe952a677b3500c72ff60b4",
-    "assets/perf-2.svg": "ae8b90e1bb95fd9fdf0bf8cb8e727c693f97dbc0f8f5ed4b5521c57a7620e9f8",
-    "assets/perf-3.svg": "7c585df0f4eb47cdc7112072546bb827fa0a08cb37edf576d009a0015993f9bc",
-    "assets/perf-4.svg": "6f2c6ea0909c240a741a5134ffa1d46bf04a08f160179b6c3a9d9ed8676d9e4e"
+    "assets/perf-1.png": "0a6081be29cddf76f062a5d80147f37a17ce22c78c21f337bda635387adb857d",
+    "assets/perf-2.png": "5db22f667695885ca4ef6d49e72a5d97c22aa6cc9bc2682f78ad7f154bdf3de2",
+    "assets/perf-3.png": "15c74417d987c3baf2661f33b8f05fcdfc297cb980c821d328c001c1bc4715c0",
+    "assets/perf-4.png": "1e89ba13c545cfe7daa962d97fbb8a22590ba124b29cd0de22f63ddc7f88da65"
   },
   "recalibration": {
-    "reason": "S1 KaTeX output switched html -> mathml: fewer DOM nodes per equation with different metrics, so identical frozen sources paginate to 98/86 under the reference layout. S2 MathML elements route through the vendored KaTeX webfont stack (documents.css) instead of per-glyph system fallback, which paginated math differently per machine (86 locally vs 90 on CI). S3 Size1 preload converges cold opens with warm ones at 91 (cold samples otherwise paginate large operators in fallback metrics and never redo). S4 shared pagination now flows text and list fragments into available page space with two-line widow/orphan control. S5 list pagination now permits one preceding item on an otherwise empty page when that is required to split a following oversized item safely; local Arch Chromium 152 calibration with Liberation fonts measured 96 pages and 14,574 DOM nodes, while math-heavy remained at 91. S6 the pinned Chrome for Testing 152.0.7977.82 build on the Ubuntu 24.04 CI runner measured 97 pages and 14,590 DOM nodes for all 40 mixed-fixture open samples, so the exact contract follows the documented CI reference layout. Source hashes and fixture bytes are unchanged.",
+    "reason": "S1 KaTeX output switched html -> mathml: fewer DOM nodes per equation with different metrics, so identical frozen sources paginate to 98/86 under the reference layout. S2 MathML elements route through the vendored KaTeX webfont stack (documents.css) instead of per-glyph system fallback, which paginated math differently per machine (86 locally vs 90 on CI). S3 Size1 preload converges cold opens with warm ones at 91 (cold samples otherwise paginate large operators in fallback metrics and never redo). S4 shared pagination now flows text and list fragments into available page space with two-line widow/orphan control. S5 list pagination now permits one preceding item on an otherwise empty page when that is required to split a following oversized item safely; local Arch Chromium 152 calibration with Liberation fonts measured 96 pages and 14,574 DOM nodes, while math-heavy remained at 91. S6 the pinned Chrome for Testing 152.0.7977.82 build on the Ubuntu 24.04 CI runner measured 97 pages and 14,590 DOM nodes for all 40 mixed-fixture open samples, so the exact contract follows the documented CI reference layout. S7 the diagram assets were rasterized to PNG at their original dimensions so the benchmark continues testing decoded inline images while untrusted SVG media is served as an attachment; source byte count and image count are unchanged.",
     "renderer": "katex output mathml, throwOnError, locally served webfonts"
   }
 }

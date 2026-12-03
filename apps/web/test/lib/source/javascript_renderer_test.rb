@@ -18,6 +18,40 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
     end
   end
 
+  test "shared comment projection batches sources and preserves literal code examples" do
+    sources = ["<!-- hidden -->Visible", "```markdown\n<!-- literal -->\n```"]
+
+    assert_equal ["Visible", sources.last], Source::JavascriptRenderer.omit_markdown_comments_many(sources)
+  end
+
+  test "presentation blocks can render already-projected Markdown without reclassifying its text" do
+    projected = "<!--visible-->"
+
+    assert_equal "", Source::JavascriptRenderer.render(projected, bare: true)
+    assert_equal "<p>&lt;!--visible--&gt;</p>\n",
+      Source::JavascriptRenderer.render(projected, bare: true, projected: true)
+  end
+
+  test "comment projection failures do not discard valid fields in the same batch" do
+    projected = Source::JavascriptRenderer.context.call(
+      "ElefRenderer.omitMarkdownCommentsMany",
+      ["<!-- hidden -->Visible", nil, "plain"]
+    )
+
+    assert_equal ["Visible", "", "plain"], projected
+  end
+
+  test "comment projection batches keep each combined input under its byte budget" do
+    sources = ["unchanged", "<!--a-->", "<!--b-->", "also unchanged", "<!--c-->"]
+    batches = []
+
+    Source::JavascriptRenderer.send(:each_comment_projection_batch, [1, 2, 4], sources, max_bytes: 16) do |batch|
+      batches << batch
+    end
+
+    assert_equal [[1, 2], [4]], batches
+  end
+
   INPUTS = JSON.parse(Rails.root.join("test/javascript/fixtures/renderer-inputs.json").read).freeze
   OUTPUTS = JSON.parse(Rails.root.join("test/javascript/fixtures/renderer-outputs.json").read).freeze
 
@@ -86,7 +120,9 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
 
   test "all renderer entry points bound the source size before evaluating JavaScript" do
     source = "x" * (Source::JavascriptRenderer::MAX_RENDER_BYTES + 1)
+    commented_source = "<!--" + source
     assert_raises(ArgumentError) { Source::JavascriptRenderer.render(source) }
+    assert_raises(ArgumentError) { Source::JavascriptRenderer.omit_markdown_comments_many([commented_source]) }
     assert_raises(ArgumentError) { Source::JavascriptRenderer.editor_map(source, source_name: "Large", mode: :document) }
     assert_raises(ArgumentError) { Source::JavascriptRenderer.editor_preview(source, kind: :document, title: "Large") }
   end

@@ -103,6 +103,8 @@ class HostApiController < ApplicationController
     render json: work_summary(work), status: :created
   rescue WorkPackage::ImportConflict => error
     render json: { error: error.message }, status: :conflict
+  rescue WorkPackage::InvalidPackage
+    render json: { error: "This work package is invalid or exceeds import limits." }, status: :unprocessable_entity
   end
 
   private
@@ -143,7 +145,7 @@ class HostApiController < ApplicationController
     {
       digest: WorkAssets.digest(blob),
       name: blob.filename.to_s,
-      mime_type: blob.content_type,
+      mime_type: WorkAssets.safe_content_type(blob.content_type),
       size: blob.byte_size
     }
   end

@@ -2,6 +2,8 @@ import { sanitizePreview as installSanitizedPreview } from "@elef/client/sanitiz
 import { markProjectionBlocksReadOnly } from "./projection_editability.js"
 import { markStage } from "./stage_marks.js"
 
+const SAFE_IMAGE_ACCEPT = ".avif,.bmp,.gif,.heic,.heif,.jpeg,.jpg,.png,.tif,.tiff,.webp,image/avif,image/bmp,image/gif,image/heic,image/jpeg,image/png,image/tiff,image/webp"
+
 const EDITOR_VIEW = `
   <section class="editor-shell" aria-label="Visual editor">
     <header class="editor-shell-header">
@@ -455,7 +457,10 @@ export function configureEditorKind(root: Element | null, kind: string, {
     ? `Edit directly on the page. Type / for blocks${documentLinksEnabled ? ", [[ for links" : ""}, or @ inside math.`
     : "Write in Markdown. Type / for blocks or @ inside math."
   ;(root.querySelector('[data-editor-view-target="mediaButton"]') as Element).textContent = isDocument ? "Add image" : "Add image or MP4"
-  ;(root.querySelector('[data-editor-view-target="mediaInput"]') as Element).setAttribute("accept", isDocument ? "image/*" : "image/*,video/mp4")
+  ;(root.querySelector('[data-editor-view-target="mediaInput"]') as Element).setAttribute(
+    "accept",
+    isDocument ? SAFE_IMAGE_ACCEPT : `${SAFE_IMAGE_ACCEPT},.mp4,video/mp4`
+  )
   const presentationTools = root.querySelector('[data-editor-view-target="presentationTools"]') as HTMLElement | null
   if (presentationTools) presentationTools.hidden = isDocument || !presentationEditingEnabled
   const slideOverview = root.querySelector('[data-editor-view-target="slideOverview"]') as HTMLElement | null

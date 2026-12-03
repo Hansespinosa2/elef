@@ -47,7 +47,7 @@ export function createMediaFetch({ invoke, fetchImpl = globalThis.fetch.bind(glo
           // hint separately and let Rust verify it against the file signature.
           "x-elef-declared-media-type": file.type || "application/octet-stream",
           "x-elef-work-id": workFolderId,
-          "x-elef-filename": file.name || "image",
+          "x-elef-filename": encodeURIComponent(file.name || "image"),
           "x-elef-fit": init.body.get("fit") || "contain"
         }
       })
