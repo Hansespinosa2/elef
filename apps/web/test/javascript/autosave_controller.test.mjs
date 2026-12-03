@@ -4585,6 +4585,70 @@ test("explicit shared-draft recovery applies and verifies the tab draft before d
   assert.deepEqual(status, ["Recovering previous draft…", "Recovered unsent changes"])
 })
 
+test("explicit recovery verifies the destination before applying or retiring its source", async () => {
+  const session = {}
+  const tabKey = "document:new:/documents/new:tab-1"
+  const sharedKey = "document:new:/documents/new:shared"
+  const sharedRecord = {
+    key: sharedKey,
+    snapshot: "# Shared draft",
+    values: ["# Shared draft"],
+    updatedAt: Date.now()
+  }
+  const competingTarget = {
+    key: tabKey,
+    snapshot: "# Different tab draft",
+    values: ["# Different tab draft"],
+    updatedAt: Date.now() + 1
+  }
+  const records = new Map([[sharedKey, sharedRecord]])
+  const sourceField = { name: "document[source]", value: "" }
+  const target = { hidden: false, disabled: false }
+  const status = []
+  let destinationReads = 0
+  let deletes = 0
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    active: true,
+    flow: session,
+    isNewWork: true,
+    localDraftKey: tabKey,
+    sharedLegacyLocalDraftKey: sharedKey,
+    database: Promise.resolve(null),
+    element: { inert: false, querySelector: () => null },
+    fieldTargets: [sourceField],
+    hasSharedDraftRecoveryTarget: true,
+    sharedDraftRecoveryTarget: target,
+    snapshot: () => sourceField.value,
+    readDraft: async key => {
+      if (key === tabKey) {
+        destinationReads += 1
+        return records.get(key) || null
+      }
+      return records.get(key) || null
+    },
+    writeDraftInOrder: async record => {
+      records.set(record.key, record)
+      records.set(tabKey, competingTarget)
+      return true
+    },
+    deleteDraft: async () => { deletes += 1; return true },
+    setStatus: text => status.push(text)
+  })
+
+  const recovered = await controller.recoverSharedDraft({ preventDefault() {} })
+
+  assert.equal(recovered, false)
+  assert.equal(destinationReads, 1, "recovery re-reads the tab destination after its write completes")
+  assert.equal(sourceField.value, "", "a competing destination is never applied to the form")
+  assert.equal(records.get(sharedKey), sharedRecord, "the shared source remains available after verification fails")
+  assert.equal(records.get(tabKey), competingTarget)
+  assert.equal(deletes, 0)
+  assert.equal(target.hidden, false)
+  assert.equal(target.disabled, false)
+  assert.deepEqual(status, ["Recovering previous draft…", "Draft recovery failed; the saved draft is still available."])
+})
+
 test("a form edit before shared-draft application leaves the source recoverable", async () => {
   const session = {}
   const tabKey = "document:new:/documents/new:tab-1"
