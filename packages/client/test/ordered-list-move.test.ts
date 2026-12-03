@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { history, undo } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
 import { EditorState } from "@codemirror/state"
+import { renderMarkdownBlock } from "@elef/renderer/projection"
 import { moveOrderedListItems } from "../src/features/editor/ordered_list_move.js"
 
 function editor(doc: string, anchor: number, head = anchor) {
@@ -75,9 +76,14 @@ test("the blank line for an empty first item uses the original line separator", 
 })
 
 test("literal fenced code whitespace survives a change in marker width", () => {
-  const doc = "9. First\n\n   ```\n    \n   \ttext\n   ```\n10. Second"
+  const doc = "9. First\n\n   ```\n    \n   \ttext\n   \t\tmore\n   ```\n10. Second"
   const move = moveOrderedListItems(editor(doc, 3), 1)
-  assert.equal(move?.newDoc.toString(), "9. Second\n10. First\n\n    ```\n     \n     text\n    ```")
+  assert.ok(move)
+  const moved = move.newDoc.toString()
+  assert.equal(moved, "9. Second\n10. First\n\n    ```\n     \n    \ttext\n    \t\tmore\n    ```")
+  const code = (source: string) => renderMarkdownBlock(source).match(/<code[^>]*>([\s\S]*?)<\/code>/)?.[1]
+  assert.ok(code(doc)?.includes("\t\tmore"))
+  assert.equal(code(moved), code(doc))
 })
 
 test("a caret in nested indentation moves the nested item", () => {

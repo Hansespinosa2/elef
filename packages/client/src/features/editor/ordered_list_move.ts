@@ -156,9 +156,11 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
               structuralEnd++
               structuralWidth = countColumn(line.text.slice(0, structuralEnd), 4) - prefixWidth
             }
-            // Moving across tab stops must preserve the relative columns of
-            // the remaining indentation, including indentation before code.
-            if ((newStart - oldStart) % 4 !== 0 && line.text.slice(structuralEnd, end).includes("\t")) {
+            // Expand tabs that affect Markdown indentation. Inside a fence,
+            // tabs after the item's indent are part of the code itself.
+            if ((newStart - oldStart) % 4 !== 0 &&
+                line.text.slice(structuralEnd, end).includes("\t") &&
+                !isFenceContent(state, tree.resolve(line.from + end, end === line.length ? -1 : 1), number)) {
               structuralEnd = end
               structuralWidth = width
             }
@@ -236,6 +238,16 @@ function contentColumn(line: string, markerEnd: number): number {
 
 function leadingWhitespace(text: string): string {
   return /^[ \t]*/.exec(text)?.[0] ?? ""
+}
+
+function isFenceContent(state: EditorState, node: MarkdownNode, lineNumber: number): boolean {
+  for (let parent: MarkdownNode | null = node; parent; parent = parent.parent) {
+    if (parent.name !== "FencedCode") continue
+    const closing = parent.lastChild
+    return lineNumber > state.doc.lineAt(parent.from).number &&
+      !(closing?.name === "CodeMark" && state.doc.lineAt(closing.from).number === lineNumber)
+  }
+  return false
 }
 
 function afterQuotes(line: string, depth: number): number | null {
