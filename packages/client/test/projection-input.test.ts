@@ -275,6 +275,16 @@ test("alignVisibleOffset bridges DOM lagging the engine by invisible whitespace"
   assert.equal(alignVisibleOffset("a\nb", "ab", 2), 3);
 });
 
+test("projection aligners treat hidden comments as zero-width source gaps", () => {
+  const source = "a<!--x-->bc";
+  const visible = "abc";
+  assert.equal(alignVisibleOffset(source, visible, 2), source.indexOf("c"));
+  assert.equal(alignVisibleOffset(source, visible, visible.length), source.length);
+  assert.equal(alignVisibleOffset("<!--x-->abc", "abc", 0), "<!--x-->".length);
+  assert.equal(alignSourceOffset(source, visible, source.indexOf("c")), 2);
+  assert.equal(alignSourceOffset(source, visible, source.length), visible.length);
+});
+
 test("alignVisibleOffset maps text inside indented ordered list items", () => {
   const source = "- Parent\n  1. First\n  2. Second\n- Tail";
   const visible = "ParentFirstSecondTail";

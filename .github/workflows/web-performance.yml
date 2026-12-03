@@ -32,9 +32,9 @@ jobs:
         options: --health-cmd "pg_isready -U postgres -d elef_test" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           working-directory: apps/web
           bundler-cache: true
@@ -42,7 +42,7 @@ jobs:
         working-directory: apps/web
         run: bin/rails tailwindcss:build
       - name: Set up Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -105,7 +105,7 @@ jobs:
           bin/rails test test/performance/visual_pages_test.rb -n test_measure_visual_page_benchmarks
       - name: Preserve web performance report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: web-performance
           path: ${{ github.workspace }}/web-performance.json

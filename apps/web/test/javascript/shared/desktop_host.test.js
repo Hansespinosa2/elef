@@ -152,7 +152,7 @@ test("Rails and desktop consume the same client-owned save state machine", () =>
 
 test("Rails and desktop share one sanitized preview insertion path", () => {
   assert.match(editorView, /import \{ sanitizePreview as installSanitizedPreview \} from "@elef\/client\/sanitize"/)
-  assert.match(importmap, /pin "@elef\/client\/sanitize", to: "client\/dist\/sanitize\.js"/)
+  assert.match(importmap, /pin "@elef\/client\/sanitize", to: "sanitize\.js"/)
   assert.doesNotMatch(importmap, /preview-sanitizer/)
   assert.equal((rootPackage.imports || {})["#elef/preview-sanitizer"], undefined)
   assert.doesNotMatch(build, /preview-sanitizer/)
@@ -305,8 +305,8 @@ test("structural source operations commit through the bound session", async () =
   // A native cross-block selection is one precise ranged edit, rather
   // than a whole-buffer structural replacement. Admit that exact route
   // separately and retain the existing guard on every other direct call.
-  const crossBlockPatch = "editor.replaceRange(ranged.insert, ranged.from, ranged.to)"
-  assert.equal(clientEditor.split(crossBlockPatch).length - 1, 1)
+  const crossBlockPatch = /const safeEdit = preserveProjectionComments\(editor\.value, ranged\)\n      this\.pendingCaretRestore = \{ sourceOffset: safeEdit\.from \+ \(safeEdit\.insertedLength \?\? ranged\.insert\.length\), preferredBlockId: null \}\n      editor\.replaceRange\(safeEdit\.insert, safeEdit\.from, safeEdit\.to\)/
+  assert.equal(clientEditor.match(crossBlockPatch)?.length || 0, 1)
   assert.equal((clientEditor.replace(crossBlockPatch, "").match(/\.replaceRange\(/g) || []).length, 4)
   assert.match(visualEditor, /new DocumentEditor\(/)
   assert.equal((documentEditor.match(/\.commitSource\(/g) || []).length, 3)
@@ -342,10 +342,20 @@ test("Rails and desktop resolve the same Art source semantics", async () => {
     read("packages/work-model/package.json")
   ])
   assert.match(documentMap, /from "\.\/art_source\.js"/)
-  assert.match(importmap, /pin "@elef\/work-model\/art-source", to: "work-model\/dist\/art-source\.js"/)
+  assert.match(importmap, /pin "@elef\/work-model\/art-source", to: "art-source\.js"/)
   assert.equal(JSON.parse(workModelManifest).exports["./art-source"].default, "./dist/art-source.js")
   assert.ok(build.includes("workspaceMatch"), "desktop build resolves workspace @elef subpaths")
   assert.ok(build.includes("manifest.exports?.[subpath]"), "desktop build follows package export maps")
+})
+
+test("openWorkNow restores library visibility if opening a work fails", async () => {
+  const openStart = application.indexOf("async function openWorkNow(")
+  const openEnd = application.indexOf("async function renameWork(", openStart)
+  const openBody = application.slice(openStart, openEnd)
+  const catchIndex = openBody.indexOf("} catch (error) {")
+  assert.ok(catchIndex > 0)
+  const catchBody = openBody.slice(catchIndex)
+  assert.match(catchBody, /restoreLibrary\(\)/)
 })
 
 test("desktop image paste and file drop reach the shared media controller", async () => {

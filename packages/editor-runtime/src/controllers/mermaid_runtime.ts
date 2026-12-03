@@ -18,6 +18,5 @@ export {
   renderPythonBlock,
   renderPythonBlocks,
   mountPythonExecutionResult,
-  sanitizePythonSvg,
   sanitizePythonTable
 } from "@elef/client/editor"

@@ -94,6 +94,46 @@ test("quoted phrases match across line breaks", async () => {
   assert.deepEqual(titles(result), ["Survey Notes"])
 })
 
+test("search hides Markdown comments while retaining literal code examples", async () => {
+  const folders = [folder({ id: "1", name: "Draft Notes", modified_ms: 1 })]
+  const { host } = hostWith({
+    folders,
+    graph: [{
+      id: "1",
+      source: "# Visible\n\n<!--\n# HiddenHeadingToken\n\nConfidentialBodyToken\n-->\n\n```markdown\n<!-- CodeExampleToken -->\n```",
+    }],
+  })
+  for (const query of ["HiddenHeadingToken", "ConfidentialBodyToken"]) {
+    const result = await host.search.search({ requestId: `req-hidden-${query}`, query })
+    assert.deepEqual(result.hits, [])
+  }
+  const codeResult = await host.search.search({ requestId: "req-code-comment", query: "CodeExampleToken" })
+  assert.deepEqual(titles(codeResult), ["Draft Notes"])
+  assert.ok(codeResult.hits[0].excerpt.includes("CodeExampleToken"))
+})
+
+test("search results sanitize comments from source-derived titles", async () => {
+  const folders = [folder({ id: "1", name: "VisibleTitle <!-- HiddenTitleToken -->", modified_ms: 1 })]
+  const { host } = hostWith({
+    folders,
+    graph: [{ id: "1", source: "# VisibleTitle <!-- HiddenTitleToken -->" }],
+  })
+  const hidden = await host.search.search({ requestId: "req-hidden-title", query: "HiddenTitleToken" })
+  assert.deepEqual(hidden.hits, [])
+  const visible = await host.search.search({ requestId: "req-visible-title", query: "VisibleTitle" })
+  assert.equal(visible.hits[0].work.title, "VisibleTitle")
+})
+
+test("search uses the shared UTF-8 byte limit for oversized commented sources", async () => {
+  const source = `${"界".repeat(18_000_000)}<!-- hidden --> VisibleOverflowToken`
+  const { host } = hostWith({
+    folders: [folder({ id: "1", name: "Large source", modified_ms: 1 })],
+    graph: [{ id: "1", source }],
+  })
+  const result = await host.search.search({ requestId: "req-large-utf8", query: "VisibleOverflowToken" })
+  assert.deepEqual(result.hits, [])
+})
+
 test("matches ignore diacritics and case", async () => {
   const folders = [folder({ id: "1", name: "Café au Lait Report", modified_ms: 1 })]
   const { host } = hostWith({

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { performance } from "node:perf_hooks"
-import { buildEditorStructure } from "../src/index.js"
+import { buildEditorStructure } from "./support/markdown.js"
 
 test("ART-ARCH-SHARED-MAP: Art source ownership and loose-list block mapping share one binding", () => {
   const source = ":::art\r\n:::align{center}\r\n- Lead\r\n\r\n  Body\r\n- Second"

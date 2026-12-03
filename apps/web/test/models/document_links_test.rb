@@ -22,6 +22,30 @@ class DocumentLinksTest < ActiveSupport::TestCase
       DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
   end
 
+  test "link rewriting preserves comments within source tokens" do
+    source = "See [[Ta<!-- draft -->rget]] and [[Other]]."
+
+    assert_equal "See [[Ta<!-- draft -->rget]] and [[Renamed]].",
+      DocumentLinks::Parser.rewrite(source, "Other", "Renamed")
+    assert_equal "See [[<!-- draft -->Renamed]] and [[Other]].",
+      DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
+  end
+
+  test "link rewriting accepts comments between the opening brackets" do
+    source = "[<!-- note -->[Target]]"
+
+    assert_equal "[[<!-- note -->Renamed]]",
+      DocumentLinks::Parser.rewrite(source, "Target", "Renamed")
+  end
+
+  test "rewriting preserves link titles and only retains recognized comments" do
+    rewritten = DocumentLinks::Parser.rewrite("[[Target]<!-- note -->]", "Target", "Renamed")
+    assert_equal "Renamed", DocumentLinks::Parser.parse(rewritten).sole.title
+    escaped = '[[Target \\<!-- literal -->]]'
+    assert_equal "Target \\<!-- literal -->", DocumentLinks::Parser.parse(escaped).sole.title
+    assert_equal escaped, DocumentLinks::Parser.rewrite(escaped, "Target", "Renamed")
+  end
+
   test "rewrites only exact document titles outside code" do
     source = "[[Old title]] [[Old title extended]] `[[Old title]]`\n\n```\n[[Old title]]\n```"
 
@@ -45,6 +69,14 @@ class DocumentLinksTest < ActiveSupport::TestCase
     assert_includes html, %(href="/documents/#{target.id}")
     assert_includes html, %(class="document-link unresolved")
     assert_includes html, "<code>[[Target]]</code>"
+  end
+
+  test "renders projected Markdown and document links without projecting twice" do
+    target = Document.create!(title: "Target", source: "# Target")
+    html = DocumentLinks::Renderer.render("<!--visible--> [[Target]]", documents: [target], projected: true)
+
+    assert_includes html, "&lt;!--visible--&gt;"
+    assert_includes html, %(href="/documents/#{target.id}")
   end
 
   test "renders links within the source work's workspace" do

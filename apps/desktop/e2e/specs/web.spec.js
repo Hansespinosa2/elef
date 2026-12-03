@@ -787,6 +787,10 @@ class WebEditorUi {
     )).toContain(text)
   }
 
+  async assertNoPreviewText(text) {
+    await expect(this.page.locator(".editor-projection.preview-pane")).not.toContainText(text)
+  }
+
   async waitForArtRoots(count) {
     await expect.poll(() => this.page.locator(".editor-projection [data-elef-art-root]").count()).toBe(count)
   }
@@ -797,6 +801,24 @@ class WebEditorUi {
     }).toBe(count)
   }
 
+  async runPythonBlock(index) {
+    const block = this.page.locator(".editor-projection .elef-python-block").nth(index)
+    const button = block.locator("button.elef-python-viewer-run-button")
+    await button.click({ timeout: 5_000 })
+    await expect.poll(() => button.textContent(), { timeout: 5_000 }).toMatch(/Running…|Run again|Try again/)
+    const state = async () => block.evaluate(element => ({
+      hasFrame: Boolean(element.querySelector(".elef-python-frame")),
+      processed: element.dataset.processed,
+      button: element.querySelector("button.elef-python-viewer-run-button")?.textContent || "",
+      error: element.querySelector(".elef-python-traceback")?.textContent || ""
+    }))
+    await expect.poll(state, { timeout: 15_000 }).toMatchObject({ processed: "true" })
+    const result = await state()
+    if (!result.hasFrame) {
+      throw new Error(`Python block ${index} failed to execute: ${result.error || `button=${result.button || "missing"}`}`)
+    }
+  }
+
   async readPythonBlockSemantics() {
     return this.page.locator(".editor-projection .elef-python-block").evaluateAll(blocks => blocks.map(block => {
       const activeFrame = block.querySelector(".elef-python-frame:not([hidden])") || block
@@ -805,10 +827,15 @@ class WebEditorUi {
         mode: block.classList.contains("elef-python-show-code") ? "run-show-code" : "run",
         processed: block.dataset.processed,
         hasCode: Boolean(block.querySelector(":scope > pre.elef-python-code")),
-        svgCount: activeFrame.querySelectorAll(".elef-python-figures svg").length,
+        svgCount: activeFrame.querySelectorAll(".elef-python-figures img.elef-python-svg").length,
         tableCount: activeFrame.querySelectorAll(".elef-python-dataframe-wrap table").length,
         stdout: activeFrame.querySelector(".elef-python-stdout")?.textContent || "",
-        sliderValue: sliderValue?.textContent || null
+        sliderValue: sliderValue?.textContent || null,
+        frames: [...block.querySelectorAll(".elef-python-frame")].map(frame => ({
+          value: frame.dataset.sliderValue || null,
+          hidden: frame.hidden,
+          stdout: frame.querySelector(".elef-python-stdout")?.textContent || ""
+        }))
       }
     }))
   }

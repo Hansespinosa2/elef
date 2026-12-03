@@ -13,6 +13,9 @@ module Source
         editor_map ||= Source::Document.editor_map(source.to_s.gsub(/\r\n?/, "\n"), source_name: source_name, mode: :document)
         mapped_blocks = editor_map.dig(:slides, 0, :blocks) || []
         mapped_content_blocks = mapped_blocks.reject { |mapped| mapped[:empty_placeholder] }
+        projected_mapped_markdown = Source::JavascriptRenderer.omit_markdown_comments_many(
+          mapped_content_blocks.map { |mapped| mapped[:markdown].to_s }
+        )
         empty_blocks = mapped_blocks.select { |mapped| mapped[:empty_placeholder] }
         mapped_regions = editor_map.dig(:slides, 0, :editable_regions) || []
         regions_by_block_id = mapped_regions.index_by { |region| region[:block_id] }
@@ -31,7 +34,13 @@ module Source
             empty_block_index += 1
           end
           region = regions_by_block_id[mapped&.dig(:id)]
-          valid_mapping = valid_editable_mapping?(mapped, region, block.markdown, editor_map[:source_length])
+          valid_mapping = valid_editable_mapping?(
+            mapped,
+            region,
+            projected_mapped_markdown[index].to_s,
+            block.markdown,
+            editor_map[:source_length]
+          )
           classes = position_classes(block.position)
           class_names = ["document-editor-block", classes].reject(&:blank?).join(" ")
           if valid_mapping
@@ -40,16 +49,23 @@ module Source
             attributes = %( class="#{ERB::Util.html_escape(class_names)}" contenteditable="false" aria-readonly="true")
           end
           render_source, caret_token = if valid_mapping && %w[list quote].include?(mapped[:kind])
-            editable_structured_render_source(mapped[:markdown], mapped[:kind])
+            editable_structured_render_source(block.markdown, mapped[:kind])
           else
             [block.markdown, nil]
           end
           rendered = if region&.dig(:empty_heading)
             "<h1><br></h1>"
           elsif block.art
-            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing")
+            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing", static_python_fence_lines: block.static_python_fence_lines)
           else
-            DocumentLinks::Renderer.render(render_source, documents: documents, workspace: workspace, media_resolver: media_resolver)
+            DocumentLinks::Renderer.render(
+              render_source,
+              documents: documents,
+              workspace: workspace,
+              media_resolver: media_resolver,
+              static_python_fence_lines: block.static_python_fence_lines,
+              projected: true
+            )
           end
           rendered = editable_media(rendered, block.markdown) if valid_mapping && mapped[:kind] == "image"
           if valid_mapping && !mapped[:art] && %w[list quote].include?(mapped[:kind])
@@ -67,20 +83,43 @@ module Source
       if slide.blocks.any? { |block| block.position || block.art }
         lines_by_content = {}
         source.to_s.lines.each_with_index { |line, line_index| lines_by_content[line.strip] ||= line_index + 1 }
+        editor_map ||= Source::Document.editor_map(source.to_s, source_name: source_name, mode: :document)
+        mapped_blocks = Array(editor_map.dig(:slides, 0, :blocks)).reject { |mapped| mapped[:empty_placeholder] }
+        projected_mapped_markdown = Source::JavascriptRenderer.omit_markdown_comments_many(
+          mapped_blocks.map { |mapped| mapped[:markdown].to_s }
+        )
         anchor_lines = source_anchor_lines(source)
         rendered = slide.blocks.map.with_index do |block, index|
           classes = position_classes(block.position)
-          line = lines_by_content[block.markdown.to_s.lines.first.to_s.strip] || anchor_lines[index] || 1
+          mapped = mapped_blocks[index]
+          mapped_line = if mapped && projected_mapped_markdown[index] == block.markdown && mapped.dig(:range, :start).is_a?(Integer)
+            source_line_at_offset(source.to_s, mapped[:range][:start])
+          end
+          line = mapped_line || lines_by_content[block.markdown.to_s.lines.first.to_s.strip] || anchor_lines[index] || 1
           content = if block.art
-            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing")
+            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing", static_python_fence_lines: block.static_python_fence_lines)
           else
-            DocumentLinks::Renderer.render(block.markdown, documents: documents, workspace: workspace, media_resolver: media_resolver)
+            DocumentLinks::Renderer.render(
+              block.markdown,
+              documents: documents,
+              workspace: workspace,
+              media_resolver: media_resolver,
+              static_python_fence_lines: block.static_python_fence_lines,
+              projected: true
+            )
           end
           %(<div class="document-block #{classes}" data-source-anchor="line-#{line}" data-source-line="#{line}">#{content}</div>)
         end.join.html_safe
       else
         annotate_source_anchors(
-          DocumentLinks::Renderer.render(slide.markdown, documents: documents, workspace: workspace, media_resolver: media_resolver),
+          DocumentLinks::Renderer.render(
+            slide.markdown,
+            documents: documents,
+            workspace: workspace,
+            media_resolver: media_resolver,
+            static_python_fence_lines: slide.static_python_fence_lines,
+            projected: true
+          ),
           source
         )
       end
@@ -109,9 +148,15 @@ module Source
       line ? line + 1 : source_anchor_lines(source)[offset] || 1
     end
 
-    def valid_editable_mapping?(mapped, region, markdown, source_length)
+    def source_line_at_offset(source, utf16_offset)
+      utf16 = source.encode("UTF-16LE")
+      character_offset = Source::Document.char_offset(utf16, utf16_offset)
+      source[0...character_offset].scan(/\r\n|\r|\n/).length + 1
+    end
+
+    def valid_editable_mapping?(mapped, region, mapped_markdown, rendered_markdown, source_length)
       return false unless mapped && region && region[:editable]
-      return false unless mapped[:markdown] == markdown && mapped[:editable_region_id] == region[:id]
+      return false unless mapped_markdown == rendered_markdown && mapped[:editable_region_id] == region[:id]
       return false unless region[:block_id] == mapped[:id]
 
       range = region[:content_range]
@@ -127,12 +172,14 @@ module Source
       classes.join(" ")
     end
 
-    def render_art(markdown, documents:, media_resolver:, host_mode:)
+    def render_art(markdown, documents:, media_resolver:, host_mode:, static_python_fence_lines: [])
       Source::Renderer.render_art_block(
         markdown,
         host_mode: host_mode,
         media_resolver: media_resolver,
-        document_nodes: DocumentLinks::Renderer.javascript_document_nodes(Array(documents))
+        document_nodes: DocumentLinks::Renderer.javascript_document_nodes(Array(documents)),
+        static_python_fence_lines: static_python_fence_lines,
+        projected: true
       )
     end
 
