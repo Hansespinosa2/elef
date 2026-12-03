@@ -536,12 +536,14 @@ p.release-state ::selection { background-color: var(--oradia-vim-selection); col
   }
   .library-rail {
     border-right: 0;
-    height: auto;
     max-height: none;
     padding: 0 0 1rem;
     position: static;
   }
-  .library-rail .library-browser {
+  :where(body:not([data-desktop-view])) .library-rail {
+    height: auto;
+  }
+  :where(body:not([data-desktop-view])) .library-rail .library-browser {
     overflow: visible;
   }
   .library-arc-shell .library-quickstart {
@@ -570,7 +572,8 @@ p.release-state ::selection { background-color: var(--oradia-vim-selection); col
 .editor-library-drawer[hidden] {
   display: none;
 }
-.editor-library-drawer .library-rail-toggle {
+.editor-library-drawer .library-rail-toggle,
+body[data-desktop-sidebar="open"] #library-view .library-rail-toggle {
   display: none;
 }
 @media (min-width: 1024px) {
@@ -588,39 +591,54 @@ p.release-state ::selection { background-color: var(--oradia-vim-selection); col
   position: static;
 }
 .editor-library-drawer .library-arc-shell,
-body[data-desktop-view="editor"][data-desktop-sidebar="open"] #library-view .library-arc-shell {
+body[data-desktop-sidebar="open"] #library-view .library-arc-shell {
   display: block;
   min-height: 0;
 }
 .editor-library-drawer .library-arc-shell.is-rail-collapsed .library-rail-wrap,
 .editor-library-drawer .library-arc-shell.is-rail-collapsed .library-rail,
-body[data-desktop-view="editor"][data-desktop-sidebar="open"] #library-view .library-arc-shell.is-rail-collapsed .library-rail-wrap,
-body[data-desktop-view="editor"][data-desktop-sidebar="open"] #library-view .library-arc-shell.is-rail-collapsed .library-rail {
+body[data-desktop-sidebar="open"] #library-view .library-arc-shell.is-rail-collapsed :is(.library-rail-wrap, .library-rail) {
   display: flex;
 }
 .editor-library-drawer .library-quickstart,
-body[data-desktop-view="editor"][data-desktop-sidebar="open"] #library-view .library-quickstart {
+body[data-desktop-sidebar="open"] #library-view .library-quickstart {
   display: none;
 }
-body[data-desktop-view="editor"][data-desktop-sidebar="open"] .desktop-app-shell {
+body[data-desktop-sidebar="open"] {
+  --desktop-library-rail-width: min(18.5rem, 45vw);
+}
+body[data-desktop-sidebar="open"] .desktop-app-shell {
   align-items: stretch;
   display: grid;
   gap: 1.25rem;
-  grid-template-columns: 21rem minmax(0, 1fr);
+  grid-template-columns: var(--desktop-library-rail-width) minmax(0, 1fr);
   min-height: calc(100vh - 4.5rem);
 }
-body[data-desktop-view="editor"][data-desktop-sidebar="open"] #library-view .library-rail {
-  height: calc(100vh - 5rem);
+body[data-desktop-sidebar="open"] #work-view {
+  grid-column: 2;
 }
 body.is-editing-source .editor-library-drawer {
   height: 100vh;
   top: 0;
 }
-body.is-editing-source[data-desktop-view="editor"][data-desktop-sidebar="open"] .desktop-app-shell {
-  gap: 0;
-  min-height: 100vh;
-}
-body.is-editing-source[data-desktop-view="editor"][data-desktop-sidebar="open"] #library-view .library-rail {
-  height: 100vh;
-  top: 0;
+@media screen {
+  /* Pass the source editor's available height through the Library mount to
+     its scrollable list. The toolbar can wrap or collapse independently. */
+  body.is-editing-source[data-desktop-sidebar="open"] .desktop-app-shell {
+    gap: 0;
+    grid-template-rows: minmax(0, 1fr);
+    min-height: 0;
+  }
+  body.is-editing-source[data-desktop-sidebar="open"] :is(
+    #library-view, #library-view-mount, #library-view-mount > [data-elef-shell], #library-view .library-arc-shell
+  ) {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  body.is-editing-source[data-desktop-sidebar="open"] #library-view .library-rail {
+    flex: 1;
+    height: auto;
+    min-height: 0;
+    position: static;
+  }
 }

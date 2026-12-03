@@ -607,7 +607,7 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
           </section>
         </aside>
 
-        {popoverWork !== null && !railCollapsed ? (
+        {popoverWork !== null ? (
           <div className="library-hover-popover" role="region" aria-label="First-page preview">
             <div className="library-hover-popover-head">
               <div>
