@@ -77,7 +77,7 @@ test("the blank line for an empty first item uses the original line separator", 
 test("literal fenced code whitespace survives a change in marker width", () => {
   const doc = "9. First\n\n   ```\n    \n   \ttext\n   ```\n10. Second"
   const move = moveOrderedListItems(editor(doc, 3), 1)
-  assert.equal(move?.newDoc.toString(), "9. Second\n10. First\n\n    ```\n     \n    \ttext\n    ```")
+  assert.equal(move?.newDoc.toString(), "9. Second\n10. First\n\n    ```\n     \n     text\n    ```")
 })
 
 test("a caret in nested indentation moves the nested item", () => {
@@ -123,4 +123,27 @@ test("moving a list near the start of a large document uses the parsed list", ()
   const trailing = "\n\n" + "Some paragraph content.\n\n".repeat(30000)
   const state = editor("1. Alpha\n2. Bravo" + trailing, 3)
   assert.equal(moveOrderedListItems(state, 1)?.newDoc.toString(), "1. Bravo\n2. Alpha" + trailing)
+})
+
+test("reordering preserves a standalone paragraph after a list item heading", () => {
+  const doc = "1. Alpha\n2. # Bravo\nOutside"
+  assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(),
+    "1. # Bravo\n2. Alpha\n\nOutside")
+})
+
+test("trailing spaces on an empty marker do not count as structural padding", () => {
+  const doc = "1.  \n   - child\n10. Bravo"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)?.newDoc.toString(),
+    "1.  Bravo\n10.  \n    - child")
+})
+
+test("continuation indentation keeps its relative width across tab stops", () => {
+  const doc = "9. # Alpha\n   \tparagraph\n10. Bravo"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)?.newDoc.toString(),
+    "9. Bravo\n10. # Alpha\n     paragraph")
+})
+
+test("a quoted separator uses the ordinary line move", () => {
+  const doc = "> 1. Alpha\n> 2. Bravo\n>\n> # Heading"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("\n>\n") + 2), 1), null)
 })

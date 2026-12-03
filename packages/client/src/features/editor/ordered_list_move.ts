@@ -27,6 +27,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
 
   const itemAt = (position: number, side: -1 | 1) => {
     const line = state.doc.lineAt(position)
+    if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return null
     if (side > 0) {
       // Resolve an indentation caret against the marker on its own line.
       const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
@@ -155,6 +156,12 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
               structuralEnd++
               structuralWidth = countColumn(line.text.slice(0, structuralEnd), 4) - prefixWidth
             }
+            // Moving across tab stops must preserve the relative columns of
+            // the remaining indentation, including indentation before code.
+            if ((newStart - oldStart) % 4 !== 0 && line.text.slice(structuralEnd, end).includes("\t")) {
+              structuralEnd = end
+              structuralWidth = width
+            }
             indentChanges.push({
               from: line.from + quoteEnd - entry.marker.to,
               to: line.from + structuralEnd - entry.marker.to,
@@ -190,6 +197,20 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     }
     changes.push({ from: slot.marker.to, to: slot.end, insert })
     shift += insert.length - (slot.end - slot.marker.to)
+
+    if (!siblingItem(slot.item, 1)) {
+      let following = slot.item.parent?.nextSibling
+      while (following?.name === "QuoteMark") following = following.nextSibling
+      const lastLine = state.doc.lineAt(slot.end)
+      if (following?.name === "Paragraph" && state.doc.lineAt(following.from).number === lastLine.number + 1) {
+        // A paragraph following the list could become a lazy continuation
+        // after a heading or another non-paragraph item moves away.
+        const quoteEnd = slotPrefix.lastIndexOf(">") + 1
+        const separator = state.toText(state.lineBreak + slotPrefix.slice(0, quoteEnd))
+        changes.push({ from: lastLine.to, insert: separator })
+        shift += separator.length
+      }
+    }
   }
 
   return state.update({
@@ -209,7 +230,8 @@ function contentColumn(line: string, markerEnd: number): number {
   const paddingWidth = countColumn(line.slice(0, markerEnd + padding.length), 4) - markerColumn
   const quote = line.lastIndexOf(">", markerEnd)
   const quoteEnd = quote < 0 ? 0 : quote + (/^[ \t]/.test(line.slice(quote + 1)) ? 2 : 1)
-  return markerColumn - countColumn(line.slice(0, quoteEnd), 4) + (paddingWidth >= 1 && paddingWidth <= 4 ? paddingWidth : 1)
+  const structuralPadding = line.slice(markerEnd).trim() && paddingWidth >= 1 && paddingWidth <= 4 ? paddingWidth : 1
+  return markerColumn - countColumn(line.slice(0, quoteEnd), 4) + structuralPadding
 }
 
 function leadingWhitespace(text: string): string {
