@@ -1,4 +1,4 @@
-import { ensureSyntaxTree, syntaxTree } from "@codemirror/language"
+import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language"
 import { ChangeSet, countColumn, EditorSelection, Prec } from "@codemirror/state"
 import type { EditorState, Transaction } from "@codemirror/state"
 import { keymap } from "@codemirror/view"
@@ -23,7 +23,9 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   const parsed = syntaxTree(state)
   const target = Math.min(state.doc.length, to + 2048)
   const tree = parsed.length >= target ? parsed : ensureSyntaxTree(state, target)
-  if (!tree) return null
+  // Without enough syntax to identify the item and its neighbor, a raw
+  // line move could separate a marker from its continuation.
+  if (!tree) return state.facet(language) ? state.update() : null
 
   const itemAt = (position: number, side: -1 | 1) => {
     const line = state.doc.lineAt(position)

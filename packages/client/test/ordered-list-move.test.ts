@@ -2,12 +2,17 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { history, undo } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
+import { syntaxTree } from "@codemirror/language"
 import { EditorState } from "@codemirror/state"
 import { renderMarkdownBlock } from "@elef/renderer/projection"
+import { elefMetadata } from "../src/features/editor/engine.js"
 import { moveOrderedListItems } from "../src/features/editor/ordered_list_move.js"
+import { elefMath } from "../src/features/editor/source_highlighting.js"
+
+const markdownSupport = markdown({ extensions: [elefMetadata, elefMath] })
 
 function editor(doc: string, anchor: number, head = anchor) {
-  return EditorState.create({ doc, selection: { anchor, head }, extensions: [markdown(), history()] })
+  return EditorState.create({ doc, selection: { anchor, head }, extensions: [markdownSupport, history()] })
 }
 
 test("moving an ordered item changes its source marker and keeps the caret and undo", () => {
@@ -68,7 +73,7 @@ test("the blank line for an empty first item uses the original line separator", 
   const state = EditorState.create({
     doc: "Intro\r\n1. Alpha\r\n2.",
     selection: { anchor: 10 },
-    extensions: [markdown(), EditorState.lineSeparator.of("\r\n")]
+    extensions: [markdownSupport, EditorState.lineSeparator.of("\r\n")]
   })
   const move = moveOrderedListItems(state, 1)
   assert.equal(move?.state.sliceDoc(), "Intro\r\n\r\n1.\r\n2. Alpha")
@@ -152,4 +157,21 @@ test("continuation indentation keeps its relative width across tab stops", () =>
 test("a quoted separator uses the ordinary line move", () => {
   const doc = "> 1. Alpha\n> 2. Bravo\n>\n> # Heading"
   assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("\n>\n") + 2), 1), null)
+})
+
+test("item moves carry Elef math and metadata blocks with the item", () => {
+  const first = "First\n\n   $$\n   x + y\n   $$\n\n   ::: note"
+  const doc = `1. ${first}\n2. Second`
+  assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(), `1. Second\n2. ${first}`)
+})
+
+test("an unfinished Markdown parse cannot fall through to a raw line move", ({ mock }) => {
+  let time = Date.now()
+  mock.method(Date, "now", () => (time += 100))
+  const prefix = "A paragraph.\n\n".repeat(5000)
+  const doc = prefix + "1. Alpha\n   continuation\n2. Bravo"
+  const caret = doc.indexOf("continuation")
+  const state = editor(doc, caret)
+  assert.ok(syntaxTree(state).length < caret)
+  assert.equal(moveOrderedListItems(state, 1)?.docChanged, false)
 })
