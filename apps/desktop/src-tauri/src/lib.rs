@@ -2,11 +2,13 @@ mod archives;
 mod assets;
 mod diagnostics;
 mod dialogs;
-mod error;
+pub mod error;
 mod exports;
 mod library;
 mod menus;
-mod printing;
+pub mod printing;
+#[cfg(target_os = "macos")]
+pub mod printing_macos;
 mod python_runtime;
 mod remote_images;
 mod single_instance;

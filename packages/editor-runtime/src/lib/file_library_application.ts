@@ -12,8 +12,8 @@ import { presentConflictDialog } from "./conflict_dialog.js"
 import { createRendererClient } from "./renderer_worker_client.js"
 import { applyDesktopFeatureFlags } from "./feature_flags.js"
 import { configureEditorKind, enableVisualModeFromInstalledPreview, renderEditorView } from "./editor_view.js"
-import { setupAppToolbar, ALL_PRINT_MARKERS, CREATE_WORK_EVENT, chordDisplay, clearPrintPageSizeStyle, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, pausePrintVideos, printMarkerClasses, printWorkKindForSourceFile, shortcutById, syncPrintPageSizeStyle } from "@elef/client"
-import type { ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand } from "@elef/client"
+import { setupAppToolbar, ALL_PRINT_MARKERS, CREATE_WORK_EVENT, chordDisplay, clearPrintPageSizeStyle, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, pausePrintVideos, printMarkerClasses, printWorkKindForSourceFile, shortcutById, suggestedPdfFilename, syncPrintPageSizeStyle } from "@elef/client"
+import type { DesktopPrintRequest, ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand, PrintDeliveryMode } from "@elef/client"
 
 interface OpenedEditor {
   setSelectionRange(anchor: number): void;
@@ -226,13 +226,15 @@ export async function flushDesktopPreviewForPrint(
 
 export interface DesktopPrintOptions {
   sourceFile: string | undefined | null;
+  mode?: PrintDeliveryMode;
+  filename?: string;
   getPreview: () => HTMLElement | null;
   getPreviewController: () => any;
   isStillActive: (preview?: HTMLElement | null, reader?: HTMLElement | null) => boolean;
   exitPresentation: () => Promise<void>;
   hasUnsavedChanges: () => boolean;
   flushSave: () => Promise<boolean>;
-  nativePrintWork: (() => Promise<any>) | null | undefined;
+  nativePrintWork: ((request: DesktopPrintRequest) => Promise<any>) | null | undefined;
   showNotice: (message: string, kind?: string) => void;
   settledTimeoutMs?: number;
 }
@@ -315,6 +317,7 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     // is safe; each preparation clears every marker first, then adds the
     // current kind pair, so switching work kinds leaves no stale marker.
     const printKind = printWorkKindForSourceFile(options.sourceFile)
+    const printMode: PrintDeliveryMode = options.mode === "dialog" ? "dialog" : "pdf"
     const printMarkers = printMarkerClasses(printKind)
     pausePrintVideos(preview)
     syncPrintPageSizeStyle(printKind)
@@ -347,9 +350,18 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     const nativePrintWork = typeof options.nativePrintWork === "function" ? options.nativePrintWork : null
     const printViaNative = nativePrintWork !== null
     if (nativePrintWork) {
-      await nativePrintWork()
-      documentPagesController?.armPrintInteractionRecovery?.()
-      frozenPreviewController?.armPrintInteractionRecovery?.()
+      const completed = await nativePrintWork({
+        kind: printKind,
+        mode: printMode,
+        filename: options.filename ?? suggestedPdfFilename(undefined, printKind),
+      })
+      if (completed === false) {
+        frozenPreviewController?.unfreezeForPrint?.()
+        documentPagesController?.unfreezeForPrint?.()
+      } else {
+        documentPagesController?.armPrintInteractionRecovery?.()
+        frozenPreviewController?.armPrintInteractionRecovery?.()
+      }
     } else {
       window.print()
       frozenPreviewController?.unfreezeForPrint?.()
@@ -359,7 +371,7 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     // it asserts this flag (native seam reached) instead of dialog pixels,
     // plus the marker set below (the render-time print state).
     if (typeof __ELEF_E2E__ !== "undefined" && __ELEF_E2E__) {
-      globalThis.__elefPrintResult = { native: printViaNative, kind: printKind }
+      globalThis.__elefPrintResult = { native: printViaNative, kind: printKind, mode: printMode }
     }
     return true
   } catch (error) {
@@ -1568,7 +1580,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
 
   let isPrintingWork = false
 
-  async function printCurrentWork(): Promise<void> {
+  async function printCurrentWork(mode: PrintDeliveryMode = "pdf"): Promise<void> {
     if (isPrintingWork) return
     const targetWork = activeWorkFolder
     if (!targetWork || elements.workView.hidden) {
@@ -1585,15 +1597,18 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     }
     isPrintingWork = true
     try {
+      const printKind = printWorkKindForSourceFile(targetWork.source_file)
       await executeDesktopPrint({
         sourceFile: targetWork.source_file,
+        mode,
+        filename: suggestedPdfFilename(targetWork.name, printKind),
         getPreview: () => document.querySelector("#desktop-preview") as HTMLElement | null,
         getPreviewController: () => elements.editorForm.previewController,
         isStillActive: stillActiveWork,
         exitPresentation,
         hasUnsavedChanges,
         flushSave,
-        nativePrintWork: typeof fileLibrary.printWork === "function" ? () => fileLibrary.printWork() : null,
+        nativePrintWork: typeof fileLibrary.printWork === "function" ? (request) => fileLibrary.printWork(request) : null,
         showNotice,
       })
     } catch (error) {
@@ -1740,7 +1755,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         kind,
         editions: [{
           edition: "draft",
-          onPdf: () => printCurrentWork(),
+          onPdf: () => printCurrentWork("pdf"),
           onExportPptx: () => exportPptxCurrentWork(),
           pdfOptionId: "print-work",
           pptxOptionId: "export-pptx",
@@ -1806,7 +1821,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       return elements.aboutDialog.showModal()
     }
     if (action === "start-presentation") return startPresentation()
-    if (action === "print") return printCurrentWork()
+    if (action === "print") return printCurrentWork("dialog")
   }
 
   shellElement<HTMLElement>("#choose-library").addEventListener("click", () => void chooseLibrary())

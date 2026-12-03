@@ -89,9 +89,10 @@ export {
   printMarkerClasses,
   printPageSizeCss,
   printWorkKindForSourceFile,
+  suggestedPdfFilename,
   syncPrintPageSizeStyle,
 } from "./features/export/print.js";
-export type { PrintWorkKind } from "./features/export/print.js";
+export type { DesktopPrintRequest, PrintDeliveryMode, PrintWorkKind } from "./features/export/print.js";
 export {
   presentationBlockAttributes,
   presentationBlockControls,

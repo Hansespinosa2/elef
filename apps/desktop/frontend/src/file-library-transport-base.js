@@ -16,11 +16,11 @@ export function createBaseFileLibraryTransport({ invoke, pptxSeams } = {}) {
     writeLibraryConfig: config => invoke("write_library_config", { config }),
     exportElef: id => invoke("export_elef", { id }),
     exportPptx: (workId, input) => pptxExport.exportPresentationPptx(workId, input),
-    // Desktop PDF delivery: the Rust print_work command opens
-    // the platform print dialog (Save as PDF on macOS, Print to File on
-    // Linux, Print to PDF on Windows). Script window.print() never reaches
+    // Desktop PDF delivery: the Rust print_work command handles direct Save PDF
+    // export on macOS (via WKWebView NSPrintOperation) and opens the configured
+    // platform print dialog for File -> Print. Script window.print() never reaches
     // that pipeline from the Tauri webviews, so it stays only a fallback.
-    printWork: () => invoke("print_work"),
+    printWork: payload => (payload ? invoke("print_work", payload) : invoke("print_work")),
     importElef: () => invoke("import_elef"),
     importOpenedElef: () => invoke("import_opened_elef"),
     resolveImportConflict: resolution => invoke("resolve_import_conflict", { resolution }),
