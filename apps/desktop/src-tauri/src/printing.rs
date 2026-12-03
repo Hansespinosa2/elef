@@ -2,7 +2,9 @@
 use std::fs::{self, File};
 #[cfg(any(target_os = "macos", test))]
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", test))]
+use std::path::PathBuf;
 
 #[cfg(any(target_os = "macos", test))]
 use local_store::CoreError;

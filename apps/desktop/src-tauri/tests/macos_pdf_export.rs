@@ -262,7 +262,7 @@ mod macos_test {
             // Count pixels that differ from corner background by > 20 in any channel.
             let bg = sample(2, 2);
             let mut ink_pixels = 0usize;
-            for chunk in pixels.chunks_exact(4) {
+            for chunk in pixels.as_chunks::<4>().0 {
                 let dr = (chunk[0] as i32 - bg.0 as i32).abs();
                 let dg = (chunk[1] as i32 - bg.1 as i32).abs();
                 let db = (chunk[2] as i32 - bg.2 as i32).abs();
