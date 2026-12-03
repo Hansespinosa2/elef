@@ -11,6 +11,7 @@ import {
   printMarkerClasses,
   printPageSizeCss,
   printWorkKindForSourceFile,
+  suggestedPdfFilename,
   syncPrintPageSizeStyle,
 } from "../src/features/export/print.js";
 
@@ -147,4 +148,12 @@ test("printPageSizeCss and syncPrintPageSizeStyle pin the unnamed @page rule per
 
   clearPrintPageSizeStyle(undefined);
   syncPrintPageSizeStyle("document", undefined);
+});
+
+test("suggestedPdfFilename sanitizes names and defaults by kind", () => {
+  assert.equal(suggestedPdfFilename("Manuscript", "document"), "Manuscript.pdf");
+  assert.equal(suggestedPdfFilename("Manuscript.pdf", "document"), "Manuscript.pdf");
+  assert.equal(suggestedPdfFilename("a/b:c", "presentation"), "a b c.pdf");
+  assert.equal(suggestedPdfFilename("   ", "document"), "document.pdf");
+  assert.equal(suggestedPdfFilename(null, "presentation"), "presentation.pdf");
 });

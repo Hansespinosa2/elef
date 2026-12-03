@@ -191,7 +191,7 @@ math[display="block"] mo {
   .document-print-pages .document-page-frame {
     aspect-ratio: auto;
     break-after: page;
-    height: 297mm;
+    height: 296.8mm;
     margin: 0;
     max-width: none;
     overflow: hidden;
@@ -211,7 +211,7 @@ math[display="block"] mo {
     border-radius: 0;
     box-shadow: none;
     break-after: auto;
-    height: 297mm;
+    height: 296.8mm;
     padding: 16mm;
     page-break-after: auto;
     position: static;
@@ -222,7 +222,7 @@ math[display="block"] mo {
     break-inside: auto;
     display: block;
     height: auto;
-    min-height: 297mm;
+    min-height: 296.8mm;
     overflow: visible;
     page-break-inside: auto;
   }
@@ -243,7 +243,7 @@ math[display="block"] mo {
   .presentation-print-slides { display: block; gap: 0; }
   .presentation-print-slides > .slide-frame { aspect-ratio: auto; break-after: page; height: 7.5in; overflow: hidden; page-break-after: always; width: 13.333in; }
   .presentation-print-slides > .slide-frame:last-child { break-after: auto; page-break-after: auto; }
-  .presentation-print .slide { border: 0; border-radius: 0; box-shadow: none; height: 7.5in; padding: 5rem; transform: none; width: 13.333in; }
+  .presentation-print .slide { border: 0; border-radius: 0; box-shadow: none; height: 7.5in; padding: 5rem; position: relative; transform: none; width: 13.333in; }
   .presentation-print .slide-frame.is-overflowing > .slide { outline: none; }
   .presentation-print .slide.is-overflowing::after { display: none; }
   .presentation-print video::-webkit-media-controls { display: none; }
