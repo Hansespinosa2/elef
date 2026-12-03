@@ -1,0 +1,18 @@
+
+Run options: --seed 33526
+
+# Running:
+
+Warning: The code in the `before_fork` block will not execute in the current Puma configuration. The `before_fork` block only executes in Puma's cluster mode. To fix this, either remove the `before_fork` call or increase Puma's worker count above zero. 
+Capybara starting Puma...
+* Version 8.1.3, codename: Puma Psychosis
+* Min threads: 0, max threads: 4
+* Listening on http://127.0.0.1:37131
+....
+
+Finished in 5.189156s, 0.7708 runs/s, 7.9011 assertions/s.
+4 runs, 41 assertions, 0 failures, 0 errors, 0 skips
+
+real	0m5.811s
+user	0m3.003s
+sys	0m0.993s

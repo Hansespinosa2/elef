@@ -1,0 +1,31 @@
+     1.2s  npm run build:packages
+     0.1s  ruby apps/web/test/scripts/check_pr_description_test.rb
+     0.0s  bash apps/web/test/scripts/personal_instance_test.sh
+     0.0s  bash apps/web/test/scripts/development_instance_test.sh
+     0.5s  ./node_modules/.bin/tsc -p packages/contracts/tsconfig.test.json
+     0.1s  node --test tests/host-conformance/conformance-fake.test.js
+     0.1s  node --test tests/spec/editor-markup-vocabulary.test.js
+     2.2s  npm run test:javascript
+     0.6s  npm test --prefix packages/work-model
+     0.4s  npm test --prefix packages/renderer
+     2.2s  ./node_modules/.bin/tsc --noEmit -p packages/client/tsconfig.test.json
+     0.8s  ./node_modules/.bin/tsc --noEmit -p packages/work-model/tsconfig.json
+     0.8s  ./node_modules/.bin/tsc --noEmit -p packages/renderer/tsconfig.json
+     2.7s  ./node_modules/.bin/tsc --noEmit -p packages/editor-runtime/tsconfig.json
+     4.4s  npm test --prefix packages/client
+     0.6s  npm test --prefix apps/desktop/frontend
+     0.3s  npm run test:unit --prefix apps/desktop/e2e
+     0.5s  npm run test:arch-package
+     0.1s  python3 apps/web/script/check_frontend_ownership.py
+     1.2s  python3 tooling/check_boundaries.py
+     0.3s  python3 tooling/check_boundaries.py --self-test
+     0.0s  python3 tooling/check_spec.py
+     0.1s  python3 tooling/ci_affected.py --self-test
+     0.1s  python3 tooling/ci_report.py --self-test
+     2.9s  cargo test --manifest-path Cargo.toml -p local-store --locked
+    22.1s  total (ceiling 180s)
+bin/check quick: PASS (22.1s)
+
+real	0m22.180s
+user	0m49.244s
+sys	0m9.165s
