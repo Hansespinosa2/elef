@@ -274,17 +274,21 @@ markdown.inline.ruler.before("escape", "elef_bracket_math", (state, silent) => {
   const source = state.src
   const start = state.pos
   if (source[start] === "\\" && source[start + 1] === "$" && !sourceIsEscaped(source, start)) {
-    if (silent) return true
-    const token = state.push("text", "", 0)
-    token.content = "\\$"
+    if (!silent) {
+      const token = state.push("text", "", 0)
+      token.content = "\\$"
+    }
     state.pos += 2
     return true
   }
   if (source[start] !== "\\") return false
   const math = mathSourceAt(source, start)
   if (!math) return false
+  if (silent) {
+    state.pos = math.end
+    return true
+  }
   const env = asRenderEnv(state.env)
-  if (silent) return true
   const token = state.push("html_inline", "", 0)
   token.content = renderMath(math.interior, math.display, math.open, math.close, env.chrome)
   state.pos = math.end
@@ -297,8 +301,11 @@ markdown.inline.ruler.after("backticks", "elef_math", (state, silent) => {
   if (source[start] !== "$") return false
   const math = mathSourceAt(source, start)
   if (!math) return false
+  if (silent) {
+    state.pos = math.end
+    return true
+  }
   const env = asRenderEnv(state.env)
-  if (silent) return true
   const token = state.push("html_inline", "", 0)
   token.content = renderMath(math.interior, math.display, math.open, math.close, env.chrome)
   state.pos = math.end
@@ -314,7 +321,10 @@ markdown.inline.ruler.after("backticks", "elef_wiki_link", (state, silent) => {
   const [targetText, displayText] = raw.split("|", 2)
   const target = (targetText || "").trim()
   if (!target || target.length > 200 || /[\u0000-\u001f]/.test(target) || !isLinkableDocumentTitle(target)) return false
-  if (silent) return true
+  if (silent) {
+    state.pos = close + 2
+    return true
+  }
 
   // collectMediaReferences parses with an empty env: link resolution is
   // optional there and every target stays unresolved, as in the retired JS.

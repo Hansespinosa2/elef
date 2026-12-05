@@ -65,6 +65,7 @@ Rails responses use a nonce-based Content Security Policy. Propshaft exposes bui
 | crates/local-store | Tauri-independent work folder discovery, manifests, safe writes, media, and .elef archives |
 | apps/desktop/src-tauri | Tauri commands, capability boundary, native menu/window integration, and application lifecycle |
 | apps/desktop/frontend/src | Tauri bootstrap and native adapters for file-library commands, editor transport, media, lifecycle, and updates |
+| apps/cli, bin/elef | Pure-Node CLI host (`check`, `render`, `init`, `add-asset`, `syntax`) consuming `@elef/work-model`, `@elef/renderer`, and Rails-owned stylesheets without browser or database dependencies |
 | apps/web/test/e2e/scenarios | Shared user flows run by the Playwright web runner and WebdriverIO Tauri runner |
 | apps/web/test/ | Rails model, service, request, JavaScript, architecture, and browser system tests |
 | .github/workflows | CI, desktop release packaging, and deployment automation |
@@ -134,7 +135,7 @@ Each mutable state has exactly one owner; anything else reads it through that ow
 
 Ask "which row owns the state or behavior?" and put the change there; add a host adapter only when a concrete platform capability differs.
 
-- **New Work syntax** (a directive, position rule, or boundary): `packages/work-model` (semantics + tests), `packages/renderer` (projection), both hosts inherit; never in a host or a host adapter.
+- **New Work syntax** (a directive, position rule, or boundary): `packages/work-model` (semantics + tests), `packages/renderer` (projection), interactive hosts and `apps/cli` inherit through public package exports; never in a host or a host adapter.
 - **New editor behavior** (a command, palette, or shortcut): `packages/client` feature slice behind the editor seam; the web Stimulus adapter and the Tauri adapter only mount it.
 - **New native capability** (a dialog, menu, or filesystem picker): `apps/desktop/frontend/src` adapter + Tauri command, capability-declared; the client receives values, never Tauri APIs.
 - **Web-only page or admin surface**: `apps/web/app/` (controller + view); shared styling only from `apps/web/app/assets`.

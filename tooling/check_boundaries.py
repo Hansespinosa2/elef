@@ -90,6 +90,7 @@ JS_EXCLUDED_PARTS = frozenset(
 
 # Scopes outside packages/ whose importers must still respect R2 (F9).
 DEEP_IMPORT_OUTSIDE_SCOPES = (
+    "apps/cli",
     "apps/web/test",
     "apps/desktop/e2e",
     "apps/web/app/javascript",

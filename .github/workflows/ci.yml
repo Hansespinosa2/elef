@@ -100,6 +100,8 @@ jobs:
         # client/renderer/editor-runtime form a build-time cycle, so the exact
         # bootstrap order inside `npm run build:packages` matters; call it whole.
         run: npm run build:packages
+      - name: Build the Elef CLI
+        run: npm run build --prefix apps/cli
       - name: Run the fast desktop unit tier
         run: |
           # Three in-job lanes, longest-first: the Rust compile starts before
@@ -142,6 +144,8 @@ jobs:
           elapsed=$((SECONDS - started))
           echo "Fast desktop test tier: ${elapsed}s (budget: 300s)"
           test "$elapsed" -lt 300
+      - name: Run Elef CLI typecheck and tests
+        run: ./node_modules/.bin/tsc --noEmit -p apps/cli/tsconfig.json && npm test --prefix apps/cli
 
   scan_ruby:
     if: github.event_name != 'push'
