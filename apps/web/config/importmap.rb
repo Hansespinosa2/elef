@@ -1,6 +1,8 @@
 # Pin npm packages by running ./bin/importmap
 
 pin "application"
+pin "draft_operation_order_client", to: "draft_operation_order_client.js", preload: false # recovery fallback ordering only
+pin "workers/draft_operation_order_worker", to: "workers/draft_operation_order_worker.js", preload: false # SharedWorker started only when IndexedDB fallback locking is required
 pin "bug_report_events", to: "bug_report_events.js"
 pin "@hotwired/turbo-rails", to: "turbo.min.js"
 pin "@hotwired/stimulus", to: "stimulus.min.js" # @3.2.2
@@ -45,6 +47,8 @@ pin "@elef/client/python-worker", to: "python-worker.js", preload: false # dedic
 pin "@elef/client/python-sandbox", to: "python-sandbox.js", preload: false # opaque-origin web frame that creates the isolated Python worker
 pin "host/rails-http-host", to: "host/rails-http-host.js", preload: false # client-shell pages only; fetch on mount
 pin "host/rails-authoring-settings-transport", to: "host/rails-authoring-settings-transport.js", preload: false # client-shell pages only; fetch on mount
+pin "host/rails-pptx-export", to: "host/rails-pptx-export.js", preload: false # Rails-owned form and CSRF edge for shared PPTX export
+pin "host/rails-media-persistence", to: "host/rails-media-persistence.js", preload: false # editor shell supplies unsaved-media persistence
 pin "bug_report_response", to: "bug_report_response.js"
 pin "@elef/work-model", to: "elef-work-model.js", preload: false # map barrel; open path uses style-vocab only, barrel fetches on demand
 pin "@elef/work-model/document-map", to: "document-map.js", preload: false # export/library paths only; open path uses style-vocab

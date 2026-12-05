@@ -127,7 +127,7 @@ module Presentations
         records = {}
 
         SAMPLES.each do |attributes|
-          record = Presentation.joins(:presentation_detail).find_by(presentation_details: { sample_id: attributes[:id] }) || Presentation.new
+          record = Presentation.with_sample_id(attributes[:id]).first || Presentation.new
           record.assign_attributes(
             sample_id: attributes[:id],
             title: attributes[:title],

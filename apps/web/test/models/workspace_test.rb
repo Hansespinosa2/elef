@@ -34,9 +34,12 @@ class WorkspaceTest < ActiveSupport::TestCase
     assert_equal "dark", workspace.theme
     assert_equal "technical", workspace.typography
 
-    workspace.update_style_defaults(theme: "invalid", typography: "invalid")
-    assert_equal Workspace::DEFAULT_THEME, workspace.reload.default_theme
-    assert_equal Workspace::DEFAULT_TYPOGRAPHY, workspace.default_typography
+    error = assert_raises(ActiveRecord::RecordInvalid) do
+      workspace.update_style_defaults(theme: "invalid", typography: "invalid")
+    end
+    assert_includes error.record.errors[:base], "Choose a valid workspace appearance."
+    assert_equal "dark", workspace.reload.default_theme
+    assert_equal "technical", workspace.default_typography
   end
 
   test "validates presence of name and slug and uniqueness of slug" do

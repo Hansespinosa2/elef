@@ -3,6 +3,7 @@ import { appendPageFragment } from "@elef/client"
 import { pointAtVisibleOffset, visibleOffsetAtPoint } from "./editor_caret.js"
 import { markStage } from "../lib/stage_marks.js"
 import { preserveSurfaceScroll } from "../lib/scroll_preservation.js"
+import { PrintFreezeListeners, type PrintFreezeOptions } from "../lib/print_freeze.js"
 
 interface DocumentPage {
   content: HTMLElement;
@@ -77,10 +78,36 @@ function now(): number {
 export default class extends Controller<HTMLElement> {
   static targets = ["surface"]
 
+  declare active: boolean
+  declare nextFlowId: number
+  declare nextCaretTargetId: number
+  declare paginationGeneration: number
+  declare probingDepth: number
+  declare openPage: DocumentPage | null
+  declare resizeFrame: number | null
+  declare reflowFrame: number | null
+  declare reflowTimer: ReturnType<typeof setTimeout> | null
+  declare paginatedOnce: boolean
+  declare firstPassWithoutFonts: boolean
+  declare resourceConnection: object | null
+  declare resourceTimer: ReturnType<typeof setTimeout> | null
+  declare watchedImages: Map<HTMLImageElement, () => void>
+  declare boundResize: () => void
+  declare form: Element | null
+  declare modeChangedHandler: () => void
+  declare boundFocusOut: () => void
+  declare resizeObserver: ResizeObserver | null
+  declare mutationObserver: MutationObserver | null
+  declare surfaceTarget: HTMLElement
+  declare pendingCaretRestore: CapturedCaret | null
+
   frozenForPrint = false
   pendingReflowWhileFrozen = false
-  private printUnfreezeCleanup: (() => void) | null = null
-  private printInteractionRecoveryCleanup: (() => void) | null = null
+  private readonly printFreezeListeners = new PrintFreezeListeners(
+    () => this.unfreezeForPrint(),
+    () => this.active,
+    () => this.frozenForPrint
+  )
 
   connect() {
     markStage("pages-connect")
@@ -181,7 +208,7 @@ export default class extends Controller<HTMLElement> {
     }
     this.watchSurfaceImages()
     if (!this.resourcesReady()) return
-    clearTimeout(this.resourceTimer)
+    if (this.resourceTimer !== null) clearTimeout(this.resourceTimer)
     this.resourceTimer = null
     this.paginate()
   }
@@ -229,10 +256,10 @@ export default class extends Controller<HTMLElement> {
     this.surfaceTarget.removeEventListener("focusout", this.boundFocusOut)
     this.resizeObserver?.disconnect()
     this.mutationObserver?.disconnect()
-    cancelAnimationFrame(this.resizeFrame)
-    cancelAnimationFrame(this.reflowFrame)
-    clearTimeout(this.reflowTimer)
-    clearTimeout(this.resourceTimer)
+    if (this.resizeFrame !== null) cancelAnimationFrame(this.resizeFrame)
+    if (this.reflowFrame !== null) cancelAnimationFrame(this.reflowFrame)
+    if (this.reflowTimer !== null) clearTimeout(this.reflowTimer)
+    if (this.resourceTimer !== null) clearTimeout(this.resourceTimer)
     this.resourceTimer = null
     for (const cleanup of this.watchedImages.values()) cleanup()
   }
@@ -250,7 +277,7 @@ export default class extends Controller<HTMLElement> {
       ))
       : null
 
-    const frames = [...this.surfaceTarget.querySelectorAll(".document-page-frame")] as HTMLElement[]
+    const frames = [...this.surfaceTarget.querySelectorAll<HTMLElement>(".document-page-frame")]
     frames.forEach((frame: HTMLElement) => {
       if (fittedWidth === null) frame.style.removeProperty("width")
       else frame.style.width = `${fittedWidth}px`
@@ -271,7 +298,7 @@ export default class extends Controller<HTMLElement> {
   }
 
   sourceModePreview(): Element | null {
-    if (this.form?.dataset.editorMode !== "source") return null
+    if ((this.form as HTMLElement | null)?.dataset.editorMode !== "source") return null
     return this.element.closest(".preview-pane")
   }
 
@@ -291,11 +318,11 @@ export default class extends Controller<HTMLElement> {
     }
     this.surfaceTarget.dataset.documentPagesSettled = "false"
     if (this.focusedEditable()) {
-      clearTimeout(this.reflowTimer)
+      if (this.reflowTimer !== null) clearTimeout(this.reflowTimer)
       this.reflowTimer = null
       return
     }
-    clearTimeout(this.reflowTimer)
+    if (this.reflowTimer !== null) clearTimeout(this.reflowTimer)
     this.reflowTimer = setTimeout(() => {
       this.reflowTimer = null
       if (!this.active) return
@@ -448,7 +475,7 @@ export default class extends Controller<HTMLElement> {
       ++this.paginationGeneration
     }
 
-    this.surfaceTarget.querySelectorAll(".document-page-frame.is-quiet, .document-page-frame.is-sealed").forEach((frame: HTMLElement) => {
+    this.surfaceTarget.querySelectorAll<HTMLElement>(".document-page-frame.is-quiet, .document-page-frame.is-sealed").forEach((frame) => {
       frame.classList.remove("is-quiet", "is-sealed")
     })
     if (this.surfaceTarget.dataset.documentPagesSettled !== "true") {
@@ -456,34 +483,15 @@ export default class extends Controller<HTMLElement> {
     }
   }
 
-  freezeForPrint(options: { armInteractionRecovery?: boolean } = {}): void {
+  freezeForPrint(options: PrintFreezeOptions = {}): void {
     this.unfreezeForPrint()
     if (!this.active) return
     this.frozenForPrint = true
-    if (typeof window === "undefined") return
-    const unfreeze = () => this.unfreezeForPrint()
-    window.addEventListener("afterprint", unfreeze, { once: true })
-    this.printUnfreezeCleanup = () => {
-      window.removeEventListener("afterprint", unfreeze)
-    }
-    if (options.armInteractionRecovery !== false) {
-      this.armPrintInteractionRecovery()
-    }
+    this.printFreezeListeners.arm(options)
   }
 
   armPrintInteractionRecovery(): void {
-    if (!this.active || !this.frozenForPrint || typeof window === "undefined") return
-    this.printInteractionRecoveryCleanup?.()
-    const unfreeze = () => this.unfreezeForPrint()
-    const interactionEvents = ["pointerdown", "keydown", "input", "focusin"] as const
-    interactionEvents.forEach((eventName) => {
-      window.addEventListener(eventName, unfreeze, { capture: true, once: true, passive: true })
-    })
-    this.printInteractionRecoveryCleanup = () => {
-      interactionEvents.forEach((eventName) => {
-        window.removeEventListener(eventName, unfreeze, { capture: true })
-      })
-    }
+    this.printFreezeListeners.armInteractionRecovery()
   }
 
   unfreezeForPrint(): void {
@@ -491,10 +499,7 @@ export default class extends Controller<HTMLElement> {
     const needsReflow = this.pendingReflowWhileFrozen
     this.frozenForPrint = false
     this.pendingReflowWhileFrozen = false
-    this.printInteractionRecoveryCleanup?.()
-    this.printInteractionRecoveryCleanup = null
-    this.printUnfreezeCleanup?.()
-    this.printUnfreezeCleanup = null
+    this.printFreezeListeners.dispose()
     if (wasFrozen && this.active) {
       this.resizeFrames()
       if (needsReflow) this.schedulePagination()
@@ -502,10 +507,15 @@ export default class extends Controller<HTMLElement> {
   }
 
   logicalBlocks(): HTMLElement[] {
-    const frames = [...this.surfaceTarget.children].filter((child) => child.classList.contains("document-page-frame"))
+    const frames = [...this.surfaceTarget.children].filter((child): child is HTMLElement =>
+      child instanceof HTMLElement && child.classList.contains("document-page-frame")
+    )
     const blocks = frames.length
-      ? frames.flatMap((frame) => [...frame.querySelector(".document-page-content").children])
-      : [...this.surfaceTarget.children]
+      ? frames.flatMap((frame) => {
+        const content = frame.querySelector<HTMLElement>(".document-page-content")
+        return content ? [...content.children] as HTMLElement[] : []
+      })
+      : [...this.surfaceTarget.children] as HTMLElement[]
 
     const logical: HTMLElement[] = []
     const positions = new Map<string, number>()
@@ -1401,7 +1411,7 @@ export default class extends Controller<HTMLElement> {
     let target = block
     let point = null
     if (caret.caretTargetId) {
-      const markedTargets = [...this.surfaceTarget.querySelectorAll("[data-document-page-caret-target]")]
+      const markedTargets = [...this.surfaceTarget.querySelectorAll<HTMLElement>("[data-document-page-caret-target]")]
       const matches = markedTargets.filter((element) => element.dataset.documentPageCaretTarget === caret.caretTargetId)
       markedTargets.forEach((element) => element.removeAttribute("data-document-page-caret-target"))
       // A split list item or quote paragraph clones the caret marker into

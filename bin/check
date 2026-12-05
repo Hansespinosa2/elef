@@ -273,6 +273,8 @@ QUICK_COMMANDS_1 = (
     "./node_modules/.bin/tsc --noEmit -p packages/work-model/tsconfig.json",
     "./node_modules/.bin/tsc --noEmit -p packages/renderer/tsconfig.json",
     "./node_modules/.bin/tsc --noEmit -p packages/editor-runtime/tsconfig.json",
+    "npm run typecheck --prefix apps/desktop/frontend",
+    "npm test --prefix packages/editor-runtime",
     "npm test --prefix packages/client",
     f"npm test --prefix {DESKTOP_PATH_PREFIX}frontend",
     f"npm run test:unit --prefix {D_E2E}",

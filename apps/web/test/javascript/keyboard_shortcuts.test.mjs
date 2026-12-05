@@ -1,25 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { readFile } from "node:fs/promises"
+import { importTestModule } from "./shared/test_module_loader.mjs"
 
 import { PALETTE_ACTION_IDS } from "@elef/client/shortcuts"
-import { canOpenPalette, desktopMenuKeyAction } from "@elef/editor-runtime/desktop-menu-keys"
 
 // Web-host keyboard suite: the shared registry (packages/client) owns the
 // WHAT; this file proves the web Stimulus adapter honors it — new chords,
 // preserved chords, Vim pass-through, and palette coverage.
-const hostControllerPath = new URL("../../app/javascript/controllers/", import.meta.url)
-
-async function loadController(name) {
-  let source = await readFile(new URL(`${name}_controller.js`, hostControllerPath), "utf8")
-  source = source.replace(/^import\s+[\s\S]*?\s+from\s+["']([^"']+)["'];?\s*/gm, (_statement, specifier) => {
-    return specifier === "@hotwired/stimulus" ? "class Controller {}\n" : ""
-  })
-  const url = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
-  return (await import(url)).default
-}
-
-const CommandPaletteController = await loadController("command_palette")
+const { default: CommandPaletteController } = await importTestModule(
+  new URL("../../app/javascript/controllers/command_palette_controller.js", import.meta.url),
+  { aliases: { "@hotwired/stimulus": { path: new URL("./shared/fixtures/stimulus.mjs", import.meta.url) } } }
+)
 
 function fakeEvent(key, { metaKey = false, ctrlKey = false, shiftKey = false, altKey = false } = {}) {
   let defaultPrevented = false
@@ -194,39 +185,6 @@ test("every global Cmd chord fires with Vim mode enabled", () => {
   assert.equal(outcomes.search, "search")
   assert.equal(outcomes.save, "handled")
   assert.equal(outcomes.present, "handled")
-})
-
-test("desktop webview dispatch keeps Cmd+K and adds Cmd+Enter for present", () => {
-  const key = (keyName, flags = {}) => ({
-    key: keyName, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, isComposing: false, ...flags,
-  })
-  // Pre-existing behavior preserved exactly: Cmd/Ctrl+K focuses search.
-  assert.equal(desktopMenuKeyAction(key("k", { metaKey: true })), "focus-search")
-  assert.equal(desktopMenuKeyAction(key("k", { ctrlKey: true })), "focus-search")
-  assert.equal(desktopMenuKeyAction(key("K", { metaKey: true, shiftKey: true })), "focus-search")
-  // New present chord, guarded so shifted/alt/IME variants keep platform meaning.
-  assert.equal(desktopMenuKeyAction(key("Enter", { metaKey: true })), "start-presentation")
-  assert.equal(desktopMenuKeyAction(key("Enter", { ctrlKey: true })), "start-presentation")
-  assert.equal(desktopMenuKeyAction(key("Enter", { metaKey: true, shiftKey: true })), null)
-  assert.equal(desktopMenuKeyAction(key("Enter", { metaKey: true, altKey: true })), null)
-  assert.equal(desktopMenuKeyAction(key("Enter", { metaKey: true, isComposing: true })), null)
-  // Unmodified keys never dispatch: typing and Vim motions are untouched.
-  assert.equal(desktopMenuKeyAction(key("Enter")), null)
-  assert.equal(desktopMenuKeyAction(key("k")), null)
-  assert.equal(desktopMenuKeyAction(key("s", { metaKey: true })), null)
-})
-
-test("desktop palette surface stays available while editing, never over present or modal", () => {
-  // Editing hides the library view but mounts nothing over it: the palette
-  // portals to document.body, so neither state gates it.
-  assert.equal(canOpenPalette({ presenting: false, modalOpen: false }), true)
-  // A live presentation owns the full-delivery surface; the palette would
-  // fight it, so Cmd+K stays a no-op there exactly as before.
-  assert.equal(canOpenPalette({ presenting: true, modalOpen: false }), false)
-  // An open modal dialog paints in the top layer: the plain-div palette
-  // could not paint above it and would steal focus invisibly.
-  assert.equal(canOpenPalette({ presenting: false, modalOpen: true }), false)
-  assert.equal(canOpenPalette({ presenting: true, modalOpen: true }), false)
 })
 
 test("Vim normal mode still swallows unmodified keys (no global collision)", () => {

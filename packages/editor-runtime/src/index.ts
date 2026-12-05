@@ -1,10 +1,14 @@
-// Narrow boot API: the only supported way for hosts to consume the shared
-// Stimulus editor shell. Hosts must never deep-import controllers or lib
-// modules; bundlers resolve this barrel (desktop) and the Rails importmap
-// pins its transpiled dist/ entry plus the served controller modules.
+// Narrow host API for the shared Stimulus editor shell. Hosts may use this
+// barrel and explicit package subpaths, but never deep-import controllers or
+// lib files; Rails pins the bundled entry and desktop resolves exports at build.
 export { registerEditorRuntime } from "./lib/editor_runtime.js";
 export { mountEditorHosts } from "./lib/editor_view.js";
-export { startFileLibraryApplication } from "./lib/file_library_application.js";
+export {
+  configureEditorKind,
+  enableVisualModeFromInstalledPreview,
+  focusOpenedEditor,
+  renderEditorView,
+} from "./lib/editor_view.js";
 // Neutral client-mount tokens (`data-client-mount`): hosts boot the same
 // mounts without naming the Stimulus controllers behind them.
 export {

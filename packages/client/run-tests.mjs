@@ -11,8 +11,8 @@ import { createRequire } from "node:module";
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const esbuild = require("esbuild");
+const files = readdirSync(join(here, "test")).filter((name) => /\.test\.(?:mjs|tsx?)$/.test(name));
 
-const files = readdirSync(join(here, "test")).filter((name) => /\.test\.tsx?$/.test(name));
 if (files.length === 0) {
   console.log("packages/client: no tests");
 } else {
@@ -29,7 +29,7 @@ if (files.length === 0) {
       define: { "process.env.NODE_ENV": '"test"' },
       logLevel: "warning",
     });
-    const bundled = files.map((name) => join(outdir, name.replace(/\.tsx?$/, ".js")));
+    const bundled = files.map((name) => join(outdir, name.replace(/\.(?:mjs|tsx?)$/, ".js")));
     const run = spawnSync(process.execPath, ["--test-force-exit", "--test", ...bundled], {
       stdio: "inherit",
       env: { ...process.env, IS_REACT_ACT_ENVIRONMENT: "true" },

@@ -1,11 +1,15 @@
 import type { Application } from "@hotwired/stimulus";
 
 declare global {
+  interface DocumentPagesControllerHandle {
+    flushForPrint?(): void;
+    freezeForPrint?(options?: { armInteractionRecovery?: boolean }): void;
+    unfreezeForPrint?(options?: { replayPending?: boolean }): void;
+    armPrintInteractionRecovery?(): void;
+  }
+
   interface Element {
-    previewController?: any;
-    documentPagesController?: any;
-    visualEditorController?: any;
-    presentationEditorController?: any;
+    documentPagesController?: DocumentPagesControllerHandle | null | undefined;
   }
 
   interface Window {

@@ -1,5 +1,6 @@
 mod archives;
 mod assets;
+mod atomic_export;
 mod diagnostics;
 mod dialogs;
 mod error;
@@ -7,6 +8,7 @@ mod exports;
 mod library;
 mod menus;
 mod printing;
+mod protocol_path;
 mod python_runtime;
 mod remote_images;
 mod single_instance;
@@ -99,6 +101,10 @@ macro_rules! app_commands {
 }
 
 pub fn run(context: tauri::Context<tauri::Wry>) {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .try_init();
+
     // Updater and restart plugins exist only where the updater boundary
     // allows installs: macOS, or the Dev WebDriver harness. Linux Stable
     // keeps no updater plugin, no install command, and no updater

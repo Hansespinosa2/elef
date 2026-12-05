@@ -300,7 +300,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "layouts and themes sample preserves positions while adding and deleting blocks" do
     Presentations::SampleData.load!
-    sample = Presentation.find_by!(sample_id: "layouts-and-themes")
+    sample = Presentation.with_sample_id("layouts-and-themes").first!
     visit edit_presentation_path(sample, editor_mode: "visual")
     wait_for_fresh_projection
 
@@ -350,7 +350,7 @@ class PresentationsTest < ApplicationSystemTestCase
       accept_confirm { click_on "Delete" }
     end
     assert_text "Parent no longer available"
-    assert_equal "# Keep this source", Presentation.find_by!(parent_id: nil, fork_type: "inspiration").source
+    assert_equal "# Keep this source", Presentation.root_lineage.with_fork_type("inspiration").first!.source
   end
 
   test "library previews preserve geometry and open document and presentation surfaces" do
@@ -413,7 +413,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "visual projection scales slides to fit on initial load" do
     Presentations::SampleData.load!
-    sample = Presentation.find_by!(sample_id: "tables-and-media")
+    sample = Presentation.with_sample_id("tables-and-media").first!
 
     visit edit_presentation_path(sample, editor_mode: "visual")
     wait_for_fresh_projection
@@ -556,6 +556,31 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_includes presentation.revisions.recoveries.order(:id).last.source, "# Local tab"
   end
 
+  test "the browser loads the shared draft operation worker from the importmap" do
+    presentation = Presentation.create!(title: "Draft operation worker", source: "# Initial")
+    visit edit_presentation_path(presentation, editor_mode: "visual")
+
+    orders = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      import("draft_operation_order_client").then(async ({ createSharedDraftOperationOrderClient }) => {
+        const firstClient = createSharedDraftOperationOrderClient();
+        const secondClient = createSharedDraftOperationOrderClient();
+        const key = `system-test-${crypto.randomUUID()}`;
+        done(await Promise.all([
+          firstClient(key),
+          secondClient(key)
+        ]));
+      }).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+
+    assert_kind_of Array, orders, orders.to_json
+    assert_equal "sharedWorker", orders[0]["kind"]
+    assert_equal orders[0]["generation"], orders[1]["generation"]
+    sequences = orders.map { |order| order["sequence"] }.sort
+    assert_equal 2, sequences.uniq.length
+    assert_equal sequences.first + 1, sequences.last
+  end
+
   test "discarding a conflicted draft accepts the disk baseline without another save" do
     presentation = Presentation.create!(title: "Discard conflict", source: "# Initial")
     external_source = "# External version\n\nKeep the disk bytes.\n"
@@ -591,6 +616,59 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_selector '[data-autosave-target="status"]', text: "Recovered unsent changes", wait: 5
     assert_selector '[data-autosave-target="status"]', exact_text: "Saved", wait: 10
     assert_includes presentation.reload.source, "# Unsent after refresh"
+  end
+
+  test "offers an old shared new-presentation draft for explicit recovery" do
+    visit new_presentation_path(editor_mode: "visual")
+    original_source = find_field("Markdown source").value
+
+    recovery = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      (async () => {
+        const form = document.querySelector('form[data-controller~="autosave"]');
+        const controller = window.Stimulus.getControllerForElementAndIdentifier(form, "autosave");
+        const source = controller.fieldTargets.find((field) => field.name.endsWith("[source]"));
+        const values = controller.fieldTargets.map((field) => field.value);
+        values[controller.fieldTargets.indexOf(source)] = "# Recovered shared draft";
+        const key = controller.sharedLegacyLocalDraftKey;
+        const written = await controller.writeDraftInOrder({
+          key,
+          snapshot: values.join("\u001f"),
+          values,
+          updatedAt: Date.now(),
+          requestUpdatedAt: Date.now()
+        }, controller.database);
+        await controller.restoreLocalDraft(controller.flow);
+        return {
+          key,
+          written,
+          source: source.value,
+          buttonHidden: document.querySelector('[data-autosave-target="sharedDraftRecovery"]').hidden
+        };
+      })().then(done).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+
+    assert_equal true, recovery["written"]
+    assert_equal original_source, recovery["source"], "the shared draft is not restored before the user chooses it"
+    assert_equal false, recovery["buttonHidden"]
+    click_button "Recover a draft saved in another tab"
+
+    assert_field "Markdown source", with: "# Recovered shared draft", wait: 5
+    assert_selector '[data-autosave-target="status"]', exact_text: "Recovered unsent changes", wait: 5
+    result = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      (async () => {
+        const form = document.querySelector('form[data-controller~="autosave"]');
+        const controller = window.Stimulus.getControllerForElementAndIdentifier(form, "autosave");
+        const [shared, tab] = await Promise.all([
+          controller.readDraft(controller.sharedLegacyLocalDraftKey),
+          controller.readDraft(controller.localDraftKey)
+        ]);
+        return { shared, tabSnapshot: tab?.snapshot };
+      })().then(done).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+    assert_nil result["shared"]
+    assert_includes result["tabSnapshot"], "# Recovered shared draft"
   end
 
   test "explicit save waits for autosave and refreshes the latest preview" do

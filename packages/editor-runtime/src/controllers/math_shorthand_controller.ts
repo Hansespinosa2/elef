@@ -3,6 +3,7 @@ import { syntaxTree } from "@codemirror/language"
 import { editorFor } from "../lib/editor_controller_lookup.js"
 import { editorPopupOpen } from "../lib/vim_escape.js"
 import { assistsInMode, placeVisualCaret, projectionHostFor } from "../lib/visual_assist.js"
+import type { EditorHandle } from "@elef/client/editor"
 
 export interface MathShorthandKeyEvent extends KeyboardEvent {
   elefMathShorthandHandled?: boolean;
@@ -37,6 +38,12 @@ interface MathShorthandHead {
   scripts: string[];
   modifiers: string[];
   nestedChain: boolean;
+}
+
+interface CancelledMathChain {
+  source: string;
+  before: string;
+  after: string;
 }
 
 interface ModifierDefinition {
@@ -706,8 +713,23 @@ function mathDollarActionAtEditor(editor: any, caret: number): MathDollarAction 
 export default class extends Controller<HTMLElement> {
   static targets = ["editor"]
 
+  declare editorController: EditorHandle | null
+  declare visualKeydown: (event: Event) => void
+  declare visualKeyup: (event: Event) => void
+  declare handleEditorKeyup: (event: Event) => void
+  declare visualMousedown: (event: Event) => void
+  declare handleEditorMousedown: (event: Event) => void
+  declare visualClick: (event: Event) => void
+  declare handleEditorClick: (event: Event) => void
+  declare editorReady: () => void
+  declare keydownBound: boolean
+  declare handleEditorKeydown: (event: Event) => void
+  declare handleEditorFocusout: () => void
+  declare handleFormSubmit: () => void
+  declare pendingChain: MathShorthandMatch | null
+  declare cancelledChains: CancelledMathChain[]
+
   connect() {
-    this.lastExpansion = null
     this.editorController = editorFor(this.element)
     // In visual mode the native caret lives in the projection, outside
     // editor.dom, so mirror the source bindings at document capture. Each
@@ -763,12 +785,16 @@ export default class extends Controller<HTMLElement> {
       this.handleEditorKeydown = (event: Event) => this.keydown(event as MathShorthandKeyEvent)
       this.handleEditorKeyup = (event: Event) => {
         if (this.isEditingKey(event as KeyboardEvent)) {
-          this.pendingChain = mathShorthandAtEditor(this.editorController, this.editorController.selectionStart)
+          const editor = this.editorController
+          if (editor) this.pendingChain = mathShorthandAtEditor(editor, editor.selectionStart)
           return
         }
         this.leaveChainAfterCursorMove()
       }
-      this.handleEditorMousedown = () => { this.pendingChain = mathShorthandAtEditor(this.editorController, this.editorController.selectionStart) }
+      this.handleEditorMousedown = () => {
+        const editor = this.editorController
+        if (editor) this.pendingChain = mathShorthandAtEditor(editor, editor.selectionStart)
+      }
       this.handleEditorClick = () => queueMicrotask(() => this.leaveChainAfterCursorMove())
       this.handleEditorFocusout = () => this.commitAll()
       this.handleFormSubmit = () => this.commitAll()
