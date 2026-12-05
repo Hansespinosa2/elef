@@ -450,7 +450,7 @@ export function checkAssetQuota(imagesDir: string, additionalBytes: number): voi
       }
       if (stat.isDirectory()) {
         entries += 1;
-        if (entries > MAX_ASSET_ENTRIES) {
+        if (entries >= MAX_ASSET_ENTRIES) {
           throw new CliRuntimeError("QUOTA_EXCEEDED", `Work folder exceeds maximum asset entry limit (${MAX_ASSET_ENTRIES}).`);
         }
         pending.push(fullPath);
@@ -460,7 +460,7 @@ export function checkAssetQuota(imagesDir: string, additionalBytes: number): voi
         throw new CliRuntimeError("PATH_REJECTED", `Non-regular file inside images directory is not allowed: ${fullPath}`);
       }
       entries += 1;
-      if (entries > MAX_ASSET_ENTRIES) {
+      if (entries >= MAX_ASSET_ENTRIES) {
         throw new CliRuntimeError("QUOTA_EXCEEDED", `Work folder exceeds maximum asset entry limit (${MAX_ASSET_ENTRIES}).`);
       }
       totalBytes += stat.size;

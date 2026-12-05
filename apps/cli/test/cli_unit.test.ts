@@ -531,15 +531,53 @@ test("regression guards: cross-boundary dollar prose, single invalid align diagn
   assert.equal(remoteWarn.line, 10);
   assert.equal(stepWarn.line, 12);
 
-  // 7. --version --json envelope and `--` flag termination before `--json`
+  // 7. --version --json / --json --version envelope and `--` flag termination before `--json`
   const versionRes = runJson(["--version", "--json"]);
   assert.equal(versionRes.exitCode, 0);
   assert.equal(versionRes.payload.schemaVersion, 1);
   assert.equal(versionRes.payload.ok, true);
   assert.equal(versionRes.payload.command, "version");
+  assert.equal(runJson(["--json", "--version"]).payload.command, "version");
 
   const dashDashRes = executeCli(["check", "--", "--json"]);
   assert.equal(dashDashRes.exitCode, 1);
   assert.equal(dashDashRes.stdout, "");
   assert.match(dashDashRes.stderr, /INPUT_NOT_FOUND.*--json/);
+
+  // 8. Nested list/paragraph blockquote display math does not false-fail or duplicate errors
+  const nestedBqValid = path.join(dir, "nested-bq-valid.md");
+  fs.writeFileSync(nestedBqValid, "- item\n  > $$\n  > \\color\n  > {red}{x}\n  > $$\n\nhello\n> $$\n> \\color\n> {blue}{y}\n> $$\n");
+  assert.equal(runJson(["check", nestedBqValid, "--strict", "--json"]).exitCode, 0);
+
+  const nestedBqErr = path.join(dir, "nested-bq-err.md");
+  fs.writeFileSync(nestedBqErr, "- item\n  > $$\n  > \\badNested\n  > $$\n");
+  const nestedErrRes = runJson(["check", nestedBqErr, "--json"]);
+  assert.equal(nestedErrRes.exitCode, 1);
+  assert.equal(nestedErrRes.payload.errors.length, 1, JSON.stringify(nestedErrRes.payload.errors));
+  assert.equal(nestedErrRes.payload.errors[0].line, 2);
+
+  // 9. Stacked vs dangling :::step directives attribute exact lines (including multiple stacks on a slide)
+  const stackedSteps = path.join(dir, "stacked-steps.md");
+  fs.writeFileSync(
+    stackedSteps,
+    "# S\n\n:::step{1}\n\n:::step{2}\n:::step{3}\nOne\n\n---\n\n# S2\n\n:::step{1}\nOne\n\n:::step{2}\n:::step{3}\nTwo\n"
+  );
+  const stackedRes = runJson(["check", stackedSteps, "--json"]);
+  assert.equal(stackedRes.exitCode, 0);
+  const danglingStep = stackedRes.payload.warnings.find((d: { code: string }) => d.code === "DANGLING_STEP_DIRECTIVE");
+  const conflictSteps = stackedRes.payload.warnings.filter((d: { code: string }) => d.code === "CONFLICTING_STEP_STACK");
+  assert.equal(danglingStep.line, 3);
+  assert.deepEqual(
+    conflictSteps.map((d: { line: number }) => d.line),
+    [5, 16]
+  );
+
+  // 10. Escaped \![...] ignored and full javascript:alert(1) URI captured cleanly
+  const escUnsafe = path.join(dir, "esc-unsafe.md");
+  fs.writeFileSync(escUnsafe, "\\![lit](javascript:alert(1))\n\n![real](javascript:alert(1))\n");
+  const escUnsafeRes = runJson(["check", escUnsafe, "--json"]);
+  assert.equal(escUnsafeRes.exitCode, 1);
+  assert.equal(escUnsafeRes.payload.errors.length, 1);
+  assert.equal(escUnsafeRes.payload.errors[0].line, 3);
+  assert.match(escUnsafeRes.payload.errors[0].message, /javascript:alert\(1\)/);
 });

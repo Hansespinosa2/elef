@@ -366,7 +366,11 @@ function findContiguousNextBlockStart(
   for (const block of blocks) {
     if (block.empty_placeholder || block.range.start < directiveEnd) continue;
     const between = source.slice(directiveEnd, block.range.start);
-    if (/^[ \t]*(?:\r?\n[ \t]*:::[^\n]*)*\r?\n?$/.test(between)) {
+    if (
+      !/^[ \t]*\r?\n/.test(between) &&
+      !/\r?\n[ \t]*\r?\n/.test(between) &&
+      between.split(/\r?\n/).every((line) => line.trim() === "" || /^[ \t]*:::/.test(line))
+    ) {
       return block.range.start;
     }
     return null;
@@ -656,7 +660,6 @@ function checkMathErrors(
   for (const segment of segments) {
     const rawSegment = source.slice(segment.start, segment.end);
     const segProjection = projectMarkdownComments(rawSegment);
-    const isBlockquoteSegment = !segment.isFootnote && /^[ \t]{0,3}>/.test(segProjection.text);
     const spans = scanMathSource(segProjection.text);
 
     for (const math of spans) {
@@ -666,9 +669,16 @@ function checkMathErrors(
       const origStart = segment.start + segProjection.originalOffset(math.start, "after");
       if (excludedRanges.some((r) => origStart >= r.start && origStart < r.end)) continue;
 
+      const lineStart = Math.max(
+        segProjection.text.lastIndexOf("\n", math.start - 1),
+        segProjection.text.lastIndexOf("\r", math.start - 1)
+      ) + 1;
+      const openingPrefix = segProjection.text.slice(lineStart, math.start);
+      const insideBlockquote = !segment.isFootnote && /^[ \t]*>(?:[ \t>]*)$/.test(openingPrefix);
+
       let interior = math.interior;
-      if (isBlockquoteSegment) {
-        interior = interior.replace(/^[ \t]{0,3}(?:>[ \t]?)+/gm, "");
+      if (insideBlockquote) {
+        interior = interior.replace(/^[ \t]*(?:>[ \t]?)+/gm, "");
       }
       const expr = interior.trim();
 
@@ -856,7 +866,7 @@ function checkMedia(
   // (javascript:, vbscript:, file:, data:) in non-code blocks and footnotes
   // when markdown-it dropped the token instead of emitting an image node.
   const unsafeImagePattern =
-    /!\[((?:\\.|[^\]\n])*)\]\(\s*(?:<((?:javascript|vbscript|file|data):[^>\n]+)>|((?:javascript|vbscript|file|data):[^\s)]+))/gi;
+    /!\[((?:\\.|[^\]\n])*)\]\(\s*(?:<((?:javascript|vbscript|file|data):[^>\n]+)>|((?:javascript|vbscript|file|data):(?:[^\s()]+|\([^\s()]*\))+))/gi;
   for (const segment of collectInspectableSegments(input.source, slides)) {
     const rawSegment = input.source.slice(segment.start, segment.end);
     const projection = projectMarkdownComments(rawSegment);
@@ -864,6 +874,11 @@ function checkMedia(
     unsafeImagePattern.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = unsafeImagePattern.exec(sanitizedText)) !== null) {
+      let backslashes = 0;
+      for (let idx = match.index - 1; idx >= 0 && sanitizedText[idx] === "\\"; idx -= 1) {
+        backslashes += 1;
+      }
+      if (backslashes % 2 === 1) continue;
       const uri = match[2] ?? match[3] ?? "";
       const origOffset = segment.start + projection.originalOffset(match.index, "after");
       if (seenUnsafeOffsets.has(origOffset)) continue;

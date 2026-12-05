@@ -440,10 +440,18 @@ export function executeCli(argv: readonly string[]): CliExecutionResult {
   const terminatorIndex = argv.indexOf("--");
   const flagScanSlice = terminatorIndex === -1 ? argv : argv.slice(0, terminatorIndex);
   const wantJson = flagScanSlice.includes("--json");
-  const command = argv[0];
+
+  let normalizedArgv = argv;
+  if (argv[0] === "--json") {
+    normalizedArgv = argv.slice(1);
+    if (normalizedArgv[0] && !normalizedArgv[0].startsWith("-")) {
+      normalizedArgv = [normalizedArgv[0], "--json", ...normalizedArgv.slice(1)];
+    }
+  }
+  const command = normalizedArgv[0];
 
   try {
-    if (argv.length === 0 || command === "-h" || command === "--help") {
+    if (normalizedArgv.length === 0 || command === "-h" || command === "--help") {
       return { exitCode: EXIT_OK, stdout: MAIN_HELP, stderr: "" };
     }
     if (command === "-v" || command === "-V" || command === "--version") {
@@ -460,7 +468,7 @@ export function executeCli(argv: readonly string[]): CliExecutionResult {
       throw new CliUsageError(`Missing or unexpected command "${command ?? ""}". Run "elef --help" for usage.`);
     }
 
-    const rest = argv.slice(1);
+    const rest = normalizedArgv.slice(1);
     switch (command) {
       case "check":
         return parseCheck(rest);
