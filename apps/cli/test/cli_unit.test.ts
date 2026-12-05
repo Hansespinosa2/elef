@@ -654,4 +654,19 @@ test("regression guards: cross-boundary dollar prose, single invalid align diagn
     .map((d: { line: number }) => d.line);
   assert.deepEqual(complexConflictLines, [7, 18]);
   assert.deepEqual(complexDanglingLines, [18, 21]);
+
+  // 12. Transparent directives & HTML comments preserve :::step stack binding parity
+  for (const [snippet, expectedDanglingLine] of [
+    [":::step{1}\n:::step{bad}\nBlock\n\n:::step{2}\n", 5],
+    [":::step{1}\n:::align{center bogus}\nBlock\n\n:::step{2}\n", 5],
+    [":::step{1}\n:::align{left right}\nBlock\n\n:::step{2}\n", 5],
+    [":::step{1}\n<!-- comment -->\n:::step{2}\nBlock\n\n:::step{3}\n", 6],
+    [":::step{1}\n<!-- multi\nline -->\nBlock\n\n:::step{2}\n", 6],
+  ] as const) {
+    const f = path.join(dir, `transparent-${expectedDanglingLine}-${Math.random().toString(36).slice(2)}.md`);
+    fs.writeFileSync(f, snippet);
+    const out = runJson(["check", f, "--json"]);
+    const dLine = out.payload.warnings.find((d: { code: string }) => d.code === "DANGLING_STEP_DIRECTIVE")?.line;
+    assert.equal(dLine, expectedDanglingLine, `Failed for snippet:\n${snippet}\ngot: ${JSON.stringify(out.payload)}`);
+  }
 });

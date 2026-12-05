@@ -371,13 +371,21 @@ function isCompatibleStepGap(gap: string): boolean {
 }
 
 function resolveStepStackDiagnostics(
-  source: string,
+  sourceProjection: ReturnType<typeof projectMarkdownComments>,
   slideRangeEnd: number,
   blocks: readonly MapBlock[],
   directives: readonly MapDirective[],
-  invalidPositionIds: ReadonlySet<string>
+  nonStepPositionIds: ReadonlySet<string>
 ): { conflicting: MapDirective[]; dangling: MapDirective[] } {
-  const compatibleTypes = new Set(["position", "art", "art_invalid", "section", "subsection", "footnote"]);
+  const compatibleTypes = new Set([
+    "position",
+    "malformed_step",
+    "art",
+    "art_invalid",
+    "section",
+    "subsection",
+    "footnote",
+  ]);
   const items: Array<
     | { kind: "step"; start: number; end: number; directive: MapDirective }
     | { kind: "compatible"; start: number; end: number }
@@ -388,7 +396,7 @@ function resolveStepStackDiagnostics(
   for (const d of directives) {
     if (d.type === "step") {
       items.push({ kind: "step", start: d.range.start, end: d.range.end, directive: d });
-    } else if (compatibleTypes.has(d.type) && !invalidPositionIds.has(d.id)) {
+    } else if (compatibleTypes.has(d.type) && !nonStepPositionIds.has(d.id)) {
       items.push({ kind: "compatible", start: d.range.start, end: d.range.end });
     } else {
       items.push({ kind: "barrier", start: d.range.start, end: d.range.end });
@@ -417,8 +425,14 @@ function resolveStepStackDiagnostics(
   };
 
   for (const item of items) {
-    if (pending.length > 0 && !isCompatibleStepGap(source.slice(lastEnd, item.start))) {
-      orphanStack();
+    if (pending.length > 0) {
+      const gap = sourceProjection.text.slice(
+        sourceProjection.projectedOffset(lastEnd),
+        sourceProjection.projectedOffset(item.start)
+      );
+      if (!isCompatibleStepGap(gap)) {
+        orphanStack();
+      }
     }
     if (item.kind === "step") {
       pending.push(item.directive);
@@ -445,7 +459,7 @@ function resolveStepStackDiagnostics(
 
 function collectSlideDiagnostics(
   slide: ParsedSlide,
-  source: string,
+  sourceProjection: ReturnType<typeof projectMarkdownComments>,
   file: string,
   lineIndex: LineIndex,
   diagnostics: Diagnostic[]
@@ -470,14 +484,20 @@ function collectSlideDiagnostics(
 
   const horizontalPositions = new Set(POSITION_VOCABULARY.horizontal);
   const verticalPositions = new Set(POSITION_VOCABULARY.vertical);
-  const invalidPositionIds = new Set<string>();
+  const nonStepPositionIds = new Set<string>();
   let handledInvalidPositionWarnings = 0;
 
   for (const directive of directives) {
     if (directive.type !== "position") continue;
     const tokens = (directive.value ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const hCount = tokens.filter((token) => horizontalPositions.has(token)).length;
+    const vCount = tokens.filter((token) => verticalPositions.has(token)).length;
+    const invalidTokens = tokens.filter(
+      (token) => !horizontalPositions.has(token) && !verticalPositions.has(token)
+    );
+
     if (tokens.length === 0) {
-      invalidPositionIds.add(directive.id);
+      nonStepPositionIds.add(directive.id);
       handledInvalidPositionWarnings += 1;
       const pos = lineIndex.positionAt(directive.range.start);
       diagnostics.push({
@@ -490,12 +510,11 @@ function collectSlideDiagnostics(
       });
       continue;
     }
-    const invalidTokens = tokens.filter(
-      (token) => !horizontalPositions.has(token) && !verticalPositions.has(token)
-    );
     if (invalidTokens.length > 0) {
-      invalidPositionIds.add(directive.id);
-      handledInvalidPositionWarnings += 1;
+      if (hCount === 0 && vCount === 0) {
+        nonStepPositionIds.add(directive.id);
+        handledInvalidPositionWarnings += 1;
+      }
       const pos = lineIndex.positionAt(directive.range.start);
       diagnostics.push({
         severity: "error",
@@ -507,11 +526,7 @@ function collectSlideDiagnostics(
       });
       continue;
     }
-    const hCount = tokens.filter((token) => horizontalPositions.has(token)).length;
-    const vCount = tokens.filter((token) => verticalPositions.has(token)).length;
     if (hCount > 1 || vCount > 1) {
-      invalidPositionIds.add(directive.id);
-      handledInvalidPositionWarnings += 1;
       const pos = lineIndex.positionAt(directive.range.start);
       diagnostics.push({
         severity: "error",
@@ -528,7 +543,7 @@ function collectSlideDiagnostics(
   const malformedSteps = [...directives.filter((d) => d.type === "malformed_step")];
   const stepDirectives = [...directives.filter((d) => d.type === "step")];
   const { conflicting: conflictingStepDirectives, dangling: danglingStepDirectives } =
-    resolveStepStackDiagnostics(source, mapSlide.source_range.end, mapSlide.blocks, directives, invalidPositionIds);
+    resolveStepStackDiagnostics(sourceProjection, mapSlide.source_range.end, mapSlide.blocks, directives, nonStepPositionIds);
 
   const boundPositionIds = new Set(
     mapSlide.blocks.map((block) => block.position_directive_id).filter((id): id is string => Boolean(id))
@@ -1077,8 +1092,9 @@ export function runCheckAnalysis(
     mode: input.kind,
   });
 
+  const sourceProjection = projectMarkdownComments(input.source);
   for (const slide of structure.slides) {
-    collectSlideDiagnostics(slide, input.source, input.displayFile, lineIndex, diagnostics);
+    collectSlideDiagnostics(slide, sourceProjection, input.displayFile, lineIndex, diagnostics);
   }
 
   const preview = renderPreviewCore({
