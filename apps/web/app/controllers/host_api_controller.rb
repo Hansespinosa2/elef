@@ -113,7 +113,7 @@ class HostApiController < ApplicationController
   rescue WorkPackage::ImportConflict => error
     render json: { error: error.message }, status: :conflict
   rescue WorkPackage::InvalidPackage
-    render json: { error: "This work package is invalid or exceeds import limits." }, status: :unprocessable_entity
+    render json: { error: "This work package is invalid or exceeds import limits." }, status: :unprocessable_content
   end
 
   private

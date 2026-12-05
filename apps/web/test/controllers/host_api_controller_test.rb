@@ -163,7 +163,7 @@ class HostApiControllerTest < ActionDispatch::IntegrationTest
   test "invalid work packages return an unprocessable response" do
     post "/api/host/imports", params: { package: "not a ZIP archive" }, as: :json
 
-    assert_response :unprocessable_entity
+    assert_response :unprocessable_content
     assert_equal "This work package is invalid or exceeds import limits.", response.parsed_body["error"]
   end
 end
