@@ -98,10 +98,27 @@ test("literal fenced code whitespace survives a change in marker width", () => {
   assert.equal(code(moved), code(doc))
 })
 
+test("an unclosed fence keeps its trailing whitespace-only code line when moved", () => {
+  const doc = "1. First\n   ```\n   code\n   \t\n2. Second\n3. Third"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
+  assert.ok(move)
+  const moved = move.newDoc.toString()
+  assert.equal(moved, "1. Second\n2. First\n   ```\n   code\n   \t\n3. Third")
+  const code = (source: string) => renderMarkdownBlock(source).match(/<code[^>]*>([\s\S]*?)<\/code>/)?.[1]
+  assert.ok(code(doc)?.includes("code"))
+  assert.equal(code(moved), code(doc))
+})
+
 test("a caret in nested indentation moves the nested item", () => {
   const doc = "1. Parent\n    1. Alpha\n    2. Bravo\n2. Tail"
   assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("\n") + 1), 1)?.newDoc.toString(),
     "1. Parent\n    1. Bravo\n    2. Alpha\n2. Tail")
+})
+
+test("a caret on a nested unordered item does not move its ordered parent", () => {
+  const doc = "1. Parent\n   - Alpha\n   - Bravo\n2. Tail"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("- Alpha")), 1)
+  assert.ok(!move || !move.docChanged)
 })
 
 test("a quote separator stays in place after moving the last item", () => {
@@ -135,6 +152,24 @@ test("the destination padding keeps following blocks outside the list", () => {
   const doc = "1. Alpha\n2.   Bravo\n\n   - Outside"
   assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(),
     "1. Bravo\n2.   Alpha\n\n   - Outside")
+})
+
+test("ambiguous padding wider than four columns consumes the move", () => {
+  const doc = "1.     Alpha\n       more\n2.   Bravo\n\n   - Outside"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+})
+
+test("literal tabs in indented code survive a change in marker width", () => {
+  const doc = "9. First\n\n       \ttext\n10. Second"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("Second")), -1)
+  assert.ok(move)
+  const moved = move.newDoc.toString()
+  assert.equal(moved, "9. Second\n10. First\n\n        \ttext")
+  const code = (source: string) => renderMarkdownBlock(source).match(/<code[^>]*>([\s\S]*?)<\/code>/)?.[1]
+  assert.ok(code(doc)?.includes("\ttext"))
+  assert.equal(code(moved), code(doc))
 })
 
 test("moving a list near the start of a large document uses the parsed list", () => {

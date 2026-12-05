@@ -18,6 +18,8 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   if (state.readOnly || state.selection.ranges.length !== 1) return null
 
   const { from, to, anchor, head } = state.selection.main
+  const caretLine = state.doc.lineAt(from)
+  if (/^(?:[ \t]*>[ \t]?)*[ \t]*[-+*][ \t]+/.test(caretLine.text)) return null
   // The parser usually has the visible text ready. Give it a small margin
   // beyond the selection so a list cut off at the parse boundary stays intact.
   const parsed = syntaxTree(state)
@@ -68,7 +70,8 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     while (end > line.to) {
       const lastLine = state.doc.lineAt(end)
       const quoteEnd = afterQuotes(lastLine.text, quoteDepth)
-      if (quoteEnd === null || lastLine.text.slice(quoteEnd, end - lastLine.from).trim()) break
+      if (quoteEnd === null || lastLine.text.slice(quoteEnd, end - lastLine.from).trim() ||
+          isCodeContent(state, tree.resolve(lastLine.from + quoteEnd, 1), lastLine.number)) break
       end = lastLine.from - 1
     }
     if (end > line.to && !line.text.slice(marker.to - line.from).trim()) {
@@ -113,6 +116,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     const destinationColumn = countColumn(slotPrefix, 4)
     const paddingWidth = countColumn(entry.line.text.slice(0, entryMarkerEnd + padding.length), 4) - originColumn
     const slotPaddingWidth = countColumn(slotPrefix + slotPadding, 4) - destinationColumn
+    if (entryTail.trim() && (paddingWidth > 4 || slotPaddingWidth > 4)) return state.update()
     let newPadding = padding
     if (entryTail.trim() && paddingWidth <= 4 && slotPaddingWidth <= 4) {
       // The slot's indent also determines whether following blocks are part
@@ -162,7 +166,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
             // tabs after the item's indent are part of the code itself.
             if ((newStart - oldStart) % 4 !== 0 &&
                 line.text.slice(structuralEnd, end).includes("\t") &&
-                !isFenceContent(state, tree.resolve(line.from + end, end === line.length ? -1 : 1), number)) {
+                !isCodeContent(state, tree.resolve(line.from + end, end === line.length ? -1 : 1), number)) {
               structuralEnd = end
               structuralWidth = width
             }
@@ -250,12 +254,17 @@ function leadingWhitespace(text: string): string {
   return /^[ \t]*/.exec(text)?.[0] ?? ""
 }
 
-function isFenceContent(state: EditorState, node: MarkdownNode, lineNumber: number): boolean {
+function isCodeContent(state: EditorState, node: MarkdownNode, lineNumber: number): boolean {
   for (let parent: MarkdownNode | null = node; parent; parent = parent.parent) {
-    if (parent.name !== "FencedCode") continue
-    const closing = parent.lastChild
-    return lineNumber > state.doc.lineAt(parent.from).number &&
-      !(closing?.name === "CodeMark" && state.doc.lineAt(closing.from).number === lineNumber)
+    if (parent.name === "FencedCode") {
+      const closing = parent.lastChild
+      return lineNumber > state.doc.lineAt(parent.from).number &&
+        !(closing?.name === "CodeMark" && state.doc.lineAt(closing.from).number === lineNumber)
+    }
+    if (parent.name === "CodeBlock") {
+      return lineNumber >= state.doc.lineAt(parent.from).number &&
+        lineNumber <= state.doc.lineAt(parent.to).number
+    }
   }
   return false
 }
