@@ -2,7 +2,7 @@ import { Controller } from "@hotwired/stimulus"
 import { mediaInsertText } from "@elef/work-model/document-transforms"
 import { bindEditorAction } from "../lib/editor_actions.js"
 import { runtimeFetch } from "../lib/runtime_fetch.js"
-import { ensureRuntimeMediaPersisted } from "../lib/runtime_media_persistence.js"
+import { ensureRuntimeMediaPersisted, runtimeMediaUploadHeaders } from "../lib/runtime_media_persistence.js"
 
 interface MediaTransferItem {
   kind: string;
@@ -560,7 +560,7 @@ export default class extends Controller<HTMLElement> {
         method: "POST",
         headers: {
           Accept: "application/json",
-          "X-CSRF-Token": document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content || ""
+          ...runtimeMediaUploadHeaders(this.application)
         },
         body
       })

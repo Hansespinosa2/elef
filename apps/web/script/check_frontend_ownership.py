@@ -164,6 +164,7 @@ desktop_editor_runtime_stable = (ROOT / "apps/desktop/frontend/src/editor-runtim
 tauri_config = json.loads((ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text())
 desktop_scripts = json.loads((ROOT / "apps/desktop/frontend/package.json").read_text())["scripts"]
 desktop_application = (ROOT / "apps/desktop/frontend/src/file-library/application.ts").read_text()
+editor_media_controller = (ROOT / "packages/editor-runtime/src/controllers/media_controller.ts").read_text()
 work_session = (ROOT / "packages/client/src/session/work_session.ts").read_text()
 client_library_app = (ROOT / "packages/client/src/features/library/LibraryApp.tsx").read_text()
 client_library_card = (ROOT / "packages/client/src/features/library/LibraryCard.tsx").read_text()
@@ -179,6 +180,10 @@ desktop_fetch_monkey_patches = [
 check(
     not desktop_fetch_monkey_patches,
     lambda: 'Desktop transports must receive fetch callbacks instead of replacing the webview global fetch: ' + ', '.join(desktop_fetch_monkey_patches)
+)
+check(
+    'runtimeMediaUploadHeaders(this.application)' in editor_media_controller and 'csrf-token' not in editor_media_controller,
+    lambda: 'Rails upload security headers must come from the injected media host seam'
 )
 shared_styles = application_stylesheet_sources(ROOT)
 client_presentation = (ROOT / "packages/client/src/features/presentation/presentation.ts").read_text()

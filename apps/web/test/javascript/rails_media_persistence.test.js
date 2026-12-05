@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { ensureRailsMediaPersisted } from "../../app/javascript/host/rails-media-persistence.js"
+import {
+  ensureRailsMediaPersisted,
+  railsMediaUploadHeaders
+} from "../../app/javascript/host/rails-media-persistence.js"
 
 test("Rails media persistence creates the Work and updates the editor host state", async () => {
   const originalDocument = globalThis.document
@@ -52,6 +55,7 @@ test("Rails media persistence creates the Work and updates the editor host state
   }
 
   try {
+    assert.deepEqual(railsMediaUploadHeaders(), { "X-CSRF-Token": "csrf-token" })
     assert.equal(await ensureRailsMediaPersisted(mediaController), true)
     assert.equal(request[0], "/documents")
     assert.equal(request[1].method, "POST")

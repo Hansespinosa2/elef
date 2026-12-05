@@ -1,3 +1,7 @@
+export function railsMediaUploadHeaders() {
+  return { "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]')?.content || "" }
+}
+
 export async function ensureRailsMediaPersisted(mediaController) {
   const form = mediaController.element.closest("form") || mediaController.element
   const kind = mediaController.hasWorkKindValue ? mediaController.workKindValue : "presentation"
@@ -7,7 +11,6 @@ export async function ensureRailsMediaPersisted(mediaController) {
   const theme = form.querySelector(`select[name="${kind}[theme]"]`)?.value || ""
   const typography = form.querySelector(`select[name="${kind}[typography]"]`)?.value || ""
 
-  const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || ""
   const body = new FormData()
   body.append(`${kind}[title]`, title)
   body.append(`${kind}[source]`, source)
@@ -17,10 +20,7 @@ export async function ensureRailsMediaPersisted(mediaController) {
 
   const response = await fetch(form.action, {
     method: "POST",
-    headers: {
-      Accept: "application/json",
-      "X-CSRF-Token": csrfToken
-    },
+    headers: { Accept: "application/json", ...railsMediaUploadHeaders() },
     body
   })
 
