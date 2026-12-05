@@ -186,7 +186,15 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     const destination = slot.marker.to + shift
     const mapPosition = (position: number) => {
       if (position < entry.marker.to) {
-        return Math.max(slot.line.from + shift, destination + position - entry.marker.to)
+        const sourceMarkerStart = entry.marker.from - entry.line.from
+        const relative = position - entry.line.from
+        const destinationMarkerStart = slot.marker.from - slot.line.from
+        if (relative < sourceMarkerStart) {
+          return slot.line.from + shift + Math.min(relative, destinationMarkerStart)
+        }
+        const destinationMarkerLength = slot.marker.to - slot.marker.from
+        return slot.line.from + shift + destinationMarkerStart +
+          Math.min(relative - sourceMarkerStart, destinationMarkerLength)
       }
       if (position > entry.end) return destination + insert.length + 1
       return destination + indentation.mapPos(position - entry.marker.to)

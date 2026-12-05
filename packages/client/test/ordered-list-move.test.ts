@@ -32,6 +32,13 @@ test("moving up keeps a custom starting marker and the delimiter", () => {
   assert.equal(moveOrderedListItems(state, -1)?.newDoc.toString(), "9) Bravo\n10) Alpha\n11) Charlie")
 })
 
+test("a caret at the start of an item stays before its destination marker", () => {
+  const doc = "9. Alpha\n100. Bravo\n101. Charlie"
+  const move = moveOrderedListItems(editor(doc, 0), 1)
+  assert.equal(move?.newDoc.toString(), "9. Bravo\n100. Alpha\n101. Charlie")
+  assert.equal(move?.newSelection.main.head, "9. Bravo\n".length)
+})
+
 test("a backwards selection of sibling items moves together", () => {
   const state = editor("1. Alpha\n2. Bravo\n3. Charlie\n4. Delta", 22, 12)
   const move = moveOrderedListItems(state, -1)
