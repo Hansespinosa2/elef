@@ -268,6 +268,7 @@ export default class extends Controller<HTMLElement> {
   }
 
   async refresh(requestId = this.requestId) {
+    if (this.timer) clearTimeout(this.timer)
     this.timer = null
     if (this.frozenForPrint) {
       this.pendingRefreshWhileFrozen = true

@@ -59,3 +59,19 @@ test("media fetch rejects missing uploads and leaves unrelated requests untouche
   assert.equal(await (await fetch("https://example.invalid/")).text(), "ok")
   assert.equal(networkCalls, 1)
 })
+
+test("createMediaFetch percent-encodes non-ASCII filenames in x-elef-filename", async () => {
+  let seenHeaders = null
+  const fetch = createMediaFetch({
+    invoke: async (_command, _body, options) => {
+      seenHeaders = options?.headers
+      return { digest: "b".repeat(64), content_type: "image/png" }
+    }
+  })
+  const form = new FormData()
+  form.set("file", new File([new Uint8Array([1, 2, 3])], "café.png", { type: "image/png" }))
+
+  const response = await fetch("elef-upload://localhost/work-1", { method: "POST", body: form })
+  assert.equal(response.status, 201)
+  assert.equal(seenHeaders?.["x-elef-filename"], encodeURIComponent("café.png"))
+})

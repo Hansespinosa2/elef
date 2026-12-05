@@ -69,7 +69,7 @@ export const CASES = [
       const works = await host.library.listWorks(workspaceId);
       const ids = new Set(works.map((work) => work.id));
       a.ok(ids.has(doc.id) && ids.has(work.id), "list contains created works");
-      for (const item of works.filter((work) => work.id === doc.id || work.id === work.id)) {
+      for (const item of works.filter((item) => item.id === doc.id || item.id === work.id)) {
         checkCardMetadata(item);
       }
       const renamed = await host.library.renameWork(work.id, prefixName(prefix, "renamed"));

@@ -7,7 +7,7 @@ use tauri::ipc::{InvokeBody, Request as IpcRequest};
 use tauri::{AppHandle, Manager, State};
 
 use crate::error::CommandError;
-use crate::protocol_path::decode_path_component;
+use crate::protocol_path::{decode_header_filename, decode_path_component};
 use crate::state::DesktopState;
 
 pub(crate) fn asset_protocol_response(
@@ -121,7 +121,9 @@ pub(crate) fn upload_asset(
     let id = header_value("x-elef-work-id").ok_or_else(|| {
         CommandError::new("invalid_input", "Choose a Work before adding media.", false)
     })?;
-    let filename = header_value("x-elef-filename").unwrap_or("image");
+    let filename = header_value("x-elef-filename")
+        .map(decode_header_filename)
+        .unwrap_or_else(|| "image".to_owned());
     let media_type = header_value("x-elef-declared-media-type").unwrap_or("");
     let fit = header_value("x-elef-fit").unwrap_or("contain");
     let InvokeBody::Raw(bytes) = request.body() else {
@@ -133,7 +135,7 @@ pub(crate) fn upload_asset(
     };
     Ok(state
         .current_library()?
-        .upload_asset(id, filename, media_type, bytes, fit)?)
+        .upload_asset(id, &filename, media_type, bytes, fit)?)
 }
 
 #[tauri::command]
@@ -267,5 +269,13 @@ mod tests {
                 ))
             })
         );
+    }
+
+    #[test]
+    fn decode_header_filename_decodes_utf8_and_preserves_plain_ascii() {
+        assert_eq!(decode_header_filename("caf%C3%A9.png"), "café.png");
+        assert_eq!(decode_header_filename("a%5Cb.png"), "a\\b.png");
+        assert_eq!(decode_header_filename("photo.png"), "photo.png");
+        assert_eq!(decode_header_filename("100% legit.png"), "100% legit.png");
     }
 }

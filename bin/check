@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -60,6 +61,60 @@ def git(*args: str, check: bool = True) -> str:
     return result.stdout.strip()
 
 
+def terminate_process_group(process: subprocess.Popen, grace_s: float = 5.0) -> None:
+    """Stop only the process group created for this check step."""
+    import time
+
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        # Reap the direct child as soon as it exits, but continue checking the
+        # process group because descendants can outlive it and retain pipes.
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if process.poll() is None:
+        try:
+            process.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def run_owned_process(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Run a command in its own session and clean up its descendants."""
+    kwargs.pop("check", None)
+    if kwargs.pop("capture_output", False):
+        kwargs.setdefault("stdout", subprocess.PIPE)
+        kwargs.setdefault("stderr", subprocess.PIPE)
+    process = subprocess.Popen(args, start_new_session=True, **kwargs)
+    try:
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                # A child may exit while one of its descendants still holds
+                # the captured pipes open. Detect that case and clean up its
+                # process group before waiting for EOF.
+                if process.poll() is not None:
+                    terminate_process_group(process)
+    finally:
+        terminate_process_group(process)
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
 D_E2E = DESKTOP_PATH_PREFIX + "e2e"
 
 def run_rails_adapter_conformance() -> float:
@@ -73,6 +128,7 @@ def run_rails_adapter_conformance() -> float:
         cwd=ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     started = time.monotonic()
     try:
@@ -97,11 +153,7 @@ def run_rails_adapter_conformance() -> float:
             tail = (node.stdout + node.stderr).strip().splitlines()[-20:]
             fail("rails adapter conformance failed\n" + "\n".join(tail))
     finally:
-        server.terminate()
-        try:
-            server.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            server.kill()
+        terminate_process_group(server, grace_s=20)
     return time.monotonic() - started
 
 
@@ -109,25 +161,21 @@ def run_harness_step(label: str, inner: str) -> float:
     import time
 
     started = time.monotonic()
-    try:
-        result = subprocess.run(
-            ["dbus-run-session", "--", "xvfb-run", "--auto-servernum", "bash", "-c",
-             f"set -o pipefail; openbox --sm-disable >/tmp/elef-{label}-openbox.log 2>&1 & sleep 1; {inner}"],
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
-        if result.returncode:
-            log = ROOT / D_E2E / "logs" / f"check-{label}.log"
-            log.parent.mkdir(parents=True, exist_ok=True)
-            log.write_text(result.stdout, encoding="utf-8")
-            tail = result.stdout.strip().splitlines()[-25:]
-            fail(f"{label} failed (full output: {log})\n" + "\n".join(tail))
-    finally:
-        for pattern in ("tauri-driver", "chromedriver", "openbox --sm-disable"):
-            subprocess.run(["pkill", "-f", pattern], capture_output=True, check=False)
+    result = run_owned_process(
+        ["dbus-run-session", "--", "xvfb-run", "--auto-servernum", "bash", "-c",
+         f"set -o pipefail; openbox --sm-disable >/tmp/elef-{label}-openbox.log 2>&1 & sleep 1; {inner}"],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        log = ROOT / D_E2E / "logs" / f"check-{label}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(result.stdout, encoding="utf-8")
+        tail = result.stdout.strip().splitlines()[-25:]
+        fail(f"{label} failed (full output: {log})\n" + "\n".join(tail))
     return time.monotonic() - started
 
 
@@ -138,7 +186,7 @@ def run_build_step(label: str, args: list, extra_env: dict | None = None) -> flo
     env = dict(os.environ)
     if extra_env:
         env.update(extra_env)
-    result = subprocess.run(
+    result = run_owned_process(
         args, cwd=ROOT, capture_output=True, text=True, check=False, env=env
     )
     if result.returncode:
@@ -167,7 +215,7 @@ def run_web_e2e() -> float:
     import time
 
     started = time.monotonic()
-    result = subprocess.run(
+    result = run_owned_process(
         ["node", "apps/desktop/e2e/seed-web-fixtures.mjs"],
         cwd=ROOT,
         capture_output=True,
@@ -178,8 +226,6 @@ def run_web_e2e() -> float:
     if result.returncode:
         tail = (result.stdout + result.stderr).strip().splitlines()[-25:]
         fail("web e2e failed\n" + "\n".join(tail))
-    for pattern in ("chromedriver", "openbox --sm-disable"):
-        subprocess.run(["pkill", "-f", pattern], capture_output=True, check=False)
     return time.monotonic() - started
 
 
@@ -213,6 +259,10 @@ ALL_CEILING_S = 2700.0
 
 
 QUICK_COMMANDS_1 = (
+    "npm run build:packages",
+    "ruby apps/web/test/scripts/check_pr_description_test.rb",
+    "bash apps/web/test/scripts/personal_instance_test.sh",
+    "bash apps/web/test/scripts/development_instance_test.sh",
     "./node_modules/.bin/tsc -p packages/contracts/tsconfig.test.json",
     "node --test tests/host-conformance/conformance-fake.test.js",
     "node --test tests/spec/editor-markup-vocabulary.test.js",
@@ -248,9 +298,6 @@ AFFECTED_RAILS_TESTS = (
     "apps/web/test/controllers/host_api_controller_test.rb"
 )
 AFFECTED_COMMANDS_1 = (
-    # dist/ is built, never committed, and the quick commands below consume
-    # it: the bootstrap runs first so JS tests resolve every bundle.
-    "npm run build:packages",
     *QUICK_COMMANDS_1,
     "apps/web/bin/rails tailwindcss:build",
     "git diff --exit-code -- apps/web/app/assets/builds/tailwind.css",

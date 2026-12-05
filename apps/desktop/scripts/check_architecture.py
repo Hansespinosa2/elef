@@ -527,8 +527,8 @@ check(
 check(macos_updater_capability['platforms'] == ['macOS'], lambda: 'updater command permissions must be macOS-only')
 check('core:default' not in permissions, lambda: 'use only the individual core permissions needed')
 check(
-    {permission for permission in permissions if permission.startswith('core:')} == {'core:app:allow-version', 'core:event:allow-listen', 'core:event:allow-unlisten', 'core:window:allow-close', 'core:window:allow-destroy', 'core:window:allow-set-fullscreen', 'core:resources:allow-close'},
-    lambda: 'grant only the About version query, events, window close completion, presentation fullscreen, and releasing updater resources'
+    {permission for permission in permissions if permission.startswith('core:')} == {'core:app:allow-version', 'core:event:allow-listen', 'core:event:allow-unlisten', 'core:webview:allow-set-webview-zoom', 'core:window:allow-close', 'core:window:allow-destroy', 'core:window:allow-set-fullscreen', 'core:resources:allow-close'},
+    lambda: 'grant only the About version query, events, desktop zoom, window close completion, presentation fullscreen, and releasing updater resources'
 )
 check(
     'await this.destroy();' in (REPO_ROOT / 'apps/desktop/frontend/node_modules/@tauri-apps/api/window.js').read_text(),

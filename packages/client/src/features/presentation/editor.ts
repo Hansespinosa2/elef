@@ -27,12 +27,14 @@ import {
   parseAlignment,
   removeBlock as removeBlockFromSource
 } from "@elef/work-model/document-transforms"
-import { alignVisibleOffset, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
+import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
 import { routeProjectionKeymapKey, routeProjectionVimKey } from "../../session/projection_keys.js"
+import { paintProjectionSelections } from "../../session/projection_selections.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
-import { tableGridForBlock, tableRelativeForVisible, tableSourceOffset } from "../../session/table_motion.js"
-import { activeDisplayMathForNodes, mathMatchForSpan } from "../../session/projection_math.js"
-import { projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
+import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/projection_assist.js"
+import { tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource, tableVisibleOffset } from "../../session/table_motion.js"
+import { activeDisplayMathForNodes, mathEndPlacement, mathMatchForSpan } from "../../session/projection_math.js"
+import { expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
 import { ProjectionEditorCore } from "../../session/projection_editor_core.js"
 import type { ElefPreviewControllerHandle } from "../editor/vendor.js"
@@ -54,6 +56,7 @@ export interface PresentationEditorBlock {
 }
 
 export interface PresentationEditorDirective {
+  editable?: boolean
   id: string
   type: string
   range: EditorSourceRange
@@ -496,23 +499,26 @@ export class PresentationEditor extends ProjectionEditorCore {
     if (wrapped) {
       event.preventDefault?.()
       const { from, to, anchor, head, marker } = wrapped
-      const selected = editor.value.slice(from, to)
+      if (marker === "`" && projectionRangeCrossesHiddenComment(editor.value, from, to)) return
+      const safeRange = expandProjectionRangeToComments(editor.value, from, to)
+      const selected = editor.value.slice(safeRange.from, safeRange.to)
       const result = wrapMarkdownText(selected, marker)
       if (result.text === selected) return
       const forward = anchor <= head
-      const newAnchor = from + (forward ? result.from : result.to)
-      const newHead = from + (forward ? result.to : result.from)
+      const newAnchor = safeRange.from + (forward ? result.from : result.to)
+      const newHead = safeRange.from + (forward ? result.to : result.from)
       this.pendingCaretRestore = { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null }
-      editor.replaceRangeWithSelection(result.text, from, to,
-        { from: newAnchor - from, to: newHead - from })
+      editor.replaceRangeWithSelection(result.text, safeRange.from, safeRange.to,
+        { from: newAnchor - safeRange.from, to: newHead - safeRange.from })
       ;(this.activeElement() as HTMLElement | null)?.blur()
       return
     }
     const ranged = projectionRangeEdit(event, canvas, selection, sourceOffset)
     if (ranged) {
       event.preventDefault?.()
-      this.pendingCaretRestore = { sourceOffset: ranged.from + ranged.insert.length, preferredBlockId: null }
-      editor.replaceRange(ranged.insert, ranged.from, ranged.to)
+      const safeEdit = preserveProjectionComments(editor.value, ranged)
+      this.pendingCaretRestore = { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null }
+      editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       ;(this.activeElement() as HTMLElement | null)?.blur()
       return
     }
@@ -559,8 +565,9 @@ export class PresentationEditor extends ProjectionEditorCore {
       if (!displayEdit || displayEdit.fromVisible < 0 || displayEdit.toVisible > spanLength) return
       const displayFrom = region.content_range.start + displayMatch.start + displayEdit.fromVisible
       const displayTo = region.content_range.start + displayMatch.start + displayEdit.toVisible
-      this.shiftMapAfterEdit(displayFrom, displayTo, displayEdit.insert.length, region.block_id)
-      editor.replaceRange(displayEdit.insert, displayFrom, displayTo)
+      const safeEdit = preserveProjectionComments(editor.value, { from: displayFrom, to: displayTo, insert: displayEdit.insert })
+      this.shiftMapAfterEdit(safeEdit.from, safeEdit.to, safeEdit.insert.length, region.block_id)
+      editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       this.suppressProjectionInput = true
       return
     }
@@ -587,18 +594,20 @@ export class PresentationEditor extends ProjectionEditorCore {
     // texts), so the aligner always maps, and the concealed check uses
     // the same mapping (the caret map would jump the lag and decline).
     const tableGrid = tableGridForBlock(block)
+    const commentRanges = projectionCommentRanges(slice)
     const mapOffset = (visible: number): number | null =>
       (tableGrid ? tableSourceOffset(slice, tableGrid, visible) : null)
-      ?? alignVisibleOffset(slice, visibleText, visible)
+      ?? alignVisibleOffset(slice, visibleText, visible, commentRanges)
     const mappedFrom = mapOffset(edit.fromVisible)
     const mappedTo = mapOffset(edit.toVisible)
     if (mappedFrom === null || mappedTo === null) return
     if (touchesConcealedBoundary((_source, visible) => mapOffset(visible), slice, edit.fromVisible, edit.toVisible)) return
     const from = region.content_range.start + mappedFrom
     const to = region.content_range.start + mappedTo
+    const safeEdit = preserveProjectionComments(editor.value, { from, to, insert: edit.insert })
     if (region.kind !== "code") this.deps.renderInlineMath(block)
-    this.shiftMapAfterEdit(from, to, edit.insert.length, region.block_id)
-    editor.replaceRange(edit.insert, from, to)
+    this.shiftMapAfterEdit(safeEdit.from, safeEdit.to, safeEdit.insert.length, region.block_id)
+    editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
     // The commit above is complete and the map already shifted: the input
     // event that follows this beforeinput must not arm a redundant
     // pending entry, which would reconcile the (possibly whitespace-lagging)
@@ -828,10 +837,25 @@ export class PresentationEditor extends ProjectionEditorCore {
     if (!slide) return
 
     const directive = slide.directives?.find((candidate) => candidate.id === block.position_directive_id)
+    if (directive?.editable === false) {
+      select.selectedIndex = Array.from(select.options).findIndex(option => option.defaultSelected)
+      return
+    }
     const alignment = select.value
     let updated: string
 
     const { horizontal, vertical, verticalExplicit } = parseAlignment(alignment)
+    const previousMap = structuredClone(this.map)
+    const mutatedMap = this.map
+    const previousSelectValue = directive
+      ? (block.position?.vertical_explicit && block.position.vertical
+          ? `${block.position.vertical} ${block.position.horizontal}`
+          : (block.position?.horizontal ?? ""))
+      : ""
+    const blockElement = this.canvas()?.querySelector(`[data-editor-block-id="${block.id}"]`)
+    const previousPositionClasses = blockElement
+      ? [...blockElement.classList].filter((name) => name.startsWith("position-"))
+      : []
 
     const caret = this.captureCaret()
     const region = this.regionForBlock(block.id)
@@ -918,7 +942,6 @@ export class PresentationEditor extends ProjectionEditorCore {
     }
 
     // Immediately update visual block in presentation DOM
-    const blockElement = this.canvas()?.querySelector(`[data-editor-block-id="${block.id}"]`)
     if (blockElement) {
       blockElement.classList.remove(
         "position-left", "position-center", "position-right",
@@ -927,16 +950,47 @@ export class PresentationEditor extends ProjectionEditorCore {
       blockElement.classList.add(`position-${horizontal}`, `position-${vertical}`)
     }
 
+    const rollbackAlignment = () => {
+      if (this.map === mutatedMap) {
+        this.map = previousMap
+      }
+      if (blockElement) {
+        blockElement.classList.remove(
+          "position-left", "position-center", "position-right",
+          "position-top", "position-middle", "position-bottom"
+        )
+        if (previousPositionClasses.length) blockElement.classList.add(...previousPositionClasses)
+      }
+      if (select.options) {
+        for (const option of [...select.options]) {
+          option.selected = option.value === previousSelectValue
+        }
+      }
+      try {
+        select.value = previousSelectValue
+      } catch {
+        // linkedom's HTMLSelectElement.value is getter-only; option.selected above handles it.
+      }
+      this.pendingCaretRestore = undefined
+      this.updatingSource = false
+      this.operationPending = false
+      this.setControlsDisabled(false)
+    }
+
     this.updatingSource = true
     const committed = this.editorController.commitSource
       ? this.editorController.commitSource(updated)
       : (this.editorController.replaceRange(updated, 0, this.editorController.value.length), Promise.resolve(true))
-    void Promise.resolve(committed).then(() => {
+    void Promise.resolve(committed).then((applied) => {
+      if (applied === false) {
+        rollbackAlignment()
+        return
+      }
       this.updatingSource = false
       this.operationPending = false
       this.setControlsDisabled(false)
       this.setStatus("Updating visual preview…")
-    })
+    }, rollbackAlignment)
   }
 
   handleAction(event: ProjectionEvent): void {
@@ -1015,7 +1069,7 @@ export class PresentationEditor extends ProjectionEditorCore {
       if (!this.confirm("Delete this block?")) return false
       const span = blockOperationRange(block, slide)
       const updated = removeBlockFromSource(source, slide, block)
-      if (updated === null) return false
+      if (updated === null || updated === source) return false
       // Post-delete the offset is a gap boundary; nearest-region
       // resolution lands the caret at the end of the previous block.
       if (span) this.pendingCaretRestore = { sourceOffset: span.from, preferredBlockId: null }
@@ -1061,8 +1115,9 @@ export class PresentationEditor extends ProjectionEditorCore {
     this.flushPendingProjectionEdits()
     const region = this.regionForBlock(block.id)
     const relative = region ? caret.sourceOffset - region.content_range.start : 0
-    const updated = moveBlockInSource(this.sourceValue(), slide, blockIndex, blockIndex + delta)
-    if (updated === null) return false
+    const source = this.sourceValue()
+    const updated = moveBlockInSource(source, slide, blockIndex, blockIndex + delta)
+    if (updated === null || updated === source) return false
     // Numbered block ids are dense among non-empty blocks, so an adjacent
     // swap hands the moved block its neighbor's id; the pending restore
     // resolves the preserved relative caret against the fresh map.
@@ -1080,14 +1135,16 @@ export class PresentationEditor extends ProjectionEditorCore {
   }
 
   deleteSlide(index: number): void {
-    const updated = deleteSlideFromSource(this.sourceValue(), this.map?.slides || [], index)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = deleteSlideFromSource(source, this.map?.slides || [], index)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 
   moveSlide(index: number, target: number): void {
-    const updated = moveSlideInSource(this.sourceValue(), this.map, index, target)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = moveSlideInSource(source, this.map, index, target)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 
@@ -1101,14 +1158,16 @@ export class PresentationEditor extends ProjectionEditorCore {
     const slide = this.map?.slides?.[slideIndex]
     const block = slide?.blocks?.[blockIndex]
     if (!slide || !block) return
-    const updated = removeBlockFromSource(this.sourceValue(), slide, block)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = removeBlockFromSource(source, slide, block)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 
   moveBlock(slideIndex: number, index: number, target: number): void {
-    const updated = moveBlockInSource(this.sourceValue(), this.map?.slides?.[slideIndex], index, target)
-    if (updated === null) return
+    const source = this.sourceValue()
+    const updated = moveBlockInSource(source, this.map?.slides?.[slideIndex], index, target)
+    if (updated === null || updated === source) return
     this.replaceSource(updated)
   }
 

@@ -2,14 +2,14 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
-  buildEditorMap,
-  buildEditorStructure,
   initialFrontMatter,
   isExecutablePythonFence,
+  omitMarkdownComments,
   parsePythonFenceInfo,
   POSITION_VOCABULARY,
   readStyle
 } from "../src/index.js"
+import { buildEditorMap, buildEditorStructure } from "./support/markdown.js"
 
 test("structure rejects non-string sources and unknown modes", () => {
   assert.throws(() => buildEditorStructure(null), TypeError)
@@ -31,6 +31,33 @@ test("structure splits presentation slides on thematic breaks outside fences", (
   assert.deepEqual(source.slice(first.delimiter_range.start, first.delimiter_range.end), "---\n")
   assert.deepEqual(second.delimiter_range, null)
   assert.equal(source.slice(second.range.start, second.range.end).trim(), "# Two\n\n```\n---\n```")
+})
+
+test("a multiline inline comment preserves the newline after a slide separator", () => {
+  const source = "Before\n--- <!-- note\ncontinued -->\nAfter"
+  assert.equal(omitMarkdownComments(source), "Before\n--- \nAfter")
+  const { slides } = buildEditorStructure(source, { mode: "presentation" })
+  assert.equal(slides.length, 2)
+})
+
+test("an indented thematic break inside a list item does not split a presentation", () => {
+  const source = "- First\n\n  ---\n\n- Second"
+  assert.equal(buildEditorStructure(source, { mode: "presentation" }).slides.length, 1)
+
+  const commented = "- First\n\n  <!-- note --> ---\n\n- Second"
+  assert.equal(buildEditorStructure(commented, { mode: "presentation" }).slides.length, 1)
+
+  const exposed = "A\n<!-- label -->  ---\nB"
+  assert.equal(buildEditorStructure(exposed, { mode: "presentation" }).slides.length, 2)
+})
+
+test("inline comments do not make otherwise round-trippable paragraphs read-only", () => {
+  const source = "Visible <!-- draft --> text"
+  for (const mode of ["document", "presentation"] as const) {
+    const { editorMap } = buildEditorStructure(source, { mode })
+    const region = editorMap.editable_regions.find(candidate => candidate.kind === "paragraph")
+    assert.equal(region?.editable, true, `${mode} mode`)
+  }
 })
 
 test("document mode keeps one slide over the whole body", () => {
@@ -139,6 +166,19 @@ test("margin settings default on and read show-in-margin overrides", () => {
   const toggled = buildEditorStructure("---\nshow-in-margin:\n  slide-count: false\n---\n\n# Hi\n", { mode: "presentation" })
   assert.equal(toggled.marginSettings.slide_count, false)
   assert.equal(toggled.marginSettings.section, true)
+
+})
+
+test("standalone source comments do not make the following block or directive read-only", () => {
+  const document = buildEditorStructure("<!-- draft note -->\n# Title", { mode: "document" })
+  const title = document.editorMap.slides[0]?.blocks.find(block => block.markdown.includes("# Title"))
+  const titleRegion = document.editorMap.editable_regions.find(region => region.id === title?.editable_region_id)
+  assert.ok(title)
+  assert.equal(titleRegion?.editable, true)
+  assert.equal("<!-- draft note -->\n# Title".slice(title.range.start, title.range.end), "# Title")
+
+  const presentation = buildEditorStructure("<!-- draft note -->\n:::align{center}\n\n# Placed", { mode: "presentation" })
+  assert.equal(presentation.editorMap.directives[0]?.editable, true)
 })
 
 test("CRLF sources keep byte-faithful ranges", () => {

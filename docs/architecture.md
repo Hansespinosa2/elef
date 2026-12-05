@@ -46,6 +46,12 @@ Web-only pages, host adapters, and shared styles belong under `apps/web/app/`; h
 
 Markdown is the authored source. Rendered HTML, editor projections, library cards, and graph views are derived. Desktop has no database server and does not require Rails to run.
 
+## Web trust boundaries
+
+Imported work packages, media uploads, and Python code blocks are untrusted input. The Rails importer checks archive size, entry count, expansion ratio, central-directory metadata, JSON input sizes, and manifest collection limits before writes, then extracts through bounded chunks. Imported media types come from file bytes; manifest MIME values are ignored. Only allowlisted raster images and MP4 video may be served inline through scoped work routes; generic Active Storage routes stay disabled. Every work-media response uses `nosniff` and a sandbox policy, and non-allowlisted media is an octet-stream attachment.
+
+Rails responses use a nonce-based Content Security Policy. Propshaft exposes built package `dist/` output only; package source, tests, and build scripts are not web assets. Untrusted Python blocks remain idle when a work is rendered; execution requires an explicit Run action. On the web, Python runs in a sandboxed opaque-origin frame that brokers work to a dedicated worker through validated messages; the worker must confirm it inherited the opaque origin. Web Python input is limited to 1 MB and execution to 10 seconds. Captured Python output is limited to 20,000 characters per frame and 600,000 characters per result before it leaves the worker. The browser host does not impose a hard Python memory quota, so explicitly run code can allocate memory before the execution timeout or output limits apply. Python SVG figures are displayed as image blobs so they cannot become active document markup. If browser worker isolation cannot start, the host reports an execution error instead of running Python on the page thread.
+
 ## Code map
 
 | Path | Owns |
@@ -104,11 +110,11 @@ A new package, crate, or top-level directory must pass this admission test in wr
 These hold everywhere and are machine-checked (`tooling/check_boundaries.py`, `apps/web/script/check_frontend_ownership.py`):
 
 - imports point one way: contracts ← client, work-model ← renderer ← client ← editor-runtime ← hosts (editor-runtime additionally imports work-model and renderer directly); the renderer stays bare, and editor-runtime composes it with editor chrome in `src/composed_renderer.ts`;
-- `contracts` is dependency-free and frozen; `work-model` is pure (no DOM, no I/O, no host);
+- `contracts` is dependency-free and frozen; `work-model` is pure (no DOM, no I/O, no host), uses pure `@lezer/markdown` for CommonMark/GFM comment and structure syntax, and receives `markdown-it` tokens through an injected parser interface; `renderer` owns the `markdown-it` instance and its configuration;
 - `local-store` never touches Tauri; Tauri commands stay inside `apps/desktop/frontend/src` adapters;
 - Rails code never imports desktop files or Tauri APIs; desktop code never imports Rails-host JavaScript; the desktop never duplicates shareable views, styles, controllers, or workflows;
 - no package reaches into another package's internals (public entry points only);
-- Work syntax is interpreted exactly once, in `work-model` (rule R8); math delimiters and opaque-span scanning live in `src/math_source.ts`, shared by the reader and editing projections;
+- Work syntax semantics are interpreted exactly once, in `work-model` (rule R8); `work-model` uses pure `@lezer/markdown` for comment/structure scanning while `renderer` owns `markdown-it` and supplies tokens to Work-model Art and structure analysis; math delimiters and opaque-span scanning live in `src/math_source.ts`, shared by the reader and editing projections;
 - `editor-runtime` is a narrowed boot API: other packages never import it, and no host importer names a subpath beyond its exports (rule R12);
 - TypeScript lives in shared packages and the desktop application seam (ADR-011); Rails-host code remains JavaScript. Host JavaScript stays thin glue, typed at the seams through contract ports and package APIs. Host code that grows real logic moves to its owning package instead of being converted in place;
 - source writes are atomic with fingerprint checks; see the [desktop data format](desktop/data-format.md) and [ADR-008](desktop/adr/008-safe-writes-and-conflict-detection.md).

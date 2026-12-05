@@ -1,3 +1,12 @@
+import { projectMarkdownComments } from "./markdown_comments.js"
+import { initialFrontMatter } from "./style_vocab.js"
+
+// V2 markers contain `]`, which the link-title grammar excludes. They are reserved
+// transport syntax; the encoder doubles literal marker text before writing it.
+const DOCUMENT_LINK_COMMENT_OPEN_ESCAPE = "<![elef-comment-open]!--v2"
+const DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE = "<![elef-comment-close]!--v2"
+const DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE = "<![elef-comment-unmatched-open]!--v2"
+
 export interface DocumentLinkToken {
   title: string;
   start: number;
@@ -51,7 +60,114 @@ export function parseDocumentLinkAt(source: string, start = 0): DocumentLinkToke
       (start > 0 && source[start - 1] === "[")) return null
   const close = source.indexOf("]]", start + 2)
   if (close < 0 || source.slice(start + 2, close).includes("\n")) return null
-  return { title: source.slice(start + 2, close), start, end: close + 2 }
+  return {
+    title: decodeDocumentLinkTitle(source.slice(start + 2, close)),
+    start,
+    end: close + 2
+  }
+}
+
+function decodeDocumentLinkTitle(source: string): string {
+  let title = ""
+  let insideEncodedComment = false
+  const singleCloseEscapes = singleCommentCloseEscapeOffsets(source)
+  let closeEscapeIndex = 0
+  for (let index = 0; index < source.length;) {
+    if (source.startsWith(DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE, index)) {
+      const afterEscape = index + DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE.length
+      if (source.startsWith(DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE, afterEscape)) {
+        title += DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE
+        index = afterEscape + DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE.length
+      } else {
+        title += "<!--"
+        index = afterEscape
+      }
+    } else if (source.startsWith(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, index)) {
+      const afterEscape = index + DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.length
+      if (source.startsWith(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, afterEscape)) {
+        title += DOCUMENT_LINK_COMMENT_OPEN_ESCAPE
+        index = afterEscape + DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.length
+      } else {
+        while (singleCloseEscapes[closeEscapeIndex] !== undefined && singleCloseEscapes[closeEscapeIndex]! < afterEscape) {
+          closeEscapeIndex += 1
+        }
+        if (singleCloseEscapes[closeEscapeIndex] !== undefined) {
+          title += "<!--"
+          insideEncodedComment = true
+          index = afterEscape
+        } else {
+          title += DOCUMENT_LINK_COMMENT_OPEN_ESCAPE
+          index = afterEscape
+        }
+      }
+    } else if (source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, index)) {
+      const afterEscape = index + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
+      if (source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)) {
+        title += DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE
+        index = afterEscape + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
+      } else if (insideEncodedComment) {
+        title += "-->"
+        insideEncodedComment = false
+        index = afterEscape
+        if (singleCloseEscapes[closeEscapeIndex] === index - DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length) {
+          closeEscapeIndex += 1
+        }
+      } else {
+        title += DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE
+        index = afterEscape
+        if (singleCloseEscapes[closeEscapeIndex] === index - DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length) {
+          closeEscapeIndex += 1
+        }
+      }
+    } else {
+      title += source[index] ?? ""
+      index += 1
+    }
+  }
+  return title
+}
+
+function singleCommentCloseEscapeOffsets(source: string): number[] {
+  const offsets: number[] = []
+  for (let index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE); index >= 0;) {
+    const afterEscape = index + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length
+    if (source.startsWith(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)) {
+      index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape + DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.length)
+    } else {
+      offsets.push(index)
+      index = source.indexOf(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, afterEscape)
+    }
+  }
+  return offsets
+}
+
+function encodeDocumentLinkTitle(title: string): string {
+  const escaped = title
+    .replaceAll(DOCUMENT_LINK_COMMENT_OPEN_ESCAPE, DOCUMENT_LINK_COMMENT_OPEN_ESCAPE.repeat(2))
+    .replaceAll(DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE, DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE.repeat(2))
+    .replaceAll(DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE, DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE.repeat(2))
+  const closers: number[] = []
+  for (let index = escaped.indexOf("-->"); index >= 0; index = escaped.indexOf("-->", index + 3)) closers.push(index)
+  const parts: string[] = []
+  let cursor = 0
+  let closerIndex = 0
+  while (cursor < escaped.length) {
+    const opener = escaped.indexOf("<!--", cursor)
+    if (opener < 0) break
+    while (closers[closerIndex] !== undefined && closers[closerIndex]! < opener + 4) closerIndex += 1
+    const closer = closers[closerIndex]
+    if (closer === undefined) {
+      parts.push(escaped.slice(cursor, opener), DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE)
+      cursor = opener + 4
+      continue
+    }
+    parts.push(escaped.slice(cursor, opener), DOCUMENT_LINK_COMMENT_OPEN_ESCAPE)
+    parts.push(escaped.slice(opener + 4, closer).replaceAll("<!--", DOCUMENT_LINK_UNMATCHED_COMMENT_OPEN_ESCAPE), DOCUMENT_LINK_COMMENT_CLOSE_ESCAPE)
+    cursor = closer + 3
+    closerIndex += 1
+  }
+  parts.push(escaped.slice(cursor))
+  return parts.join("")
 }
 
 export function isLinkableDocumentTitle(title: unknown): boolean {
@@ -69,8 +185,16 @@ interface CodeFence {
   length: number;
 }
 
-export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToken[] {
-  if (typeof source !== "string") return []
+export function extractDocumentLinkTokens(rawSource: string = ""): DocumentLinkToken[] {
+  if (typeof rawSource !== "string") return []
+  return extractDocumentLinkTokensFromProjection(rawSource, projectMarkdownComments(rawSource))
+}
+
+function extractDocumentLinkTokensFromProjection(
+  rawSource: string,
+  projection: ReturnType<typeof projectMarkdownComments>
+): DocumentLinkToken[] {
+  const { text: source, originalOffset } = projection
   const links: DocumentLinkToken[] = []
   let fence: CodeFence | null = null
   let lineStart = 0
@@ -80,7 +204,8 @@ export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToke
     let lineEnd = newline < 0 ? source.length : newline
     if (lineEnd > lineStart && source[lineEnd - 1] === "\r") lineEnd -= 1
     const line = source.slice(lineStart, lineEnd)
-    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    let marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (marker?.[1]?.startsWith("`") && (marker[2] ?? "").includes("`")) marker = null
     if (marker) {
       const run = marker[1] ?? ""
       const rest = marker[2] ?? ""
@@ -98,7 +223,11 @@ export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToke
         }
         if (!isEscaped(line, start) && !inlineCodeContains(line, start, token.end) &&
             isLinkableDocumentTitle(token.title)) {
-          links.push({ ...token, start: lineStart + token.start, end: lineStart + token.end })
+          links.push({
+            ...token,
+            start: originalOffset(lineStart + token.start, "after"),
+            end: originalOffset(lineStart + token.end)
+          })
         }
         cursor = token.end
       }
@@ -109,6 +238,34 @@ export function extractDocumentLinkTokens(source: string = ""): DocumentLinkToke
   }
 
   return links
+}
+
+export function rewriteDocumentLinkTitle(source: string, oldTitle: string, newTitle: string): string {
+  if (!isLinkableDocumentTitle(newTitle)) return source
+  const projection = projectMarkdownComments(source)
+  const tokens = extractDocumentLinkTokensFromProjection(source, projection)
+  if (!tokens.some(token => token.title === oldTitle)) return source
+
+  const comments = projection.sourceCommentRanges
+  let commentIndex = 0
+  let cursor = 0
+  let result = ""
+  for (const token of tokens) {
+    while (comments[commentIndex] && (comments[commentIndex]?.to ?? 0) <= token.start) commentIndex += 1
+    if (token.title !== oldTitle) continue
+
+    const retained: string[] = []
+    for (let index = commentIndex; index < comments.length; index += 1) {
+      const comment = comments[index]
+      if (!comment || comment.from >= token.end) break
+      if (token.start <= comment.from && comment.to <= token.end) retained.push(source.slice(comment.from, comment.to))
+    }
+    result += source.slice(cursor, token.start)
+    const encodedTitle = encodeDocumentLinkTitle(newTitle)
+    result += `[[${retained.join("")}${encodedTitle}]]`
+    cursor = token.end
+  }
+  return `${result}${source.slice(cursor)}`
 }
 
 export function extractDocumentLinkTitles(source: string = ""): string[] {
@@ -122,17 +279,13 @@ export { extractFirstMarkdownHeading }
 
 export function parsePortableDocumentLinks(source: string = ""): PortableDocumentLinks {
   if (typeof source !== "string") return { documentKey: null, aliases: [] }
-  const lines = source.split(/\r\n?|\n/)
-  if (lines[0]?.replace(/^\uFEFF/, "").trimEnd() !== "---") return { documentKey: null, aliases: [] }
-
-  const closingLine = lines.findIndex((line, index) => index > 0 && line.trimEnd() === "---")
-  if (closingLine < 0) return { documentKey: null, aliases: [] }
+  const front = initialFrontMatter(source)
+  if (!front) return { documentKey: null, aliases: [] }
   const values = new Map<string, string>()
-  for (const line of lines.slice(1, closingLine)) {
-    const match = line.match(/^(elef_document_key|elef_aliases)\s*:\s*(.*)$/)
+  for (const line of front.lines.slice(1, front.closingLine)) {
+    const match = /^(elef_document_key|elef_aliases)\s*:\s*(.*)$/.exec(line.text)
     const key = match?.[1]
-    const raw = match?.[2] ?? ""
-    if (key && !values.has(key)) values.set(key, raw.trim())
+    if (key && !values.has(key)) values.set(key, (match?.[2] ?? "").trim())
   }
 
   let documentKey: string | null = null

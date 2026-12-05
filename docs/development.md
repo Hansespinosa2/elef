@@ -46,11 +46,11 @@ Tagging and publishing a release (draft → publish, Gate A, emergency block) is
 
 | Tier | Command | Covers |
 |---|---|---|
-| quick | `bin/check quick` | JS/package unit suites, ownership/boundary/spec/CI-planner checkers, local-store tests (~20 s) |
+| quick | `bin/check quick` | shared package builds, JS/package unit suites, ownership/boundary/spec/CI-planner checkers, local-store tests (~20 s) |
 | affected | `bin/check affected` | quick + bundle rebuilds, Rails unit subset, adapter conformance, frontend build, Tauri arch checker, fmt/clippy, Rust workspace tests (~1 min) |
 | all | `bin/check all` | affected + full Rails unit (PostgreSQL + SQLite) + Rails system + desktop e2e + web e2e + native benchmark (~18 min, ceiling 45 min) |
 
-Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (same as CI). Browser suites need a graphical harness (`dbus-run-session`, `xvfb-run`, `openbox`, all installed in dev/CI) and /tmp headroom: the client and browser suites stage tens of MB under `/tmp/elef-*`; on `ENOSPC` clear stale `elef-*` entries left by killed runs and retry before concluding anything is broken. Keep browser automation headless and run suites one at a time on small machines.
+Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (same as CI). Browser suites need a graphical harness (`dbus-run-session`, `xvfb-run`, `openbox`, all installed in dev/CI) and /tmp headroom: the client and browser suites stage tens of MB under `/tmp/elef-*`; package test runners remove those temporary bundles on normal exit. A force-killed process can still leave stale entries, so on `ENOSPC` clear stale `elef-*` entries and retry before concluding anything is broken. Keep browser automation headless and run suites one at a time on small machines.
 
 ## Fast checks
 
@@ -58,7 +58,7 @@ Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (s
 |---|---|
 | Rails-owned JavaScript (host adapters, web-only behavior) | npm run test:javascript |
 | Host-neutral client UI or behavior | npm run typecheck --prefix packages/client, then npm test --prefix packages/client |
-| Shared Stimulus editor shell (`packages/editor-runtime`) | npm run typecheck --prefix packages/editor-runtime, then npm test --prefix packages/editor-runtime |
+| Shared Stimulus editor shell (`packages/editor-runtime`) | npm run typecheck --prefix packages/editor-runtime, then npm run test:javascript --prefix packages/editor-runtime |
 | Pure Work semantics or transforms | npm run typecheck --prefix packages/work-model, then npm test --prefix packages/work-model |
 | Desktop transport/native frontend adapter | npm run typecheck --prefix apps/desktop/frontend, then npm test --prefix apps/desktop/frontend |
 | E2E harness helpers | npm run test:unit --prefix apps/desktop/e2e |
@@ -97,7 +97,7 @@ Rails system tests use Selenium in headless mode. Keep browser automation headle
 
 ## Generated assets and review
 
-The editor-runtime and desktop frontend test runners bundle their source with esbuild before running `node:test`, so they prove current code rather than the last build. Shared editor controller and helper tests live in `packages/editor-runtime/test`; the runner resolves shared Work-model source directly and uses explicit Stimulus and KaTeX fixtures where those dependencies are outside the behavior under test. Rails-owned controller tests and cross-owner host composition tests live in `apps/web/test/javascript`; `shared/test_module_loader.mjs` bundles the untouched host or package source with explicit fixture aliases into a temporary file. `controller_logic.test.mjs` stays at the web layer because it verifies Rails Stimulus composition and the shared controller contracts together; package behavior also has source-level coverage in the native runner. Web tests do not rewrite source imports or import data URLs. The explicit smoke lane still consumes shipped bundles and needs them built: the `composed_renderer` bundle suites (`renderer_fixtures`, `renderer_alignment_grammar`), any suite importing a package-entry subpath (`@elef/*/test-internals`, `@elef/client`, `@elef/work-model/*`, `@elef/renderer`), and the desktop e2e lane. `dist/` bundles are never committed: build them once after checkout (and again after changing package sources), then run the suite. `bin/check quick` does not rebuild them; `bin/check affected` rebuilds every bundle first, so always run it before handoff:
+The client, editor-runtime, and desktop frontend test runners bundle their source with esbuild before running `node:test`, so they prove current code rather than the last build. Shared editor controller and helper tests live in `packages/editor-runtime/test`; its native runner resolves shared Work-model source directly and uses explicit Stimulus and KaTeX fixtures where those dependencies are outside the behavior under test. Rails-owned controller tests and cross-owner host composition tests live in `apps/web/test/javascript`; `shared/test_module_loader.mjs` bundles the untouched host or package source with explicit fixture aliases into a temporary file. `controller_logic.test.mjs` stays at the web layer because it verifies Rails Stimulus composition and shared controller contracts together; package behavior also has source-level coverage in native runners. The explicit smoke lane still consumes shipped bundles and needs them built: the `composed_renderer` bundle suites (`renderer_fixtures`, `renderer_alignment_grammar`), any suite importing a package-entry subpath (`@elef/*/test-internals`, `@elef/client`, `@elef/work-model/*`, `@elef/renderer`), and the desktop e2e lane. `dist/` bundles are never committed. Both `bin/check quick` and `bin/check affected` build every shared package before running consumers, so a clean checkout and stale ignored output have the same behavior:
 
 ~~~sh
 npm run build:packages
@@ -111,7 +111,10 @@ Build order is topological in one pass (`npm run build:packages`: work-model, th
 
 Every pull request must let a reviewer verify the change in one pass: what
 changed and why, before/after screenshots cropped to the specific changed
-parts (or an explicit reason there are none), exact validation commands with
+parts, hosted as GitHub attachments or on the separate `pr-screenshot-assets`
+branch. Never commit PR evidence screenshots into a feature branch destined
+for `dev` or `main`; PR hygiene checks the hosted URLs and changed file paths.
+Exact validation commands with
 results, the full adversarial-review trace until acceptance, parity across
 web/desktop/macOS, and known gaps. The form is
 `.github/pull_request_template.md`; `tooling/check_pr_description.rb` (PR

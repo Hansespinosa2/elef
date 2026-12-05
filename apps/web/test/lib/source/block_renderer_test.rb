@@ -31,6 +31,40 @@ class SourceBlockRendererTest < ActiveSupport::TestCase
     assert_empty fragment.css("[contenteditable], [data-editor-block-id], .document-editor-block")
   end
 
+  test "comment-spliced Python fences stay static through the Rails document model" do
+    source = "<!-- draft note -->```python run\nprint(1)\n```\n\n```python run\nprint(2)\n```"
+    parsed = Source::Document.parse(source, source_name: "Commented Python", mode: :document)
+    first, second = parsed.slides.first.blocks
+
+    assert_equal [0], first.static_python_fence_lines
+    assert_empty second.static_python_fence_lines
+
+    html = Source::BlockRenderer.render(source, parsed: parsed, documents: [], workspace: Object.new)
+
+    assert_equal 1, Nokogiri::HTML.fragment(html).css(".elef-python-block").length
+  end
+
+  test "reader renders projected Markdown without projecting comment splices twice" do
+    source = "<!<!-- draft -->--visible-->"
+    parsed = Source::Document.parse(source, source_name: "Comment splice", mode: :document)
+
+    assert_equal "<!--visible-->", parsed.slides.first.blocks.first.markdown
+
+    html = Source::BlockRenderer.render(source, parsed: parsed, documents: [], workspace: Object.new)
+
+    assert_includes html, "&lt;!--visible--&gt;"
+    refute_includes html, "draft"
+  end
+
+  test "maps projected positioned blocks to their original source ranges" do
+    source = "First 😀 paragraph\ncontinued\n\n:::align{center}\n\nSecond<!-- draft --> paragraph"
+    html = Source::BlockRenderer.render(source, documents: [], workspace: Object.new)
+    second_block = Nokogiri::HTML.fragment(html).css(".document-block").last
+
+    assert_equal "6", second_block["data-source-line"]
+    assert_equal "line-6", second_block["data-source-anchor"]
+  end
+
   test "server-rendered Markdown never contains the retired visual-editor chrome" do
     source = File.read(Rails.root.join("test/fixtures/files/visual_fidelity.md"))
     html = Source::BlockRenderer.render(source, documents: [], workspace: Workspace.default)

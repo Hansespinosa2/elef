@@ -34,6 +34,15 @@ class PresentationsPptxExportTest < ActiveSupport::TestCase
     end
   end
 
+  test "keeps already projected comment splices visible in PPTX output" do
+    presentation = Presentation.new(title: "Comment splice", source: "<!<!-- draft -->--visible-->")
+
+    html = Presentations::PptxExport.new(presentation).as_json.dig(:slides, 0, :blocks, 0, :html)
+
+    assert_includes html, "&lt;!--visible--&gt;"
+    refute_includes html, "draft"
+  end
+
   test "renders public HTTPS images as embedded data and fetches each URL once" do
     source = "# Images\n\n![First](https://assets.example.org/pixel.png)\n\n![Again](https://assets.example.org/pixel.png)"
     presentation = Presentation.new(title: "Remote image", source: source)

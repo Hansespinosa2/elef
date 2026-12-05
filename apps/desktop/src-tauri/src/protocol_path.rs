@@ -1,4 +1,22 @@
 pub(crate) fn decode_path_component(component: &str) -> Option<String> {
+    let decoded = decode_percent_bytes(component)?;
+    if decoded
+        .iter()
+        .any(|byte| *byte == b'/' || *byte == b'\\' || byte.is_ascii_control())
+    {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+pub(crate) fn decode_header_filename(raw: &str) -> String {
+    decode_percent_bytes(raw)
+        .filter(|decoded| !decoded.iter().any(u8::is_ascii_control))
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+fn decode_percent_bytes(component: &str) -> Option<Vec<u8>> {
     let input = component.as_bytes();
     let mut decoded = Vec::with_capacity(input.len());
     let mut index = 0;
@@ -13,13 +31,7 @@ pub(crate) fn decode_path_component(component: &str) -> Option<String> {
             index += 1;
         }
     }
-    if decoded
-        .iter()
-        .any(|byte| *byte == b'/' || *byte == b'\\' || byte.is_ascii_control())
-    {
-        return None;
-    }
-    String::from_utf8(decoded).ok()
+    Some(decoded)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -33,7 +45,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_path_component;
+    use super::{decode_header_filename, decode_path_component};
 
     #[test]
     fn percent_decoding_keeps_components_and_rejects_separators_and_controls() {
@@ -48,5 +60,14 @@ mod tests {
         for invalid in ["%2Fetc", "%5Cetc", "%00", "%", "%GG", "%C3%28"] {
             assert_eq!(decode_path_component(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn header_filename_decoding_preserves_legacy_fallback_and_utf8() {
+        assert_eq!(decode_header_filename("caf%C3%A9.png"), "café.png");
+        assert_eq!(decode_header_filename("a%5Cb.png"), "a\\b.png");
+        assert_eq!(decode_header_filename("photo.png"), "photo.png");
+        assert_eq!(decode_header_filename("100% legit.png"), "100% legit.png");
+        assert_eq!(decode_header_filename("bad%00name.png"), "bad%00name.png");
     }
 }

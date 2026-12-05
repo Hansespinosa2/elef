@@ -173,7 +173,7 @@ class PresentationsController < ApplicationController
     return head :not_found unless blob
 
     response.headers["Cache-Control"] = "private, no-store"
-    send_data blob.download, type: blob.content_type, disposition: :inline, filename: blob.filename.to_s
+    send_work_media_blob(blob)
   end
 
   def upload_asset

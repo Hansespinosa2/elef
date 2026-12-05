@@ -261,9 +261,28 @@ impl Library {
 
         let target = self.root.join(new_name);
         if target.exists() && target != record.path {
-            return Err(CoreError::InvalidInput);
+            let same_dir = fs::canonicalize(&target)
+                .map(|resolved| resolved == record.path)
+                .unwrap_or(false);
+            if !same_dir {
+                return Err(CoreError::InvalidInput);
+            }
+            // Case-insensitive filesystems (e.g. macOS APFS) report target.exists()
+            // for case-only renames; stage through a sibling temp name first.
+            let temp = self.root.join(format!(".elef-rename-{}", Uuid::new_v4()));
+            fs::rename(&record.path, &temp)?;
+            if let Err(error) = fs::rename(&temp, &target) {
+                if let Err(rollback_error) = fs::rename(&temp, &record.path) {
+                    return Err(CoreError::Io(std::io::Error::other(format!(
+                        "rename failed ({error}); rollback failed ({rollback_error}); folder staged at {}",
+                        temp.display()
+                    ))));
+                }
+                return Err(error.into());
+            }
+        } else {
+            fs::rename(&record.path, &target)?;
         }
-        fs::rename(&record.path, &target)?;
         let canonical_path = fs::canonicalize(&target)?;
         let source_path = canonical_path.join(&record.source_file);
         let renamed = WorkFolderRecord {
@@ -297,12 +316,26 @@ impl Library {
         // deleted deck's history. Runs after the trash succeeds so a failed
         // delete keeps its history.
         match fs::remove_dir_all(self.snapshot_dir(id)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(CoreError::Io(std::io::Error::other(format!(
-                "snapshot history purge failed: {error}"
-            )))),
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(CoreError::Io(std::io::Error::other(format!(
+                    "snapshot history purge failed: {error}"
+                ))));
+            }
         }
+        if let Some(legacy_dir) = self.legacy_snapshot_dir(id) {
+            match fs::remove_dir_all(legacy_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CoreError::Io(std::io::Error::other(format!(
+                        "snapshot history purge failed: {error}"
+                    ))));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -588,5 +621,15 @@ mod tests {
         assert_eq!(name_warnings("My:Work").len(), 1);
         assert_eq!(name_warnings("CON").len(), 1);
         assert!(name_warnings("My Work").is_empty());
+    }
+
+    #[test]
+    fn rename_work_folder_allows_case_only_rename() {
+        let (_temp, library) = library();
+        let created = library.create_work_folder("Alpha", "document").unwrap();
+        let renamed = library.rename_work_folder(&created.id, "alpha").unwrap();
+        assert_eq!(renamed.name, "alpha");
+        let reopened = library.open_work_folder(&created.id).unwrap();
+        assert_eq!(reopened.name, "alpha");
     }
 }

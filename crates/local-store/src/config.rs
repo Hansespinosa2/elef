@@ -89,16 +89,16 @@ pub(crate) fn validate_authoring_entries(
         if !valid_id || object.get("built_in").and_then(|value| value.as_bool()) == Some(true) {
             return Err(CoreError::InvalidInput);
         }
-        validate_authoring_text(object.get("name"), 500)?;
-        validate_authoring_optional_text(object.get("description"), 500)?;
+        validate_authoring_text(object.get("name"), 500, false)?;
+        validate_authoring_optional_text(object.get("description"), 500, true)?;
         if is_math {
-            validate_authoring_text(object.get("prefix"), 8)?;
-            validate_authoring_text(object.get("expansion"), 20_000)?;
+            validate_authoring_text(object.get("prefix"), 8, false)?;
+            validate_authoring_text(object.get("expansion"), 20_000, true)?;
             validate_authoring_string_array(object.get("aliases"), 100, 120)?;
         } else {
-            validate_authoring_text(object.get("trigger"), 120)?;
-            validate_authoring_text(object.get("category"), 80)?;
-            validate_authoring_text(object.get("body"), 20_000)?;
+            validate_authoring_text(object.get("trigger"), 120, false)?;
+            validate_authoring_text(object.get("category"), 80, false)?;
+            validate_authoring_text(object.get("body"), 20_000, true)?;
         }
         if object
             .get("behavior")
@@ -116,14 +116,23 @@ pub(crate) fn validate_authoring_entries(
     Ok(())
 }
 
+fn has_disallowed_control_chars(text: &str, allow_multiline: bool) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && (!allow_multiline || !matches!(c, '\n' | '\r' | '\t')))
+}
+
 pub(crate) fn validate_authoring_text(
     value: Option<&serde_json::Value>,
     max_bytes: usize,
+    allow_multiline: bool,
 ) -> Result<(), CoreError> {
     let Some(text) = value.and_then(|value| value.as_str()) else {
         return Err(CoreError::InvalidInput);
     };
-    if text.is_empty() || text.len() > max_bytes || text.chars().any(char::is_control) {
+    if text.is_empty()
+        || text.len() > max_bytes
+        || has_disallowed_control_chars(text, allow_multiline)
+    {
         return Err(CoreError::InvalidInput);
     }
     Ok(())
@@ -132,11 +141,12 @@ pub(crate) fn validate_authoring_text(
 pub(crate) fn validate_authoring_optional_text(
     value: Option<&serde_json::Value>,
     max_bytes: usize,
+    allow_multiline: bool,
 ) -> Result<(), CoreError> {
     let Some(text) = value.and_then(|value| value.as_str()) else {
         return Err(CoreError::InvalidInput);
     };
-    if text.len() > max_bytes || text.chars().any(char::is_control) {
+    if text.len() > max_bytes || has_disallowed_control_chars(text, allow_multiline) {
         return Err(CoreError::InvalidInput);
     }
     Ok(())
@@ -567,6 +577,64 @@ mod tests {
         assert!(matches!(
             library.read_config(),
             Err(CoreError::PathRejected)
+        ));
+    }
+
+    #[test]
+    fn authoring_registries_allow_multiline_body_expansion_and_description() {
+        let (_temp, library) = library();
+        let initial = library.read_authoring_registries().unwrap();
+
+        let snippet = serde_json::json!([{
+            "id": "callout-1",
+            "name": "Callout",
+            "description": "Line 1\nLine 2\tindented",
+            "trigger": "callout",
+            "category": "layout",
+            "body": "::: callout\r\nLine 1\n\tLine 2\n:::"
+        }]);
+        let snippets_hash = library
+            .write_authoring_registry(
+                "snippets",
+                snippet.as_array().unwrap(),
+                &initial.hashes.snippets,
+            )
+            .unwrap();
+
+        let math = serde_json::json!([{
+            "id": "matrix-1",
+            "name": "Matrix",
+            "description": "2x2\nmatrix",
+            "prefix": "\\mat",
+            "expansion": "\\begin{pmatrix}\n\ta & b \\\\\n\tc & d\n\\end{pmatrix}",
+            "aliases": ["mat2"]
+        }]);
+        let _math_hash = library
+            .write_authoring_registry(
+                "math_shortcuts",
+                math.as_array().unwrap(),
+                &initial.hashes.math_shortcuts,
+            )
+            .unwrap();
+        let read_back = library.read_authoring_registries().unwrap();
+        assert_eq!(read_back.snippets.len(), 1);
+        assert_eq!(read_back.math_shortcuts.len(), 1);
+
+        let bad_snippet = serde_json::json!([{
+            "id": "bad-1",
+            "name": "Bad",
+            "description": "ok",
+            "trigger": "bad",
+            "category": "layout",
+            "body": "has\0nul"
+        }]);
+        assert!(matches!(
+            library.write_authoring_registry(
+                "snippets",
+                bad_snippet.as_array().unwrap(),
+                &snippets_hash,
+            ),
+            Err(CoreError::InvalidInput)
         ));
     }
 }

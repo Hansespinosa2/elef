@@ -12,6 +12,7 @@ import { presentationEditorRuntime, registerEditorRuntime } from "#desktop/edito
 import { documentGraphRuntime } from "#desktop/document-graph-runtime"
 import { desktopFeatureFlags, desktopFeatures, desktopProfile } from "./desktop-profile.js"
 import { startFileLibraryApplication } from "./file-library/application.js"
+import { installDesktopZoom } from "./tauri-host.js"
 import { createQuietSavePolicy } from "./quiet-save-policy.js"
 import { createDesktopTauriAdapters } from "./tauri-adapters.js"
 import "../../../../apps/web/app/assets/stylesheets/application.css"
@@ -22,7 +23,7 @@ const {
 } = createDesktopTauriAdapters(invoke)
 globalThis.__ELEF_PYTHON_RUNTIME_BASE__ = "elefpython://localhost/"
 installDesktopDropGuard()
-
+void installDesktopZoom(window)
 startFileLibraryApplication({
   fileLibrary,
   profile: desktopProfile,

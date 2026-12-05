@@ -1701,6 +1701,10 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
     }
   }
 
+  async assertNoPreviewText(text) {
+    assert.ok(!(await $("#desktop-preview").getText()).includes(text), `Unexpected preview text: ${text}`)
+  }
+
   async waitForArtRoots(count) {
     await browser.waitUntil(async () => (await $$("#desktop-preview [data-elef-art-root]")).length === count, {
       timeout: 10_000,
@@ -1715,6 +1719,37 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
     })
   }
 
+  async runPythonBlock(index) {
+    await browser.waitUntil(async () => {
+      const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+      return buttons.length > index
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not expose a Run control` })
+    const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+    await buttons[index].click()
+    await browser.waitUntil(async () => {
+      const state = await browser.execute((blockIndex) => {
+        const block = document.querySelectorAll("#desktop-preview .elef-python-block")[blockIndex]
+        return block ? {
+          hasFrame: Boolean(block.querySelector(".elef-python-frame")),
+          processed: block.dataset.processed,
+          error: block.querySelector(".elef-python-traceback")?.textContent || ""
+        } : null
+      }, index)
+      return state?.hasFrame || state?.processed === "true"
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not finish running` })
+    const state = await browser.execute((blockIndex) => {
+      const block = document.querySelectorAll("#desktop-preview .elef-python-block")[blockIndex]
+      return block ? {
+        hasFrame: Boolean(block.querySelector(".elef-python-frame")),
+        processed: block.dataset.processed,
+        error: block.querySelector(".elef-python-traceback")?.textContent || ""
+      } : null
+    }, index)
+    if (!state?.hasFrame) {
+      throw new Error(`Python block ${index} failed to execute: ${state?.error || `processed=${state?.processed || "missing"}`}`)
+    }
+  }
+
   async readPythonBlockSemantics() {
     return browser.execute(() => [...document.querySelectorAll("#desktop-preview .elef-python-block")].map(block => {
       const activeFrame = block.querySelector(".elef-python-frame:not([hidden])") || block
@@ -1723,10 +1758,16 @@ post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
         mode: block.classList.contains("elef-python-show-code") ? "run-show-code" : "run",
         processed: block.dataset.processed,
         hasCode: Boolean(block.querySelector(":scope > pre.elef-python-code")),
-        svgCount: activeFrame.querySelectorAll(".elef-python-figures svg").length,
+        svgCount: activeFrame.querySelectorAll(".elef-python-figures img.elef-python-svg").length,
         tableCount: activeFrame.querySelectorAll(".elef-python-dataframe-wrap table").length,
         stdout: activeFrame.querySelector(".elef-python-stdout")?.textContent || "",
-        sliderValue: sliderValue?.textContent || null
+        sliderValue: sliderValue?.textContent || null,
+        frames: [...block.querySelectorAll(".elef-python-frame")].map(frame => ({
+          index: frame.dataset.frameIndex,
+          value: frame.dataset.sliderValue || null,
+          hidden: frame.hidden,
+          stdout: frame.querySelector(".elef-python-stdout")?.textContent || ""
+        }))
       }
     }))
   }
@@ -2597,6 +2638,47 @@ class DesktopLibraryUi {
 }
 
 describe("desktop binary workflows and native boundaries", () => {
+  it("zooms and resets the desktop webview from the keyboard and View menu", async () => {
+    const search = $("#library-search")
+    await $("#library-view").waitForDisplayed()
+    await search.click()
+    focusDesktopWindow()
+    const width = () => browser.execute(() => innerWidth)
+    const initialWidth = await width()
+    const expectZoom = (factor, timeoutMsg) => browser.waitUntil(async () =>
+      Math.abs(await width() - initialWidth / factor) <= 2, { timeoutMsg })
+    const pressZoom = (linuxKey, macKeyCode, shift = false) => {
+      if (process.platform === "darwin") {
+        const modifiers = shift ? "command down, shift down" : "command down"
+        execFileSync("osascript", ["-e", `tell application "System Events" to key code ${macKeyCode} using {${modifiers}}`], { timeout: 5_000 })
+      } else {
+        execFileSync("xdotool", ["key", "--clearmodifiers", linuxKey], { timeout: 5_000 })
+      }
+    }
+    try {
+      pressZoom("ctrl+equal", 24)
+      await expectZoom(1.1, "The equals key should zoom to 110%")
+      pressZoom("ctrl+shift+equal", 24, true)
+      await expectZoom(1.2, "The shifted plus key should zoom to 120%")
+      pressZoom("ctrl+minus", 27)
+      await expectZoom(1.1, "The minus key should zoom back to 110%")
+      assert.equal(await search.isFocused(), true)
+      pressZoom("ctrl+0", 29)
+      await expectZoom(1, "The zero key should reset zoom to 100%")
+      if (process.platform === "darwin") {
+        execFileSync("osascript", ["-e", `tell application "System Events"
+          tell first application process whose unix id is ${desktopProcessId()}
+            click menu item "Zoom In" of menu "View" of menu bar item "View" of menu bar 1
+          end tell
+        end tell`], { timeout: 5_000 })
+        await expectZoom(1.1, "View → Zoom In should zoom to 110%")
+      }
+    } finally {
+      pressZoom("ctrl+0", 29)
+    }
+    await expectZoom(1, "Reset Zoom should restore the starting viewport")
+  })
+
   it("uses the same hideable toolbar in the library and both editor kinds", async () => {
     const library = new DesktopLibraryUi()
     const editor = new DesktopEditorUi()

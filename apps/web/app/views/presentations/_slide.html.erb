@@ -10,7 +10,7 @@
   <div class="slide-content"<% if slide.title.blank? && slide.blocks.any? { |block| block.art } %> data-art-host="fixed" data-art-overfull="false"<% end %>>
     <% if slide.title.present? %>
       <div class="slide-title slide-block <%= position_classes(slide.blocks.first&.position, vertical: "top") %>"<% if slide.blocks.first&.reveal_event %> data-elef-reveal-event="<%= slide.blocks.first.reveal_event %>"<% end %>>
-        <%= render_markdown(slide.title, work: presentation) %>
+        <%= render_markdown(slide.title, work: presentation, projected: true) %>
       </div>
       <div class="slide-regions">
         <% slide.regions.each do |region| %>
@@ -50,7 +50,7 @@
       <% if margin_settings.footnote && slide.footnote.present? %>
         <span class="slide-margin-footnote" aria-label="Footnote">
           <span class="slide-margin-footnote-marker">*</span>
-          <span class="slide-margin-footnote-text"><%= render_markdown(slide.footnote, work: presentation) %></span>
+          <span class="slide-margin-footnote-text"><%= render_markdown(slide.footnote, work: presentation, projected: true) %></span>
         </span>
       <% end %>
     </div>

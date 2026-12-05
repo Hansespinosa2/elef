@@ -224,6 +224,9 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
+                "zoom-in" | "zoom-out" | "reset-zoom" => {
+                    let _ = app.emit_to("main", "desktop-zoom", id);
+                }
                 "open-work" | "refresh-library" | "save" | "export-elef" | "export-pptx"
                 | "import-elef" | "print" | "settings" | "export-diagnostics" => {
                     let _ = app.emit("desktop-menu-action", id);
