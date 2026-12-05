@@ -1,5 +1,6 @@
 const REQUEST_TIMEOUT_MS = 500
 const WORKER_SPECIFIER = "workers/draft_operation_order_worker"
+const SHARED_WORKER_TIMEOUT = Object.freeze({ kind: "sharedWorkerTimeout" })
 
 export function createDraftOperationOrderClient(createWorker, timeoutMs = REQUEST_TIMEOUT_MS) {
   let port = null
@@ -31,7 +32,9 @@ export function createDraftOperationOrderClient(createWorker, timeoutMs = REQUES
         if (typeof reply?.id !== "number") return
         const order = reply.order
         settle(reply.id, order && typeof order.generation === "string" &&
-          Number.isSafeInteger(order.sequence) && order.sequence > 0
+          Number.isSafeInteger(order.workerEpoch) && order.workerEpoch > 0 &&
+          Number.isSafeInteger(order.sequence) && order.sequence > 0 &&
+          Number.isFinite(order.reservedAt)
           ? order
           : null)
       })
@@ -50,10 +53,12 @@ export function createDraftOperationOrderClient(createWorker, timeoutMs = REQUES
     if (!channel || typeof key !== "string" || key.length === 0) return Promise.resolve(null)
     const id = ++nextRequestId
     return new Promise(resolve => {
-      const timer = setTimeout(() => settle(id, null), timeoutMs)
+      const timer = setTimeout(() => settle(id, SHARED_WORKER_TIMEOUT), timeoutMs)
       pending.set(id, order => {
         clearTimeout(timer)
-        resolve(order ? { kind: "sharedWorker", ...order } : null)
+        resolve(order === SHARED_WORKER_TIMEOUT
+          ? SHARED_WORKER_TIMEOUT
+          : order ? { kind: "sharedWorker", ...order } : null)
       })
       try {
         channel.postMessage({ id, key })

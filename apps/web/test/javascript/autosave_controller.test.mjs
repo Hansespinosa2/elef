@@ -2658,7 +2658,7 @@ test("shared worker order fences a delayed write despite skewed performance cloc
       reserveDraftOperationOrder(key) {
         const sequence = (sharedSequences.get(key) || 0) + 1
         sharedSequences.set(key, sequence)
-        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", workerEpoch: 1, sequence })
+        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", workerEpoch: 1, sequence, reservedAt: Date.now() })
       }
     }
   })
@@ -2773,7 +2773,7 @@ test("an equal-time operation from a restarted SharedWorker is conservatively fe
     configurable: true,
     value: {
       reserveDraftOperationOrder() {
-        return Promise.resolve({ kind: "sharedWorker", generation: "restarted-worker", workerEpoch: 2, sequence: 1 })
+        return Promise.resolve({ kind: "sharedWorker", generation: "restarted-worker", workerEpoch: 2, sequence: 1, reservedAt: Date.now() })
       }
     }
   })
@@ -2822,7 +2822,8 @@ test("a restarted SharedWorker can update an existing live recovery draft", asyn
         kind: "sharedWorker",
         generation: "restarted-worker",
         workerEpoch: 2,
-        sequence: 1
+        sequence: 1,
+        reservedAt: Date.now()
       })
     }
   })
@@ -2878,13 +2879,30 @@ test("the shared draft order client returns worker-issued key sequences", async 
 
   const pendingOrder = reserve("document:42:shared-worker")
   assert.deepEqual(posted, { id: 1, key: "document:42:shared-worker" })
-  messageListener({ data: { id: posted.id, order: { generation: "worker-1", sequence: 7 } } })
+  const reservedAt = Date.now()
+  messageListener({ data: { id: posted.id, order: { generation: "worker-1", workerEpoch: 1, sequence: 7, reservedAt } } })
 
   assert.deepEqual(await pendingOrder, {
     kind: "sharedWorker",
     generation: "worker-1",
+    workerEpoch: 1,
+    reservedAt,
     sequence: 7
   })
+
+  const staleOrderRequest = reserve("document:new:/documents/new:delayed-worker-reply")
+  const delayedRequestId = posted.id
+  const delayedReservedAt = Date.now() - 8 * 24 * 60 * 60 * 1000
+  messageListener({ data: { id: delayedRequestId, order: { generation: "worker-1", workerEpoch: 1, sequence: 8, reservedAt: delayedReservedAt } } })
+  assert.equal((await staleOrderRequest).reservedAt, delayedReservedAt, "the worker's original timestamp survives a delayed reply")
+
+  const missingTimestampRequest = reserve("document:42:missing-worker-reservation-time")
+  const missingTimestampId = posted.id
+  messageListener({ data: { id: missingTimestampId, order: { generation: "worker-1", workerEpoch: 1, sequence: 9 } } })
+  assert.equal(await missingTimestampRequest, null, "orders without a reservation timestamp are rejected")
+
+  const timeoutReserve = operationOrderClient.createDraftOperationOrderClient(() => worker, 1)
+  assert.equal((await timeoutReserve("document:42:worker-timeout")).kind, "sharedWorkerTimeout")
 })
 
 test("the shared draft worker orders each key across connected contexts", async () => {
@@ -2964,12 +2982,103 @@ test("the shared draft worker orders each key across connected contexts", async 
     const restarted = await reserveAfterRestart("document:one")
     assert.notEqual(restarted.generation, first.generation)
     assert.ok(restarted.workerEpoch > first.workerEpoch)
-    assert.equal(restarted.sequence, 1)
+    assert.equal(restarted.sequence, 3, "the worker restart advances the durable per-key counter")
+    assert.equal(typeof restarted.reservedAt, "number")
   } finally {
     if (previousSelf) Object.defineProperty(globalThis, "self", previousSelf)
     else delete globalThis.self
     if (previousIndexedDB) Object.defineProperty(globalThis, "indexedDB", previousIndexedDB)
     else delete globalThis.indexedDB
+  }
+})
+
+test("a SharedWorker timeout falls back to the existing durable worker sequence", async () => {
+  const key = "document:new:/documents/new:shared-worker-timeout-fallback"
+  const databaseRecords = new Map([
+    ["__elef_draft_worker_epoch__", { key: "__elef_draft_worker_epoch__", generation: "current-worker", epoch: 1 }],
+    [key, {
+      key,
+      snapshot: "# Earlier draft",
+      values: ["# Earlier draft"],
+      updatedAt: 100,
+      requestUpdatedAt: 100,
+      requestContextId: "previous-save",
+      operationOrder: { kind: "sharedWorker", generation: "current-worker", workerEpoch: 1, sequence: 4 }
+    }]
+  ])
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      reserveDraftOperationOrder: () => Promise.resolve({ kind: "sharedWorkerTimeout" }),
+      localStorage: localStorageFor(new Map())
+    }
+  })
+  const source = { name: "document[source]", value: "# Saved after timeout" }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [source],
+    snapshot: () => source.value
+  })
+
+  try {
+    assert.equal(await controller.persistLocalDraft(), true)
+    assert.equal(databaseRecords.get(key).snapshot, source.value)
+    assert.equal(databaseRecords.get(key).operationOrder.kind, "indexedDB")
+    assert.equal(databaseRecords.get(key).operationOrder.generation, "current-worker")
+    assert.equal(databaseRecords.get(key).operationOrder.workerEpoch, 1)
+    assert.equal(databaseRecords.get(key).operationOrder.sequence, 5)
+    assert.equal(typeof databaseRecords.get(key).operationOrder.reservedAt, "number")
+    assert.equal(databaseRecords.get("__elef_draft_sequence__:" + encodeURIComponent(key)).sequence, 5)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
+test("a delayed SharedWorker reply cannot refresh an expired new-work reservation", async () => {
+  const key = "document:new:/documents/new:expired-worker-reservation"
+  const databaseRecords = new Map()
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const previousPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      reserveDraftOperationOrder: () => Promise.resolve({
+        kind: "sharedWorker",
+        generation: "delayed-worker",
+        workerEpoch: 1,
+        sequence: 1,
+        reservedAt: Date.now() - 8 * 24 * 60 * 60 * 1000
+      })
+    }
+  })
+  Object.defineProperty(globalThis, "performance", {
+    configurable: true,
+    value: { timeOrigin: Date.now() - 10, now: () => 10 }
+  })
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [{ name: "document[source]", value: "# Must expire" }],
+    lastDraftRequestAt: Date.now()
+  })
+
+  try {
+    assert.equal(await controller.persistLocalDraft(), false)
+    assert.equal(databaseRecords.has(key), false)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+    if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
+    else delete globalThis.performance
   }
 })
 
@@ -2988,7 +3097,7 @@ test("shared worker sequence preserves a later cross-context draft despite clock
       reserveDraftOperationOrder(requestedKey) {
         const sequence = (sharedSequences.get(requestedKey) || 0) + 1
         sharedSequences.set(requestedKey, sequence)
-        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", workerEpoch: 1, sequence })
+        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", workerEpoch: 1, sequence, reservedAt: Date.now() })
       }
     }
   })

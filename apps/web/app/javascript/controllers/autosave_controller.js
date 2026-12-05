@@ -69,41 +69,50 @@ function newWorkDraftExpired(record, now = Date.now()) {
 
 function compareDraftOperationOrder(left, right) {
   if (!left || !right) return null
-  if (left.kind === "sharedWorker" && right.kind === "sharedWorker") {
-    const leftEpoch = left.workerEpoch
-    const rightEpoch = right.workerEpoch
-    const hasLeftEpoch = Number.isSafeInteger(leftEpoch) && leftEpoch > 0
-    const hasRightEpoch = Number.isSafeInteger(rightEpoch) && rightEpoch > 0
-    if (hasLeftEpoch || hasRightEpoch) {
-      if (!hasLeftEpoch) return -1
-      if (!hasRightEpoch) return 1
-      if (leftEpoch !== rightEpoch) return leftEpoch - rightEpoch
+  const leftIndexedDb = left.kind === "indexedDB" || left.kind === "indexedDBLocked"
+  const rightIndexedDb = right.kind === "indexedDB" || right.kind === "indexedDBLocked"
+  const leftSharedWorker = left.kind === "sharedWorker"
+  const rightSharedWorker = right.kind === "sharedWorker"
+  const hasLeftEpoch = Number.isSafeInteger(left.workerEpoch) && left.workerEpoch > 0
+  const hasRightEpoch = Number.isSafeInteger(right.workerEpoch) && right.workerEpoch > 0
+  const sequenceDifference = () => {
+    const difference = Number(left.sequence) - Number(right.sequence)
+    return Number.isFinite(difference) ? difference : null
+  }
+
+  if ((leftSharedWorker || leftIndexedDb) && (rightSharedWorker || rightIndexedDb)) {
+    if (hasLeftEpoch && hasRightEpoch) {
+      if (left.workerEpoch !== right.workerEpoch) return left.workerEpoch - right.workerEpoch
       if (left.generation !== right.generation) return null
-    } else if (!left.generation || left.generation !== right.generation) {
-      return null
+      return sequenceDifference()
     }
-  } else if (left.kind === "localStorage" && right.kind === "localStorage") {
+    // IndexedDB orders, including older orders without epoch metadata, share
+    // the durable per-key sequence used by the current worker and host.
+    if ((leftIndexedDb && (!leftSharedWorker || !hasLeftEpoch)) ||
+      (rightIndexedDb && (!rightSharedWorker || !hasRightEpoch))) return sequenceDifference()
+    if (leftSharedWorker && rightSharedWorker) {
+      if (!hasLeftEpoch && hasRightEpoch) return -1
+      if (hasLeftEpoch && !hasRightEpoch) return 1
+      if (!left.generation || left.generation !== right.generation) return null
+      return sequenceDifference()
+    }
+    return null
+  }
+
+  if (left.kind === "localStorage" && right.kind === "localStorage") {
     // Older drafts had no generation. Their per-key sequence remains ordered
     // by the retained localStorage counter while it is migrated.
     if (left.generation && right.generation && left.generation !== right.generation) return null
-  } else if ((left.kind === "indexedDB" || left.kind === "indexedDBLocked") &&
-    (right.kind === "indexedDB" || right.kind === "indexedDBLocked")) {
-    // Both names use the same per-key IndexedDB sequence record.
   } else if (left.kind !== right.kind) {
     return null
   }
-  if (left.kind === "localStorage" || left.kind === "indexedDB" || left.kind === "indexedDBLocked" || left.kind === "sharedWorker") {
-    const difference = Number(left.sequence) - Number(right.sequence)
-    return Number.isFinite(difference) ? difference : null
+  if (left.kind === "localStorage" || leftIndexedDb || leftSharedWorker) {
+    return sequenceDifference()
   }
   if (left.kind === "localStorageTicket") {
     const difference = Number(left.ticket) - Number(right.ticket)
     if (!Number.isFinite(difference)) return null
     return difference || String(left.writerId).localeCompare(String(right.writerId))
-  }
-  if (left.kind === "sharedWorker" && left.generation === right.generation) {
-    const difference = Number(left.sequence) - Number(right.sequence)
-    return Number.isFinite(difference) ? difference : null
   }
   return null
 }
@@ -2182,28 +2191,73 @@ export default class extends Controller {
 
   async nextIndexedDbDraftOperationOrder(key, database) {
     const sequenceKey = `${DRAFT_DATABASE_SEQUENCE_PREFIX}${encodeURIComponent(key)}`
+    const reservedAt = Date.now()
     return new Promise((resolve, reject) => {
       let transaction
-      let sequence = 0
-      let reservedAt = 0
+      let order = null
       try {
         transaction = database.transaction(STORE_NAME, "readwrite")
       } catch (error) {
         reject(error)
         return
       }
-      transaction.oncomplete = () => resolve({ kind: "indexedDB", sequence, reservedAt })
+      transaction.oncomplete = () => resolve(order)
       transaction.onabort = transaction.onerror = () => reject(new Error("Could not register browser draft operation order."))
       const store = transaction.objectStore(STORE_NAME)
-      const request = store.get(sequenceKey)
-      request.onsuccess = () => {
-        sequence = (Number(request.result?.sequence) || 0) + 1
-        reservedAt = Date.now()
+      let epochRecord = null
+      let sequenceRecord = null
+      let draftRecord = null
+      let reads = 0
+      const allocate = () => {
+        reads += 1
+        if (reads !== 3) return
+
+        const previousEpoch = Number(epochRecord?.epoch) || 0
+        const hasCurrentEpoch = Number.isSafeInteger(previousEpoch) && previousEpoch > 0 &&
+          typeof epochRecord?.generation === "string" && epochRecord.generation
+        const workerEpoch = hasCurrentEpoch
+          ? epochRecord
+          : {
+            key: "__elef_draft_worker_epoch__",
+            epoch: Math.max(0, previousEpoch) + 1,
+            generation: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            updatedAt: reservedAt
+          }
+        if (!hasCurrentEpoch) store.put(workerEpoch)
+
+        const previousOrder = draftRecord?.operationOrder
+        const previousFence = draftRecord?.operationFence
+        const isIndexedDbOrder = candidate => candidate?.kind === "indexedDB" || candidate?.kind === "indexedDBLocked"
+        const sequenceHighWater = Math.max(
+          Number(sequenceRecord?.sequence) || 0,
+          isIndexedDbOrder(previousOrder) ? Number(previousOrder.sequence) || 0 : 0,
+          isIndexedDbOrder(previousFence) ? Number(previousFence.sequence) || 0 : 0,
+          previousOrder?.workerEpoch === workerEpoch.epoch && previousOrder?.generation === workerEpoch.generation
+            ? Number(previousOrder.sequence) || 0
+            : 0,
+          previousFence?.workerEpoch === workerEpoch.epoch && previousFence?.generation === workerEpoch.generation
+            ? Number(previousFence.sequence) || 0
+            : 0
+        )
+        const sequence = sequenceHighWater + 1
         store.put({ key: sequenceKey, sequence, updatedAt: reservedAt })
+        order = {
+          kind: "indexedDB",
+          generation: workerEpoch.generation,
+          workerEpoch: workerEpoch.epoch,
+          sequence,
+          reservedAt
+        }
       }
-      request.onerror = () => {
-        try { transaction.abort() } catch {}
-      }
+      const epochRequest = store.get("__elef_draft_worker_epoch__")
+      epochRequest.onsuccess = () => { epochRecord = epochRequest.result; allocate() }
+      epochRequest.onerror = () => { try { transaction.abort() } catch {} }
+      const sequenceRequest = store.get(sequenceKey)
+      sequenceRequest.onsuccess = () => { sequenceRecord = sequenceRequest.result; allocate() }
+      sequenceRequest.onerror = () => { try { transaction.abort() } catch {} }
+      const draftRequest = store.get(key)
+      draftRequest.onsuccess = () => { draftRecord = draftRequest.result; allocate() }
+      draftRequest.onerror = () => { try { transaction.abort() } catch {} }
     })
   }
 
@@ -2231,6 +2285,15 @@ export default class extends Controller {
     }
   }
 
+  readLocalDraftRecord(key) {
+    try {
+      const storage = typeof window === "undefined" ? null : window.localStorage
+      return JSON.parse(storage?.getItem?.(this.storageKey(key)) || "null")
+    } catch {
+      return null
+    }
+  }
+
   async nextDraftOperationOrder(key, databasePromise = this.database) {
     try {
       return this.nextLocalStorageDraftOperationOrder(key)
@@ -2243,26 +2306,37 @@ export default class extends Controller {
     }
   }
 
-  async reserveFallbackDraftOperationOrder(key, databasePromise = this.database) {
-    const reserveSequence = async (_isLockOwner, reservationBackend) => {
-      if (reservationBackend !== "indexedDB") {
-        try {
-          return this.nextLocalStorageDraftOperationOrder(key)
-        } catch {}
+  async reserveFallbackDraftOperationOrder(key, databasePromise = this.database, preferIndexedDb = false) {
+    const reserveSequence = async () => {
+      const existing = this.readLocalDraftRecord(key)
+      const existingOrder = existing?.operationOrder || existing?.operationFence
+      if (existingOrder?.kind === "localStorage") {
+        try { return this.nextLocalStorageDraftOperationOrder(key) } catch {
+          return { kind: "unsequenced", reservedAt: Date.now() }
+        }
       }
+      const needsIndexedDbOrder = preferIndexedDb || Boolean(existingOrder)
+      if (!needsIndexedDbOrder) {
+        try { return this.nextLocalStorageDraftOperationOrder(key) } catch {}
+      }
+      let database = null
+      let databaseSettled = false
+      const databaseOpening = Promise.resolve(databasePromise).then(
+        value => { database = value; databaseSettled = true },
+        () => { databaseSettled = true }
+      )
+      await Promise.resolve()
+      if (!databaseSettled) return { kind: "unsequenced", reservedAt: Date.now() }
       try {
-        let database
-        let settled = false
-        const opening = Promise.resolve(databasePromise).then(
-          value => { database = value; settled = true },
-          () => { settled = true }
-        )
-        await Promise.resolve()
-        if (!settled) return { kind: "unsequenced", reservedAt: Date.now() }
-        await opening
-        if (!database) return { kind: "unsequenced", reservedAt: Date.now() }
-        return this.nextIndexedDbDraftOperationOrder(key, database)
-      } catch { return { kind: "unsequenced", reservedAt: Date.now() } }
+        await databaseOpening
+      } catch {}
+      if (database) {
+        try { return await this.nextIndexedDbDraftOperationOrder(key, database) } catch {}
+      }
+      if (!existingOrder) {
+        try { return this.nextLocalStorageDraftOperationOrder(key) } catch {}
+      }
+      return { kind: "unsequenced", reservedAt: Date.now() }
     }
 
     try {
@@ -2276,20 +2350,22 @@ export default class extends Controller {
   }
 
   reserveDraftOperationOrder(key, databasePromise = this.database) {
+    const localRecord = this.readLocalDraftRecord(key)
+    const localOrder = localRecord?.operationOrder || localRecord?.operationFence
+    if (localOrder?.kind === "localStorage") {
+      return this.reserveFallbackDraftOperationOrder(key, databasePromise)
+    }
     return reserveSharedDraftOperationOrder(key)
       .catch(() => null)
       .then(sharedOrder => {
         const workerEpoch = Number(sharedOrder?.workerEpoch)
-        if (sharedOrder && Number.isSafeInteger(workerEpoch) && workerEpoch > 0) {
-          return {
-            ...sharedOrder,
-            workerEpoch,
-            reservedAt: Number.isFinite(Number(sharedOrder.reservedAt))
-              ? Number(sharedOrder.reservedAt)
-              : Date.now()
-          }
-        }
-        return this.reserveFallbackDraftOperationOrder(key, databasePromise)
+        const reservedAt = Number(sharedOrder?.reservedAt)
+        if (sharedOrder && Number.isSafeInteger(workerEpoch) && workerEpoch > 0 &&
+          Number.isSafeInteger(sharedOrder.sequence) && sharedOrder.sequence > 0 &&
+          Number.isFinite(reservedAt)) return sharedOrder
+        const preferIndexedDb = sharedOrder?.kind === "sharedWorkerTimeout" ||
+          Boolean(localOrder && localOrder.kind !== "localStorage")
+        return this.reserveFallbackDraftOperationOrder(key, databasePromise, preferIndexedDb)
       })
   }
 
@@ -2589,7 +2665,7 @@ export default class extends Controller {
                 reservedAt: Date.now()
               }
           }
-          if (!isLockOwner()) throw new Error("Lost the browser draft lock while registering operation order.")
+          if (!isLockOwner()) return false
           return await callback(isLockOwner)
         }
         await new Promise(resolve => setTimeout(resolve, DRAFT_WRITE_LOCK_RETRY_MS))

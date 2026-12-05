@@ -153,10 +153,14 @@ it is unavailable, the host uses a localStorage sequence under cross-context
 coordination or an IndexedDB sequence when that database is already open. If
 none of those sources can order the request at that point, its order is marked
 incomparable; successful-submit cleanup treats it as pre-submit. The SharedWorker
-stores a monotonically increasing worker epoch in IndexedDB and orders each
-worker's per-key sequence by that epoch, so a restart can update a live draft
-without comparing clocks across browsing contexts. If the worker cannot reserve
-an epoch, the host uses the durable localStorage or IndexedDB sequence path.
+stores a monotonically increasing worker epoch in IndexedDB and reserves each
+per-key sequence from the same durable IndexedDB counter used by host fallback,
+so a timeout or restart can update a live draft without comparing clocks across
+browsing contexts. The worker's reservation timestamp travels with its response;
+the host never refreshes an old reservation when a delayed reply arrives. If a
+legacy localStorage order is still attached to a draft, the host continues that
+counter until the draft moves on; otherwise SharedWorker and IndexedDB fallback
+share the durable sequence.
 Generationless localStorage orders from older drafts advance from their retained
 per-key counter during migration. SharedWorker generation mismatches remain
 incomparable for deletion fences, so a restarted worker cannot cross a prior
