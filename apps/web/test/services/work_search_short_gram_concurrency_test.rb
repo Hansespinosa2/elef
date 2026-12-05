@@ -61,7 +61,17 @@ class WorkSearchShortGramConcurrencyTest < ActiveSupport::TestCase
     assert WorkSearch.call("qz", workspace: workspace).any? { |result| result[:id] == document.id }
   ensure
     resume_alias_refresh << true if resume_alias_refresh
-    [alias_thread, save_thread].compact.each { |thread| thread.join(2) }
-    document&.reload&.destroy! if document&.persisted?
+    begin
+      [alias_thread, save_thread].compact.each do |thread|
+        begin
+          thread.join(2)
+        rescue StandardError
+          # The test's `value` calls report worker failures. Cleanup must still
+          # join the other worker and remove the non-transactional fixture.
+        end
+      end
+    ensure
+      document&.reload&.destroy! if document&.persisted?
+    end
   end
 end

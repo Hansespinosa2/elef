@@ -4,7 +4,6 @@ import { editorChrome } from "./preview_chrome.js"
 import {
   extractMarkdownSearchHeadings,
   presentationTheme,
-  searchHeadingLinesFromSource
 } from "@elef/work-model"
 
 // Editor-runtime-owned composition of bare projection with editor chrome,
@@ -36,8 +35,7 @@ const buildWorkMetadata = (
     : []
   const documentLinkTokensOmitted = documentLinkTokens.length > MAX_MATERIALIZED_DOCUMENT_LINK_TOKENS
   const structure = buildEditorStructure(source, options)
-  const searchHeadingLines = searchHeadingLinesFromSource(source, structure)
-  const searchHeadings = searchHeadingLines.map((heading) => heading.markdown).join("\n")
+  const searchHeadings = extractMarkdownSearchHeadings(source, options.mode)
   const searchAliases = options.mode === "document" ? parsePortableDocumentLinks(source).aliases : []
   const resolvedTheme = normalizeThemeValue(theme)
   const resolvedTypography = normalizeTypographyValue(typography)
@@ -60,7 +58,6 @@ const buildWorkMetadata = (
   return {
     structure,
     searchHeadings,
-    searchHeadingLines,
     searchAliases,
     documentLinkTokens: documentLinkTokensOmitted ? [] : documentLinkTokens,
     documentLinkTokensOmitted,

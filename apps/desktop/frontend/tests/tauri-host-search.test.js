@@ -161,6 +161,161 @@ test("metadata hits and cursor restart when the library search epoch changes", a
   assert.deepEqual(calls[2], { query: "result", metadata: [], cursor: 0 })
 })
 
+test("a root switch during heading extraction discards old-library partial hits", async () => {
+  const calls = []
+  const staleFolder = folder({ id: "stale-work", name: "Stale result" })
+  const currentFolder = folder({ id: "current-work", name: "Current result" })
+  let markExtractionStarted
+  let finishExtraction
+  const extractionStarted = new Promise((resolve) => { markExtractionStarted = resolve })
+  const extraction = new Promise((resolve) => { finishExtraction = resolve })
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extract() {
+        markExtractionStarted()
+        return extraction
+      },
+    },
+    invoke: async (_command, payload) => {
+      calls.push(payload)
+      if (calls.length === 1) {
+        return {
+          status: "needs_metadata",
+          libraryGeneration: 7,
+          epoch: 0,
+          nextCursor: 1,
+          works: [{ workId: "stale-work", fingerprint: "old", kind: "document", source: "# Stale" }],
+          metadataHits: [{ work_folder: staleFolder, excerpt: "stale" }],
+        }
+      }
+      if (calls.length === 2) {
+        return {
+          status: "complete",
+          libraryGeneration: 8,
+          epoch: 0,
+          hits: [{ work_folder: staleFolder, excerpt: "stale library" }],
+        }
+      }
+      return {
+        status: "complete",
+        libraryGeneration: 8,
+        epoch: 0,
+        hits: [{ work_folder: currentFolder, excerpt: "current" }],
+      }
+    },
+  })
+
+  const pendingSearch = host.search.search({ requestId: "req-root-switch", query: "result" })
+  await extractionStarted
+  finishExtraction([{ headingText: "# Stale", headingCheckpoints: [], aliases: [] }])
+
+  const result = await pendingSearch
+
+  assert.deepEqual(result.hits.map((hit) => hit.work.id), ["current-work"])
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[2], { query: "result", metadata: [], cursor: 0 })
+})
+
+test("search waits out a pending native root switch before returning hits", async () => {
+  let resolveInitialResponse
+  let markSearchStarted
+  let calls = 0
+  const searchStarted = new Promise((resolve) => { markSearchStarted = resolve })
+  const host = createTauriHost({
+    searchHeadingWorker: { async extract() { return [] } },
+    invoke: async () => {
+      calls += 1
+      if (calls === 1) {
+        markSearchStarted()
+        return new Promise((resolve) => { resolveInitialResponse = resolve })
+      }
+      return {
+        status: "complete",
+        libraryGeneration: 8,
+        epoch: 0,
+        hits: [{ work_folder: folder({ id: "current-work", name: "Current result" }), excerpt: "current" }],
+      }
+    },
+  })
+
+  const pendingSearch = host.search.search({ requestId: "req-root-switch", query: "result" })
+  await searchStarted
+  host.noteRootChanging()
+  resolveInitialResponse({
+    status: "complete",
+    libraryGeneration: 7,
+    epoch: 0,
+    hits: [{ work_folder: folder({ id: "stale-work", name: "Stale result" }), excerpt: "stale" }],
+  })
+  host.noteRootChanged()
+  const currentResult = await pendingSearch
+  assert.equal(calls, 2)
+  assert.deepEqual(currentResult.hits.map((hit) => hit.work.id), ["current-work"])
+})
+
+test("search retries against the active library when root selection is cancelled", async () => {
+  let resolveInitialResponse
+  let markSearchStarted
+  let calls = 0
+  const searchStarted = new Promise((resolve) => { markSearchStarted = resolve })
+  const host = createTauriHost({
+    searchHeadingWorker: { async extract() { return [] } },
+    invoke: async () => {
+      calls += 1
+      if (calls === 1) {
+        markSearchStarted()
+        return new Promise((resolve) => { resolveInitialResponse = resolve })
+      }
+      return {
+        status: "complete",
+        libraryGeneration: 7,
+        epoch: 0,
+        hits: [{ work_folder: folder({ id: "active-work", name: "Active result" }), excerpt: "active" }],
+      }
+    },
+  })
+
+  let settled = false
+  const pendingSearch = host.search.search({ requestId: "req-cancelled-root-switch", query: "result" })
+    .then((result) => { settled = true; return result })
+  await searchStarted
+  host.noteRootChanging()
+  resolveInitialResponse({
+    status: "complete",
+    libraryGeneration: 7,
+    epoch: 0,
+    hits: [{ work_folder: folder({ id: "stale-work", name: "Stale result" }), excerpt: "stale" }],
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(settled, false)
+
+  host.noteRootChangeCancelled()
+  const result = await pendingSearch
+  assert.equal(calls, 2)
+  assert.deepEqual(result.hits.map((hit) => hit.work.id), ["active-work"])
+})
+
+test("search restarts when Rust reports a library switch during the initial query", async () => {
+  let calls = 0
+  const host = createTauriHost({
+    searchHeadingWorker: { async extract() { return [] } },
+    invoke: async () => {
+      calls += 1
+      if (calls === 1) return { status: "library_changed", libraryGeneration: 8 }
+      return {
+        status: "complete",
+        libraryGeneration: 8,
+        epoch: 0,
+        hits: [{ work_folder: folder({ id: "current-work", name: "Current result" }), excerpt: "current" }],
+      }
+    },
+  })
+
+  const result = await host.search.search({ requestId: "req-root-switch", query: "result" })
+  assert.equal(calls, 2)
+  assert.deepEqual(result.hits.map((hit) => hit.work.id), ["current-work"])
+})
+
 test("fallback search sends each derived metadata batch once", async () => {
   const calls = []
   let rounds = 0

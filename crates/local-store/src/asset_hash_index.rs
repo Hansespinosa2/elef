@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::derived_index::FileMetadataKey;
 use crate::types::CoreError;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DATABASE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_DATABASE_PAGES: i64 = (MAX_DATABASE_BYTES / 4096) as i64;
@@ -25,6 +25,7 @@ const PENDING_BATCH_SIZE: usize = 512;
 const MAX_PROCESS_VERIFIED_ENTRIES: usize = 250_000;
 const PRUNE_HEADROOM_ENTRIES: usize = 10_000;
 const MAX_CACHE_OPEN_ATTEMPTS: usize = 4;
+const CACHE_OPEN_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
 struct PendingHash {
     path: String,
@@ -240,17 +241,9 @@ impl AssetHashIndex {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Per-connection clocks cannot order writes from two simultaneously
-        // open Libraries. Allocate durable LRU positions under SQLite's write
-        // transaction so a stale connection can never move an entry backward.
-        let mut durable_clock = transaction.query_row(
-            "SELECT COALESCE(MAX(last_used), 0) FROM asset_hashes",
-            [],
-            |row| row.get::<_, i64>(0),
-        )?;
         enum Change<'a> {
             Hash(&'a str, &'a PendingHash),
-            Touch(&'a str),
+            Touch(&'a str, i64),
         }
         let mut changes = self
             .pending_hashes
@@ -262,37 +255,44 @@ impl AssetHashIndex {
                     Change::Hash(cache_key, entry),
                 )
             })
-            .chain(self.pending_touches.keys().filter_map(|cache_key| {
-                (!self.pending_hashes.contains_key(cache_key)).then_some((
-                    self.pending_touches[cache_key],
-                    cache_key.as_str(),
-                    Change::Touch(cache_key),
-                ))
-            }))
+            .chain(
+                self.pending_touches
+                    .iter()
+                    .filter_map(|(cache_key, last_used)| {
+                        (!self.pending_hashes.contains_key(cache_key)).then_some((
+                            *last_used,
+                            cache_key.as_str(),
+                            Change::Touch(cache_key, *last_used),
+                        ))
+                    }),
+            )
             .collect::<Vec<_>>();
         changes.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
         for (_, _, change) in changes {
-            durable_clock = durable_clock.saturating_add(1);
             match change {
                 Change::Hash(cache_key, entry) => {
                     let integrity = integrity_for(cache_key, &entry.path, &entry.digest);
-                    let inserted = transaction.execute(
-                        "INSERT OR IGNORE INTO asset_hashes(cache_key, path, digest, integrity, last_used)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![cache_key, entry.path, entry.digest, integrity, durable_clock],
-                    )?;
-                    if inserted == 0 {
-                        transaction.execute(
-                            "UPDATE asset_hashes SET path = ?2, digest = ?3, integrity = ?4, last_used = ?5
-                             WHERE cache_key = ?1",
-                            params![cache_key, entry.path, entry.digest, integrity, durable_clock],
-                        )?;
-                    }
-                }
-                Change::Touch(cache_key) => {
                     transaction.execute(
-                        "UPDATE asset_hashes SET last_used = ?2 WHERE cache_key = ?1",
-                        params![cache_key, durable_clock],
+                        "INSERT INTO asset_hashes(cache_key, path, digest, integrity, last_used)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(cache_key) DO UPDATE SET
+                           path = excluded.path,
+                           digest = excluded.digest,
+                           integrity = excluded.integrity,
+                           last_used = MAX(asset_hashes.last_used, excluded.last_used)",
+                        params![
+                            cache_key,
+                            entry.path,
+                            entry.digest,
+                            integrity,
+                            entry.last_used
+                        ],
+                    )?;
+                }
+                Change::Touch(cache_key, last_used) => {
+                    transaction.execute(
+                        "UPDATE asset_hashes SET last_used = MAX(last_used, ?2) WHERE cache_key = ?1",
+                        params![cache_key, last_used],
                     )?;
                 }
             }
@@ -316,7 +316,6 @@ impl AssetHashIndex {
         }
         transaction.commit()?;
         self.entry_count = entry_count;
-        self.clock = self.clock.max(durable_clock);
         #[cfg(test)]
         if pruned {
             self.prune_count = self.prune_count.saturating_add(1);
@@ -345,7 +344,12 @@ impl AssetHashIndex {
     }
 
     fn tick(&mut self) -> i64 {
-        self.clock = self.clock.saturating_add(1);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .min(i64::MAX as u128) as i64;
+        self.clock = now.max(self.clock.saturating_add(1));
         self.clock
     }
 
@@ -399,14 +403,30 @@ impl AssetHashIndex {
 }
 
 fn open_persistent_connection(path: &std::path::Path) -> Option<Connection> {
+    open_persistent_connection_with_budget(path, CACHE_OPEN_WAIT_BUDGET)
+}
+
+fn open_persistent_connection_with_budget(
+    path: &std::path::Path,
+    wait_budget: Duration,
+) -> Option<Connection> {
     let mut connection = Connection::open(path).ok()?;
+    let deadline = Instant::now() + wait_budget;
     for attempt in 0..MAX_CACHE_OPEN_ATTEMPTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        connection.busy_timeout(remaining).ok()?;
         match initialize(&mut connection) {
             Ok(()) => return Some(connection),
             Err(error) if is_cache_corruption(&error) => {
                 drop(connection);
                 remove_cache_files(path);
                 let mut connection = Connection::open(path).ok()?;
+                connection
+                    .busy_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok()?;
                 initialize(&mut connection).ok()?;
                 return Some(connection);
             }
@@ -414,7 +434,8 @@ fn open_persistent_connection(path: &std::path::Path) -> Option<Connection> {
                 // Several Libraries can start against the same sidecar at
                 // once. Initialization is atomic, so a busy result is safe
                 // to retry before falling back to an in-memory cache.
-                std::thread::sleep(Duration::from_millis(10_u64 << attempt));
+                let backoff = Duration::from_millis(10_u64 << attempt);
+                std::thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
             }
             // Full, permission, and I/O errors leave shared cache files
             // untouched. The caller falls back to memory and can rehash.
@@ -441,7 +462,6 @@ fn is_transient_lock(error: &rusqlite::Error) -> bool {
 }
 
 fn initialize(connection: &mut Connection) -> Result<(), rusqlite::Error> {
-    connection.busy_timeout(Duration::from_secs(5))?;
     connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -466,7 +486,8 @@ fn initialize(connection: &mut Connection) -> Result<(), rusqlite::Error> {
            entry_count INTEGER NOT NULL
          );
          INSERT OR IGNORE INTO asset_hash_index_state(id, entry_count)
-           SELECT 1, COUNT(*) FROM asset_hashes;
+           SELECT 1, (SELECT COUNT(*) FROM asset_hashes)
+           WHERE NOT EXISTS (SELECT 1 FROM asset_hash_index_state WHERE id = 1);
          CREATE TRIGGER IF NOT EXISTS asset_hashes_count_insert
            AFTER INSERT ON asset_hashes
            BEGIN
@@ -779,6 +800,54 @@ mod tests {
     }
 
     #[test]
+    fn reverse_flush_order_does_not_make_an_older_access_look_newer() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_config = directory.path().join("cache.json");
+        let mut first = AssetHashIndex::open(Some(cache_config.clone())).unwrap();
+        first.set_max_entries(2);
+        let older = key(101);
+        let newer = key(102);
+        let next = key(103);
+        first.cache_hash(older.clone(), format!("{:064x}", 101));
+        first.cache_hash(newer.clone(), format!("{:064x}", 102));
+        first.flush();
+        drop(first);
+
+        let mut stale = AssetHashIndex::open(Some(cache_config.clone())).unwrap();
+        let mut recent = AssetHashIndex::open(Some(cache_config)).unwrap();
+        recent.set_max_entries(2);
+        assert!(stale.cached_hash(&older, false).is_some());
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(recent.cached_hash(&newer, false).is_some());
+        recent.flush();
+        stale.flush();
+
+        recent.cache_hash(next.clone(), format!("{:064x}", 103));
+        recent.flush();
+
+        assert!(recent.cached_hash(&newer, false).is_some());
+        assert!(recent.cached_hash(&next, false).is_some());
+        assert!(recent.cached_hash(&older, false).is_none());
+    }
+
+    #[test]
+    fn persistent_cache_open_retries_share_one_wait_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("asset-hashes.sqlite3");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;")
+            .unwrap();
+
+        let started = Instant::now();
+        let opened = open_persistent_connection_with_budget(&path, Duration::from_millis(50));
+
+        assert!(opened.is_none());
+        assert!(started.elapsed() < Duration::from_millis(300));
+        holder.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
     fn concurrent_cache_open_initializes_schema_and_count_in_one_transaction() {
         let directory = tempfile::tempdir().unwrap();
         let cache_config = directory.path().join("cache.json");
@@ -805,8 +874,11 @@ mod tests {
         assert_eq!(
             index
                 .connection
-                .query_row("SELECT COUNT(*) FROM asset_hashes", [], |row| row
-                    .get::<_, i64>(0))
+                .query_row(
+                    "SELECT entry_count FROM asset_hash_index_state WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
                 .unwrap(),
             8
         );

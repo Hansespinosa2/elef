@@ -26,6 +26,9 @@ export interface WorkSummary {
 export interface WorkSnapshot extends WorkSummary {
   text: string;
   baseline: PersistenceBaseline;
+  // False only when a host can identify the current source revision but must
+  // not load its content (for example, an oversized external edit).
+  textAvailable?: boolean;
 }
 
 export type TextChange = { from: number; to: number; insert: string };

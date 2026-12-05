@@ -8,7 +8,7 @@
 use crate::consts::MAX_SEARCH_SOURCE_BYTES;
 use crate::derived_index::{
     SearchFields, build_search_fields, find_normalized_search_context_offset,
-    find_normalized_search_match_offset, find_normalized_search_offsets_for_clauses,
+    find_normalized_search_match_offsets, find_normalized_search_offsets_for_clauses,
     is_ecmascript_whitespace, lowercase_unicode, normalize_search_text,
 };
 use crate::io::read_regular_file_limited;
@@ -148,8 +148,30 @@ impl Library {
         let mut partial_hits = Vec::new();
         let mut cursor = 0;
         let mut metadata = Vec::new();
+        let mut epoch = None;
+        let mut epoch_restarts = 0;
         loop {
-            match self.search_work_folders_with_metadata_cursor(query, limit, &metadata, cursor)? {
+            let response =
+                self.search_work_folders_with_metadata_cursor(query, limit, &metadata, cursor)?;
+            let response_epoch = match &response {
+                SearchLibraryResult::Complete { epoch, .. }
+                | SearchLibraryResult::NeedsMetadata { epoch, .. } => *epoch,
+            };
+            if epoch.is_some_and(|expected| expected != response_epoch) {
+                if epoch_restarts >= 2 {
+                    return Err(CoreError::Io(std::io::Error::other(
+                        "library changed while search results were being assembled",
+                    )));
+                }
+                epoch_restarts += 1;
+                epoch = Some(response_epoch);
+                partial_hits.clear();
+                metadata.clear();
+                cursor = 0;
+                continue;
+            }
+            epoch.get_or_insert(response_epoch);
+            match response {
                 SearchLibraryResult::Complete {
                     hits,
                     metadata_hits,
@@ -329,11 +351,10 @@ impl Library {
             .search_index
             .lock()
             .expect("search index lock poisoned");
-        if summary_snapshot.is_none()
-            && self
-                .search_watch_epoch
-                .load(std::sync::atomic::Ordering::Acquire)
-                != scan_epoch
+        if self
+            .search_watch_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != scan_epoch
         {
             drop(index);
             return Err(CoreError::Io(std::io::Error::other(
@@ -371,15 +392,6 @@ impl Library {
                 if metadata_key.size > MAX_SEARCH_SOURCE_BYTES {
                     index.remove_work_for_fallback(&summary.id);
                     unindexed.insert(summary.id.clone());
-                    if let Some(hit) = partial_hit_from_fields(
-                        summary,
-                        &title_only_fields,
-                        &clauses,
-                        metadata_key.modified_ns,
-                        position,
-                    ) {
-                        push_top_metadata_hit(&mut metadata_hits, hit, limit);
-                    }
                     scan_cursor = position + 1;
                     continue;
                 }
@@ -465,8 +477,20 @@ impl Library {
                             scan_cursor = position + 1;
                             continue;
                         }
+                        Err(CoreError::TooLarge) => {
+                            index.remove_work_for_fallback(&summary.id);
+                            unindexed.insert(summary.id.clone());
+                            scan_cursor = position + 1;
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     };
+                    if !pending_sources.is_empty()
+                        && pending_bytes.saturating_add(work.source.len())
+                            > MAX_SEARCH_SOURCE_BATCH_BYTES
+                    {
+                        break;
+                    }
                     pending_bytes = pending_bytes.saturating_add(work.source.len());
                     pending_sources.push(work);
                     first_pending_cursor.get_or_insert(position);
@@ -530,6 +554,7 @@ impl Library {
             let next_cursor = first_pending_cursor.unwrap_or(scan_cursor);
             drop(index);
             self.remember_search_progress(Arc::clone(&summaries_arc), unindexed, scan_epoch);
+            self.ensure_search_epoch(scan_epoch)?;
             return Ok(SearchLibraryResult::NeedsMetadata {
                 epoch: scan_epoch,
                 works: pending_sources,
@@ -566,15 +591,6 @@ impl Library {
                     if key.size > MAX_SEARCH_SOURCE_BYTES {
                         index.remove_work_for_fallback(&summary.id);
                         unindexed.insert(summary.id.clone());
-                        if let Some(hit) = partial_hit_from_fields(
-                            summary,
-                            &title_only_fields,
-                            &clauses,
-                            key.modified_ns,
-                            position,
-                        ) {
-                            push_top_metadata_hit(&mut metadata_hits, hit, limit);
-                        }
                         continue;
                     }
                     let fingerprint = serde_json::to_string(&key)
@@ -589,9 +605,17 @@ impl Library {
                     {
                         break;
                     }
-                    stale_bytes = stale_bytes.saturating_add(key.size as usize);
                     match read_search_source(summary, &record.source_path, &key) {
-                        Ok(work) => stale.push((position, work)),
+                        Ok(work) => {
+                            if !stale.is_empty()
+                                && stale_bytes.saturating_add(work.source.len())
+                                    > MAX_SEARCH_SOURCE_BATCH_BYTES
+                            {
+                                break;
+                            }
+                            stale_bytes = stale_bytes.saturating_add(work.source.len());
+                            stale.push((position, work));
+                        }
                         Err(CoreError::InvalidInput) => {
                             index.remove_work_for_fallback(&summary.id);
                             unindexed.insert(summary.id.clone());
@@ -606,6 +630,10 @@ impl Library {
                                 push_top_metadata_hit(&mut metadata_hits, hit, limit);
                             }
                         }
+                        Err(CoreError::TooLarge) => {
+                            index.remove_work_for_fallback(&summary.id);
+                            unindexed.insert(summary.id.clone());
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -617,6 +645,7 @@ impl Library {
                         unindexed,
                         scan_epoch,
                     );
+                    self.ensure_search_epoch(scan_epoch)?;
                     return Ok(SearchLibraryResult::NeedsMetadata {
                         epoch: scan_epoch,
                         works: stale.into_iter().map(|(_, work)| work).collect(),
@@ -699,15 +728,6 @@ impl Library {
             let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
             if key.size > MAX_SEARCH_SOURCE_BYTES {
                 index.remove_work_for_fallback(&summary.id);
-                if let Some(hit) = partial_hit_from_fields(
-                    summary,
-                    &title_only_fields,
-                    &clauses,
-                    key.modified_ns,
-                    position,
-                ) {
-                    push_top_metadata_hit(&mut metadata_hits, hit, limit);
-                }
                 continue;
             }
             if self.derived_index.cached_search_fields(&key).is_some() {
@@ -781,8 +801,19 @@ impl Library {
                     }
                     continue;
                 }
+                Err(CoreError::TooLarge) => {
+                    index.remove_work_for_fallback(&summary.id);
+                    unindexed.insert(summary.id.clone());
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
+            if !metadata_needed.is_empty()
+                && metadata_needed_bytes.saturating_add(work.source.len())
+                    > MAX_SEARCH_SOURCE_BATCH_BYTES
+            {
+                break;
+            }
             metadata_needed_bytes = metadata_needed_bytes.saturating_add(work.source.len());
             next_candidate_position.get_or_insert(position);
             metadata_needed.push(work);
@@ -790,6 +821,7 @@ impl Library {
         if !metadata_needed.is_empty() {
             drop(index);
             self.remember_search_progress(Arc::clone(&summaries_arc), unindexed, scan_epoch);
+            self.ensure_search_epoch(scan_epoch)?;
             return Ok(SearchLibraryResult::NeedsMetadata {
                 epoch: scan_epoch,
                 works: metadata_needed,
@@ -812,15 +844,6 @@ impl Library {
             let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
             if key.size > MAX_SEARCH_SOURCE_BYTES {
                 index.remove_work_for_fallback(&hit.work_id);
-                if let Some(hit) = partial_hit_from_fields(
-                    summary,
-                    &title_only_fields,
-                    &clauses,
-                    key.modified_ns,
-                    *original_position,
-                ) {
-                    push_top_metadata_hit(&mut metadata_hits, hit, limit);
-                }
                 continue;
             }
             let source_fields = field_bit(SearchField::Headings) | field_bit(SearchField::Content);
@@ -922,6 +945,11 @@ impl Library {
                                                 limit,
                                             );
                                         }
+                                        continue 'indexed_hits;
+                                    }
+                                    Err(CoreError::TooLarge) => {
+                                        index.remove_work_for_fallback(&hit.work_id);
+                                        unindexed.insert(hit.work_id.clone());
                                         continue 'indexed_hits;
                                     }
                                     Err(error) => return Err(error),
@@ -1026,15 +1054,6 @@ impl Library {
             let record = self.record(&summary.id)?;
             let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
             if key.size > MAX_SEARCH_SOURCE_BYTES {
-                if let Some(hit) = partial_hit_from_fields(
-                    summary,
-                    &title_only_fields,
-                    &clauses,
-                    key.modified_ns,
-                    original_position,
-                ) {
-                    push_top_metadata_hit(&mut metadata_hits, hit, limit);
-                }
                 continue;
             }
             let fields = if let Some(fields) = self.derived_index.cached_search_fields(&key) {
@@ -1064,6 +1083,10 @@ impl Library {
                         ) {
                             push_top_metadata_hit(&mut metadata_hits, hit, limit);
                         }
+                        continue;
+                    }
+                    Err(CoreError::TooLarge) => {
+                        index.remove_work_for_fallback(&summary.id);
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -1163,6 +1186,7 @@ impl Library {
                     .flatten();
             }
         }
+        index.finish_excerpt_pass();
         let touched = ranked
             .iter()
             .take(limit)
@@ -1173,7 +1197,7 @@ impl Library {
         if snapshot.is_none() {
             self.remember_search_snapshot(Arc::clone(&summaries_arc), unindexed, scan_epoch);
         }
-        ranked
+        let hits = ranked
             .into_iter()
             .take(limit)
             .map(|entry| {
@@ -1219,12 +1243,27 @@ impl Library {
                     ranking,
                 })
             })
-            .collect::<Result<Vec<_>, CoreError>>()
-            .map(|hits| SearchLibraryResult::Complete {
-                epoch: scan_epoch,
-                hits,
-                metadata_hits,
-            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        self.ensure_search_epoch(scan_epoch)?;
+        Ok(SearchLibraryResult::Complete {
+            epoch: scan_epoch,
+            hits,
+            metadata_hits,
+        })
+    }
+
+    fn ensure_search_epoch(&self, expected_epoch: u64) -> Result<(), CoreError> {
+        if self
+            .search_watch_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == expected_epoch
+        {
+            Ok(())
+        } else {
+            Err(CoreError::Io(std::io::Error::other(
+                SEARCH_DISCOVERY_CHANGED,
+            )))
+        }
     }
 }
 
@@ -1430,9 +1469,22 @@ fn context_for_overflow_text(text: &str, clause: &str) -> String {
 }
 
 fn context_for_overflow_match(text: &str, clause: &str) -> String {
-    let Some(start) = find_normalized_search_match_offset(text, clause) else {
+    let Some((start, end)) = find_normalized_search_match_offsets(text, clause) else {
         return String::new();
     };
+    let Some(source_match) = text.get(start..end) else {
+        return String::new();
+    };
+    if source_match.chars().take(2049).count() > 2048 {
+        let (snippet, has_more) = collapse_excerpt(source_match, 0, 180);
+        let prefix = if start > 0 { "…" } else { "" };
+        let suffix = if has_more || end < text.len() {
+            "…"
+        } else {
+            ""
+        };
+        return format!("{prefix}{snippet}{suffix}");
+    }
     context_for_overflow_source_offset(text, start)
 }
 
@@ -1884,6 +1936,7 @@ mod tests {
     fn evicted_live_works_are_source_scanned_and_keep_their_search_hits() {
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
+        library.enable_watching().unwrap();
         let evicted = add_work(
             &library,
             "A evicted",
@@ -1897,6 +1950,10 @@ mod tests {
         let first = library.search_work_folders("EvictionNeedle", 30).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].work_folder.id, evicted);
+        assert!(library.cached_search_snapshot().is_some());
+        let full_scans_before_eviction = library
+            .search_full_scan_count
+            .load(std::sync::atomic::Ordering::Acquire);
 
         // A warm summary snapshot starts with the scan cursor at the end. A
         // bounded index eviction must still discover the omitted earlier row.
@@ -1911,6 +1968,12 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].work_folder.id, evicted);
         assert!(results[0].excerpt.contains("EvictionNeedle"));
+        assert_eq!(
+            library
+                .search_full_scan_count
+                .load(std::sync::atomic::Ordering::Acquire),
+            full_scans_before_eviction
+        );
     }
 
     #[test]
@@ -1978,9 +2041,10 @@ mod tests {
     }
 
     #[test]
-    fn oversized_source_keeps_title_only_search_matches() {
+    fn sources_above_search_ceiling_are_excluded_without_blocking_healthy_results() {
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
+        let healthy_id = add_work(&library, "Meeting notes", "# Quarterly Review");
         let work = library
             .create_work_folder("Quarterly Review", "document")
             .unwrap();
@@ -1993,8 +2057,9 @@ mod tests {
         let results = library.search_work_folders("Quarterly Review", 30).unwrap();
 
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].work_folder.id, work.id);
+        assert_eq!(results[0].work_folder.id, healthy_id);
         assert!(results[0].excerpt.contains("Quarterly Review"));
+        assert!(results.iter().all(|hit| hit.work_folder.id != work.id));
     }
 
     #[test]
@@ -2635,6 +2700,47 @@ mod tests {
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].work_folder.id, work_id);
         assert!(fallback[0].excerpt.contains("RuntimeFallbackNeedle"));
+    }
+
+    #[test]
+    fn alias_excerpt_cache_failure_does_not_suppress_later_content_excerpts() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let alias_id = add_work(&library, "Alias result", "# Alias result");
+        let content_id = add_work(&library, "Content result", "# Plain\n\nNeedle in body");
+        library
+            .search_index
+            .lock()
+            .unwrap()
+            .fail_raw_aliases_for_tests();
+
+        let hits = search_with_shared_metadata(
+            &library,
+            "Needle",
+            &HashMap::new(),
+            &HashMap::from([(alias_id.clone(), vec!["Needle alias".to_owned()])]),
+        );
+
+        let alias_hit = hits
+            .iter()
+            .find(|hit| hit.work_folder.id == alias_id)
+            .unwrap();
+        let content_hit = hits
+            .iter()
+            .find(|hit| hit.work_folder.id == content_id)
+            .unwrap();
+        assert!(alias_hit.excerpt.is_empty());
+        assert!(content_hit.excerpt.contains("Needle in body"));
+    }
+
+    #[test]
+    fn overflow_excerpt_keeps_a_match_across_a_collapsed_whitespace_gap() {
+        let source = format!("left{}right", " ".repeat(2_048));
+
+        assert_eq!(
+            context_for_overflow_match(&source, "left right"),
+            "left right"
+        );
     }
 
     #[test]

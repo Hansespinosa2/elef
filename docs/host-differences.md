@@ -203,8 +203,11 @@ Capability keys come from the `HostCapabilities` interface
   source of truth and the index rebuilds from disk. Search no longer transfers
   each source through a separate IPC call. PostgreSQL uses materialized normalized fields with
   `pg_trgm` and `tsvector` indexes plus exact one- and two-character short-gram
-  postings; SQLite keeps the same ranking over materialized fields with
-  `LIKE` matching. The rare exact scan for a normalized field that exceeds its
+  postings. It also indexes bounded short-gram postings from complete normalized
+  overflow fields and narrows exact overflow scans with mandatory query grams.
+  A field exceeding the 100,000-distinct-gram budget keeps an explicit fallback
+  bit. SQLite keeps the same ranking over materialized fields with `LIKE`
+  matching. The rare exact scan for a normalized field that exceeds its
   disposable index budget streams the authoritative source in bounded chunks
   on PostgreSQL and SQLite. PostgreSQL materializes one version-checked source
   value on the server and emits bounded substring rows through binary `COPY`;

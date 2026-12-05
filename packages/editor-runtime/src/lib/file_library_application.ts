@@ -1040,7 +1040,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   async function chooseLibrary(): Promise<void> {
     if (hasUnsavedChanges() && !(await flushSave())) return
     clearNotice()
+    libraryHost?.noteRootChanging()
     setStatus("Choose a folder for your library…")
+    let rootChangeCommitted = false
     try {
       const selected = await fileLibrary.chooseLibraryRoot()
       if (!selected) {
@@ -1049,6 +1051,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       }
       library = selected
       libraryHost?.noteRootChanged()
+      rootChangeCommitted = true
       await loadDesktopAuthoringRegistry()
       documentGraphCache?.invalidate()
       libraryConfig = selected.config || libraryConfig
@@ -1060,6 +1063,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       if (await fileLibrary.pendingOpenedElefCount()) void processOpenedFiles()
     } catch (error) {
       showError(error)
+    } finally {
+      if (!rootChangeCommitted) libraryHost?.noteRootChangeCancelled()
     }
   }
 
@@ -1410,10 +1415,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
 
   function showConflict(conflict: any): void {
     const dialog = elements.editorForm.querySelector("#conflict-dialog") as HTMLDialogElement
+    const diskSourceAvailable = conflict.diskSourceAvailable !== false
     presentConflictDialog(dialog, {
-      message: "The source file changed outside Elef. Choose which version to keep, or edit a merge.",
+      message: diskSourceAvailable
+        ? "The source file changed outside Elef. Choose which version to keep, or edit a merge."
+        : "The external source is too large to load. Your draft is preserved; keeping your edits will replace the external file.",
       localSource: conflict.localSource,
       diskSource: conflict.diskSource,
+      diskSourceAvailable,
       diskSourceFile: conflict.diskSourceFile,
       mergeSource: currentSource()
     })

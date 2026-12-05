@@ -279,6 +279,45 @@ module WorkSearchText
     normalize_with_limit(text, byte_limit: nil).first
   end
 
+  # Yield normalized windows without building a whole expanded copy of a
+  # large overflow field. One raw character of overlap preserves every
+  # normalized two-character gram across window boundaries.
+  def each_normalized_chunk(value, chunk_bytes: NORMALIZATION_CHUNK_BYTES)
+    return enum_for(__method__, value, chunk_bytes:) unless block_given?
+
+    source = value.to_s
+    return if source.empty?
+    raise ArgumentError, "normalization chunk size must be positive" unless chunk_bytes.positive?
+
+    offset = 0
+    while offset < source.bytesize
+      chunk_end = [offset + chunk_bytes, source.bytesize].min
+      chunk_end = utf8_boundary_before(source, chunk_end) if chunk_end < source.bytesize
+      chunk_end = utf8_character_end(source, offset) if chunk_end <= offset
+      segment_start = offset.positive? ? utf8_previous_character_start(source, offset) : offset
+      segment_end = chunk_end < source.bytesize ? utf8_character_end(source, chunk_end) : chunk_end
+      yield normalize(source.byteslice(segment_start, segment_end - segment_start))
+      offset = chunk_end
+    end
+  end
+
+  def utf8_boundary_before(value, offset)
+    offset -= 1 while offset.positive? && (value.getbyte(offset) & 0xc0) == 0x80
+    offset
+  end
+
+  def utf8_previous_character_start(value, offset)
+    start = offset - 1
+    start -= 1 while start.positive? && (value.getbyte(start) & 0xc0) == 0x80
+    start
+  end
+
+  def utf8_character_end(value, offset)
+    finish = offset + 1
+    finish += 1 while finish < value.bytesize && (value.getbyte(finish) & 0xc0) == 0x80
+    finish
+  end
+
   # Search fields are disposable derived data. Bound compatibility expansion
   # per field; callers retain the overflow bit and use the authoritative raw
   # value for exact query-time matching.

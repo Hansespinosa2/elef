@@ -138,6 +138,37 @@ test("save drops the noted work folders so the next list sees the new mtime", as
   assert.deepEqual(calls, ["save_source", "list_work_folders"])
 })
 
+test("save preserves an oversized external conflict without reading its source", async () => {
+  const calls = []
+  const diskHash = "b".repeat(64)
+  const host = createTauriHost({
+    invoke: async (command) => {
+      calls.push(command)
+      if (command === "list_work_folders") return [workFolderSummary()]
+      if (command === "save_source") {
+        throw {
+          code: "conflict",
+          details: {
+            disk_hash: diskHash,
+            current: { source: null, source_file: "document.md" },
+          },
+        }
+      }
+      throw new Error(`unexpected command ${command}`)
+    },
+  })
+  await host.library.listWorks()
+
+  const result = await host.works.saveWork(MANIFESTLESS_ID, "local draft", { revision: "h1" })
+
+  assert.equal(result.kind, "conflict")
+  assert.equal(result.current.text, "")
+  assert.equal(result.current.textAvailable, false)
+  assert.equal(result.current.source_file, "document.md")
+  assert.deepEqual(result.current.baseline, { revision: diskHash })
+  assert.deepEqual(calls, ["list_work_folders", "save_source"])
+})
+
 test("root change invalidates the cached workspace", async () => {
   const calls = []
   let root = "/one"

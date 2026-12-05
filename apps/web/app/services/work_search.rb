@@ -153,6 +153,9 @@ class WorkSearch
     scope = Work.where(workspace_id: @workspace.id).where.not(search_overflow_mask: 0)
     scope = within_source_limit(scope)
     scope = scope.where(kind: @work_type) if @work_type
+    clauses.each do |clause|
+      scope = constrain_overflow_clause_candidates(scope, clause)
+    end
     scope = scope.select(
       :id, :title, :kind, :updated_at, :search_aliases_raw, :search_sort_title,
       :lock_version, :search_alias_version, :search_overflow_mask, :search_title
@@ -162,7 +165,7 @@ class WorkSearch
       Arel.sql("CASE WHEN (search_overflow_mask & 8) = 0 THEN search_content ELSE '' END AS search_content")
     )
     results = []
-    scope.find_each(batch_size: 1) do |work|
+    scope.find_each(batch_size: 50) do |work|
       aliases = if work.document?
         raw_aliases = JSON.parse(work[:search_aliases_raw].presence || "[]")
         ([work.title] + Array(raw_aliases)).join(" ")
@@ -279,10 +282,10 @@ class WorkSearch
   end
 
   def ranked_result_order(left, right)
-    right[:score] <=> left[:score] ||
-      right[:_sort_updated_at] <=> left[:_sort_updated_at] ||
-      left[:_sort_title].to_s.b <=> right[:_sort_title].to_s.b ||
-      right[:id].to_i <=> left[:id].to_i
+    (right[:score] <=> left[:score]).nonzero? ||
+      (right[:_sort_updated_at] <=> left[:_sort_updated_at]).nonzero? ||
+      (left[:_sort_title].to_s.b <=> right[:_sort_title].to_s.b).nonzero? ||
+      (right[:id].to_i <=> left[:id].to_i).nonzero? || 0
   end
 
   def overflow_field?(mask, field)
@@ -823,6 +826,26 @@ class WorkSearch
         FROM work_search_short_grams AS short_grams
         WHERE short_grams.workspace_id = works.workspace_id
           AND short_grams.gram = ?
+      ) OR works.search_short_gram_overflow_mask <> 0)
+    SQL
+  end
+
+  def constrain_overflow_clause_candidates(scope, clause)
+    return scope unless postgresql? && Work.column_names.include?("search_short_gram_overflow_mask") &&
+      Work.connection.data_source_exists?("work_search_short_grams")
+
+    grams = WorkSearchShortGrams.candidate_grams(clause)
+    return scope if grams.empty?
+
+    placeholders = Array.new(grams.length, "?").join(", ")
+    scope.where(<<~SQL.squish, *grams, grams.length)
+      (works.id IN (
+        SELECT short_grams.work_id
+        FROM work_search_short_grams AS short_grams
+        WHERE short_grams.workspace_id = works.workspace_id
+          AND short_grams.gram IN (#{placeholders})
+        GROUP BY short_grams.work_id, short_grams.field
+        HAVING COUNT(DISTINCT short_grams.gram) = ?
       ) OR works.search_short_gram_overflow_mask <> 0)
     SQL
   end

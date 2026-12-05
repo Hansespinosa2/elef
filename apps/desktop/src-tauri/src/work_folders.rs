@@ -18,6 +18,67 @@ use crate::state::DesktopState;
 pub(crate) struct DeleteResult {
     deleted: bool,
 }
+
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum SearchLibraryCommandResponse {
+    NeedsMetadata {
+        library_generation: u64,
+        epoch: u64,
+        works: Vec<local_store::SearchWorkSource>,
+        include_prior_metadata: bool,
+        next_cursor: usize,
+        metadata_hits: Vec<local_store::WorkSearchHit>,
+    },
+    Complete {
+        library_generation: u64,
+        epoch: u64,
+        hits: Vec<local_store::WorkSearchHit>,
+        metadata_hits: Vec<local_store::WorkSearchHit>,
+    },
+    LibraryChanged {
+        library_generation: u64,
+    },
+}
+
+impl SearchLibraryCommandResponse {
+    fn library_changed(library_generation: u64) -> Self {
+        Self::LibraryChanged { library_generation }
+    }
+
+    fn new(result: local_store::SearchLibraryResult, library_generation: u64) -> Self {
+        match result {
+            local_store::SearchLibraryResult::NeedsMetadata {
+                epoch,
+                works,
+                include_prior_metadata,
+                next_cursor,
+                metadata_hits,
+            } => Self::NeedsMetadata {
+                library_generation,
+                epoch,
+                works,
+                include_prior_metadata,
+                next_cursor,
+                metadata_hits,
+            },
+            local_store::SearchLibraryResult::Complete {
+                epoch,
+                hits,
+                metadata_hits,
+            } => Self::Complete {
+                library_generation,
+                epoch,
+                hits,
+                metadata_hits,
+            },
+        }
+    }
+}
 #[tauri::command]
 pub(crate) async fn list_work_folders(
     state: State<'_, DesktopState>,
@@ -41,12 +102,24 @@ pub(crate) async fn search_library(
     query: String,
     metadata: Vec<local_store::SearchWorkMetadata>,
     cursor: usize,
-) -> Result<local_store::SearchLibraryResult, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || {
-        Ok(library.search_work_folders_with_metadata_cursor(&query, 30, &metadata, cursor)?)
+) -> Result<SearchLibraryCommandResponse, CommandError> {
+    let (library, library_generation) = state.current_library_versioned()?;
+    let response = crate::error::run_blocking(move || {
+        let result =
+            library.search_work_folders_with_metadata_cursor(&query, 30, &metadata, cursor)?;
+        Ok(SearchLibraryCommandResponse::new(
+            result,
+            library_generation,
+        ))
     })
-    .await
+    .await?;
+    let (_, current_generation) = state.current_library_versioned()?;
+    if current_generation != library_generation {
+        return Ok(SearchLibraryCommandResponse::library_changed(
+            current_generation,
+        ));
+    }
+    Ok(response)
 }
 
 #[tauri::command]
@@ -259,4 +332,36 @@ pub(crate) async fn merge_external_change(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SearchLibraryCommandResponse;
+    use local_store::SearchLibraryResult;
+
+    #[test]
+    fn search_response_serializes_the_library_generation() {
+        let response = SearchLibraryCommandResponse::new(
+            SearchLibraryResult::Complete {
+                epoch: 4,
+                hits: Vec::new(),
+                metadata_hits: Vec::new(),
+            },
+            9,
+        );
+
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["status"], "complete");
+        assert_eq!(value["epoch"], 4);
+        assert_eq!(value["libraryGeneration"], 9);
+    }
+
+    #[test]
+    fn changed_search_response_serializes_the_current_generation() {
+        let response = SearchLibraryCommandResponse::library_changed(10);
+        let value = serde_json::to_value(response).unwrap();
+
+        assert_eq!(value["status"], "library_changed");
+        assert_eq!(value["libraryGeneration"], 10);
+    }
 }

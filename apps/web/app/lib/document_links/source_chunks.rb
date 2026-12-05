@@ -1,11 +1,9 @@
-require "tempfile"
-
 module DocumentLinks
   # Reads authoritative Work source in bounded chunks for migration-time link
   # indexing. A source already loaded by the migration is sliced in memory;
-  # PostgreSQL otherwise uses binary COPY through a temporary file, and SQLite
-  # stages one source value in SQLite temporary storage, then yields bounded
-  # BLOB rows so an unloaded oversized Work never becomes a Ruby String.
+  # PostgreSQL otherwise streams ordered binary COPY rows, and SQLite stages
+  # one source value in SQLite temporary storage, then yields bounded BLOB rows
+  # so an unloaded oversized Work never becomes a whole Ruby String.
   class SourceChunks
     CHUNK_BYTES = 8 * 1024 * 1024
 
@@ -36,76 +34,58 @@ module DocumentLinks
       query = postgresql_chunk_copy_sql(table, id_column, chunk_bytes)
       decoder = PostgresqlBinaryCopySingleColumn.new
       raw_connection = connection.raw_connection
-      Tempfile.create("elef-work-source") do |file|
-        file.binmode
-        row_header = +"".b
-        row_start = nil
-        total_bytes = nil
-        stream_total_bytes = nil
-        current_row_bytes = 0
-        row_offsets = []
-        raw_connection.copy_data("COPY (#{query}) TO STDOUT WITH (FORMAT binary)") do
-          while (chunk = raw_connection.get_copy_data)
-            decoder.feed(
-              chunk,
-              on_row_start: lambda {
-                row_header.clear
-                row_start = nil
-                total_bytes = nil
-                current_row_bytes = 0
-              },
-              on_row_end: lambda {
-                raise ArgumentError, "incomplete Work source chunk header" unless row_header.empty?
-                raise ArgumentError, "missing Work source chunk header" if row_start.nil? || total_bytes.nil?
+      row_header = +"".b
+      row_start = nil
+      total_bytes = nil
+      stream_total_bytes = nil
+      row_bytes = +"".b
+      expected_start = 0
+      header_parsed = false
+      raw_connection.copy_data("COPY (#{query}) TO STDOUT WITH (FORMAT binary)") do
+        while (copy_chunk = raw_connection.get_copy_data)
+          decoder.feed(
+            copy_chunk,
+            on_row_start: lambda {
+              row_header.clear
+              row_start = nil
+              total_bytes = nil
+              row_bytes.clear
+              header_parsed = false
+            },
+            on_row_end: lambda {
+              raise ArgumentError, "incomplete Work source chunk header" unless header_parsed
+              raise ArgumentError, "missing Work source chunk header" if row_start.nil? || total_bytes.nil?
+              raise ArgumentError, "Work source chunks are out of order" unless row_start == expected_start
 
-                expected_bytes = [chunk_bytes, total_bytes - row_start].min
-                raise ArgumentError, "invalid Work source chunk length" unless current_row_bytes == expected_bytes
+              expected_bytes = [chunk_bytes, total_bytes - row_start].min
+              raise ArgumentError, "invalid Work source chunk length" unless row_bytes.bytesize == expected_bytes
 
-                row_offsets << row_start
-              }
-            ) do |bytes|
-              if row_header.bytesize < 16
-                header_bytes = [16 - row_header.bytesize, bytes.bytesize].min
-                row_header << bytes.byteslice(0, header_bytes)
-                bytes = bytes.byteslice(header_bytes..).to_s.b
-                if row_header.bytesize == 16
-                  row_start, total_bytes = row_header.unpack("q>q>")
-                  unless row_start >= 0 && total_bytes >= 0 && row_start % chunk_bytes == 0 && row_start <= total_bytes
-                    raise ArgumentError, "invalid Work source chunk offset"
-                  end
-                  if stream_total_bytes && stream_total_bytes != total_bytes
-                    raise ArgumentError, "inconsistent Work source chunk length"
-                  end
-                  stream_total_bytes ||= total_bytes
-                  row_header.clear
+              expected_start += row_bytes.bytesize
+              yield row_bytes
+            }
+          ) do |bytes|
+            unless header_parsed
+              header_bytes = [16 - row_header.bytesize, bytes.bytesize].min
+              row_header << bytes.byteslice(0, header_bytes)
+              bytes = bytes.byteslice(header_bytes..).to_s.b
+              if row_header.bytesize == 16
+                row_start, total_bytes = row_header.unpack("q>q>")
+                unless row_start >= 0 && total_bytes >= 0 && row_start % chunk_bytes == 0 && row_start <= total_bytes
+                  raise ArgumentError, "invalid Work source chunk offset"
                 end
+                if stream_total_bytes && stream_total_bytes != total_bytes
+                  raise ArgumentError, "inconsistent Work source chunk length"
+                end
+                stream_total_bytes ||= total_bytes
+                header_parsed = true
               end
-              next if bytes.empty? || row_start.nil?
-
-              file.seek(row_start + current_row_bytes)
-              file.write(bytes)
-              current_row_bytes += bytes.bytesize
             end
+            row_bytes << bytes if header_parsed && !bytes.empty?
           end
         end
-        rows = decoder.finish
-        raise ArgumentError, "expected a Work source row" unless rows.positive?
-
-        expected_start = 0
-        row_offsets.sort.each do |start|
-          raise ArgumentError, "Work source chunks are incomplete" unless start == expected_start
-
-          expected_start += [chunk_bytes, total_bytes - start].min
-        end
-        raise ArgumentError, "Work source chunks are incomplete" unless expected_start == stream_total_bytes
-
-        file.truncate(stream_total_bytes)
-        file.flush
-        file.rewind
-        while (chunk = file.read(CHUNK_BYTES))
-          yield chunk
-        end
       end
+      rows = decoder.finish
+      raise ArgumentError, "Work source chunks are incomplete" if rows.positive? && expected_start != stream_total_bytes
     end
 
     def postgresql_chunk_copy_sql(table, id_column, chunk_bytes)
@@ -126,6 +106,7 @@ module DocumentLinks
         )
         SELECT int8send(chunks.start) || int8send(octet_length(source_value.value)) || chunks.piece
         FROM source_value CROSS JOIN chunks
+        ORDER BY chunks.start
       SQL
     end
 

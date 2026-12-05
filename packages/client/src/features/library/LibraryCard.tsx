@@ -57,7 +57,11 @@ interface PreviewState {
 }
 
 const previewCache = new WeakMap<ElefHost, Map<string, PreviewState>>();
-const previewLoads = new WeakMap<ElefHost, Map<string, Promise<PreviewState>>>();
+interface PreviewLoad {
+  readonly promise: Promise<PreviewState>;
+  readonly consumers: Set<() => boolean>;
+}
+const previewLoads = new WeakMap<ElefHost, Map<string, PreviewLoad>>();
 const previewListeners = new WeakMap<ElefHost, Set<() => void>>();
 const PREVIEW_CACHE_LIMIT = 64;
 const PREVIEW_CACHE_MAX_CHARACTERS = 8 * 1024 * 1024;
@@ -130,6 +134,7 @@ function loadPreview(
   work: WorkSummary,
   documentNodes: readonly unknown[],
   mediaBaseUrl: string,
+  consumerIsActive: () => boolean = () => true,
 ): Promise<PreviewState> {
   const cached = readPreviewCache(host, key);
   if (cached?.phase === "ready" || cached?.phase === "unavailable") return Promise.resolve(cached);
@@ -140,16 +145,22 @@ function loadPreview(
     previewLoads.set(host, loads);
   }
   const pending = loads.get(key);
-  if (pending) return pending;
+  if (pending) {
+    pending.consumers.add(consumerIsActive);
+    return pending.promise;
+  }
 
+  const consumers = new Set([consumerIsActive]);
   const load = (async (): Promise<PreviewState> => {
     try {
+      if (host.works.getWorkPreview === undefined) {
+        return { phase: "unavailable", message: "Preview unavailable." };
+      }
       const [previewSource, previewCore] = await Promise.all([
-        host.works.getWorkPreview
-          ? host.works.getWorkPreview(work.id)
-          : host.works.getWork(work.id).then(({ text }) => ({ text: text.slice(0, 262_144) })),
+        host.works.getWorkPreview(work.id),
         import("@elef/client/preview-core"),
       ]);
+      if (![...consumers].some((consumer) => consumer())) return { phase: "idle" };
       const rendered = previewCore.renderPreviewCore({
         source: previewSource.text,
         kind: work.kind,
@@ -168,12 +179,15 @@ function loadPreview(
       return { phase: "unavailable", message: previewMessage(error) };
     }
   })().then((state) => {
-    cachePreview(host, key, state);
+    if (state.phase !== "idle") cachePreview(host, key, state);
     return state;
-  }).finally(() => {
-    if (loads?.get(key) === load) loads.delete(key);
   });
-  loads.set(key, load);
+  const entry: PreviewLoad = { promise: load, consumers };
+  loads.set(key, entry);
+  const removeLoad = (): void => {
+    if (loads?.get(key) === entry) loads.delete(key);
+  };
+  void load.then(removeLoad, removeLoad);
   return load;
 }
 
@@ -568,7 +582,15 @@ export function CardPreview({
       await afterIdle();
       if (!mounted.current || loadKey.current !== key) return;
       if (standDown()) return;
-      const readyState = await loadPreview(host, key, work, documentNodes, mediaBaseUrl);
+      const readyState = await loadPreview(
+        host,
+        key,
+        work,
+        documentNodes,
+        mediaBaseUrl,
+        () => mounted.current && loadKey.current === key && !standDown(),
+      );
+      if (readyState.phase === "idle") return;
       if (!mounted.current || loadKey.current !== key || standDown()) return;
       commit(readyState);
     }
@@ -672,7 +694,7 @@ export function StagePreview({
     let active = true;
     void afterIdle().then(async () => {
       if (!active) return;
-      const state = await loadPreview(host, key, work, documentNodes, mediaBaseUrl);
+      const state = await loadPreview(host, key, work, documentNodes, mediaBaseUrl, () => active);
       if (active && readPreviewCache(host, key) === undefined) {
         setLocalPreview({ key, state });
       }

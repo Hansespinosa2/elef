@@ -231,7 +231,7 @@ pub enum CoreError {
     #[error("The file changed outside Elef. Reload it or resolve the conflict before saving.")]
     Conflict {
         disk_hash: String,
-        disk_source: String,
+        disk_source: Option<String>,
         disk_source_file: String,
     },
     #[error("Authoring settings changed outside Elef. Reload them before saving.")]

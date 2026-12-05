@@ -452,6 +452,7 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
           title,
           kind,
           text: conflict.diskSource,
+          ...(conflict.diskSourceAvailable ? {} : { textAvailable: false }),
           sourceFile: conflict.diskSourceFile,
           baseline: { revision: conflict.diskHash }
         }

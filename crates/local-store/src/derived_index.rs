@@ -523,20 +523,23 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 }
 
 pub(crate) fn find_normalized_search_context_offset(value: &str, clause: &str) -> Option<usize> {
-    find_normalized_search_offsets(value, clause, 70).map(|offsets| offsets.1)
+    find_normalized_search_offsets(value, clause, 70).map(|offsets| offsets.2)
 }
 
-pub(crate) fn find_normalized_search_match_offset(value: &str, clause: &str) -> Option<usize> {
-    find_normalized_search_offsets(value, clause, 70).map(|offsets| offsets.0)
+pub(crate) fn find_normalized_search_match_offsets(
+    value: &str,
+    clause: &str,
+) -> Option<(usize, usize)> {
+    find_normalized_search_offsets(value, clause, 70).map(|offsets| (offsets.0, offsets.1))
 }
 
 fn find_normalized_search_offsets(
     value: &str,
     clause: &str,
     leading_characters: usize,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, usize)> {
     if clause.is_empty() {
-        return Some((0, 0));
+        return Some((0, 0, 0));
     }
     find_normalized_search_offsets_for_clauses(value, &[clause.to_owned()], leading_characters)
         .remove(clause)
@@ -546,7 +549,7 @@ pub(crate) fn find_normalized_search_offsets_for_clauses(
     value: &str,
     clauses: &[String],
     leading_characters: usize,
-) -> HashMap<String, (usize, usize)> {
+) -> HashMap<String, (usize, usize, usize)> {
     find_normalized_search_offsets_for_clauses_with_observer(
         value,
         clauses,
@@ -566,7 +569,7 @@ struct SearchMatcherNode {
 struct SearchMatcherState {
     node: usize,
     normalized_offset: usize,
-    offsets: Arc<Vec<Option<(usize, usize)>>>,
+    offsets: Arc<Vec<Option<(usize, usize, usize)>>>,
 }
 
 struct OverflowSearchScanner {
@@ -620,16 +623,18 @@ impl OverflowSearchScanner {
         use unicode_normalization::UnicodeNormalization as _;
 
         for (byte_offset, character) in source.char_indices() {
+            let source_start = base_byte_offset + byte_offset;
+            let source_end = source_start + character.len_utf8();
             for compatible in std::iter::once(character).nfkd() {
                 if unicode_normalization::char::is_combining_mark(compatible) {
                     continue;
                 }
-                self.normalize_character(compatible, base_byte_offset + byte_offset);
+                self.normalize_character(compatible, source_start, source_end);
             }
         }
     }
 
-    fn finish(mut self) -> HashMap<String, (usize, usize)> {
+    fn finish(mut self) -> HashMap<String, (usize, usize, usize)> {
         self.resolve_pending_sigma(false);
         let offsets = self.states.remove(0).offsets;
         self.targets
@@ -645,7 +650,12 @@ impl OverflowSearchScanner {
             .all(|state| state.offsets.iter().all(Option::is_some))
     }
 
-    fn normalize_character(&mut self, character: char, source_byte_offset: usize) {
+    fn normalize_character(
+        &mut self,
+        character: char,
+        source_byte_offset: usize,
+        source_byte_end: usize,
+    ) {
         let cased = is_cased(character);
         let ignorable =
             (self.pending_sigma || self.has_cased_before || cased) && is_case_ignorable(character);
@@ -661,23 +671,27 @@ impl OverflowSearchScanner {
         }
 
         if self.pending_sigma && ignorable {
-            self.emit(character, source_byte_offset);
+            if self.pending_space {
+                self.emit(' ', source_byte_offset, source_byte_end);
+                self.pending_space = false;
+            }
+            self.emit(character, source_byte_offset, source_byte_end);
             return;
         }
         if self.pending_sigma {
             self.resolve_pending_sigma(is_cased(character));
         }
         if self.pending_space {
-            self.emit(' ', source_byte_offset);
+            self.emit(' ', source_byte_offset, source_byte_end);
             self.pending_space = false;
         }
 
         if character == '\u{03a3}' && self.has_cased_before {
             self.pending_sigma = true;
-            self.begin_pending_sigma(source_byte_offset);
+            self.begin_pending_sigma(source_byte_offset, source_byte_end);
         } else {
             for lowered in character.to_lowercase() {
-                self.emit(lowered, source_byte_offset);
+                self.emit(lowered, source_byte_offset, source_byte_end);
             }
         }
         if !ignorable {
@@ -693,7 +707,7 @@ impl OverflowSearchScanner {
         }
     }
 
-    fn begin_pending_sigma(&mut self, source_byte_offset: usize) {
+    fn begin_pending_sigma(&mut self, source_byte_offset: usize, source_byte_end: usize) {
         let mut final_sigma = self.states[0].clone();
         let mut medial_sigma = self.states[0].clone();
         let ring_index = final_sigma.normalized_offset % self.ring.len();
@@ -703,6 +717,7 @@ impl OverflowSearchScanner {
             &self.ring,
             &mut final_sigma,
             'ς',
+            source_byte_end,
             self.leading_characters,
         );
         Self::emit_to_state(
@@ -710,12 +725,13 @@ impl OverflowSearchScanner {
             &self.ring,
             &mut medial_sigma,
             'σ',
+            source_byte_end,
             self.leading_characters,
         );
         self.states = vec![final_sigma, medial_sigma];
     }
 
-    fn emit(&mut self, character: char, source_byte_offset: usize) {
+    fn emit(&mut self, character: char, source_byte_offset: usize, source_byte_end: usize) {
         let normalized_offset = self.states[0].normalized_offset;
         let ring_index = normalized_offset % self.ring.len();
         self.ring[ring_index] = Some(source_byte_offset);
@@ -725,6 +741,7 @@ impl OverflowSearchScanner {
                 &self.ring,
                 state,
                 character,
+                source_byte_end,
                 self.leading_characters,
             );
         }
@@ -735,6 +752,7 @@ impl OverflowSearchScanner {
         ring: &[Option<usize>],
         state: &mut SearchMatcherState,
         character: char,
+        source_byte_end: usize,
         leading_characters: usize,
     ) {
         while state.node > 0 && !nodes[state.node].edges.contains_key(&character) {
@@ -755,7 +773,7 @@ impl OverflowSearchScanner {
             let context_offset = ring[context % ring.len()];
             if let (Some(match_offset), Some(context_offset)) = (match_offset, context_offset) {
                 Arc::make_mut(&mut state.offsets)[target_index] =
-                    Some((match_offset, context_offset));
+                    Some((match_offset, source_byte_end, context_offset));
             }
         }
         state.normalized_offset += 1;
@@ -819,7 +837,7 @@ fn find_normalized_search_offsets_for_clauses_with_observer(
     clauses: &[String],
     leading_characters: usize,
     mut on_window: impl FnMut(usize),
-) -> HashMap<String, (usize, usize)> {
+) -> HashMap<String, (usize, usize, usize)> {
     if clauses.iter().all(String::is_empty) {
         return HashMap::new();
     }
@@ -1446,6 +1464,17 @@ mod tests {
     }
 
     #[test]
+    fn overflow_scan_preserves_pending_space_before_case_ignorable_punctuation() {
+        let source = "AΣ\u{feff}'B";
+        let clauses = vec!["σ 'b".to_owned()];
+
+        assert_eq!(normalize_search_text(source), "aσ 'b");
+        assert!(
+            find_normalized_search_offsets_for_clauses(source, &clauses, 70).contains_key("σ 'b")
+        );
+    }
+
+    #[test]
     fn repeated_contextual_sigma_shares_one_query_sized_offset_ring() {
         let sigma_pairs = 2_000;
         let query = format!("{}b", "aσ".repeat(sigma_pairs));
@@ -1464,7 +1493,7 @@ mod tests {
         scanner.feed_source_chunk("B", source_bytes);
         let offsets = scanner.finish();
 
-        assert_eq!(offsets.get(&query), Some(&(0, 0)));
+        assert_eq!(offsets.get(&query), Some(&(0, source.len() + 1, 0)));
     }
 
     #[test]

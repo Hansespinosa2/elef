@@ -6,6 +6,7 @@ import {
   buildLivePreviewDecorations,
   livePreviewField,
   livePreviewMode,
+  rebasePythonFenceRunBounds,
   rebaseLivePreviewFenceCache,
   type LivePreviewFenceCache,
 } from "../src/features/editor/live_preview.js";
@@ -132,6 +133,26 @@ test("live preview builds decorations only for the supplied visible ranges", () 
   assert.ok(found.some((decoration) => decoration.spec.startsWith("widget:syntax:**")));
 });
 
+test("live preview bounds markup scans on oversized visible lines around the caret", () => {
+  const prefix = "x".repeat(100_000);
+  const nearStart = prefix.length;
+  const farStart = nearStart + 100_000;
+  const doc = `${prefix}**near**${"y".repeat(100_000)}**far**`;
+  const state = previewState(doc, EditorSelection.cursor(nearStart + 3));
+  const found: FoundDecoration[] = [];
+  buildLivePreviewDecorations(state, [{ from: 0, to: doc.length }]).decorations.between(
+    0,
+    state.doc.length,
+    (from, to, decoration) => {
+      const spec = decoration.spec as { class?: string };
+      if (spec.class) found.push({ from, to, spec: `mark:${spec.class}` });
+    },
+  );
+
+  assert.ok(found.some(({ from, to, spec }) => from === nearStart + 2 && to === nearStart + 6 && spec === "mark:cm-live-strong"));
+  assert.ok(!found.some(({ from, spec }) => from >= farStart && spec === "mark:cm-live-strong"));
+});
+
 test("source mode does not produce document-wide preview decorations", () => {
   const state = previewState("# Heading\n\n" + "**large document**\n".repeat(5000), EditorSelection.cursor(0))
     .update({ effects: livePreviewMode.of(false) }).state;
@@ -150,6 +171,36 @@ test("invisible directives collapse until entered", () => {
   const entered = decorationsOf(previewState(doc, EditorSelection.cursor(4)));
   assert.deepEqual(specsAt(entered, 0, 16), ["mark:cm-live-active-syntax"]);
   assert.deepEqual(specsAt(entered, 26, 30), ["replace:empty"]);
+});
+
+test("newline replacements carry the explicit layout discriminator", () => {
+  const doc = ":::step\n\n# Page\n";
+  const state = previewState(doc, EditorSelection.cursor(doc.length));
+  let replacement: { from: number; to: number; marker?: boolean } | undefined;
+  buildLivePreviewDecorations(state).decorations.between(0, state.doc.length, (from, to, decoration) => {
+    if (from === 0 && to === ":::step\n".length) {
+      replacement = {
+        from,
+        to,
+        marker: (decoration.spec as { elefLivePreviewReplacement?: boolean }).elefLivePreviewReplacement === true
+      };
+    }
+  });
+
+  assert.deepEqual(replacement, { from: 0, to: ":::step\n".length, marker: true });
+});
+
+test("pending Python fence bounds follow edits before the fence and cancel edits inside it", () => {
+  const doc = "before\n```python run\nprint(1)\n```\nafter";
+  const from = doc.indexOf("```python");
+  const to = doc.indexOf("```", from + 3) + 3;
+  const before = EditorState.create({ doc, extensions: [markdown()] });
+  const moved = before.update({ changes: { from, insert: "\n" } });
+  const rebased = rebasePythonFenceRunBounds({ from, to }, moved.changes);
+  assert.deepEqual(rebased, { from: from + 1, to: to + 1 });
+
+  const edited = before.update({ changes: { from: doc.indexOf("print(1)"), insert: "print(2)" } });
+  assert.equal(rebasePythonFenceRunBounds({ from, to }, edited.changes), null);
 });
 
 test("unknown directives stay visible so broken syntax is never hidden", () => {

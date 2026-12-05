@@ -1,4 +1,5 @@
 require "json"
+require "strscan"
 
 module Source
   module Document
@@ -223,21 +224,39 @@ module Source
     end
 
     def ruby_portable_document_link_metadata(source)
+      ruby_portable_document_link_metadata_from_lines(each_source_line(source))
+    end
+
+    def portable_document_link_metadata_from_chunks(chunks)
+      ruby_portable_document_link_metadata_from_lines(
+        each_source_line_from_chunks(chunks),
+        drain_after_close: true
+      )
+    end
+
+    def ruby_portable_document_link_metadata_from_lines(lines, drain_after_close: false)
       values = {}
       first_line = true
       closed = false
-      each_source_line(source) do |raw_line|
+      lines.each do |raw_line|
         line = raw_line.delete_suffix("\n").delete_suffix("\r")
         if first_line
           first_line = false
-          return { document_key: nil, aliases: [] } unless ecmascript_trim_end(line.delete_prefix("\uFEFF")) == "---"
+          unless ecmascript_trim_end(line.delete_prefix("\uFEFF")) == "---"
+            return { document_key: nil, aliases: [] } unless drain_after_close
+
+            next :stop
+          end
 
           next
         end
         if ecmascript_trim_end(line) == "---"
           closed = true
+          next :stop if drain_after_close
+
           break
         end
+        next if closed
 
         match = line.match(/\A(elef_document_key|elef_aliases)[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*:[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*(.*)\z/)
         values[match[1]] ||= ecmascript_trim(match[2]) if match
@@ -265,6 +284,86 @@ module Source
         []
       end
       { document_key:, aliases: }
+    end
+
+    def each_source_line_from_chunks(chunks)
+      return enum_for(__method__, chunks) unless block_given?
+
+      pending = +"".b
+      discard = false
+      pending_carriage_return = false
+      oversized_line = false
+      line_limit = DocumentLinks::Parser::MAX_STREAMING_LINE_BYTES
+      append_bytes = lambda do |bytes|
+        next if oversized_line || bytes.empty?
+
+        if pending.bytesize + bytes.bytesize > line_limit
+          pending.clear
+          oversized_line = true
+        else
+          pending << bytes
+        end
+      end
+      emit_line = lambda do
+        unless discard
+          line = if oversized_line
+            "".b
+          else
+            pending.byteslice(0, pending.bytesize)
+          end.force_encoding(Encoding::UTF_8)
+          discard = yield(line) == :stop
+        end
+        pending.clear
+        oversized_line = false
+      end
+
+      chunks.each do |chunk|
+        next if discard
+
+        bytes = chunk.to_s.b
+        offset = 0
+        if pending_carriage_return
+          if bytes.getbyte(0) == 10
+            offset = 1
+          end
+          pending_carriage_return = false
+          emit_line.call
+          next if discard
+        end
+
+        while offset < bytes.bytesize
+          ending_start = bytes.index(/[\r\n]/n, offset)
+          unless ending_start
+            append_bytes.call(bytes.byteslice(offset..).to_s.b)
+            break
+          end
+
+          append_bytes.call(bytes.byteslice(offset, ending_start - offset).to_s.b)
+          if bytes.getbyte(ending_start) == 13 && ending_start + 1 == bytes.bytesize
+            pending_carriage_return = true
+            break
+          end
+
+          ending_length = if bytes.getbyte(ending_start) == 13 && bytes.getbyte(ending_start + 1) == 10
+            2
+          else
+            1
+          end
+          offset = ending_start + ending_length
+          emit_line.call
+          break if discard
+        end
+      end
+
+      unless discard
+        if pending_carriage_return
+          emit_line.call
+        elsif oversized_line
+          emit_line.call
+        elsif !pending.empty?
+          yield pending.force_encoding(Encoding::UTF_8)
+        end
+      end
     end
 
     def large_source_front_matter(source)
@@ -304,21 +403,13 @@ module Source
     def each_source_line(source)
       return enum_for(__method__, source) unless block_given?
 
-      text = source.to_s
-      start = 0
-      while start < text.length
-        line_feed = text.index("\n", start)
-        carriage_return = text.index("\r", start)
-        ending_start = [line_feed, carriage_return].compact.min
-        unless ending_start
-          yield text[start..]
-          break
-        end
+      scanner = StringScanner.new(source.to_s)
+      line_pattern = /[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+/
+      until scanner.eos?
+        line = scanner.scan(line_pattern)
+        raise "source line scanner stopped before end of input" unless line
 
-        ending_length = text[ending_start] == "\r" && text[ending_start + 1] == "\n" ? 2 : 1
-        finish = ending_start + ending_length
-        yield text[start...finish]
-        start = finish
+        yield line
       end
     end
 

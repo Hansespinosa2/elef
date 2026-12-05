@@ -28,21 +28,36 @@ fn verified_asset_key(path: &Path, expected_digest: &str) -> Result<FileMetadata
     if before.size > MAX_ASSET_BYTES as u64 {
         return Err(CoreError::TooLarge);
     }
-    let mut file = read_regular_file_handle(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
+    let file = read_regular_file_handle(path)?;
+    let digest = hash_reader_with_limit(file, MAX_ASSET_BYTES as u64)?;
     let after = FileMetadataKey::read(path)?;
-    if before != after || hex::encode(hasher.finalize()) != expected_digest {
+    if before != after || digest != expected_digest {
         return Err(CoreError::NotFound);
     }
     Ok(after)
+}
+
+fn hash_reader_with_limit(mut reader: impl Read, max_bytes: u64) -> Result<String, CoreError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut bytes_read = 0_u64;
+    loop {
+        let remaining_with_sentinel = max_bytes.saturating_add(1).saturating_sub(bytes_read);
+        if remaining_with_sentinel == 0 {
+            return Err(CoreError::TooLarge);
+        }
+        let read_limit = remaining_with_sentinel.min(buffer.len() as u64) as usize;
+        let count = reader.read(&mut buffer[..read_limit])?;
+        if count == 0 {
+            break;
+        }
+        bytes_read = bytes_read.saturating_add(count as u64);
+        if bytes_read > max_bytes {
+            return Err(CoreError::TooLarge);
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub(crate) fn remove_stale_asset_temps(images_dir: &Path) -> Result<(), CoreError> {
@@ -734,6 +749,7 @@ impl Library {
             return Err(CoreError::NotFound);
         }
         let digest = digest.to_ascii_lowercase();
+        let mut path_rejected = false;
         for attempt in 0..2 {
             let Some(candidates) = self.asset_owner_candidates(&digest)? else {
                 return self.find_asset_owner_by_scan(&digest);
@@ -783,7 +799,8 @@ impl Library {
                 }
                 match fs::symlink_metadata(&candidate.path) {
                     Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                        return Err(CoreError::PathRejected);
+                        stale = true;
+                        path_rejected = true;
                     }
                     Ok(metadata) => {
                         if metadata.len() > MAX_ASSET_BYTES as u64 {
@@ -810,7 +827,11 @@ impl Library {
                 }
             }
             if !stale || attempt == 1 {
-                return Err(CoreError::NotFound);
+                return if path_rejected {
+                    Err(CoreError::PathRejected)
+                } else {
+                    Err(CoreError::NotFound)
+                };
             }
             self.invalidate_asset_owner_index();
         }
@@ -821,6 +842,7 @@ impl Library {
         &self,
         digest: &str,
     ) -> Result<crate::types::AssetOwner, CoreError> {
+        let mut rejected_candidate = false;
         for summary in self.list_work_folders()? {
             let work_path = PathBuf::from(&summary.path);
             self.validate_work_folder_path(&work_path)?;
@@ -839,35 +861,50 @@ impl Library {
             if canonical_images.parent() != Some(work_path.as_path()) {
                 continue;
             }
-            for (extension, content_type) in ASSET_TYPES {
-                let path = canonical_images.join(format!("{digest}.{extension}"));
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                        return Err(CoreError::PathRejected);
-                    }
-                    Ok(metadata) => {
-                        if metadata.len() > MAX_ASSET_BYTES as u64 {
-                            return Err(CoreError::TooLarge);
-                        }
-                        let (size, actual_digest) = self.cached_file_hash(&path)?;
-                        if actual_digest != digest {
-                            continue;
-                        }
-                        return Ok(crate::types::AssetOwner {
-                            work_id: summary.id,
-                            asset: StoredAsset {
-                                digest: digest.into(),
-                                content_type: content_type.into(),
-                                size,
-                            },
-                        });
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(CoreError::Io(error)),
+            for entry in fs::read_dir(&canonical_images)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                let file_name = file_name.to_string_lossy();
+                let Some((candidate_digest, extension)) = file_name.rsplit_once('.') else {
+                    continue;
+                };
+                if candidate_digest != digest {
+                    continue;
                 }
+                let Some((_, content_type)) =
+                    ASSET_TYPES.iter().find(|(known, _)| *known == extension)
+                else {
+                    continue;
+                };
+                let metadata = entry.file_type()?;
+                if metadata.is_symlink() || !metadata.is_file() {
+                    rejected_candidate = true;
+                    continue;
+                }
+                let path = entry.path();
+                let size = entry.metadata()?.len();
+                if size > MAX_ASSET_BYTES as u64 {
+                    return Err(CoreError::TooLarge);
+                }
+                let (size, actual_digest) = self.cached_file_hash(&path)?;
+                if actual_digest != digest {
+                    continue;
+                }
+                return Ok(crate::types::AssetOwner {
+                    work_id: summary.id.clone(),
+                    asset: StoredAsset {
+                        digest: digest.into(),
+                        content_type: (*content_type).into(),
+                        size,
+                    },
+                });
             }
         }
-        Err(CoreError::NotFound)
+        if rejected_candidate {
+            Err(CoreError::PathRejected)
+        } else {
+            Err(CoreError::NotFound)
+        }
     }
 
     pub fn remove_asset(&self, id: &str, digest: &str) -> Result<bool, CoreError> {
@@ -932,7 +969,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use crate::Library;
-    use crate::assets::check_asset_quota_with_limit;
+    use crate::assets::{check_asset_quota_with_limit, hash_reader_with_limit};
     use crate::io::sha256;
     use crate::test_support::{library, write_work_folder};
     use crate::types::CoreError;
@@ -963,6 +1000,18 @@ mod tests {
         assert_eq!(
             library.read_asset(&id, &uploaded.digest).unwrap(),
             (png.to_vec(), "image/png")
+        );
+    }
+
+    #[test]
+    fn asset_hashing_stops_at_the_limit_plus_one_byte() {
+        assert!(matches!(
+            hash_reader_with_limit(&b"12345"[..], 4),
+            Err(CoreError::TooLarge)
+        ));
+        assert_eq!(
+            hash_reader_with_limit(&b"1234"[..], 4).unwrap(),
+            crate::io::sha256(b"1234")
         );
     }
 
@@ -1241,9 +1290,8 @@ mod tests {
             .path
             .join("images")
             .join(format!("{}.png", uploaded.digest));
-        let mut corrupt = fs::read(&asset_path).unwrap();
-        corrupt[10] ^= 0x01;
-        fs::write(&asset_path, corrupt).unwrap();
+        fs::remove_file(&asset_path).unwrap();
+        fs::create_dir(&asset_path).unwrap();
 
         let resolved_owner = library.find_asset_owner(&uploaded.digest).unwrap();
 
@@ -1271,6 +1319,9 @@ mod tests {
         let invalid = library
             .create_work_folder("M invalid images", "document")
             .unwrap();
+        let invalid_candidate = library
+            .create_work_folder("B invalid candidate", "document")
+            .unwrap();
         let bytes = b"\x89PNG\r\n\x1a\nowner discovery";
         let uploaded = library
             .upload_asset(&valid.id, "diagram.png", "image/png", bytes, "contain")
@@ -1289,10 +1340,19 @@ mod tests {
         }
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), &invalid_images).unwrap();
+        let invalid_candidate_path = library
+            .record(&invalid_candidate.id)
+            .unwrap()
+            .path
+            .join("images")
+            .join(format!("{}.png", uploaded.digest));
+        fs::create_dir_all(&invalid_candidate_path).unwrap();
 
         let owner = library.find_asset_owner(&uploaded.digest).unwrap();
+        let scanned_owner = library.find_asset_owner_by_scan(&uploaded.digest).unwrap();
 
         assert_eq!(owner.work_id, valid.id);
+        assert_eq!(scanned_owner.work_id, valid.id);
         assert!(library.list_assets(&uppercase.id).unwrap().is_empty());
     }
 

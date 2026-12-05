@@ -37,7 +37,9 @@ class Work < ApplicationRecord
   after_create :materialize_lineage_card_media_path
   after_update :record_document_alias, if: :saved_change_to_title?
   after_save :refresh_search_vectors, if: :search_index_changed?
-  after_save :sync_search_short_grams, if: :search_index_changed?
+  after_save :sync_search_short_grams, if: -> {
+    search_index_changed? || saved_change_to_source? || saved_change_to_search_aliases_raw?
+  }
   after_save :sync_search_overflow_chunks, if: :search_overflow_chunks_need_sync?
   after_save :sync_document_links, if: :document_links_changed?
   before_destroy :clear_published_release_reference, prepend: true
@@ -571,6 +573,8 @@ class Work < ApplicationRecord
   end
 
   def sync_search_short_grams(fields = search_changed_fields)
+    fields = fields | %w[search_headings search_content] if saved_change_to_source?
+    fields |= ["search_aliases"] if saved_change_to_search_aliases_raw?
     sync_search_short_grams_for(fields)
   end
 
@@ -585,19 +589,38 @@ class Work < ApplicationRecord
     overflow_mask = self[:search_short_gram_overflow_mask].to_i
     fields.uniq.each do |field|
       WorkSearchShortGram.where(work_id: id, field: field).delete_all
+      field_bit = 1 << WorkSearchShortGrams::FIELDS.fetch(field)
+      full_overflow_fields = if (self[:search_overflow_mask].to_i & field_bit).positive?
+        { field => full_search_overflow_field(field) }
+      else
+        {}
+      end
       field_mask = WorkSearchShortGrams.insert_for_work!(
         work_id: id,
         workspace_id: workspace_id,
-        fields: { field => self[field].to_s }
+        fields: { field => self[field].to_s },
+        full_overflow_fields:
       )
-      bit = 1 << WorkSearchShortGrams::FIELDS.fetch(field)
-      overflow_mask = (overflow_mask & ~bit) | (field_mask & bit)
+      overflow_mask = (overflow_mask & ~field_bit) | (field_mask & field_bit)
     end
     updated = Work.where(id: id, lock_version: lock_version).update_all(
       search_short_gram_overflow_mask: overflow_mask,
       lock_version: lock_version
     )
     self[:search_short_gram_overflow_mask] = overflow_mask if updated == 1
+  end
+
+  def full_search_overflow_field(field)
+    case field
+    when "search_title"
+      title.to_s
+    when "search_aliases"
+      document? ? ([title] + Array(JSON.parse(self[:search_aliases_raw].presence || "[]"))).join(" ") : ""
+    when "search_headings"
+      self[:search_headings_raw].to_s
+    when "search_content"
+      source.to_s
+    end
   end
 
   def sync_search_overflow_chunks

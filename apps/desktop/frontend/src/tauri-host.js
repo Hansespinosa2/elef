@@ -47,6 +47,12 @@ function mergeSearchHits(indexedHits, metadataHits) {
   return [...byWorkId.values()].sort(compareSearchHits).slice(0, 30);
 }
 
+function searchLibraryGeneration(response) {
+  return Number.isSafeInteger(response?.libraryGeneration) && response.libraryGeneration >= 0
+    ? response.libraryGeneration
+    : null;
+}
+
 export function createTauriHost({
   invoke,
   readExportFile,
@@ -67,6 +73,10 @@ export function createTauriHost({
   // The root name only changes via chooseLibrary, which invalidates this;
   // every other list serves the cached workspace without a status IPC.
   let cachedWorkspaces = null;
+  let rootRevision = 0;
+  let rootChangePending = false;
+  let rootChangeWait = null;
+  let releaseRootChangeWait = null;
   // Latest listed summaries by work id. Snapshots join fresh preview text
   // onto the cached summary so getWork stays read-only: it must never call
   // open_work_folder, which repairs manifestless identities and would invalidate
@@ -172,6 +182,24 @@ export function createTauriHost({
     };
   }
 
+  async function conflictSnapshotWithoutSource(workFolderId, failure) {
+    let work = summaries.get(String(workFolderId));
+    if (!work) {
+      const workFolders = await call("list_work_folders");
+      work = workFolders.map(remember).find(entry => entry.id === String(workFolderId)) ?? null;
+    }
+    if (!work) {
+      throw { code: "not_found", message: "The Work could not be found.", retryable: false };
+    }
+    return {
+      ...work,
+      text: "",
+      textAvailable: false,
+      source_file: String(failure.details?.current?.source_file ?? ""),
+      baseline: { revision: String(failure.details?.disk_hash ?? "") },
+    };
+  }
+
   function workspaceOf(status) {
     return [{ id: "local", name: status?.root ? String(status.root) : "Local library" }];
   }
@@ -179,6 +207,25 @@ export function createTauriHost({
   function dropListCaches() {
     bootStatus = null;
     notedWorkFolders = null;
+  }
+
+  function invalidateRootCaches() {
+    rootRevision += 1;
+    cachedWorkspaces = null;
+    dropListCaches();
+  }
+
+  async function waitForStableRoot() {
+    while (rootChangePending && rootChangeWait) await rootChangeWait;
+  }
+
+  function finishRootChange() {
+    rootChangePending = false;
+    const release = releaseRootChangeWait;
+    rootChangeWait = null;
+    releaseRootChangeWait = null;
+    invalidateRootCaches();
+    release?.();
   }
 
   const library = {
@@ -264,7 +311,9 @@ export function createTauriHost({
       } catch (error) {
         const failure = commandError(error);
         if (failure.code === "conflict") {
-          const current = await snapshotOf(workId);
+          const current = failure.details?.current?.source === null
+            ? await conflictSnapshotWithoutSource(workId, failure)
+            : await snapshotOf(workId);
           return { kind: "conflict", current };
         }
         throw error;
@@ -340,12 +389,17 @@ export function createTauriHost({
     async search(input) {
       const query = String(input.query ?? "").trim();
       if (query === "") return { requestId: input.requestId, hits: [] };
+      await waitForStableRoot();
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        await waitForStableRoot();
+        const searchRootRevision = rootRevision;
         const metadataHits = [];
         let cursor = 0;
         let metadata = [];
         let epoch = null;
         let response = await call("search_library", { query, metadata, cursor });
+        if (rootChangePending || rootRevision !== searchRootRevision || response?.status === "library_changed") continue;
+        const searchGeneration = searchLibraryGeneration(response);
         let restart = false;
         while (response?.status === "needs_metadata") {
           const responseEpoch = Number.isSafeInteger(response.epoch) ? response.epoch : null;
@@ -365,6 +419,10 @@ export function createTauriHost({
             source: String(work.source ?? ""),
             mode: work.kind === "presentation" ? "presentation" : "document",
           })));
+          if (rootChangePending || rootRevision !== searchRootRevision) {
+            restart = true;
+            break;
+          }
           metadata = works.map((work, index) => {
             const derived = parsed[index] ?? { headingText: "", headingCheckpoints: [], aliases: [] };
             return {
@@ -379,8 +437,18 @@ export function createTauriHost({
             cursor = response.nextCursor;
           }
           response = await call("search_library", { query, metadata, cursor });
+          if (
+            response?.status === "library_changed" ||
+            rootChangePending ||
+            rootRevision !== searchRootRevision ||
+            searchLibraryGeneration(response) !== searchGeneration
+          ) {
+            restart = true;
+            break;
+          }
         }
         if (restart) continue;
+        if (rootChangePending || rootRevision !== searchRootRevision) continue;
         const responseEpoch = Number.isSafeInteger(response?.epoch) ? response.epoch : null;
         if (epoch !== null && responseEpoch !== epoch) continue;
         if (responseEpoch !== null) epoch = responseEpoch;
@@ -458,9 +526,20 @@ export function createTauriHost({
     noteListedWorkFolders(workFolders) {
       notedWorkFolders = workFolders;
     },
+    noteRootChanging() {
+      if (!rootChangePending) {
+        rootChangePending = true;
+        rootChangeWait = new Promise((resolve) => {
+          releaseRootChangeWait = resolve;
+        });
+      }
+      invalidateRootCaches();
+    },
     noteRootChanged() {
-      cachedWorkspaces = null;
-      dropListCaches();
+      finishRootChange();
+    },
+    noteRootChangeCancelled() {
+      finishRootChange();
     },
     async createWorkSession(workId) {
       return createPortSession(worksPort, workId);

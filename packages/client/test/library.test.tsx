@@ -818,6 +818,77 @@ test("card previews stand down while hidden and resume on return", async () => {
   }
 });
 
+test("shared preview loads still render for a consumer that remains active", async () => {
+  const host = typedHost();
+  let resolvePreview: ((value: { text: string }) => void) | undefined;
+  const works = host.works as unknown as {
+    getWorkPreview: (id: string) => Promise<{ text: string }>;
+  };
+  works.getWorkPreview = () => new Promise((resolve) => { resolvePreview = resolve; });
+  const work: WorkSummary = {
+    id: "shared-preview" as WorkId,
+    workspaceId: ws("ws-1"),
+    title: "Shared preview",
+    kind: "document",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const nodes: readonly unknown[] = [];
+  const { document } = parseHTML('<html><body><main id="root"><section id="first"></section><section id="second"></section></main></body></html>');
+  const view = (document as unknown as { defaultView?: unknown }).defaultView;
+  (globalThis as Record<string, unknown>)["window"] = view ?? { document };
+  (globalThis as Record<string, unknown>)["document"] = document;
+  const element = document.getElementById("root") as unknown as HTMLElement;
+  const root = createRoot(element);
+  const card = () => <LibraryCard host={host} work={work} documentNodes={nodes} options={{}} onChanged={() => {}} />;
+
+  try {
+    await act(async () => { root.render(<><section id="first">{card()}</section><section id="second" /></>); });
+    await settled();
+    assert.ok(resolvePreview, "the first card started its preview request");
+
+    // Move the initiating card into a hidden subtree after the request starts,
+    // then mount a second card for the same preview key.
+    await act(async () => {
+      root.render(<><section id="first" hidden>{card()}</section><section id="second">{card()}</section></>);
+    });
+    await settled();
+    resolvePreview({ text: "# Shared preview\n\nVisible consumer." });
+    await settled();
+
+    assert.ok(
+      element.querySelector('#second [data-preview-state="ready"]'),
+      "the active consumer receives the shared rendered preview",
+    );
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
+test("card preview never falls back to fetching the full work", async () => {
+  const host = typedHost();
+  await seed(host);
+  let fullWorkReads = 0;
+  const works = host.works as unknown as {
+    getWork: (id: string) => Promise<{ text: string }>;
+    getWorkPreview?: (id: string) => Promise<{ text: string }>;
+  };
+  const originalGetWork = works.getWork.bind(host.works);
+  works.getWork = async (id) => {
+    fullWorkReads += 1;
+    return originalGetWork(id);
+  };
+  delete works.getWorkPreview;
+
+  const { element, shell } = await mountInto(host);
+  try {
+    await settled();
+    assert.equal(fullWorkReads, 0);
+    assert.ok(element.querySelector('[data-preview-state="unavailable"]'));
+  } finally {
+    shell.unmount();
+  }
+});
+
 test("arc hover popover opens on keyboard navigation and toggles the rail with Cmd+B", async () => {
   const host = typedHost();
   await seed(host);

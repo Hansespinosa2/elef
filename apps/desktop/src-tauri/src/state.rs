@@ -12,6 +12,7 @@ use crate::library::{LibraryStatus, library_status};
 pub(crate) struct DesktopState {
     pub(crate) library: RwLock<Option<Arc<Library>>>,
     pub(crate) root: RwLock<Option<PathBuf>>,
+    pub(crate) library_generation: std::sync::atomic::AtomicU64,
     // Serializes library replacement against pending-import commits. Readers
     // may complete work against the active root while a switch waits.
     pub(crate) library_binding: RwLock<()>,
@@ -80,11 +81,24 @@ impl DesktopState {
         self.use_library_with_cache(path, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn use_library_with_cache(
         &self,
         path: PathBuf,
         cache_file: Option<PathBuf>,
     ) -> Result<LibraryStatus, CommandError> {
+        self.use_library_with_cache_before_commit(path, cache_file, |_| Ok(()))
+    }
+
+    pub(crate) fn use_library_with_cache_before_commit<F>(
+        &self,
+        path: PathBuf,
+        cache_file: Option<PathBuf>,
+        before_commit: F,
+    ) -> Result<LibraryStatus, CommandError>
+    where
+        F: FnOnce(&LibraryStatus) -> Result<(), CommandError>,
+    {
         let _binding = self
             .library_binding
             .write()
@@ -93,8 +107,11 @@ impl DesktopState {
         library.enable_watching()?;
         let root = library.root().to_path_buf();
         let status = library_status(&library, &root)?;
+        before_commit(&status)?;
         *self.library.write().expect("library state lock poisoned") = Some(library);
         *self.root.write().expect("root state lock poisoned") = Some(root.clone());
+        self.library_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(status)
     }
 
@@ -121,6 +138,8 @@ impl DesktopState {
         library_status(&library, &root)?;
         *self.library.write().expect("library state lock poisoned") = Some(library);
         *self.root.write().expect("root state lock poisoned") = Some(root);
+        self.library_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(true)
     }
 
@@ -140,6 +159,18 @@ impl DesktopState {
         let library = self.current_library()?;
         let root = library.root().to_path_buf();
         Ok((library, root))
+    }
+
+    pub(crate) fn current_library_versioned(&self) -> Result<(Arc<Library>, u64), CommandError> {
+        let _binding = self
+            .library_binding
+            .read()
+            .expect("library binding lock poisoned");
+        let library = self.current_library()?;
+        let generation = self
+            .library_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        Ok((library, generation))
     }
 }
 
@@ -203,5 +234,21 @@ mod tests {
 
         assert_eq!(root, library.root());
         assert_eq!(root, second_root.path());
+    }
+
+    #[test]
+    fn search_generation_changes_with_the_selected_library() {
+        let first_root = tempfile::tempdir().unwrap();
+        let second_root = tempfile::tempdir().unwrap();
+        let state = DesktopState::default();
+
+        state.use_library(first_root.path().to_path_buf()).unwrap();
+        let (first_library, first_generation) = state.current_library_versioned().unwrap();
+        state.use_library(second_root.path().to_path_buf()).unwrap();
+        let (second_library, second_generation) = state.current_library_versioned().unwrap();
+
+        assert_eq!(first_library.root(), first_root.path());
+        assert_eq!(second_library.root(), second_root.path());
+        assert!(second_generation > first_generation);
     }
 }

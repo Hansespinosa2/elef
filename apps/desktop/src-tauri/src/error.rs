@@ -113,7 +113,7 @@ mod tests {
     fn conflict_errors_have_the_adapter_shape_and_preserve_current_source() {
         let error = CommandError::from(CoreError::Conflict {
             disk_hash: "a".repeat(64),
-            disk_source: "outside edit".into(),
+            disk_source: Some("outside edit".into()),
             disk_source_file: "presentation.md".into(),
         });
         let value = serde_json::to_value(error).unwrap();
@@ -124,5 +124,19 @@ mod tests {
             value["details"]["current"]["source_file"],
             "presentation.md"
         );
+    }
+
+    #[test]
+    fn conflict_errors_mark_oversized_current_source_as_unavailable() {
+        let error = CommandError::from(CoreError::Conflict {
+            disk_hash: "b".repeat(64),
+            disk_source: None,
+            disk_source_file: "document.md".into(),
+        });
+        let value = serde_json::to_value(error).unwrap();
+        assert_eq!(value["code"], "conflict");
+        assert_eq!(value["details"]["disk_hash"], "b".repeat(64));
+        assert!(value["details"]["current"]["source"].is_null());
+        assert_eq!(value["details"]["current"]["source_file"], "document.md");
     }
 }

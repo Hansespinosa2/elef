@@ -113,6 +113,18 @@ projections requires a quiesced rebuild before returning to the indexed
 version. Follow the [backup and recovery procedure](#backups-and-recovery)
 before this migration; copies must be kept off the Mac mini.
 
+If an application-only rollback allowed old processes to write Works, stop all
+web and job writers again after restoring the indexed application version. Run
+the projection rebuild before reopening writes:
+
+```sh
+cd apps/web
+RAILS_ENV=production bin/rails elef:work:rebuild_derived_metadata
+```
+
+The command reuses the migration's bounded, lock-version-checked Markdown
+backfill for search, preview, and backlink data. It does not alter source files.
+
 ## One-time setup
 
 Create the production secret and development environment file:

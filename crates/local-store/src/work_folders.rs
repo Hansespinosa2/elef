@@ -182,13 +182,18 @@ impl Library {
     pub fn read_work_folder_preview(&self, id: &str) -> Result<WorkFolderPreview, CoreError> {
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let mut bytes = Vec::with_capacity(MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize);
+        let preview_limit = MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize;
+        let mut bytes = Vec::with_capacity(preview_limit);
         read_regular_file_handle(&record.source_path)?
-            .take(MAX_LIBRARY_PREVIEW_SOURCE_BYTES)
+            .take((preview_limit + 1) as u64)
             .read_to_end(&mut bytes)?;
+        let is_truncated = bytes.len() > preview_limit;
+        if is_truncated {
+            bytes.truncate(preview_limit);
+        }
         let source = match String::from_utf8(bytes) {
             Ok(source) => source,
-            Err(error) if error.utf8_error().error_len().is_none() => {
+            Err(error) if is_truncated && error.utf8_error().error_len().is_none() => {
                 let valid_up_to = error.utf8_error().valid_up_to();
                 let mut bytes = error.into_bytes();
                 bytes.truncate(valid_up_to);
@@ -508,6 +513,16 @@ mod tests {
             MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize - 1
         );
         assert!(truncated.source.is_char_boundary(truncated.source.len()));
+
+        fs::write(
+            work_folder.join("talk.md"),
+            b"short source with incomplete UTF-8: \xC3",
+        )
+        .unwrap();
+        assert!(matches!(
+            library.read_work_folder_preview(&id),
+            Err(CoreError::InvalidInput)
+        ));
     }
 
     #[test]

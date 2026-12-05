@@ -67,7 +67,8 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     assert_match(/octet_length\(source_value\.value\)/i, sql)
     assert_equal 1, sql.scan(/convert_to\(/i).length
     refute_match(/source_encoded/i, sql)
-    refute_match(/char_length\(|ORDER BY/i, sql)
+    assert_match(/ORDER BY chunks\.start/i, sql)
+    refute_match(/char_length\(/i, sql)
   end
 
   test "PostgreSQL short gram backfill preserves the Work lock version" do
@@ -108,6 +109,40 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
   ensure
     renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
     renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
+  test "oversized-source backfill streams portable aliases beyond its preview prefix" do
+    work = Document.create!(workspace: @workspace, title: "Late portable alias", source: "small")
+    source = "---\nnotes: #{'x' * 300_000}\nelef_aliases: [\"Alias beyond prefix\"]\n---\n# Current title"
+    Work.where(id: work.id).update_all(source: source)
+
+    stub_const(AddLargeLibrarySearchMetadata, :MAX_SEARCH_SOURCE_BYTES, 8) do
+      stub_const(AddLargeLibrarySearchMetadata, :OVERSIZED_METADATA_PREFIX_CHARS, 128) do
+        assert @migration.send(:backfill_work_by_id, work.id)
+      end
+    end
+
+    assert_includes JSON.parse(work.reload.search_aliases_raw), "Alias beyond prefix"
+  end
+
+  test "operator rebuild entry point restores search and backlink projections" do
+    target = Document.create!(workspace: @workspace, title: "Rebuild target", source: "# Target")
+    source = Document.create!(
+      workspace: @workspace,
+      title: "Projection source",
+      source: "# Projection source\n\nProjectionRebuildNeedle\n\n[[Rebuild target]]"
+    )
+    updates = { search_content: "", document_link_tokens: "[]" }
+    updates[:search_content_vector] = nil if source.has_attribute?(:search_content_vector)
+    Work.where(id: source.id).update_all(updates)
+    DocumentLink.where(source_work_id: source.id).delete_all
+    WorkSearchShortGram.where(work_id: source.id).delete_all
+
+    AddLargeLibrarySearchMetadata.rebuild_derived_metadata!
+
+    assert WorkSearch.call("ProjectionRebuildNeedle", workspace: @workspace)
+      .any? { |result| result[:id] == source.id }
+    assert_equal [source.id], target.incoming_backlinks.pluck(:id)
   end
 
   test "source above the search budget gets bounded reader metadata without postings" do

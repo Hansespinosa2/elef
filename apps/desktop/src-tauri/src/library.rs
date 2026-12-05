@@ -35,6 +35,16 @@ pub(crate) fn library_status(
         config_notice,
     })
 }
+
+fn switch_library_root(
+    state: &DesktopState,
+    path: PathBuf,
+    cache_file: Option<PathBuf>,
+    persist: impl FnOnce(&str) -> Result<(), CommandError>,
+) -> Result<LibraryStatus, CommandError> {
+    state.use_library_with_cache_before_commit(path, cache_file, |status| persist(&status.root))
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct AuthoringRegistryWriteResult {
     content_hash: String,
@@ -73,9 +83,10 @@ pub(crate) async fn choose_library_root(
     let cache_file = derived_library_cache_file(&app, &path);
     crate::error::run_blocking(move || {
         let state = app.state::<DesktopState>();
-        let status = state.use_library_with_cache(path, cache_file)?;
-        persist_library_root(&app, &status.root)?;
-        Ok(Some(status))
+        switch_library_root(&state, path, cache_file, |root| {
+            persist_library_root(&app, root)
+        })
+        .map(Some)
     })
     .await
 }
@@ -200,6 +211,34 @@ pub(crate) fn restore_library_root(app: &AppHandle, state: &DesktopState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooser_persistence_failure_keeps_the_current_library_active() {
+        let current_root = tempfile::tempdir().expect("create current library");
+        let selected_root = tempfile::tempdir().expect("create selected library");
+        let state = DesktopState::default();
+        state
+            .use_library(current_root.path().to_path_buf())
+            .expect("open current library");
+        let (_, generation_before) = state
+            .current_library_versioned()
+            .expect("read current library generation");
+
+        let result = switch_library_root(&state, selected_root.path().to_path_buf(), None, |_| {
+            Err(CommandError::new(
+                "io_error",
+                "Could not store the library preference.",
+                true,
+            ))
+        });
+
+        assert_eq!(result.unwrap_err().code, "io_error");
+        let (active_library, generation_after) = state
+            .current_library_versioned()
+            .expect("current library remains available");
+        assert_eq!(active_library.root(), current_root.path());
+        assert_eq!(generation_after, generation_before);
+    }
 
     #[test]
     fn pre_release_app_state_fixture_restores_existing_library_without_resetting_selection() {

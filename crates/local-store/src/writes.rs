@@ -1,18 +1,19 @@
 //! Source saves, external-change merging entry, save temp cleanup.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
 use tempfile::Builder as TempFileBuilder;
 
 use crate::assets::is_sha256;
 use crate::consts::{MAX_SEARCH_SOURCE_BYTES, MAX_SOURCE_BYTES};
 use crate::discovery::source_file_for_write;
 use crate::io::{
-    fingerprint_bytes, now_ms, pause_for_save_fault, read_regular_file_limited, save_fault_enabled,
-    sha256, sync_directory,
+    fingerprint_bytes, now_ms, pause_for_save_fault, read_regular_file_handle,
+    read_regular_file_limited, save_fault_enabled, sha256, sync_directory,
 };
 use crate::library::Library;
 use crate::merge::{MergeOutcome, merge_sources};
@@ -20,18 +21,70 @@ use crate::types::{CoreError, SaveResult};
 
 pub(crate) fn conflict_error(
     disk_hash: String,
-    disk_bytes: Vec<u8>,
+    disk_bytes: Option<Vec<u8>>,
     disk_source_file: String,
 ) -> CoreError {
     CoreError::Conflict {
         disk_hash,
-        disk_source: String::from_utf8_lossy(&disk_bytes).into_owned(),
+        disk_source: disk_bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
         disk_source_file,
     }
 }
 
 fn unchanged_legacy_source(source: &str, disk_bytes: &[u8], write_limit: usize) -> bool {
     source.len() > write_limit && source.as_bytes() == disk_bytes
+}
+
+fn read_source_hash_for_conflict(
+    path: &Path,
+    memory_limit: usize,
+) -> Result<(String, Option<Vec<u8>>), CoreError> {
+    for _ in 0..2 {
+        let before = crate::derived_index::FileMetadataKey::read(path)?;
+        if before.size <= memory_limit as u64 {
+            match read_regular_file_limited(path, memory_limit as u64) {
+                Ok(bytes) => {
+                    let after = crate::derived_index::FileMetadataKey::read(path)?;
+                    if before == after && bytes.len() as u64 == after.size {
+                        return Ok((sha256(&bytes), Some(bytes)));
+                    }
+                }
+                Err(CoreError::TooLarge) => continue,
+                Err(error) => return Err(error),
+            }
+            continue;
+        }
+
+        // A conflict needs a stable digest even when its source is too large
+        // to send to the editor. Hash in fixed-size chunks and return no source
+        // payload; the caller can offer an explicit keep-local action without
+        // pretending an empty string is the external file.
+        let mut file = read_regular_file_handle(path)?;
+        if file.metadata()?.len() != before.size {
+            continue;
+        }
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut bytes_read = 0_u64;
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            bytes_read = bytes_read.saturating_add(count as u64);
+            if bytes_read > before.size {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        let after = crate::derived_index::FileMetadataKey::read(path)?;
+        if before == after && bytes_read == after.size {
+            return Ok((hex::encode(hasher.finalize()), None));
+        }
+    }
+    Err(CoreError::Io(std::io::Error::other(
+        "source changed while its conflict hash was being calculated",
+    )))
 }
 
 pub(crate) fn remove_stale_temps(work_folder_path: &Path) -> Result<(), CoreError> {
@@ -74,16 +127,18 @@ impl Library {
         if selected_source_file != record.source_file {
             self.list_work_folders()?;
             let current = self.record(id)?;
-            let current_bytes =
-                read_regular_file_limited(&current.source_path, MAX_SEARCH_SOURCE_BYTES)?;
+            let (current_hash, current_bytes) = read_source_hash_for_conflict(
+                &current.source_path,
+                MAX_SEARCH_SOURCE_BYTES as usize,
+            )?;
             return Err(conflict_error(
-                sha256(&current_bytes),
+                current_hash,
                 current_bytes,
                 current.source_file,
             ));
         }
-        let disk_bytes = read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
-        let disk_hash = sha256(&disk_bytes);
+        let (disk_hash, disk_bytes) =
+            read_source_hash_for_conflict(&record.source_path, MAX_SEARCH_SOURCE_BYTES as usize)?;
         if disk_hash != base_hash {
             return Err(conflict_error(
                 disk_hash,
@@ -93,10 +148,13 @@ impl Library {
         }
 
         if source.len() > MAX_SOURCE_BYTES {
-            if !unchanged_legacy_source(source, &disk_bytes, MAX_SOURCE_BYTES) {
+            let Some(disk_bytes) = disk_bytes.as_deref() else {
+                return Err(CoreError::TooLarge);
+            };
+            if !unchanged_legacy_source(source, disk_bytes, MAX_SOURCE_BYTES) {
                 return Err(CoreError::TooLarge);
             }
-            let fingerprint = fingerprint_bytes(&disk_bytes, &record.source_path)?;
+            let fingerprint = fingerprint_bytes(disk_bytes, &record.source_path)?;
             record.persisted_source = Some(source.to_owned());
             self.refresh_record(record);
             return Ok(SaveResult {
@@ -133,17 +191,18 @@ impl Library {
         if selected_source_file != record.source_file {
             self.list_work_folders()?;
             let current = self.record(id)?;
-            let current_bytes =
-                read_regular_file_limited(&current.source_path, MAX_SEARCH_SOURCE_BYTES)?;
+            let (current_hash, current_bytes) = read_source_hash_for_conflict(
+                &current.source_path,
+                MAX_SEARCH_SOURCE_BYTES as usize,
+            )?;
             return Err(conflict_error(
-                sha256(&current_bytes),
+                current_hash,
                 current_bytes,
                 current.source_file,
             ));
         }
-        let current_bytes =
-            read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
-        let current_hash = sha256(&current_bytes);
+        let (current_hash, current_bytes) =
+            read_source_hash_for_conflict(&record.source_path, MAX_SEARCH_SOURCE_BYTES as usize)?;
         if current_hash != base_hash {
             return Err(conflict_error(
                 current_hash,
@@ -213,7 +272,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::unchanged_legacy_source;
+    use super::{read_source_hash_for_conflict, unchanged_legacy_source};
     use crate::discovery::path_id;
     use crate::io::sha256;
     use crate::library::Library;
@@ -228,6 +287,61 @@ mod tests {
         assert!(unchanged_legacy_source("legacy", b"legacy", 3));
         assert!(!unchanged_legacy_source("changed", b"legacy", 3));
         assert!(!unchanged_legacy_source("old", b"old", 3));
+    }
+
+    #[test]
+    fn oversized_external_source_is_hashed_without_building_a_conflict_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("document.md");
+        let bytes = b"external source larger than the in-memory conflict limit";
+        fs::write(&path, bytes).unwrap();
+
+        let (hash, source) = read_source_hash_for_conflict(&path, 8).unwrap();
+        assert_eq!(hash, sha256(bytes));
+        assert_eq!(source, None);
+    }
+
+    #[test]
+    fn oversized_external_conflict_can_be_explicitly_replaced_without_loading_it() {
+        use crate::consts::MAX_SEARCH_SOURCE_BYTES;
+
+        let (temp, library) = library();
+        let work_folder =
+            write_work_folder(temp.path(), "Oversized external", &[("document.md", "old")]);
+        let id = path_id(&work_folder.canonicalize().unwrap());
+        library.list_work_folders().unwrap();
+        let opened = library.open_work_folder(&id).unwrap();
+        let source_path = work_folder.join(&opened.source_file);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source_path)
+            .unwrap()
+            .set_len(MAX_SEARCH_SOURCE_BYTES + 1)
+            .unwrap();
+
+        let error = library
+            .save_source(&opened.id, "local edit", &opened.content_hash)
+            .unwrap_err();
+        let CoreError::Conflict {
+            disk_hash,
+            disk_source,
+            ..
+        } = error
+        else {
+            panic!("expected a content conflict with a streamed hash, got {error:?}");
+        };
+        assert_eq!(disk_hash.len(), 64);
+        assert_eq!(disk_source, None);
+        assert_eq!(
+            fs::metadata(&source_path).unwrap().len(),
+            MAX_SEARCH_SOURCE_BYTES + 1
+        );
+
+        let saved = library
+            .save_source(&opened.id, "local edit", &disk_hash)
+            .expect("an explicit keep-local retry can replace the verified large external file");
+        assert!(saved.ok);
+        assert_eq!(fs::read_to_string(source_path).unwrap(), "local edit");
     }
 
     #[test]
@@ -249,7 +363,7 @@ mod tests {
                 disk_source_file,
                 disk_source,
                 ..
-            } if disk_source_file == "presentation.md" && disk_source == "new selected source"
+            } if disk_source_file == "presentation.md" && disk_source.as_deref() == Some("new selected source")
         ));
         assert_eq!(
             fs::read_to_string(work_folder.join("talk.md")).unwrap(),
@@ -284,7 +398,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "conflict");
         assert!(
-            matches!(error, CoreError::Conflict { disk_source, .. } if disk_source == "external")
+            matches!(error, CoreError::Conflict { disk_source, .. } if disk_source.as_deref() == Some("external"))
         );
         assert_eq!(
             fs::read_to_string(work_folder.join("presentation.md")).unwrap(),

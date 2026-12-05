@@ -12,6 +12,15 @@ export const livePreviewMode = StateEffect.define<boolean>()
 export const pythonFenceRunEffect = StateEffect.define<number>()
 const livePreviewError = StateEffect.define<string | null>()
 const livePreviewLayoutEffect = StateEffect.define<DecorationSet>()
+const LIVE_PREVIEW_REPLACEMENT = "elefLivePreviewReplacement"
+
+interface PythonFenceBounds {
+  from: number
+  to: number
+}
+
+const pendingPythonFenceRuns = new WeakMap<EditorView, Map<number, PythonFenceBounds>>()
+let nextPythonFenceRunId = 1
 
 // KaTeX (262K vendored ESM) stays out of the open path: math widgets render a
 // TeX-source placeholder synchronously and swap in MathML once KaTeX
@@ -247,7 +256,11 @@ class PreviewWidget extends WidgetType {
   }
 }
 
-const replaceDecoration = (widget: WidgetType | null = null) => Decoration.replace({ ...(widget ? { widget } : {}), inclusive: false })
+const replaceDecoration = (widget: WidgetType | null = null) => Decoration.replace({
+  ...(widget ? { widget } : {}),
+  [LIVE_PREVIEW_REPLACEMENT]: true,
+  inclusive: false
+})
 const markDecoration = (className: string) => Decoration.mark({ class: className })
 const lineDecoration = (className: string) => Decoration.line({ class: className })
 
@@ -409,7 +422,11 @@ function addMermaidFence(
   }
   decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
   decorations.push(
-    Decoration.replace({ widget: new PreviewWidget("mermaid", "", {}, codeProvider, contentIdentity), block: true }).range(from, to)
+    Decoration.replace({
+      widget: new PreviewWidget("mermaid", "", {}, codeProvider, contentIdentity),
+      block: true,
+      [LIVE_PREVIEW_REPLACEMENT]: true
+    }).range(from, to)
   )
 }
 
@@ -442,7 +459,8 @@ function addPythonFence(
   decorations.push(
     Decoration.replace({
       widget: new PreviewWidget("python", "", { showCode: String(showCode) }, codeProvider, contentIdentity),
-      block: true
+      block: true,
+      [LIVE_PREVIEW_REPLACEMENT]: true
     }).range(from, to)
   )
 }
@@ -454,7 +472,51 @@ export interface ExecutablePythonFenceRange {
   showCode: boolean
 }
 
+export function rebasePythonFenceRunBounds(
+  bounds: PythonFenceBounds,
+  changes: ChangeDesc
+): PythonFenceBounds | null {
+  let intersects = false
+  changes.iterChangedRanges((from, to) => {
+    if (from === to) intersects ||= from > bounds.from && from < bounds.to
+    else intersects ||= from < bounds.to && to > bounds.from
+  })
+  if (intersects) return null
+  return {
+    from: changes.mapPos(bounds.from, 1),
+    to: changes.mapPos(bounds.to, -1)
+  }
+}
+
+function rebasePendingPythonFenceRuns(view: EditorView, changes: ChangeDesc): void {
+  const runs = pendingPythonFenceRuns.get(view)
+  if (!runs) return
+  for (const [runId, bounds] of runs) {
+    const rebased = rebasePythonFenceRunBounds(bounds, changes)
+    if (rebased) runs.set(runId, rebased)
+    else runs.delete(runId)
+  }
+}
+
+function registerPendingPythonFenceRun(view: EditorView, bounds: PythonFenceBounds): number {
+  const runId = nextPythonFenceRunId++
+  let runs = pendingPythonFenceRuns.get(view)
+  if (!runs) {
+    runs = new Map()
+    pendingPythonFenceRuns.set(view, runs)
+  }
+  runs.set(runId, { ...bounds })
+  return runId
+}
+
 type FenceMarkerMatch = RegExpMatchArray
+
+const MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS = 64 * 1024
+const MAX_LIVE_PREVIEW_LINE_SCAN_CHARS = 32 * 1024
+
+function previewLineText(state: EditorState, from: number, to: number): string {
+  return state.doc.sliceString(from, Math.min(to, from + MAX_LIVE_PREVIEW_LINE_SCAN_CHARS))
+}
 
 function matchFenceMarker(line: string): FenceMarkerMatch | null {
   return line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
@@ -491,8 +553,9 @@ export function findExecutablePythonFenceAt(
   const openLine = state.doc.lineAt(fence.from)
   const closeLine = state.doc.lineAt(Math.max(fence.from, fence.to - 1))
   if (closeLine.number <= openLine.number || pos < openLine.from || pos > closeLine.to) return null
-  const opener = matchFenceMarker(openLine.text)
-  const closer = matchFenceMarker(closeLine.text)
+  const opener = matchFenceMarker(previewLineText(state, openLine.from, openLine.to))
+  const closerText = previewLineText(state, closeLine.from, closeLine.to)
+  const closer = closerText.length === closeLine.length ? matchFenceMarker(closerText) : null
   if (!opener || !isClosingFenceLine(opener, closer, closeLine.number > openLine.number)) return null
 
   const python = parsePythonFenceInfo(opener[3] ?? "")
@@ -510,11 +573,17 @@ export function runActivePythonFence(view: EditorView): boolean {
   const fence = findExecutablePythonFenceAt(view.state, head)
   if (!fence || !fence.code.trim()) return false
   const normalizedTarget = normalizePythonCode(fence.code)
+  const runId = registerPendingPythonFenceRun(view, fence)
   runPythonCode(fence.code, view.dom, { force: true }).then((result) => {
+    const currentBounds = pendingPythonFenceRuns.get(view)?.get(runId)
+    if (!currentBounds || !view.dom.isConnected) return
+    const currentFence = findExecutablePythonFenceAt(view.state, currentBounds.from)
+    if (!currentFence || normalizePythonCode(currentFence.code) !== normalizedTarget) return
     const controls = view.dom.querySelectorAll<HTMLElement>(".elef-python-editor-controls")
     let mountedCurrentResult = false
     controls.forEach((panel) => {
-      const sameFence = panel.dataset.pythonFrom === String(fence.from) && panel.dataset.pythonTo === String(fence.to)
+      const sameFence = panel.dataset.pythonFrom === String(currentFence.from) &&
+        panel.dataset.pythonTo === String(currentFence.to)
       if (sameFence && normalizePythonCode(panel.dataset.pythonCode ?? "") === normalizedTarget) {
         mountPythonExecutionResult(panel, result)
         mountedCurrentResult = true
@@ -524,12 +593,14 @@ export function runActivePythonFence(view: EditorView): boolean {
     view.dom.dispatchEvent(
       new CustomEvent("elef:python-fence-run", {
         bubbles: true,
-        detail: { code: fence.code, result }
+        detail: { code: currentFence.code, result }
       })
     )
     if (view.dom.isConnected) {
       view.dispatch({ effects: pythonFenceRunEffect.of(Date.now()) })
     }
+  }).finally(() => {
+    pendingPythonFenceRuns.get(view)?.delete(runId)
   })
   return true
 }
@@ -563,7 +634,7 @@ function addSyntaxTreeHints(
         if (node.name === "Blockquote") {
           decorations.push(lineDecoration("cm-live-quote").range(node.from))
         } else if (node.name === "ElefMetadata") {
-          if (!invisibleDirectiveLine(state.doc.sliceString(node.from, node.to))) {
+          if (!invisibleDirectiveLine(previewLineText(state, node.from, node.to))) {
             addMark(
               decorations,
               state,
@@ -582,7 +653,7 @@ function addSyntaxTreeHints(
           if (activeRange(state, node.from, to)) {
             addMark(decorations, state, node.from, node.to, "cm-live-active-syntax")
           } else {
-            decorations.push(Decoration.replace({}).range(node.from, to))
+            decorations.push(Decoration.replace({ [LIVE_PREVIEW_REPLACEMENT]: true }).range(node.from, to))
           }
         }
       }
@@ -593,8 +664,8 @@ function addSyntaxTreeHints(
 interface VisibleFence {
   readonly from: number
   readonly to: number
-  readonly opener: { readonly from: number; readonly to: number; readonly text: string; readonly match: RegExpMatchArray }
-  readonly closer: { readonly from: number; readonly to: number; readonly text: string } | null
+  readonly opener: { readonly from: number; readonly to: number; readonly match: RegExpMatchArray }
+  readonly closer: { readonly from: number; readonly to: number } | null
   readonly language: string
   readonly pythonExecutable: boolean
   readonly pythonShowCode: boolean
@@ -705,17 +776,19 @@ function visibleFences(
         seen.add(key)
         const openLine = state.doc.lineAt(node.from)
         const closeLine = state.doc.lineAt(Math.max(node.from, node.to - 1))
-        const openMatch = matchFenceMarker(openLine.text)
+        const openMatch = matchFenceMarker(previewLineText(state, openLine.from, openLine.to))
         if (!openMatch) return false
-        const closeMatch = matchFenceMarker(closeLine.text)
+        const closeMatch = previewLineText(state, closeLine.from, closeLine.to).length === closeLine.length
+          ? matchFenceMarker(closeLine.text)
+          : null
         const closes = isClosingFenceLine(openMatch, closeMatch, closeLine.number > openLine.number)
         const info = openMatch[3] ?? ""
         const python = parsePythonFenceInfo(info)
         fences.push({
           from: openLine.from,
           to: closeLine.to,
-          opener: { from: openLine.from, to: openLine.to, text: openLine.text, match: openMatch },
-          closer: closes ? { from: closeLine.from, to: closeLine.to, text: closeLine.text } : null,
+          opener: { from: openLine.from, to: openLine.to, match: openMatch },
+          closer: closes ? { from: closeLine.from, to: closeLine.to } : null,
           language: fenceLanguage(info),
           pythonExecutable: python.executable,
           pythonShowCode: python.showCode
@@ -754,7 +827,10 @@ function addVisibleBlockMarkup(
           if (info.trim()) addHidden(decorations, state, line.to - info.length, line.to, null, [line.from, line.to])
           decorations.push(lineDecoration("cm-live-code-fence").range(line.from))
         } else if (fence.closer && line.from === fence.closer.from) {
-          const closeMatch = line.text.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+          const closeText = previewLineText(state, line.from, line.to)
+          const closeMatch = closeText.length === line.length
+            ? closeText.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+            : null
           if (closeMatch) {
             const closeStart = line.from + (closeMatch[1] ?? "").length
             addHidden(decorations, state, closeStart, line.to, null, [line.from, line.to])
@@ -766,7 +842,7 @@ function addVisibleBlockMarkup(
       } else {
         const lineStart = line.from
         const lineEnd = line.to
-        const text = line.text
+        const text = previewLineText(state, line.from, line.to)
         const heading = text.match(/^(\s{0,3})(#{1,6})(\s+)(.*)$/)
         if (heading) {
           const markerStart = lineStart + (heading[1] ?? "").length
@@ -811,7 +887,7 @@ function addVisibleBlockMarkup(
           decorations.push(lineDecoration("cm-live-quote").range(lineStart))
         }
 
-        if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(text)) {
+        if (line.length <= MAX_LIVE_PREVIEW_LINE_SCAN_CHARS && /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(text)) {
           addHidden(decorations, state, lineStart, lineEnd, new PreviewWidget("rule", ""), [lineStart, lineEnd])
         }
       }
@@ -845,21 +921,52 @@ function addVisibleInlineMarkup(
   fences: readonly VisibleFence[],
   mathWidgetRanges: Set<string>
 ): void {
+  const addSegment = (from: number, to: number): void => {
+    if (from >= to) return
+    const source = state.doc.sliceString(from, to)
+    addInlineMarkup(decorations, state, source, [{ from: 0, to: source.length }], from, true, mathWidgetRanges)
+  }
+
+  const addBoundedSegment = (from: number, to: number): void => {
+    let segmentStart = from
+    let line = state.doc.lineAt(from)
+    while (line.from < to) {
+      const lineFrom = Math.max(from, line.from)
+      const lineTo = Math.min(to, line.to)
+      if (lineTo - lineFrom > MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS) {
+        addSegment(segmentStart, lineFrom)
+        const head = state.selection.main.head
+        const center = head >= lineFrom && head <= lineTo ? head : lineFrom
+        const halfWindow = Math.floor(MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS / 2)
+        const scanFrom = Math.max(
+          lineFrom,
+          Math.min(center - halfWindow, lineTo - MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS)
+        )
+        addSegment(scanFrom, scanFrom + MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS)
+        segmentStart = Math.min(to, lineTo + (lineTo < to ? 1 : 0))
+      } else if (lineTo - segmentStart > MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS) {
+        addSegment(segmentStart, lineFrom)
+        segmentStart = lineFrom
+      }
+      if (line.number >= state.doc.lines) break
+      line = state.doc.line(line.number + 1)
+    }
+    addSegment(segmentStart, to)
+  }
+
   for (const range of ranges) {
     let cursor = range.from
     for (const fence of fences) {
       if (fence.to <= cursor || fence.from >= range.to) continue
       if (cursor < fence.from) {
         const end = Math.min(fence.from, range.to)
-        const source = state.doc.sliceString(cursor, end)
-        addInlineMarkup(decorations, state, source, [{ from: 0, to: source.length }], cursor, true, mathWidgetRanges)
+        addBoundedSegment(cursor, end)
       }
       cursor = Math.max(cursor, fence.to)
       if (cursor >= range.to) break
     }
     if (cursor < range.to) {
-      const source = state.doc.sliceString(cursor, range.to)
-      addInlineMarkup(decorations, state, source, [{ from: 0, to: source.length }], cursor, true, mathWidgetRanges)
+      addBoundedSegment(cursor, range.to)
     }
   }
 }
@@ -890,6 +997,7 @@ function addVisibleMathMarkup(
       to: range.to,
       enter(node) {
         if (node.name !== "InlineMath" && node.name !== "BlockMath") return
+        if (node.to - node.from > MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS) return false
         const key = `${node.from}:${node.to}`
         if (seen.has(key)) return false
         seen.add(key)
@@ -1023,7 +1131,10 @@ class LivePreviewDecorations {
   }
 
   update(update: ViewUpdate): void {
-    if (update.docChanged) rebaseLivePreviewFenceCache(this.fenceCache, update.changes, update.state.doc)
+    if (update.docChanged) {
+      rebaseLivePreviewFenceCache(this.fenceCache, update.changes, update.state.doc)
+      rebasePendingPythonFenceRuns(update.view, update.changes)
+    }
     const previousEnabled = update.startState.field(livePreviewField, false)?.enabled ?? true
     const enabled = update.state.field(livePreviewField, false)?.enabled ?? true
     const forceRebuild = update.transactions.some((transaction) =>
@@ -1047,7 +1158,7 @@ class LivePreviewDecorations {
     const inlineRanges: Range<Decoration>[] = []
     const layoutRanges: Range<Decoration>[] = []
     result.decorations.between(0, view.state.doc.length, (from, to, decoration) => {
-      const replacesLineBreaks = "inclusive" in decoration.spec && from < to &&
+      const replacesLineBreaks = decoration.spec[LIVE_PREVIEW_REPLACEMENT] === true && from < to &&
         view.state.doc.sliceString(from, to).includes("\n")
       const range = { from, to, value: decoration }
       if (decoration.spec.block === true || replacesLineBreaks) layoutRanges.push(range)

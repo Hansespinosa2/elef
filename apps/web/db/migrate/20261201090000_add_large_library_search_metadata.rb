@@ -9,6 +9,10 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   OVERSIZED_METADATA_PREFIX_CHARS = 256 * 1024
   INCOMPLETE_LINK_INDEX_WARNING = "Wiki links on a single line longer than 256 MiB could not be indexed. Split that line below 256 MiB to restore its links.".freeze
 
+  def self.rebuild_derived_metadata!
+    new.send(:backfill_derived_metadata)
+  end
+
   def up
     add_column_if_missing :works, :search_title, :text, null: false, default: ""
     add_column_if_missing :works, :search_sort_title, :text, null: false, default: ""
@@ -287,7 +291,10 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       media_base_url: WorkAssets.asset_base_path(work)
     )
     stored_aliases = if work.kind == "document"
-      (Array(metadata.fetch(:searchAliases)).map { |name| name.to_s.strip } +
+      portable_aliases = Source::Document.portable_document_link_metadata_from_chunks(
+        DocumentLinks::SourceChunks.new(work.id)
+      )[:aliases]
+      (Array(portable_aliases).map { |name| name.to_s.strip } +
         DocumentAlias.where(work_id: work.id).order(:created_at, :id).pluck(:alias_name).map(&:to_s).map(&:strip))
         .reject(&:blank?).uniq
     else
@@ -467,11 +474,21 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
         short_gram_overflow_mask = if skip_search_postings
           0
         else
+          overflow_fields = search_updates.fetch(:search_overflow_mask).to_i
+          full_overflow_fields = {}
+          full_overflow_fields["search_title"] = work.title.to_s if (overflow_fields & 1).positive?
+          if (overflow_fields & 2).positive?
+            aliases = JSON.parse(search_updates.fetch(:search_aliases_raw).presence || "[]")
+            full_overflow_fields["search_aliases"] = work.kind == "document" ? ([work.title] + Array(aliases)).join(" ") : ""
+          end
+          full_overflow_fields["search_headings"] = search_updates.fetch(:search_headings_raw).to_s if (overflow_fields & 4).positive?
+          full_overflow_fields["search_content"] = work.source.to_s if (overflow_fields & 8).positive?
           WorkSearchShortGrams.insert_for_work!(
             work_id: work.id,
             workspace_id: work.workspace_id,
             fields: search_updates.slice(:search_title, :search_aliases, :search_headings, :search_content)
-              .transform_keys(&:to_s)
+              .transform_keys(&:to_s),
+            full_overflow_fields: full_overflow_fields
           )
         end
         Work.unscoped.where(id: work.id, lock_version: work.lock_version).update_all(

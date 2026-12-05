@@ -61,7 +61,10 @@ struct CandidateMasks {
 pub(crate) struct SearchIndex {
     connection: Connection,
     enabled: bool,
+    pending_disable: bool,
     max_bytes: u64,
+    #[cfg(test)]
+    fail_raw_aliases_for_tests: bool,
 }
 
 impl SearchIndex {
@@ -91,7 +94,10 @@ impl SearchIndex {
                         return Ok(Self {
                             connection,
                             enabled: true,
+                            pending_disable: false,
                             max_bytes: SEARCH_INDEX_MAX_BYTES,
+                            #[cfg(test)]
+                            fail_raw_aliases_for_tests: false,
                         });
                     }
                 } else {
@@ -107,7 +113,10 @@ impl SearchIndex {
         Ok(Self {
             connection,
             enabled: true,
+            pending_disable: false,
             max_bytes: SEARCH_INDEX_MAX_BYTES,
+            #[cfg(test)]
+            fail_raw_aliases_for_tests: false,
         })
     }
 
@@ -117,7 +126,10 @@ impl SearchIndex {
         Ok(Self {
             connection,
             enabled,
+            pending_disable: false,
             max_bytes: SEARCH_INDEX_MAX_BYTES,
+            #[cfg(test)]
+            fail_raw_aliases_for_tests: false,
         })
     }
 
@@ -129,6 +141,11 @@ impl SearchIndex {
     #[cfg(test)]
     pub(crate) fn disable_for_tests(&mut self) {
         self.enabled = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_raw_aliases_for_tests(&mut self) {
+        self.fail_raw_aliases_for_tests = true;
     }
 
     pub(crate) fn is_current(
@@ -522,6 +539,11 @@ impl SearchIndex {
         if !self.enabled {
             return Ok(String::new());
         }
+        #[cfg(test)]
+        if self.fail_raw_aliases_for_tests {
+            self.pending_disable = true;
+            return Ok(String::new());
+        }
         let aliases = self
             .connection
             .query_row(
@@ -535,10 +557,18 @@ impl SearchIndex {
             Ok(aliases) => Ok(aliases),
             Err(_) => {
                 // This display-only read comes from a disposable sidecar. A
-                // damaged cache must not fail the search result itself.
-                self.enabled = false;
+                // damaged cache must not fail this search's remaining
+                // excerpts. Defer disabling until its excerpt pass completes.
+                self.pending_disable = true;
                 Ok(String::new())
             }
+        }
+    }
+
+    pub(crate) fn finish_excerpt_pass(&mut self) {
+        if self.pending_disable {
+            self.enabled = false;
+            self.pending_disable = false;
         }
     }
 
@@ -971,7 +1001,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_alias_display_failure_disables_the_disposable_index() {
+    fn raw_alias_display_failure_defers_disabling_until_excerpts_finish() {
         let mut index = SearchIndex::open(None).unwrap();
         index
             .connection
@@ -979,6 +1009,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(index.raw_aliases("work-1").unwrap(), "");
+        assert!(index.is_enabled());
+        index.finish_excerpt_pass();
         assert!(!index.is_enabled());
     }
 

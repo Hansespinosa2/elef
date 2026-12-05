@@ -867,6 +867,77 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal "content", result[:matched_in]
   end
 
+  test "short gram candidates include the complete normalized overflow field" do
+    source = "abcdefghij café ΟΣ tailneedle"
+    indexed_grams = nil
+    overflow_mask = nil
+
+    stub_const(WorkSearchText, :NORMALIZATION_CHUNK_BYTES, 4) do
+      overflow_mask = WorkSearchShortGrams.each_field(
+        { "search_content" => "indexed prefix" },
+        full_overflow_fields: { "search_content" => source }
+      ) do |_field, grams, overflow|
+        indexed_grams = grams
+        assert_not overflow
+      end
+    end
+
+    assert_equal 0, overflow_mask
+    ["ef", "cafe", "ος", "tailneedle"].each do |query|
+      normalized_query = WorkSearchText.normalize(query)
+      assert WorkSearchShortGrams.candidate_grams(normalized_query).all? { |gram| indexed_grams.include?(gram) },
+        "expected normalized grams for #{query.inspect} in the full overflow field"
+    end
+  end
+
+  test "overflow search narrows to full-field gram candidates and refreshes changed tails" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    source_prefix = "a" * 96
+    document = nil
+    stub_const(WorkSearchText, :MAX_NORMALIZED_SEARCH_BYTES, 16) do
+      decoy = Document.create!(workspace: @workspace, title: "Unrelated repeated field", source: "#{source_prefix}\nAn unrelated section with no query terms")
+      document = Document.create!(workspace: @workspace, title: "Large repeated field", source: "#{source_prefix}\nInitial tail")
+      original_indexed_content = document.search_content
+      document.update!(source: "#{source_prefix}\nZebraQuasar appears after the indexed prefix")
+      assert_equal original_indexed_content, document.reload.search_content
+
+      service = WorkSearch.new("ZebraQuasar", workspace: @workspace, limit: 12, type: nil)
+      scope = Work.where(workspace_id: @workspace.id).where.not(search_overflow_mask: 0)
+      candidates = service.send(:constrain_overflow_clause_candidates, scope, "zebraquasar").pluck(:id)
+      assert_equal [document.id], candidates
+      refute_includes candidates, decoy.id
+
+      result = service.call.sole
+      assert_equal document.id, result[:id]
+      assert_equal "content", result[:matched_in]
+      assert_includes result[:context], "ZebraQuasar"
+    end
+  end
+
+  test "source saves refresh full overflow alias grams when the normalized prefix is unchanged" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    alias_source = ->(tail) { "---\nelef_aliases: [\"#{'a' * 96} #{tail}\"]\n---\n# Short body" }
+    stub_const(WorkSearchText, :MAX_NORMALIZED_SEARCH_BYTES, 16) do
+      document = Document.create!(workspace: @workspace, title: "Portable alias", source: alias_source.call("InitialAlias"))
+      normalized_prefix = document.search_aliases
+
+      document.update!(source: alias_source.call("ZebraQuasar"))
+      document.reload
+
+      assert_equal normalized_prefix, document.search_aliases
+      assert_equal 2, document.search_overflow_mask.to_i & 2
+      alias_grams = WorkSearchShortGram.where(work_id: document.id, field: "search_aliases").pluck(:gram)
+      required_grams = WorkSearchShortGrams.candidate_grams(WorkSearchText.normalize("ZebraQuasar"))
+      assert_equal required_grams.sort, (required_grams & alias_grams).sort
+
+      result = WorkSearch.call("ZebraQuasar", workspace: @workspace).sole
+      assert_equal document.id, result[:id]
+      assert_equal "alias", result[:matched_in]
+    end
+  end
+
   test "PostgreSQL short clause candidates use the short gram index" do
     skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
 
@@ -966,6 +1037,22 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal "ος searchtie", final_sigma.reload.search_sort_title
     assert_equal "οσ searchtie", medial_sigma.reload.search_sort_title
     assert_equal [final_sigma.id, medial_sigma.id], WorkSearch.call("SearchTie", workspace: @workspace).map { |result| result[:id] }
+  end
+
+  test "orders equal-score overflow candidates with all deterministic tie breakers" do
+    service = WorkSearch.allocate
+    service.instance_variable_set(:@limit, 3)
+    candidates = [
+      { score: 40, _sort_updated_at: 10, _sort_title: "charlie", id: 4 },
+      { score: 40, _sort_updated_at: 10, _sort_title: "bravo", id: 2 },
+      { score: 40, _sort_updated_at: 10, _sort_title: "bravo", id: 3 },
+      { score: 40, _sort_updated_at: 11, _sort_title: "alpha", id: 1 }
+    ]
+    retained = []
+    candidates.each { |candidate| service.send(:retain_top_result!, retained, candidate) }
+
+    assert_equal [[11, "alpha", 1], [10, "bravo", 3], [10, "bravo", 2]],
+      retained.map { |result| [result[:_sort_updated_at], result[:_sort_title], result[:id]] }
   end
 
   test "filters by work type using singular or plural names" do

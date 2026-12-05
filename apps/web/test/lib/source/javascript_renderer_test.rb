@@ -107,6 +107,17 @@ class SourceJavascriptRendererTest < ActiveSupport::TestCase
     end
   end
 
+  test "work metadata returns compact search headings without per-heading offset objects" do
+    metadata = Source::JavascriptRenderer.work_metadata(
+      "# First\n\n## Second\n",
+      source_name: "Headings",
+      mode: :document
+    )
+
+    assert_equal "# First\n## Second", metadata.fetch(:searchHeadings)
+    assert_not metadata.key?(:searchHeadingLines)
+  end
+
   test "V8 out of memory and termination errors dispose and clear the thread context" do
     fake_context = Class.new do
       attr_reader :disposed
