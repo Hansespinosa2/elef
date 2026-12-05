@@ -21,9 +21,6 @@ export type PythonExecutor = (
   options?: { signal?: AbortSignal; runtimeBaseUrl?: string }
 ) => Promise<PythonExecutionResult>
 
-const TRANSPARENT_BACKGROUNDS = ["transparent", "rgba(0, 0, 0, 0)"]
-const DARK_LUMINANCE_THRESHOLD = 0.5
-
 const ALLOWED_TABLE_TAGS = new Set([
   "TABLE",
   "THEAD",
@@ -207,71 +204,6 @@ function trustedRuntimeBaseUrl(raw: string, requiresSandbox: boolean): string | 
   } catch {
     return null
   }
-}
-
-function rgbLuminance(rgbString: string): number | null {
-  const channels = (rgbString.match(/[\d.]+/g) || []).slice(0, 3).map(Number)
-  if (channels.length !== 3 || channels.some((channel) => Number.isNaN(channel))) return null
-  const [red = 0, green = 0, blue = 0] = channels.map((channel) => channel / 255)
-  return 0.2126 * red + 0.7152 * green + 0.0722 * blue
-}
-
-function opaqueBackground(element: Element | Document | null | undefined): string {
-  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
-    return "rgb(252, 250, 245)"
-  }
-  let node: Element | null = isElementNode(element) && element.isConnected ? element : null
-  while (node && node.nodeType === 1) {
-    const { backgroundColor } = window.getComputedStyle(node)
-    if (
-      backgroundColor &&
-      !TRANSPARENT_BACKGROUNDS.includes(backgroundColor) &&
-      !backgroundColor.endsWith(", 0)")
-    ) {
-      return backgroundColor
-    }
-    node = node.parentElement
-  }
-  if (typeof document !== "undefined" && document.body) {
-    return window.getComputedStyle(document.body).backgroundColor || "rgb(252, 250, 245)"
-  }
-  return "rgb(252, 250, 245)"
-}
-
-function surfaceIsDark(element: Element | Document | null | undefined): boolean {
-  if (isElementNode(element) && typeof element.closest === "function") {
-    const explicitTheme = element.closest(
-      ".work-theme-dark, .document-theme-dark, .slides-theme-dark, .work-theme-light, .document-theme-light, .slides-theme-light"
-    )
-    if (explicitTheme) {
-      return (
-        explicitTheme.classList.contains("work-theme-dark") ||
-        explicitTheme.classList.contains("document-theme-dark") ||
-        explicitTheme.classList.contains("slides-theme-dark")
-      )
-    }
-  }
-  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-    let node: Element | null = isElementNode(element) && element.isConnected ? element : null
-    while (node && node.nodeType === 1 && node !== document.body) {
-      const style = window.getComputedStyle(node)
-      if (
-        style.backgroundColor &&
-        !TRANSPARENT_BACKGROUNDS.includes(style.backgroundColor) &&
-        !style.backgroundColor.endsWith(", 0)")
-      ) {
-        const lum = rgbLuminance(style.backgroundColor)
-        if (lum !== null) return lum < DARK_LUMINANCE_THRESHOLD
-      }
-      if (style.backgroundImage && style.backgroundImage !== "none") {
-        const textLum = rgbLuminance(style.color || "")
-        if (textLum !== null) return textLum > DARK_LUMINANCE_THRESHOLD
-      }
-      node = node.parentElement
-    }
-  }
-  const lum = rgbLuminance(opaqueBackground(element))
-  return lum !== null ? lum < DARK_LUMINANCE_THRESHOLD : false
 }
 
 export function pythonThemeConfig(element: Element | Document | null | undefined): PythonThemeConfig {
