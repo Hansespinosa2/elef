@@ -13,6 +13,7 @@ import {
   readRegularFileLimited,
   sha256Hex,
   stripTrailingSeparators,
+  writeAllSync,
 } from "../work_folder.js";
 
 export interface AddAssetCommandOptions {
@@ -48,7 +49,7 @@ function persistAssetNoClobber(imagesDir: string, storedPath: string, bytes: Buf
   let fd: number | null = null;
   try {
     fd = fs.openSync(tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644);
-    fs.writeSync(fd, bytes, 0, bytes.byteLength);
+    writeAllSync(fd, bytes);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
@@ -65,7 +66,7 @@ function persistAssetNoClobber(imagesDir: string, storedPath: string, bytes: Buf
       } else if (err.code === "EPERM" || err.code === "ENOTSUP") {
         const outFd = fs.openSync(storedPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644);
         try {
-          fs.writeSync(outFd, bytes, 0, bytes.byteLength);
+          writeAllSync(outFd, bytes);
           fs.fsyncSync(outFd);
         } finally {
           fs.closeSync(outFd);

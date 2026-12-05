@@ -141,3 +141,45 @@ test("CLI subprocess supports stdin (-), strict warnings exit 1, and usage error
   assert.deepEqual(schema.frontMatter.themes, THEME_VALUES);
   assert.deepEqual(schema.frontMatter.typographies, TYPOGRAPHY_VALUES);
 });
+
+test("packed self-contained CLI bundle runs cleanly outside repo with zero node_modules", (t) => {
+  const scratch = makeTempDir("elef-tarball-");
+  const packDir = path.join(scratch, "pack");
+  const unpackDir = path.join(scratch, "unpacked");
+  const isolatedCwd = path.join(scratch, "isolated-cwd");
+  fs.mkdirSync(packDir, { recursive: true });
+  fs.mkdirSync(unpackDir, { recursive: true });
+  fs.mkdirSync(isolatedCwd, { recursive: true });
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+  const cliDir = path.join(findRepoRoot(), "apps", "cli");
+  const packRes = spawnSync("npm", ["pack", "--quiet", "--pack-destination", packDir], {
+    cwd: cliDir,
+    encoding: "utf8",
+  });
+  assert.equal(packRes.status, 0, packRes.stderr);
+  const tarballName = packRes.stdout.trim().split("\n").pop()!;
+  const extractRes = spawnSync("tar", ["-xzf", path.join(packDir, tarballName), "-C", unpackDir], {
+    encoding: "utf8",
+  });
+  assert.equal(extractRes.status, 0, extractRes.stderr);
+
+  const unpackedBin = path.join(unpackDir, "package", "dist", "elef.mjs");
+  const checkRes = spawnSync(process.execPath, [unpackedBin, "check", "-", "--strict", "--json"], {
+    cwd: isolatedCwd,
+    input: "# Packed Check\n\n$x^2$\n",
+    encoding: "utf8",
+  });
+  assert.equal(checkRes.status, 0, checkRes.stderr);
+  assert.equal(JSON.parse(checkRes.stdout).ok, true);
+
+  const renderRes = spawnSync(process.execPath, [unpackedBin, "render", "-"], {
+    cwd: isolatedCwd,
+    input: "# Packed Render\n\n$\\alpha + \\beta$\n",
+    encoding: "utf8",
+  });
+  assert.equal(renderRes.status, 0, renderRes.stderr);
+  const katexStyle = /<style data-elef-layer="katex">([\s\S]*?)<\/style>/.exec(renderRes.stdout)?.[1] ?? "";
+  assert.match(katexStyle, /data:font\/woff2;base64,/);
+  assert.doesNotMatch(katexStyle, /url\(\s*['"]?(?!data:|#)/i);
+});

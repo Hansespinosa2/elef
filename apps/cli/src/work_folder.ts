@@ -44,9 +44,23 @@ export interface ResolvedAssetBytes {
 }
 
 export function stripTrailingSeparators(rawPath: string): string {
-  if (rawPath === "/") return "/";
-  const trimmed = rawPath.replace(/\/+$/, "");
-  return trimmed || "/";
+  let clean = rawPath.replace(/\/+$/, "");
+  while (clean.endsWith("/.") && clean.length >= 2) {
+    clean = clean.slice(0, -2).replace(/\/+$/, "");
+  }
+  if (rawPath.startsWith("/") && !clean) return "/";
+  return clean || rawPath;
+}
+
+export function writeAllSync(fd: number, content: Uint8Array): void {
+  let offset = 0;
+  while (offset < content.byteLength) {
+    const written = fs.writeSync(fd, content, offset, content.byteLength - offset);
+    if (written <= 0) {
+      throw new CliRuntimeError("WRITE_FAILED", "Short write while writing file.");
+    }
+    offset += written;
+  }
 }
 
 export function sha256Hex(bytes: Uint8Array): string {
@@ -476,7 +490,7 @@ export function writeFileAtomic(targetPath: string, content: Uint8Array, prefix 
   let fd: number | null = null;
   try {
     fd = fs.openSync(tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644);
-    fs.writeSync(fd, content, 0, content.byteLength);
+    writeAllSync(fd, content);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;

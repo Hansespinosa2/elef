@@ -228,7 +228,8 @@ function checkFrontMatter(source: string, file: string, lineIndex: LineIndex, di
         inMarginSettings = true;
       }
     } else if (PORTABLE_DOCUMENT_LINK_KEYS.includes(key)) {
-      inOtherBlock = rawValue.trim() === "";
+      const trimmed = rawValue.trim();
+      inOtherBlock = trimmed === "" || /^[|>][+-]?\d*$/.test(trimmed);
     } else {
       diagnostics.push({
         severity: "warning",
@@ -238,7 +239,8 @@ function checkFrontMatter(source: string, file: string, lineIndex: LineIndex, di
         line: lineNum,
         column: 1,
       });
-      inOtherBlock = rawValue.trim() === "";
+      const trimmed = rawValue.trim();
+      inOtherBlock = trimmed === "" || /^[|>][+-]?\d*$/.test(trimmed);
     }
   }
 }
@@ -295,31 +297,86 @@ function demotedBottomOffsets(slide: ParsedSlide): number[] {
   return offsets;
 }
 
-function findMediaReferenceOffsets(source: string, refs: readonly string[]): Map<string, number[]> {
+interface SourceSegment {
+  readonly start: number;
+  readonly end: number;
+  readonly isFootnote: boolean;
+}
+
+function collectInspectableSegments(
+  source: string,
+  slides: readonly ParsedSlide[],
+  minOffset = 0
+): SourceSegment[] {
+  const segments: SourceSegment[] = [];
+  for (const slide of slides) {
+    for (const block of slide.map.blocks) {
+      if (block.empty_placeholder || block.kind === "code") continue;
+      const start = Math.max(minOffset, block.range.start);
+      if (start < block.range.end && source.slice(start, block.range.end).length > 0) {
+        segments.push({ start, end: block.range.end, isFootnote: false });
+      }
+    }
+    for (const directive of slide.map.directives) {
+      if (directive.type !== "footnote") continue;
+      const start = Math.max(minOffset, directive.range.start);
+      if (start < directive.range.end) {
+        segments.push({ start, end: directive.range.end, isFootnote: true });
+      }
+    }
+  }
+  return segments;
+}
+
+function findMediaReferenceOffsets(
+  source: string,
+  slides: readonly ParsedSlide[],
+  refs: readonly string[]
+): Map<string, number[]> {
   const result = new Map<string, number[]>();
   const remaining = new Set(refs);
   if (remaining.size === 0) return result;
 
-  const projection = projectMarkdownComments(source);
-  const text = projection.text;
   const pattern = /!\[((?:\\.|[^\]\n])*)\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+[^)]*)?\)/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    const rawDest = match[2] ?? match[3] ?? "";
-    const candidates = [rawDest, rawDest.replaceAll("\\", "%5C"), rawDest.replaceAll(" ", "%20")];
-    for (const ref of candidates) {
-      if (!remaining.has(ref)) continue;
-      const offset = projection.originalOffset(match.index, "after");
-      const existing = result.get(ref) ?? [];
-      existing.push(offset);
-      result.set(ref, existing);
+  for (const segment of collectInspectableSegments(source, slides)) {
+    const projection = projectMarkdownComments(source.slice(segment.start, segment.end));
+    const text = projection.text;
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const rawDest = match[2] ?? match[3] ?? "";
+      const candidates = [rawDest, rawDest.replaceAll("\\", "%5C"), rawDest.replaceAll(" ", "%20")];
+      for (const ref of candidates) {
+        if (!remaining.has(ref)) continue;
+        const offset = segment.start + projection.originalOffset(match.index, "after");
+        const existing = result.get(ref) ?? [];
+        existing.push(offset);
+        result.set(ref, existing);
+      }
     }
   }
   return result;
 }
 
+function findContiguousNextBlockStart(
+  source: string,
+  directiveEnd: number,
+  blocks: readonly MapBlock[]
+): number | null {
+  for (const block of blocks) {
+    if (block.empty_placeholder || block.range.start < directiveEnd) continue;
+    const between = source.slice(directiveEnd, block.range.start);
+    if (/^[ \t]*(?:\r?\n[ \t]*:::[^\n]*)*\r?\n?$/.test(between)) {
+      return block.range.start;
+    }
+    return null;
+  }
+  return null;
+}
+
 function collectSlideDiagnostics(
   slide: ParsedSlide,
+  source: string,
   file: string,
   lineIndex: LineIndex,
   diagnostics: Diagnostic[]
@@ -342,17 +399,51 @@ function collectSlideDiagnostics(
     });
   }
 
-  const knownPositions = new Set([...POSITION_VOCABULARY.horizontal, ...POSITION_VOCABULARY.vertical]);
+  const horizontalPositions = new Set(POSITION_VOCABULARY.horizontal);
+  const verticalPositions = new Set(POSITION_VOCABULARY.vertical);
+  let handledInvalidPositionWarnings = 0;
+
   for (const directive of directives) {
     if (directive.type !== "position") continue;
     const tokens = (directive.value ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const invalidTokens = tokens.filter((token) => !knownPositions.has(token));
+    if (tokens.length === 0) {
+      handledInvalidPositionWarnings += 1;
+      const pos = lineIndex.positionAt(directive.range.start);
+      diagnostics.push({
+        severity: "error",
+        code: "INVALID_ALIGN_TOKEN",
+        message: `Empty :::align directive; valid horizontal: ${POSITION_VOCABULARY.horizontal.join(", ")}, vertical: ${POSITION_VOCABULARY.vertical.join(", ")}.`,
+        file,
+        line: pos.line,
+        column: pos.column,
+      });
+      continue;
+    }
+    const invalidTokens = tokens.filter(
+      (token) => !horizontalPositions.has(token) && !verticalPositions.has(token)
+    );
     if (invalidTokens.length > 0) {
+      handledInvalidPositionWarnings += 1;
       const pos = lineIndex.positionAt(directive.range.start);
       diagnostics.push({
         severity: "error",
         code: "INVALID_ALIGN_TOKEN",
         message: `Unknown alignment token "${invalidTokens.join(", ")}" in :::align directive; valid horizontal: ${POSITION_VOCABULARY.horizontal.join(", ")}, vertical: ${POSITION_VOCABULARY.vertical.join(", ")}.`,
+        file,
+        line: pos.line,
+        column: pos.column,
+      });
+      continue;
+    }
+    const hCount = tokens.filter((token) => horizontalPositions.has(token)).length;
+    const vCount = tokens.filter((token) => verticalPositions.has(token)).length;
+    if (hCount > 1 || vCount > 1) {
+      handledInvalidPositionWarnings += 1;
+      const pos = lineIndex.positionAt(directive.range.start);
+      diagnostics.push({
+        severity: "error",
+        code: "INVALID_ALIGN_TOKEN",
+        message: `Conflicting axis tokens in :::align{${tokens.join(" ")}}; specify at most one horizontal and one vertical token.`,
         file,
         line: pos.line,
         column: pos.column,
@@ -363,6 +454,26 @@ function collectSlideDiagnostics(
   const unknownDirectives = [...directives.filter((d) => d.type === "unknown")];
   const malformedSteps = [...directives.filter((d) => d.type === "malformed_step")];
   const stepDirectives = [...directives.filter((d) => d.type === "step")];
+  const danglingStepDirectives: MapDirective[] = [];
+  const conflictingStepDirectives: MapDirective[] = [];
+  const stepsByTargetBlock = new Map<number, MapDirective[]>();
+
+  for (const step of stepDirectives) {
+    const targetStart = findContiguousNextBlockStart(source, step.range.end, mapSlide.blocks);
+    if (targetStart === null) {
+      danglingStepDirectives.push(step);
+    } else {
+      const group = stepsByTargetBlock.get(targetStart) ?? [];
+      group.push(step);
+      stepsByTargetBlock.set(targetStart, group);
+    }
+  }
+  for (const group of stepsByTargetBlock.values()) {
+    if (group.length > 1) {
+      conflictingStepDirectives.push(group[0]!);
+    }
+  }
+
   const boundPositionIds = new Set(
     mapSlide.blocks.map((block) => block.position_directive_id).filter((id): id is string => Boolean(id))
   );
@@ -387,6 +498,10 @@ function collectSlideDiagnostics(
   for (const warning of slide.warnings) {
     if (warning === "Unknown or malformed presentation directive was removed.") {
       const d = unknownDirectives.shift();
+      if (!d && handledInvalidPositionWarnings > 0) {
+        handledInvalidPositionWarnings -= 1;
+        continue;
+      }
       const pos = lineIndex.positionAt(d?.range.start ?? mapSlide.source_range.start);
       diagnostics.push({
         severity: "error",
@@ -460,7 +575,7 @@ function collectSlideDiagnostics(
     }
 
     if (warning === "Step directive has no following contiguous Markdown group; place content immediately below it without a blank line.") {
-      const d = stepDirectives.shift();
+      const d = danglingStepDirectives.shift() ?? stepDirectives.shift();
       const pos = lineIndex.positionAt(d?.range.start ?? mapSlide.source_range.start);
       diagnostics.push({
         severity: "warning",
@@ -474,7 +589,7 @@ function collectSlideDiagnostics(
     }
 
     if (warning === "Conflicting step directives in one stack; the last valid step directive takes effect.") {
-      const d = stepDirectives.shift();
+      const d = conflictingStepDirectives.shift() ?? stepDirectives.shift();
       const pos = lineIndex.positionAt(d?.range.start ?? mapSlide.source_range.start);
       diagnostics.push({
         severity: "warning",
@@ -513,6 +628,10 @@ function collectSlideDiagnostics(
   }
 }
 
+function normalizeMathKey(expr: string): string {
+  return expr.replace(/\s+/g, " ").trim();
+}
+
 function checkMathErrors(
   source: string,
   file: string,
@@ -521,9 +640,8 @@ function checkMathErrors(
   renderedHtml: string,
   diagnostics: Diagnostic[]
 ): void {
-  const projection = projectMarkdownComments(source);
   const frontMatter = initialFrontMatter(source);
-  const projectedBodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0;
+  const bodyStart = frontMatter ? frontMatter.bodyStart : 0;
 
   // Section and subsection margins render via escapeHtml, not KaTeX.
   const excludedRanges = slides.flatMap((slide) =>
@@ -533,33 +651,48 @@ function checkMathErrors(
   );
 
   const flaggedExpressions = new Set<string>();
-  const spans = scanMathSource(projection.text);
-  for (const math of spans) {
-    if (math.start < projectedBodyStart) continue;
-    const origStart = projection.originalOffset(math.start, "after");
-    if (excludedRanges.some((r) => origStart >= r.start && origStart < r.end)) continue;
+  const segments = collectInspectableSegments(source, slides, bodyStart);
 
-    const expr = math.interior.trim();
-    try {
-      katex.renderToString(expr, {
-        displayMode: math.display,
-        throwOnError: true,
-        trust: false,
-        strict: "ignore",
-        output: "mathml",
-      });
-    } catch (error) {
-      flaggedExpressions.add(expr);
-      const pos = lineIndex.positionAt(origStart);
-      const message = error instanceof Error ? error.message.replace(/^KaTeX parse error:\s*/, "") : String(error);
-      diagnostics.push({
-        severity: "error",
-        code: "MATH_ERROR",
-        message: `KaTeX math error: ${message}`,
-        file,
-        line: pos.line,
-        column: pos.column,
-      });
+  for (const segment of segments) {
+    const rawSegment = source.slice(segment.start, segment.end);
+    const segProjection = projectMarkdownComments(rawSegment);
+    const isBlockquoteSegment = !segment.isFootnote && /^[ \t]{0,3}>/.test(segProjection.text);
+    const spans = scanMathSource(segProjection.text);
+
+    for (const math of spans) {
+      // Inline math cannot cross a blank line (paragraph separator).
+      if (!math.display && /\r?\n[ \t]*\r?\n/.test(math.interior)) continue;
+
+      const origStart = segment.start + segProjection.originalOffset(math.start, "after");
+      if (excludedRanges.some((r) => origStart >= r.start && origStart < r.end)) continue;
+
+      let interior = math.interior;
+      if (isBlockquoteSegment) {
+        interior = interior.replace(/^[ \t]{0,3}(?:>[ \t]?)+/gm, "");
+      }
+      const expr = interior.trim();
+
+      try {
+        katex.renderToString(expr, {
+          displayMode: math.display,
+          throwOnError: true,
+          trust: false,
+          strict: "ignore",
+          output: "mathml",
+        });
+      } catch (error) {
+        flaggedExpressions.add(normalizeMathKey(expr));
+        const pos = lineIndex.positionAt(origStart);
+        const message = error instanceof Error ? error.message.replace(/^KaTeX parse error:\s*/, "") : String(error);
+        diagnostics.push({
+          severity: "error",
+          code: "MATH_ERROR",
+          message: `KaTeX math error: ${message}`,
+          file,
+          line: pos.line,
+          column: pos.column,
+        });
+      }
     }
   }
 
@@ -573,7 +706,7 @@ function checkMathErrors(
       .replaceAll("&gt;", ">")
       .replaceAll("&amp;", "&")
       .trim();
-    if (!flaggedExpressions.has(raw)) {
+    if (!flaggedExpressions.has(normalizeMathKey(raw))) {
       diagnostics.push({
         severity: "error",
         code: "MATH_ERROR",
@@ -593,7 +726,7 @@ function checkMedia(
   diagnostics: Diagnostic[]
 ): void {
   const refs = collectMediaReferences(input.source);
-  const offsets = findMediaReferenceOffsets(input.source, refs);
+  const offsets = findMediaReferenceOffsets(input.source, slides, refs);
   const seenUnsafeOffsets = new Set<number>();
 
   for (const ref of refs) {
@@ -720,33 +853,30 @@ function checkMedia(
   }
 
   // Flag raw markdown image syntax using stripped/blocked URI schemes
-  // (javascript:, vbscript:, file:, data:) in non-code blocks when markdown-it
-  // dropped the token instead of emitting an image node.
+  // (javascript:, vbscript:, file:, data:) in non-code blocks and footnotes
+  // when markdown-it dropped the token instead of emitting an image node.
   const unsafeImagePattern =
     /!\[((?:\\.|[^\]\n])*)\]\(\s*(?:<((?:javascript|vbscript|file|data):[^>\n]+)>|((?:javascript|vbscript|file|data):[^\s)]+))/gi;
-  for (const slide of slides) {
-    for (const block of slide.map.blocks) {
-      if (block.empty_placeholder || block.kind === "code") continue;
-      const rawBlock = input.source.slice(block.range.start, block.range.end);
-      const projection = projectMarkdownComments(rawBlock);
-      const sanitizedText = projection.text.replace(/`+[^`]*`+/g, (span) => " ".repeat(span.length));
-      unsafeImagePattern.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = unsafeImagePattern.exec(sanitizedText)) !== null) {
-        const uri = match[2] ?? match[3] ?? "";
-        const origOffset = block.range.start + projection.originalOffset(match.index, "after");
-        if (seenUnsafeOffsets.has(origOffset)) continue;
-        seenUnsafeOffsets.add(origOffset);
-        const pos = lineIndex.positionAt(origOffset);
-        diagnostics.push({
-          severity: "error",
-          code: "UNSAFE_MEDIA_URI",
-          message: `Unsupported or stripped media URI "${uri}".`,
-          file: input.displayFile,
-          line: pos.line,
-          column: pos.column,
-        });
-      }
+  for (const segment of collectInspectableSegments(input.source, slides)) {
+    const rawSegment = input.source.slice(segment.start, segment.end);
+    const projection = projectMarkdownComments(rawSegment);
+    const sanitizedText = projection.text.replace(/`+[^`]*`+/g, (span) => " ".repeat(span.length));
+    unsafeImagePattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = unsafeImagePattern.exec(sanitizedText)) !== null) {
+      const uri = match[2] ?? match[3] ?? "";
+      const origOffset = segment.start + projection.originalOffset(match.index, "after");
+      if (seenUnsafeOffsets.has(origOffset)) continue;
+      seenUnsafeOffsets.add(origOffset);
+      const pos = lineIndex.positionAt(origOffset);
+      diagnostics.push({
+        severity: "error",
+        code: "UNSAFE_MEDIA_URI",
+        message: `Unsupported or stripped media URI "${uri}".`,
+        file: input.displayFile,
+        line: pos.line,
+        column: pos.column,
+      });
     }
   }
 }
@@ -863,7 +993,7 @@ export function runCheckAnalysis(
   });
 
   for (const slide of structure.slides) {
-    collectSlideDiagnostics(slide, input.displayFile, lineIndex, diagnostics);
+    collectSlideDiagnostics(slide, input.source, input.displayFile, lineIndex, diagnostics);
   }
 
   const preview = renderPreviewCore({

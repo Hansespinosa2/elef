@@ -437,7 +437,9 @@ function parseSyntax(args: readonly string[]): CliExecutionResult {
 }
 
 export function executeCli(argv: readonly string[]): CliExecutionResult {
-  const wantJson = argv.includes("--json");
+  const terminatorIndex = argv.indexOf("--");
+  const flagScanSlice = terminatorIndex === -1 ? argv : argv.slice(0, terminatorIndex);
+  const wantJson = flagScanSlice.includes("--json");
   const command = argv[0];
 
   try {
@@ -447,7 +449,9 @@ export function executeCli(argv: readonly string[]): CliExecutionResult {
     if (command === "-v" || command === "-V" || command === "--version") {
       return {
         exitCode: EXIT_OK,
-        stdout: wantJson ? writeJson({ command: "version", version: CLI_VERSION }) : `elef ${CLI_VERSION}\n`,
+        stdout: wantJson
+          ? writeJson({ schemaVersion: 1, command: "version", ok: true, version: CLI_VERSION })
+          : `elef ${CLI_VERSION}\n`,
         stderr: "",
       };
     }

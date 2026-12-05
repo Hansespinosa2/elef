@@ -218,8 +218,6 @@ jobs:
         # client/renderer/editor-runtime form a build-time cycle, so the exact
         # bootstrap order inside `npm run build:packages` matters; call it whole.
         run: npm run build:packages
-      - name: Build the Elef CLI
-        run: npm run build --prefix apps/cli
       - name: Run tests
         env:
           RAILS_ENV: test
@@ -267,8 +265,6 @@ jobs:
         # client/renderer/editor-runtime form a build-time cycle, so the exact
         # bootstrap order inside `npm run build:packages` matters; call it whole.
         run: npm run build:packages
-      - name: Build the Elef CLI
-        run: npm run build --prefix apps/cli
       - name: Run SQLite compatibility tests
         env:
           RAILS_ENV: test
@@ -315,8 +311,6 @@ jobs:
         # client/renderer/editor-runtime form a build-time cycle, so the exact
         # bootstrap order inside `npm run build:packages` matters; call it whole.
         run: npm run build:packages
-      - name: Build the Elef CLI
-        run: npm run build --prefix apps/cli
       - name: Run System Tests
         env:
           RAILS_ENV: test
@@ -806,8 +800,6 @@ jobs:
         # client/renderer/editor-runtime form a build-time cycle, so the exact
         # bootstrap order inside `npm run build:packages` matters; call it whole.
         run: npm run build:packages
-      - name: Build the Elef CLI
-        run: npm run build --prefix apps/cli
       - name: Exercise Rails rendering on Apple Silicon macOS
         env:
           RAILS_ENV: test

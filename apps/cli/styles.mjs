@@ -8,15 +8,15 @@ function escapeStyleClose(css) {
 
 /** Replace local font-face src lists with data-URI woff2 fonts for standalone HTML. */
 function inlineWoff2Fonts(css, cssDir) {
-  const fontFaceUrl = /src\s*:\s*([^;{}]+);/g;
-  return css.replace(fontFaceUrl, (full, srcValue) => {
+  const fontFaceUrl = /src\s*:\s*([^;{}]+)(;|(?=\}))/g;
+  return css.replace(fontFaceUrl, (full, srcValue, terminator) => {
     const woff2Match = /url\(\s*(['"]?)([^)'"\s]+\.woff2)\1\s*\)\s*format\(\s*(['"]?)woff2\3\s*\)/i.exec(srcValue);
     if (!woff2Match) return full;
     const relPath = woff2Match[2];
     if (!relPath || relPath.startsWith("data:") || relPath.startsWith("#")) return full;
     const resolved = path.resolve(cssDir, relPath);
     const b64 = readFileSync(resolved).toString("base64");
-    return `src:url(data:font/woff2;base64,${b64}) format("woff2");`;
+    return `src:url(data:font/woff2;base64,${b64}) format("woff2")${terminator}`;
   });
 }
 

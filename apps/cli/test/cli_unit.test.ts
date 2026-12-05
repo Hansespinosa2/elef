@@ -65,6 +65,7 @@ test("check command reports all error diagnostics and exit code 1", (t) => {
   fs.symlinkSync(realWork, symlinkWork);
   assert.equal(executeCli(["check", symlinkWork]).exitCode, 1);
   assert.equal(executeCli(["check", `${symlinkWork}/`]).exitCode, 1);
+  assert.equal(executeCli(["check", `${symlinkWork}/.`]).exitCode, 1);
 
   // 3. Symlinked markdown inside work folder
   const symlinkMdWork = path.join(dir, "symlink-md-work");
@@ -374,7 +375,12 @@ test("render produces standalone HTML with CSS/fonts/media and no script/chrome,
   assert.ok(html.includes('data-elef-layer="tailwind"'));
   assert.ok(html.includes('data-elef-layer="katex"'));
   assert.ok(html.includes('data-elef-layer="application"'));
-  assert.ok(html.includes("data:font/woff2;base64,"));
+  const katexStyle = /<style data-elef-layer="katex">([\s\S]*?)<\/style>/.exec(html)?.[1] ?? "";
+  const appStyle = /<style data-elef-layer="application">([\s\S]*?)<\/style>/.exec(html)?.[1] ?? "";
+  assert.match(katexStyle, /data:font\/woff2;base64,/);
+  assert.doesNotMatch(katexStyle, /url\(\s*['"]?(?!data:|#)/i);
+  assert.match(appStyle, /data:font\/woff2;base64,/);
+  assert.doesNotMatch(appStyle, /url\(\s*['"]?(?!data:|#)/i);
   assert.ok(html.includes(`data:image/png;base64,${pngBytes.toString("base64")}`));
   assert.ok(html.includes("presentation-print"));
   assert.ok(html.includes("slides-presentation-modern-dark"));
@@ -446,4 +452,94 @@ test("syntax --json dynamically reflects @elef/work-model exports", () => {
   assert.deepEqual(payload.directives.align.horizontal, POSITION_VOCABULARY.horizontal);
   assert.deepEqual(payload.directives.align.vertical, POSITION_VOCABULARY.vertical);
   assert.deepEqual(payload.directives.art.diagnostics, Object.values(ART_DIAGNOSTICS));
+});
+
+test("regression guards: cross-boundary dollar prose, single invalid align diagnostic, blockquote math, footnote URI, YAML block scalars, and flag parsing", (t) => {
+  const dir = makeTempDir("elef-unit-regressions-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Literal $ across slide boundary or blank paragraph separator is prose, not broken math
+  const crossSlide = path.join(dir, "cross-slide.md");
+  fs.writeFileSync(crossSlide, "# Slide 1\n\nCompare $a\n\n---\n\n# Slide 2\n\nand b$\n");
+  const crossSlideRes = runJson(["check", crossSlide, "--strict", "--json"]);
+  assert.equal(crossSlideRes.exitCode, 0, JSON.stringify(crossSlideRes.payload));
+
+  const crossParaDoc = path.join(dir, "cross-para-doc.md");
+  fs.writeFileSync(crossParaDoc, "# Heading\n\nPrice $10\n\n## Next\n\nTotal $20\n");
+  const crossParaRes = runJson(["check", crossParaDoc, "--kind", "document", "--strict", "--json"]);
+  assert.equal(crossParaRes.exitCode, 0, JSON.stringify(crossParaRes.payload));
+
+  // 2. Invalid :::align produces ONE INVALID_ALIGN_TOKEN on its exact line (never a duplicate 1:1 error)
+  const alignFile = path.join(dir, "bad-align.md");
+  fs.writeFileSync(alignFile, "# Title\n\n:::align{diagonal}\n\nBody text.\n\n---\n\n# Empty\n\n:::align{}\n\nBody.\n");
+  const alignRes = runJson(["check", alignFile, "--json"]);
+  assert.equal(alignRes.exitCode, 1);
+  assert.equal(alignRes.payload.errors.length, 2, JSON.stringify(alignRes.payload.errors));
+  assert.equal(alignRes.payload.errors[0].code, "INVALID_ALIGN_TOKEN");
+  assert.equal(alignRes.payload.errors[0].line, 3);
+  assert.equal(alignRes.payload.errors[1].code, "INVALID_ALIGN_TOKEN");
+  assert.equal(alignRes.payload.errors[1].line, 11);
+
+  // 3. Blockquoted display math error deduplicates cleanly (single error with line number)
+  const bqFile = path.join(dir, "bq-math.md");
+  fs.writeFileSync(bqFile, "> $$\n> \\badMacro\n> $$\n");
+  const bqRes = runJson(["check", bqFile, "--json"]);
+  assert.equal(bqRes.exitCode, 1);
+  assert.equal(bqRes.payload.errors.length, 1, JSON.stringify(bqRes.payload.errors));
+  assert.equal(bqRes.payload.errors[0].code, "MATH_ERROR");
+  assert.equal(typeof bqRes.payload.errors[0].line, "number");
+
+  // 4. Unsafe media URI inside :::footnote{...} is caught
+  const fnFile = path.join(dir, "fn-xss.md");
+  fs.writeFileSync(fnFile, "# Slide\n\nBody\n\n:::footnote{![pic](javascript:alert(1))}\n");
+  const fnRes = runJson(["check", fnFile, "--json"]);
+  assert.equal(fnRes.exitCode, 1);
+  assert.ok(fnRes.payload.errors.some((d: { code: string; line: number | null }) => d.code === "UNSAFE_MEDIA_URI" && d.line === 5));
+
+  // 5. YAML block scalar lines on unknown keys do not trigger INVALID_FRONT_MATTER_VALUE
+  const yamlFile = path.join(dir, "yaml-block.md");
+  fs.writeFileSync(yamlFile, "---\nnotes: |\n  line 1\n  line 2\n---\n\n# Slide\n");
+  const yamlRes = runJson(["check", yamlFile, "--json"]);
+  assert.equal(yamlRes.exitCode, 0);
+  assert.equal(yamlRes.payload.errors.length, 0);
+  assert.equal(yamlRes.payload.warnings.length, 1);
+  assert.equal(yamlRes.payload.warnings[0].code, "UNKNOWN_FRONT_MATTER_KEY");
+
+  // 6. Code fence remote image doesn't steal line number, and dangling step picks the orphan step
+  const fenceFile = path.join(dir, "fence-order.md");
+  fs.writeFileSync(
+    fenceFile,
+    [
+      "# Slide",
+      "",
+      ":::step",
+      "Visible revealed bullet",
+      "",
+      "```md",
+      "![in-fence](https://example.com/pic.png)",
+      "```",
+      "",
+      "![real](https://example.com/pic.png)",
+      "",
+      ":::step",
+    ].join("\n")
+  );
+  const fenceRes = runJson(["check", fenceFile, "--json"]);
+  assert.equal(fenceRes.exitCode, 0);
+  const remoteWarn = fenceRes.payload.warnings.find((d: { code: string }) => d.code === "REMOTE_IMAGE");
+  const stepWarn = fenceRes.payload.warnings.find((d: { code: string }) => d.code === "DANGLING_STEP_DIRECTIVE");
+  assert.equal(remoteWarn.line, 10);
+  assert.equal(stepWarn.line, 12);
+
+  // 7. --version --json envelope and `--` flag termination before `--json`
+  const versionRes = runJson(["--version", "--json"]);
+  assert.equal(versionRes.exitCode, 0);
+  assert.equal(versionRes.payload.schemaVersion, 1);
+  assert.equal(versionRes.payload.ok, true);
+  assert.equal(versionRes.payload.command, "version");
+
+  const dashDashRes = executeCli(["check", "--", "--json"]);
+  assert.equal(dashDashRes.exitCode, 1);
+  assert.equal(dashDashRes.stdout, "");
+  assert.match(dashDashRes.stderr, /INPUT_NOT_FOUND.*--json/);
 });
