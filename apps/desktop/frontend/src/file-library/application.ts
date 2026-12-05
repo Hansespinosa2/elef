@@ -616,10 +616,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // sources on every return; the client caches by revision and needs
     // the explicit reload to see them).
     if (libraryShown) {
-      shell?.setFilter("all")
+      setLibraryFilter("all")
       void refreshLibrary()
     } else libraryShown = true
     if (updateEnabled) void startupUpdateCheck.resume()
+  }
+
+  function setLibraryFilter(filter: Parameters<ElefShell["setFilter"]>[0]): void {
+    if (shell) shell.setFilter(filter)
   }
 
   // The client owns the active tab; the host reads it back from the settled
@@ -764,15 +768,15 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       command("open-work", () => void handleMenuAction("open-work")),
       command("library-all", () => {
         showLibrary()
-        shell?.setFilter("all")
+        setLibraryFilter("all")
       }),
       command("library-documents", () => {
         showLibrary()
-        shell?.setFilter("documents")
+        setLibraryFilter("documents")
       }),
       command("library-presentations", () => {
         showLibrary()
-        shell?.setFilter("presentations")
+        setLibraryFilter("presentations")
       }),
       command("open-settings", () => void showSettings())
     ]

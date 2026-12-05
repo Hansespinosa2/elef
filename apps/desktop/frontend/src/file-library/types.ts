@@ -4,9 +4,12 @@ import type {
   ElefHost,
   GraphController,
   GraphData,
+  LibraryOperation,
   UpdaterSeam,
+  WorkSession,
   WorkSessionTransport
 } from "@elef/client"
+import type { WorkSummary } from "@elef/contracts"
 
 export interface WorkFolder {
   id: string;
@@ -24,6 +27,17 @@ export interface DesktopLibraryConfig {
   theme: string;
   typography: string;
   hotkeys: Record<string, string>;
+}
+
+export interface DesktopLibraryHost extends ElefHost {
+  noteListedWorkFolders(workFolders: WorkFolder[]): void;
+  noteRootChanged(): void;
+}
+
+export interface DesktopLibraryEvent {
+  type: LibraryOperation;
+  work: WorkSummary;
+  detail?: unknown;
 }
 
 export interface FileLibraryStatus {
@@ -151,12 +165,16 @@ export interface DesktopDocumentGraphRuntime {
 }
 
 export interface DesktopPresentationEditorRuntime {
-  mount(form: HTMLElement): unknown;
+  mount(form: HTMLElement): DesktopPresentationEditorHandle;
+}
+
+export interface DesktopPresentationEditorHandle {
+  destroy(): void;
 }
 
 export interface DesktopPlatform {
   fileLibrary: DesktopFileLibrary;
-  createLibraryHost(initialStatus: FileLibraryStatus | null): ElefHost;
+  createLibraryHost(initialStatus: FileLibraryStatus | null): DesktopLibraryHost;
   listen(
     event: string,
     handler: (event: { payload: string }) => void
@@ -165,7 +183,7 @@ export interface DesktopPlatform {
   getAppVersion?(): Promise<string>;
   completeBootstrap(steps: DesktopBootstrapSteps): Promise<void>;
   createCloseFlow(options: DesktopCloseOptions): (event: { preventDefault(): void }) => unknown;
-  createTransportAdapter(options: { onConflict(event: unknown): void }): DesktopTransportAdapter;
+  createTransportAdapter(options: { onConflict(event: Parameters<WorkSession["handleConflict"]>[0]): void }): DesktopTransportAdapter;
   installFetchTransport(options: DesktopPreviewTransportOptions): DesktopFetchTransport;
   mediaUrlsForWorkFolder(workFolder: Pick<WorkFolder, "id"> | string): {
     assetBaseUrl: string;
