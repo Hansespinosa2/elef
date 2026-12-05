@@ -89,7 +89,3 @@ body[data-desktop-view="editor"] .app-toolbar .toolbar-library.is-active { color
 body.is-editing-source > .bug-report-disclosure,
 body.is-editing-source .app-toolbar .bug-report-trigger { display: none; }
 .app-toolbar [data-controller~="export-menu-host"] { display: flex; align-items: center; }
-@media screen {
-  body.is-editing-source[data-desktop-sidebar="open"] .desktop-app-shell { min-height: 0; grid-template-rows: minmax(0, 1fr); }
-  body.is-editing-source[data-desktop-sidebar="open"] #library-view .library-rail { height: 100%; }
-}

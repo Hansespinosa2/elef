@@ -27,7 +27,7 @@ import { artRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/ar
 import { pythonRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/python-rendering.js"
 import { richRenderingMediaWorkflow } from "../../../../apps/web/test/e2e/scenarios/rich-rendering-media.js"
 import { setupRichRenderingWork, teardownRichRenderingWork } from "../seed-rich-rendering.mjs"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { answerMacNativeDialog } from "../mac-native-dialog.js"
 
 async function openDesktopAuthoringSettings() {
@@ -2707,6 +2707,91 @@ describe("desktop binary workflows and native boundaries", () => {
     assert.equal(await $("#export-menu-button").isDisplayed(), true)
     assert.equal(await $("#start-presentation").isDisplayed(), true)
     await library.openLibrary()
+  })
+
+  it("scrolls the same Library list beside a document in source and visual modes", async () => {
+    const root = process.env.ELEF_E2E_LIBRARY_ROOT
+    const prefix = "Sidebar scroll fixture"
+    const windowSize = await browser.getWindowSize()
+    const folders = Array.from({ length: 20 }, (_, index) => path.join(root, `${prefix} ${index + 1}`))
+    const list = "#library-view .library-browser"
+    const toggle = $("#toggle-desktop-library-sidebar")
+
+    async function assertListScrolls() {
+      const geometry = await browser.execute(selector => {
+        const element = document.querySelector(selector)
+        element.scrollTop = 0
+        const top = element.getBoundingClientRect().top
+        element.scrollTop = element.scrollHeight
+        const last = element.querySelector(".library-card:last-child").getBoundingClientRect()
+        const bottom = top + element.clientHeight
+        return { scrolled: element.scrollTop, top, bottom, lastTop: last.top, lastBottom: last.bottom, viewport: innerHeight }
+      }, list)
+      assert.ok(geometry.scrolled > 0 && geometry.bottom <= geometry.viewport + 1, JSON.stringify(geometry))
+      assert.ok(geometry.lastTop >= geometry.top && geometry.lastBottom <= geometry.bottom + 1, JSON.stringify(geometry))
+    }
+
+    try {
+      for (const folder of folders) {
+        await mkdir(folder)
+        await writeFile(path.join(folder, "document.md"), `# ${path.basename(folder)}\n`)
+        await writeFile(path.join(folder, "elef.json"), JSON.stringify({ id: randomUUID(), schema_version: 1 }))
+      }
+      await $("#refresh-library").click()
+      await $(`[aria-label="Edit ${prefix} 20"]`).waitForDisplayed()
+      await assertListScrolls()
+      await new DesktopEditorUi().openWork("E2E document")
+      await $("#source-mode").click()
+      await $(".visual-editor-form[data-editor-mode='source']").waitForDisplayed()
+
+      focusDesktopWindow()
+      if (process.platform === "darwin") {
+        execFileSync("osascript", ["-e", 'tell application "System Events" to keystroke "b" using {command down}'], { timeout: 5_000 })
+      } else {
+        execFileSync("xdotool", ["key", "--clearmodifiers", "ctrl+b"], { timeout: 5_000 })
+      }
+      await $(list).waitForDisplayed()
+      assert.equal(await toggle.getAttribute("aria-pressed"), "true")
+      await assertListScrolls()
+
+      await browser.setWindowSize(910, 660)
+      await assertListScrolls()
+      await browser.execute(selector => { document.querySelector(selector).scrollTop = 0 }, list)
+      const cardMenu = $(".library-card .library-card-menu-trigger")
+      await cardMenu.click()
+      const menuFits = await browser.execute(selector => {
+        const scrollport = document.querySelector(selector)
+        const left = scrollport.getBoundingClientRect().left
+        const menu = document.querySelector(".library-card-menu[open] .library-card-menu-options").getBoundingClientRect()
+        return menu.left >= left && menu.right <= left + scrollport.clientWidth
+      }, list)
+      assert.equal(menuFits, true)
+      await cardMenu.click()
+      const toolbarToggle = $("label.app-toolbar-toggle")
+      await toolbarToggle.click()
+      try {
+        await assertListScrolls()
+      } finally {
+        await toolbarToggle.click()
+      }
+      await $("#visual-mode").click()
+      await $(".visual-editor-form[data-editor-mode='visual']").waitForDisplayed()
+      await assertListScrolls()
+
+      // Changing works from the dock keeps the mounted directory and its controls available.
+      await $('[aria-label="Edit E2E linked"]').click()
+      await browser.waitUntil(async () => (await $("#work-title").getText()) === "E2E linked")
+      assert.equal(await toggle.getAttribute("aria-pressed"), "true")
+      await assertListScrolls()
+      await toggle.click()
+      await $(list).waitForDisplayed({ reverse: true })
+    } finally {
+      await browser.setWindowSize(windowSize.width, windowSize.height)
+      if (await $("#work-view").isDisplayed()) await $("#back-to-library").click()
+      await $(list).waitForDisplayed()
+      await Promise.all(folders.map(folder => rm(folder, { recursive: true, force: true })))
+      await $("#refresh-library").click()
+    }
   })
 
   it("creates a presentation directly from the native menu accelerator", async () => {
