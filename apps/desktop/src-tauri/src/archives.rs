@@ -10,7 +10,10 @@ use crate::atomic_export::write_atomically;
 use crate::diagnostics::{record_bool_command_result, record_command_result};
 use crate::dialogs::confirm_native_action;
 use crate::error::CommandError;
-use crate::state::{DesktopState, PendingImport, store_pending_import, take_pending_import};
+use crate::state::{
+    DesktopState, begin_pending_import_resolution, cancel_pending_import,
+    release_pending_import_resolution, store_pending_import, take_pending_import,
+};
 
 async fn export_elef_impl(
     app: AppHandle,
@@ -183,7 +186,7 @@ fn import_archive(
     match library.import_elef(&archive_path, None) {
         Ok(result) => Ok(Some(result)),
         Err(error @ CoreError::ImportConflict { .. }) => {
-            store_pending_import(state, archive_path, staged);
+            store_pending_import(state, archive_path, staged)?;
             Err(error.into())
         }
         Err(error) => Err(error.into()),
@@ -192,10 +195,10 @@ fn import_archive(
 
 fn complete_pending_import(
     library: &Library,
-    pending: PendingImport,
+    pending_path: &Path,
     choice: ImportResolution,
 ) -> Result<Option<ImportResult>, CommandError> {
-    Ok(Some(library.import_elef(&pending.path, Some(choice))?))
+    Ok(Some(library.import_elef(pending_path, Some(choice))?))
 }
 
 #[tauri::command]
@@ -215,7 +218,7 @@ async fn resolve_import_conflict_inner(
     resolution: String,
 ) -> Result<Option<ImportResult>, CommandError> {
     if resolution == "cancel" {
-        drop(take_pending_import(&state));
+        cancel_pending_import(&state)?;
         return Ok(None);
     }
     let choice = match resolution.as_str() {
@@ -229,38 +232,52 @@ async fn resolve_import_conflict_inner(
             ));
         }
     };
-    let pending = take_pending_import(&state).ok_or_else(|| {
-        CommandError::new(
-            "not_found",
-            "There is no import waiting for a choice.",
-            false,
-        )
-    })?;
-    let library = state.current_library()?;
-    if choice == ImportResolution::Replace {
-        let preview = match library.import_elef(&pending.path, None) {
-            Err(CoreError::ImportConflict { existing_name, .. }) => existing_name,
-            Ok(_) => {
-                return Err(CommandError::new(
-                    "invalid_input",
-                    "The archive no longer conflicts with a Work in this library.",
-                    false,
-                ));
+    let pending_path = begin_pending_import_resolution(&state)?;
+    let result = async {
+        let library = state.current_library()?;
+        if choice == ImportResolution::Replace {
+            let preview = match library.import_elef(&pending_path, None) {
+                Err(CoreError::ImportConflict { existing_name, .. }) => existing_name,
+                Ok(_) => {
+                    return Err(CommandError::new(
+                        "invalid_input",
+                        "The archive no longer conflicts with a Work in this library.",
+                        false,
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let confirmed = confirm_native_action(
+                app,
+                format!(
+                    "Move “{preview}” to the system Trash and replace it with the imported Work?"
+                ),
+                "Replace existing Work",
+                MessageDialogKind::Warning,
+            )
+            .await?;
+            if !confirmed {
+                return Ok(None);
             }
-            Err(error) => return Err(error.into()),
-        };
-        let confirmed = confirm_native_action(
-            app,
-            format!("Move “{preview}” to the system Trash and replace it with the imported Work?"),
-            "Replace existing Work",
-            MessageDialogKind::Warning,
-        )
-        .await?;
-        if !confirmed {
-            return Ok(None);
+        }
+        complete_pending_import(&library, &pending_path, choice)
+    }
+    .await;
+
+    match result {
+        Ok(Some(imported)) => {
+            drop(take_pending_import(&state));
+            Ok(Some(imported))
+        }
+        Ok(None) => {
+            release_pending_import_resolution(&state);
+            Ok(None)
+        }
+        Err(error) => {
+            release_pending_import_resolution(&state);
+            Err(error)
         }
     }
-    complete_pending_import(&library, pending, choice)
 }
 
 fn write_elef_archive(
@@ -344,21 +361,62 @@ mod tests {
         // staged archive becomes the pending import.
         let error = import_elef_bytes_impl(&state, &bytes).unwrap_err();
         assert_eq!(error.code, "import_conflict");
-        let staged = take_pending_import(&state).expect("conflict stays pending");
-        assert!(staged.staged);
-        assert!(staged.path.exists());
+        let staged_path = {
+            let pending = state.pending_import.lock().unwrap();
+            let staged = pending.as_ref().expect("conflict stays pending");
+            assert!(staged.staged);
+            assert!(!staged.resolving);
+            assert!(staged.path.exists());
+            staged.path.clone()
+        };
+
+        // A recoverable archive failure releases the in-progress claim but
+        // keeps the pending source and staged file for another choice.
+        let resolving_path = begin_pending_import_resolution(&state).unwrap();
+        assert_eq!(resolving_path, staged_path);
+        let archive_bytes = fs::read(&staged_path).unwrap();
+        fs::write(&staged_path, b"not an archive").unwrap();
+        assert!(
+            complete_pending_import(&library, &staged_path, ImportResolution::KeepBoth).is_err()
+        );
+        release_pending_import_resolution(&state);
+        assert!(staged_path.exists());
+        assert!(
+            !state
+                .pending_import
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .resolving
+        );
+        fs::write(&staged_path, archive_bytes).unwrap();
+
+        // A second conflict cannot replace and drop the archive already
+        // waiting for its import choice.
+        let second_path = temp.path().join("second-import.elef");
+        fs::write(&second_path, b"another archive").unwrap();
+        assert_eq!(
+            store_pending_import(&state, second_path.clone(), true)
+                .unwrap_err()
+                .code,
+            "import_pending"
+        );
+        assert!(staged_path.exists());
+        assert!(second_path.exists());
+        fs::remove_file(second_path).unwrap();
 
         // Resolving through the real completion path re-imports the staged
         // archive instead of failing on the deleted file, then cleans up.
         // Byte imports carry no work-folder-name metadata, so keep_both mints a
         // fresh identity under the staged file's stem, not a name collision.
-        let staged_path = staged.path.clone();
-        let resolved = complete_pending_import(&library, staged, ImportResolution::KeepBoth)
+        let resolved = complete_pending_import(&library, &staged_path, ImportResolution::KeepBoth)
             .unwrap()
             .unwrap();
         assert_ne!(resolved.work_folder.id, work_folder.id);
         let reread = library.open_work_folder(&resolved.work_folder.id).unwrap();
         assert!(reread.source.contains("# Transfer"));
+        drop(take_pending_import(&state));
         assert!(!staged_path.exists());
         assert!(take_pending_import(&state).is_none());
     }

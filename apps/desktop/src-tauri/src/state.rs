@@ -33,6 +33,7 @@ pub(crate) struct DesktopState {
 pub(crate) struct PendingImport {
     pub(crate) path: PathBuf,
     pub(crate) staged: bool,
+    pub(crate) resolving: bool,
 }
 
 impl Drop for PendingImport {
@@ -43,11 +44,80 @@ impl Drop for PendingImport {
     }
 }
 
-pub(crate) fn store_pending_import(state: &DesktopState, path: PathBuf, staged: bool) {
-    *state
+pub(crate) fn store_pending_import(
+    state: &DesktopState,
+    path: PathBuf,
+    staged: bool,
+) -> Result<(), CommandError> {
+    let mut pending = state
         .pending_import
         .lock()
-        .expect("pending import lock poisoned") = Some(PendingImport { path, staged });
+        .expect("pending import lock poisoned");
+    if pending.is_some() {
+        return Err(CommandError::new(
+            "import_pending",
+            "Finish or cancel the import that is already waiting for a choice.",
+            false,
+        ));
+    }
+    *pending = Some(PendingImport {
+        path,
+        staged,
+        resolving: false,
+    });
+    Ok(())
+}
+
+pub(crate) fn begin_pending_import_resolution(
+    state: &DesktopState,
+) -> Result<PathBuf, CommandError> {
+    let mut pending = state
+        .pending_import
+        .lock()
+        .expect("pending import lock poisoned");
+    let pending = pending.as_mut().ok_or_else(|| {
+        CommandError::new(
+            "not_found",
+            "There is no import waiting for a choice.",
+            false,
+        )
+    })?;
+    if pending.resolving {
+        return Err(CommandError::new(
+            "import_in_progress",
+            "The waiting import is already being resolved.",
+            true,
+        ));
+    }
+    pending.resolving = true;
+    Ok(pending.path.clone())
+}
+
+pub(crate) fn release_pending_import_resolution(state: &DesktopState) {
+    if let Some(pending) = state
+        .pending_import
+        .lock()
+        .expect("pending import lock poisoned")
+        .as_mut()
+    {
+        pending.resolving = false;
+    }
+}
+
+pub(crate) fn cancel_pending_import(state: &DesktopState) -> Result<(), CommandError> {
+    let mut pending = state
+        .pending_import
+        .lock()
+        .expect("pending import lock poisoned");
+    if pending.as_ref().is_some_and(|item| item.resolving) {
+        return Err(CommandError::new(
+            "import_in_progress",
+            "The waiting import is already being resolved.",
+            true,
+        ));
+    }
+    drop(pending.take());
+    Ok(())
 }
 
 pub(crate) fn take_pending_import(state: &DesktopState) -> Option<PendingImport> {
