@@ -684,7 +684,7 @@ check(
     lambda: 'the client presentation controller must consume key mapping from the shared navigation module'
 )
 check(
-    'pin "@elef/editor-runtime", to: "editor-runtime/dist/index.js"' in importmap,
+    'pin "@elef/editor-runtime", to: "index.js"' in importmap,
     lambda: 'Rails must resolve the shared editor runtime (the controller lookup ships inside its dist)'
 )
 check('"lib/presentation_navigation"' not in client_presentation, lambda: 'the shared controller must not keep host-owned key mapping')
@@ -730,11 +730,11 @@ check(
     lambda: 'the deferred preview entry must re-export the shared renderer core, not fork it'
 )
 check(
-    'pin "@elef/client/preview-core", to: "client/dist/preview-core.js"' in importmap,
+    'pin "@elef/client/preview-core", to: "preview-core.js"' in importmap,
     lambda: 'Rails must serve the deferred preview renderer entry'
 )
 check(
-    'pin "elef-renderer", to: "editor-runtime/dist/composed_renderer.js"' in importmap,
+    'pin "elef-renderer", to: "composed_renderer.js"' in importmap,
     lambda: 'Rails must serve the editor-runtime-owned composed renderer bundle under the stable elef-renderer pin'
 )
 client_presentation_editor = (ROOT / "packages/client/src/features/presentation/editor.ts").read_text()
@@ -776,8 +776,17 @@ check(
     lambda: 'projection editability must flow through the shared presentation editor host seam'
 )
 check(
-    'pin "@elef/editor-runtime/editor-chrome", to: "editor-runtime/dist/preview_chrome.js"' in importmap,
+    'pin "@elef/editor-runtime/editor-chrome", to: "preview_chrome.js"' in importmap,
     lambda: 'Rails must serve the shared editor chrome entry'
+)
+assets_initializer = (ROOT / "apps/web/config/initializers/assets.rb").read_text()
+check(
+    'packages", "*", "dist' in assets_initializer,
+    lambda: 'Propshaft may expose only built package dist directories'
+)
+check(
+    'assets.paths << Rails.root.join("..", "..", "packages")' not in assets_initializer,
+    lambda: 'Propshaft must not expose package source, test, or build files'
 )
 check('pin "lib/' not in importmap, lambda: 'retired host-owned lib pins must not linger in the Rails importmap')
 check(
