@@ -30,6 +30,7 @@ import { editorFor, waitForEditorController, presentConflictDialog, configureEdi
 import type {
   DesktopLibraryEvent,
   DesktopLibraryHost,
+  DesktopEditorForm,
   DesktopPlatform,
   DesktopPresentationEditorHandle,
   DesktopUpdate,
@@ -159,7 +160,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     aboutDialog: document.querySelector("#about-dialog") as HTMLDialogElement,
     aboutVersion: document.querySelector("#about-version") as HTMLElement,
     editorField: document.querySelector("#desktop-editor-field") as HTMLElement,
-    editorForm: document.querySelector("#desktop-editor-form") as HTMLFormElement,
+    editorForm: document.querySelector("#desktop-editor-form") as DesktopEditorForm,
     editorInput: document.querySelector("#work-source") as HTMLTextAreaElement,
     titleInput: document.querySelector("#desktop-editor-title") as HTMLInputElement,
     restoreDraft: document.querySelector("#restore-local-draft") as HTMLButtonElement,

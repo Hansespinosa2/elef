@@ -53,6 +53,27 @@ export interface ImportedWork {
   name_collision: boolean;
 }
 
+export interface DesktopPreviewControllerHandle {
+  active: boolean;
+  requestId: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  requestController: AbortController | null;
+  pendingProjection: unknown | null;
+  pendingRefreshWhileFrozen: boolean;
+  projectionFresh: boolean;
+  flushForPrint?(): Promise<boolean>;
+  finishEditing?(): boolean;
+  applyPendingProjection?(): void;
+  refresh(requestId?: number): Promise<unknown>;
+  freezeForPrint?(options?: { armInteractionRecovery?: boolean }): void;
+  unfreezeForPrint?(options?: { replayPending?: boolean }): void;
+  armPrintInteractionRecovery?(): void;
+}
+
+export type DesktopEditorForm = HTMLFormElement & {
+  previewController?: DesktopPreviewControllerHandle | null | undefined;
+};
+
 export interface DesktopFileLibrary {
   getLibraryStatus(): Promise<FileLibraryStatus | null>;
   listWorkFolders(): Promise<WorkFolder[]>;
@@ -60,7 +81,7 @@ export interface DesktopFileLibrary {
   renameWorkFolder(id: string, name: string): Promise<WorkFolder>;
   exportElef(id: string): Promise<boolean>;
   exportPptx(id: string, input: { title: string; source: string }): Promise<boolean>;
-  printWork(): Promise<unknown>;
+  printWork(): Promise<boolean>;
   exportDiagnostics(): Promise<boolean>;
   importElef(): Promise<ImportedWork | null>;
   importOpenedElef(): Promise<ImportedWork | null>;

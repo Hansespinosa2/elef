@@ -1,7 +1,9 @@
 import { ALL_PRINT_MARKERS, clearPrintPageSizeStyle, pausePrintVideos, printMarkerClasses, printWorkKindForSourceFile, syncPrintPageSizeStyle } from "@elef/client"
+import type { DesktopPreviewControllerHandle } from "./types.js"
 
 export const PRINT_RESOURCE_TIMEOUT_MS = 3000
 const MAX_PRINT_SETTLE_PASSES = 3
+type DocumentPagesPrintController = NonNullable<HTMLElement["documentPagesController"]>
 
 function pendingPreviewImages(preview: HTMLElement): HTMLImageElement[] {
   return [...preview.querySelectorAll("img")].filter((image) => !image.complete)
@@ -15,7 +17,7 @@ function hasPendingPreviewResources(preview: HTMLElement): boolean {
   return pendingPreviewImages(preview).length > 0 || previewWaitingForFonts()
 }
 
-function snapshotPreviewProjection(preview: HTMLElement, previewController: any) {
+function snapshotPreviewProjection(preview: HTMLElement, previewController: DesktopPreviewControllerHandle | null | undefined) {
   return {
     children: Array.from(preview.children),
     images: Array.from(preview.querySelectorAll("img")),
@@ -24,7 +26,7 @@ function snapshotPreviewProjection(preview: HTMLElement, previewController: any)
   }
 }
 
-function isPreviewControllerFresh(preview: HTMLElement, previewController: any): boolean {
+function isPreviewControllerFresh(preview: HTMLElement, previewController: DesktopPreviewControllerHandle | null | undefined): boolean {
   if (!preview.childElementCount || previewController?.active === false) return false
   return !(
     previewController?.timer ||
@@ -38,7 +40,7 @@ function isPreviewControllerFresh(preview: HTMLElement, previewController: any):
 function didPreviewProjectionSwap(
   previous: ReturnType<typeof snapshotPreviewProjection>,
   preview: HTMLElement,
-  previewController: any,
+  previewController: DesktopPreviewControllerHandle | null | undefined,
 ): boolean {
   const current = snapshotPreviewProjection(preview, previewController)
   if (current.requestId !== previous.requestId || current.reader !== previous.reader) return true
@@ -135,7 +137,7 @@ async function waitForPreviewResources(preview: HTMLElement, timeoutMs = PRINT_R
 
 export async function flushDesktopPreviewForPrint(
   preview: HTMLElement,
-  previewController: any,
+  previewController: DesktopPreviewControllerHandle | null | undefined,
   options: { resourceTimeoutMs?: number } = {},
 ): Promise<boolean> {
   if (previewController?.flushForPrint) {
@@ -159,11 +161,11 @@ export async function flushDesktopPreviewForPrint(
 
   const timeoutMs = Math.max(0, options.resourceTimeoutMs ?? PRINT_RESOURCE_TIMEOUT_MS)
   const deadline = Date.now() + timeoutMs
-  let settledReader: any = null
+  let settledReader: HTMLElement | null = null
 
   for (let pass = 0; pass < MAX_PRINT_SETTLE_PASSES; pass++) {
     const snapshot = snapshotPreviewProjection(preview, previewController)
-    if (snapshot.reader && !(snapshot.reader as any).documentPagesController) {
+    if (snapshot.reader && !snapshot.reader.documentPagesController) {
       await Promise.resolve()
     }
     await waitForPreviewResources(preview, Math.max(0, deadline - Date.now()))
@@ -176,7 +178,7 @@ export async function flushDesktopPreviewForPrint(
     if (!swapped) break
     if (!hasPendingPreviewResources(preview)) {
       const postSwapSnapshot = snapshotPreviewProjection(preview, previewController)
-      if (postSwapSnapshot.reader && !(postSwapSnapshot.reader as any).documentPagesController) {
+      if (postSwapSnapshot.reader && !postSwapSnapshot.reader.documentPagesController) {
         await Promise.resolve()
       }
       await waitForPreviewResources(preview, Math.max(0, deadline - Date.now()))
@@ -198,12 +200,12 @@ export async function flushDesktopPreviewForPrint(
 export interface DesktopPrintOptions {
   sourceFile: string | undefined | null;
   getPreview: () => HTMLElement | null;
-  getPreviewController: () => any;
+  getPreviewController: () => DesktopPreviewControllerHandle | null | undefined;
   isStillActive: (preview?: HTMLElement | null, reader?: HTMLElement | null) => boolean;
   exitPresentation: () => Promise<void>;
   hasUnsavedChanges: () => boolean;
   flushSave: () => Promise<boolean>;
-  nativePrintWork: (() => Promise<any>) | null | undefined;
+  nativePrintWork: (() => Promise<boolean>) | null | undefined;
   showNotice: (message: string, kind?: string) => void;
   settledTimeoutMs?: number;
 }
@@ -211,8 +213,8 @@ export interface DesktopPrintOptions {
 export async function executeDesktopPrint(options: DesktopPrintOptions): Promise<boolean> {
   if (!options.isStillActive()) return false
   const { exitPresentation } = options
-  let documentPagesController: any = null
-  let frozenPreviewController: any = null
+  let documentPagesController: DocumentPagesPrintController | null = null
+  let frozenPreviewController: DesktopPreviewControllerHandle | null = null
   try {
     if (document.body.classList.contains("presenting-work")) await exitPresentation()
     if (!options.isStillActive()) return false
@@ -220,7 +222,7 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     if (!options.isStillActive()) return false
     const preview = options.getPreview()
     if (!preview || !options.isStillActive(preview)) return false
-    const previewController = options.getPreviewController()
+    const previewController = options.getPreviewController() ?? null
     if (!(await flushDesktopPreviewForPrint(preview, previewController))) {
       if (options.isStillActive(preview)) options.showNotice("Render the Work before printing it.", "error")
       return false
@@ -272,7 +274,7 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     const frozenSnapshot = snapshotPreviewProjection(preview, previewController)
     frozenPreviewController = previewController
     frozenPreviewController?.freezeForPrint?.({ armInteractionRecovery: false })
-    documentPagesController = (currentReader as any)?.documentPagesController
+    documentPagesController = currentReader?.documentPagesController ?? null
     documentPagesController?.freezeForPrint?.({ armInteractionRecovery: false })
     // The printed payload is the Work preview only: the kind marker selects
     // the matching web print geometry (A4 document pages, fixed 16:9
