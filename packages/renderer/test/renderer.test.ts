@@ -692,7 +692,7 @@ test("inline rules advance parser position in silent link/image label mode", () 
     [escapedDollarAlt, "images/b.png"],
     [inlineMathAlt, "images/c.png"],
     [wikiLinkAlt, "images/d.png"],
-  ]) {
+  ] as const) {
     assert.deepEqual(collectMediaReferences(snippet), [expectedRef])
     const preview = renderPreviewCore({
       source: snippet,
