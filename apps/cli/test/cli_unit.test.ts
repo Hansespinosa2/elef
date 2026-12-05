@@ -572,12 +572,86 @@ test("regression guards: cross-boundary dollar prose, single invalid align diagn
     [5, 16]
   );
 
-  // 10. Escaped \![...] ignored and full javascript:alert(1) URI captured cleanly
+  // 10. Escaped \![...] ignored and full nested-paren URI captured cleanly
   const escUnsafe = path.join(dir, "esc-unsafe.md");
-  fs.writeFileSync(escUnsafe, "\\![lit](javascript:alert(1))\n\n![real](javascript:alert(1))\n");
+  fs.writeFileSync(escUnsafe, "\\![lit](javascript:alert(1))\n\n![real](javascript:foo(bar(1)))\n");
   const escUnsafeRes = runJson(["check", escUnsafe, "--json"]);
   assert.equal(escUnsafeRes.exitCode, 1);
   assert.equal(escUnsafeRes.payload.errors.length, 1);
   assert.equal(escUnsafeRes.payload.errors[0].line, 3);
-  assert.match(escUnsafeRes.payload.errors[0].message, /javascript:alert\(1\)/);
+  assert.match(escUnsafeRes.payload.errors[0].message, /javascript:foo\(bar\(1\)\)/);
+
+  // 11. Deeply nested & list-embedded blockquote math + complex step-stack combinations
+  const deepBqValid = path.join(dir, "deep-bq-valid.md");
+  fs.writeFileSync(
+    deepBqValid,
+    [
+      "> - item",
+      ">   > $$",
+      ">   > \\color",
+      ">   > {red}{x}",
+      ">   > $$",
+      "",
+      "- > $$",
+      "  > \\color",
+      "  > {blue}{y}",
+      "  > $$",
+      "",
+      "1. > $$",
+      "   > \\color",
+      "   > {green}{z}",
+      "   > $$",
+    ].join("\n")
+  );
+  assert.equal(runJson(["check", deepBqValid, "--strict", "--json"]).exitCode, 0);
+
+  const listBqErr = path.join(dir, "list-bq-err.md");
+  fs.writeFileSync(listBqErr, "- > $$\n  > \\badDirect\n  > $$\n");
+  const listBqErrRes = runJson(["check", listBqErr, "--json"]);
+  assert.equal(listBqErrRes.exitCode, 1);
+  assert.equal(listBqErrRes.payload.errors.length, 1);
+  assert.equal(listBqErrRes.payload.errors[0].line, 1);
+
+  const complexSteps = path.join(dir, "complex-steps.md");
+  fs.writeFileSync(
+    complexSteps,
+    [
+      "# S1",
+      "",
+      ":::step{1}",
+      ":::step{1}",
+      "Same label",
+      "",
+      ":::step{2}",
+      ":::step{3}",
+      "Conflict",
+      "",
+      "---",
+      "",
+      "# S2",
+      "",
+      ":::step{0}",
+      "Zero",
+      "",
+      ":::step{1}",
+      ":::step{2}",
+      "",
+      ":::step{3}",
+      ":::",
+      "After bare fence",
+    ].join("\n")
+  );
+  const complexStepsRes = runJson(["check", complexSteps, "--json"]);
+  assert.equal(complexStepsRes.exitCode, 1);
+  assert.equal(complexStepsRes.payload.errors.length, 1);
+  assert.equal(complexStepsRes.payload.errors[0].code, "UNKNOWN_OR_MALFORMED_DIRECTIVE");
+  assert.equal(complexStepsRes.payload.errors[0].line, 22);
+  const complexConflictLines = complexStepsRes.payload.warnings
+    .filter((d: { code: string }) => d.code === "CONFLICTING_STEP_STACK")
+    .map((d: { line: number }) => d.line);
+  const complexDanglingLines = complexStepsRes.payload.warnings
+    .filter((d: { code: string }) => d.code === "DANGLING_STEP_DIRECTIVE")
+    .map((d: { line: number }) => d.line);
+  assert.deepEqual(complexConflictLines, [7, 18]);
+  assert.deepEqual(complexDanglingLines, [18, 21]);
 });

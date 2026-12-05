@@ -358,24 +358,89 @@ function findMediaReferenceOffsets(
   return result;
 }
 
-function findContiguousNextBlockStart(
+function stepCanonicalIdentity(directive: MapDirective): string {
+  const raw = directive.value?.trim() ?? "";
+  if (!raw) return "plain";
+  const normalized = raw.replace(/^0+/, "") || "0";
+  return `label:${normalized}`;
+}
+
+function isCompatibleStepGap(gap: string): boolean {
+  if (/^[ \t]*\r?\n/.test(gap) || /\r?\n[ \t]*\r?\n/.test(gap)) return false;
+  return gap.split(/\r?\n/).every((line) => line.trim() === "");
+}
+
+function resolveStepStackDiagnostics(
   source: string,
-  directiveEnd: number,
-  blocks: readonly MapBlock[]
-): number | null {
-  for (const block of blocks) {
-    if (block.empty_placeholder || block.range.start < directiveEnd) continue;
-    const between = source.slice(directiveEnd, block.range.start);
-    if (
-      !/^[ \t]*\r?\n/.test(between) &&
-      !/\r?\n[ \t]*\r?\n/.test(between) &&
-      between.split(/\r?\n/).every((line) => line.trim() === "" || /^[ \t]*:::/.test(line))
-    ) {
-      return block.range.start;
+  slideRangeEnd: number,
+  blocks: readonly MapBlock[],
+  directives: readonly MapDirective[],
+  invalidPositionIds: ReadonlySet<string>
+): { conflicting: MapDirective[]; dangling: MapDirective[] } {
+  const compatibleTypes = new Set(["position", "art", "art_invalid", "section", "subsection", "footnote"]);
+  const items: Array<
+    | { kind: "step"; start: number; end: number; directive: MapDirective }
+    | { kind: "compatible"; start: number; end: number }
+    | { kind: "barrier"; start: number; end: number }
+    | { kind: "block"; start: number; end: number }
+  > = [];
+
+  for (const d of directives) {
+    if (d.type === "step") {
+      items.push({ kind: "step", start: d.range.start, end: d.range.end, directive: d });
+    } else if (compatibleTypes.has(d.type) && !invalidPositionIds.has(d.id)) {
+      items.push({ kind: "compatible", start: d.range.start, end: d.range.end });
+    } else {
+      items.push({ kind: "barrier", start: d.range.start, end: d.range.end });
     }
-    return null;
   }
-  return null;
+  for (const b of blocks) {
+    if (b.empty_placeholder) continue;
+    items.push({ kind: "block", start: b.range.start, end: b.range.end });
+  }
+  items.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const conflicting: MapDirective[] = [];
+  const dangling: MapDirective[] = [];
+  let pending: MapDirective[] = [];
+  let lastEnd = 0;
+
+  const finalizeConflict = (stack: readonly MapDirective[]) => {
+    const identities = new Set(stack.map(stepCanonicalIdentity));
+    if (identities.size > 1 && stack[0]) conflicting.push(stack[0]);
+  };
+  const orphanStack = () => {
+    if (pending.length === 0) return;
+    finalizeConflict(pending);
+    if (pending[0]) dangling.push(pending[0]);
+    pending = [];
+  };
+
+  for (const item of items) {
+    if (pending.length > 0 && !isCompatibleStepGap(source.slice(lastEnd, item.start))) {
+      orphanStack();
+    }
+    if (item.kind === "step") {
+      pending.push(item.directive);
+      lastEnd = item.end;
+    } else if (item.kind === "compatible") {
+      if (pending.length > 0) lastEnd = item.end;
+    } else if (item.kind === "block") {
+      if (pending.length > 0) {
+        finalizeConflict(pending);
+        pending = [];
+      }
+      lastEnd = item.end;
+    } else {
+      orphanStack();
+      lastEnd = item.end;
+    }
+  }
+  if (pending.length > 0 && lastEnd <= slideRangeEnd) {
+    orphanStack();
+  }
+
+  return { conflicting, dangling };
 }
 
 function collectSlideDiagnostics(
@@ -405,12 +470,14 @@ function collectSlideDiagnostics(
 
   const horizontalPositions = new Set(POSITION_VOCABULARY.horizontal);
   const verticalPositions = new Set(POSITION_VOCABULARY.vertical);
+  const invalidPositionIds = new Set<string>();
   let handledInvalidPositionWarnings = 0;
 
   for (const directive of directives) {
     if (directive.type !== "position") continue;
     const tokens = (directive.value ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) {
+      invalidPositionIds.add(directive.id);
       handledInvalidPositionWarnings += 1;
       const pos = lineIndex.positionAt(directive.range.start);
       diagnostics.push({
@@ -427,6 +494,7 @@ function collectSlideDiagnostics(
       (token) => !horizontalPositions.has(token) && !verticalPositions.has(token)
     );
     if (invalidTokens.length > 0) {
+      invalidPositionIds.add(directive.id);
       handledInvalidPositionWarnings += 1;
       const pos = lineIndex.positionAt(directive.range.start);
       diagnostics.push({
@@ -442,6 +510,7 @@ function collectSlideDiagnostics(
     const hCount = tokens.filter((token) => horizontalPositions.has(token)).length;
     const vCount = tokens.filter((token) => verticalPositions.has(token)).length;
     if (hCount > 1 || vCount > 1) {
+      invalidPositionIds.add(directive.id);
       handledInvalidPositionWarnings += 1;
       const pos = lineIndex.positionAt(directive.range.start);
       diagnostics.push({
@@ -458,25 +527,8 @@ function collectSlideDiagnostics(
   const unknownDirectives = [...directives.filter((d) => d.type === "unknown")];
   const malformedSteps = [...directives.filter((d) => d.type === "malformed_step")];
   const stepDirectives = [...directives.filter((d) => d.type === "step")];
-  const danglingStepDirectives: MapDirective[] = [];
-  const conflictingStepDirectives: MapDirective[] = [];
-  const stepsByTargetBlock = new Map<number, MapDirective[]>();
-
-  for (const step of stepDirectives) {
-    const targetStart = findContiguousNextBlockStart(source, step.range.end, mapSlide.blocks);
-    if (targetStart === null) {
-      danglingStepDirectives.push(step);
-    } else {
-      const group = stepsByTargetBlock.get(targetStart) ?? [];
-      group.push(step);
-      stepsByTargetBlock.set(targetStart, group);
-    }
-  }
-  for (const group of stepsByTargetBlock.values()) {
-    if (group.length > 1) {
-      conflictingStepDirectives.push(group[0]!);
-    }
-  }
+  const { conflicting: conflictingStepDirectives, dangling: danglingStepDirectives } =
+    resolveStepStackDiagnostics(source, mapSlide.source_range.end, mapSlide.blocks, directives, invalidPositionIds);
 
   const boundPositionIds = new Set(
     mapSlide.blocks.map((block) => block.position_directive_id).filter((id): id is string => Boolean(id))
@@ -674,11 +726,13 @@ function checkMathErrors(
         segProjection.text.lastIndexOf("\r", math.start - 1)
       ) + 1;
       const openingPrefix = segProjection.text.slice(lineStart, math.start);
-      const insideBlockquote = !segment.isFootnote && /^[ \t]*>(?:[ \t>]*)$/.test(openingPrefix);
+      const insideBlockquote =
+        !segment.isFootnote &&
+        /^(?:[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+|[ \t]*>[ \t]*)*[ \t]*>[ \t]*$/.test(openingPrefix);
 
       let interior = math.interior;
       if (insideBlockquote) {
-        interior = interior.replace(/^[ \t]*(?:>[ \t]?)+/gm, "");
+        interior = interior.replace(/^(?:[ \t]*>[ \t]?)+/gm, "");
       }
       const expr = interior.trim();
 
@@ -866,7 +920,7 @@ function checkMedia(
   // (javascript:, vbscript:, file:, data:) in non-code blocks and footnotes
   // when markdown-it dropped the token instead of emitting an image node.
   const unsafeImagePattern =
-    /!\[((?:\\.|[^\]\n])*)\]\(\s*(?:<((?:javascript|vbscript|file|data):[^>\n]+)>|((?:javascript|vbscript|file|data):(?:[^\s()]+|\([^\s()]*\))+))/gi;
+    /!\[((?:\\.|[^\]\n])*)\]\(\s*(?:<((?:javascript|vbscript|file|data):[^>\n]+)>|((?:javascript|vbscript|file|data):))/gi;
   for (const segment of collectInspectableSegments(input.source, slides)) {
     const rawSegment = input.source.slice(segment.start, segment.end);
     const projection = projectMarkdownComments(rawSegment);
@@ -879,7 +933,23 @@ function checkMedia(
         backslashes += 1;
       }
       if (backslashes % 2 === 1) continue;
-      const uri = match[2] ?? match[3] ?? "";
+      let uri = match[2] ?? "";
+      if (!uri && match[3]) {
+        const destStart = match.index + match[0].length - match[3].length;
+        let depth = 0;
+        let end = destStart;
+        for (; end < sanitizedText.length; end += 1) {
+          const ch = sanitizedText[end]!;
+          if (/\s/.test(ch)) break;
+          if (ch === "(") {
+            depth += 1;
+          } else if (ch === ")") {
+            if (depth === 0) break;
+            depth -= 1;
+          }
+        }
+        uri = sanitizedText.slice(destStart, end);
+      }
       const origOffset = segment.start + projection.originalOffset(match.index, "after");
       if (seenUnsafeOffsets.has(origOffset)) continue;
       seenUnsafeOffsets.add(origOffset);
