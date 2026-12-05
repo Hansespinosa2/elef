@@ -29,12 +29,30 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
 
   // Keep nested code and unordered items from falling through to an enclosing ordered item.
   type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked" } | { kind: "none" }
+  const orderedItemAtNestedPrefix = (line: { from: number; to: number }, start: number): MarkdownNode | null => {
+    let position = start
+    while (position < line.to) {
+      let mark: MarkdownNode | null = tree.resolve(position, 1)
+      while (mark && mark.name !== "ListMark") mark = mark.parent
+      if (!mark || mark.parent?.name !== "ListItem") return null
+      const item = mark.parent
+      if (item.parent?.name === "OrderedList") return item
+      if (item.parent?.name !== "BulletList") return null
+      position = mark.to
+      const padding = /^[ \t]+/.exec(state.doc.sliceString(position, line.to))?.[0]
+      if (!padding) return null
+      position += padding.length
+    }
+    return null
+  }
   const itemAt = (position: number, side: -1 | 1): ItemLookup => {
     const line = state.doc.lineAt(position)
     if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return { kind: "none" }
     if (side > 0) {
       // Resolve an indentation caret against the marker on its own line.
       const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
+      const wrappedItem = orderedItemAtNestedPrefix(line, line.from + markerStart)
+      if (wrappedItem) return { kind: "item", item: wrappedItem }
       position = Math.max(position, line.from + markerStart)
     }
     for (let item: MarkdownNode | null = tree.resolve(position, side); item; item = item.parent) {

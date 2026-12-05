@@ -61,8 +61,9 @@ test("nested ordered items keep their own markers and the enclosing quote", () =
 
 test("an ordered item nested in an unordered list remains movable", () => {
   const doc = "> - 1. Alpha\n>   2. Bravo\n> - Tail"
-  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString(),
-    "> - 1. Bravo\n>   2. Alpha\n> - Tail")
+  const expected = "> - 1. Bravo\n>   2. Alpha\n> - Tail"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString(), expected)
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("> -")), 1)?.newDoc.toString(), expected)
 })
 
 test("repeated markers stay repeated, and the shortcut does not cross into a separate list", () => {
