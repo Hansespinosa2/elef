@@ -152,11 +152,18 @@ draft mutation lock. A Rails-owned SharedWorker is the preferred source. When
 it is unavailable, the host uses a localStorage sequence under cross-context
 coordination or an IndexedDB sequence when that database is already open. If
 none of those sources can order the request at that point, its order is marked
-incomparable; successful-submit cleanup treats it as pre-submit. Operation
-ordering never compares clocks from separate browsing contexts. A post-submit
-write with no comparable sequence can therefore be discarded in this uncommon
-fallback case; a later edit with a comparable sequence after the submit fence
-is retained.
+incomparable; successful-submit cleanup treats it as pre-submit. The SharedWorker
+stores a monotonically increasing worker epoch in IndexedDB and orders each
+worker's per-key sequence by that epoch, so a restart can update a live draft
+without comparing clocks across browsing contexts. If the worker cannot reserve
+an epoch, the host uses the durable localStorage or IndexedDB sequence path.
+Generationless localStorage orders from older drafts advance from their retained
+per-key counter during migration. SharedWorker generation mismatches remain
+incomparable for deletion fences, so a restarted worker cannot cross a prior
+submit or deletion tombstone. Operation ordering never compares clocks from
+separate browsing contexts. A post-submit write with no comparable sequence can
+therefore be discarded in this uncommon fallback case; a later edit with a
+comparable sequence after the submit fence is retained.
 Content-free deletion tombstones preserve the durable per-key storage
 high-water mark across deletion and recreation. Request times are compared
 separately from that storage version, so synthetic version

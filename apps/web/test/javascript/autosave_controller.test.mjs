@@ -1518,6 +1518,49 @@ test("successful Create retires a matching pre-submit draft despite a higher bac
   }
 })
 
+test("a generationless localStorage draft advances from its retained sequence", async () => {
+  const key = "document:new:/documents/new:legacy-local-storage-order"
+  const sequenceKey = `elef.draft-operation.${encodeURIComponent(key)}`
+  const databaseRecords = new Map([[key, {
+    key,
+    snapshot: "# Earlier draft",
+    values: ["# Earlier draft"],
+    updatedAt: 100,
+    requestUpdatedAt: 100,
+    requestContextId: "previous-page",
+    operationOrder: { kind: "localStorage", sequence: 4 }
+  }]])
+  const database = indexedDbFor(databaseRecords)
+  const localRecords = new Map([[sequenceKey, JSON.stringify({ sequence: 4 })]])
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      localStorage: localStorageFor(localRecords)
+    }
+  })
+  const source = { name: "document[source]", value: "# Edit after upgrade" }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [source],
+    snapshot: () => source.value
+  })
+
+  try {
+    assert.equal(await controller.persistLocalDraft(), true)
+    assert.equal(databaseRecords.get(key).snapshot, source.value)
+    assertDraftOperationOrder(databaseRecords.get(key).operationOrder, "localStorage", 5)
+    assert.equal(typeof databaseRecords.get(key).operationOrder.generation, "string")
+    assert.equal(JSON.parse(localRecords.get(sequenceKey)).sequence, 5)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
+  }
+})
+
 test("successful Create cleanup falls back to request versions after its new-work fence expires", async () => {
   const startedAt = Date.now()
   let now = startedAt
@@ -2615,7 +2658,7 @@ test("shared worker order fences a delayed write despite skewed performance cloc
       reserveDraftOperationOrder(key) {
         const sequence = (sharedSequences.get(key) || 0) + 1
         sharedSequences.set(key, sequence)
-        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", sequence })
+        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", workerEpoch: 1, sequence })
       }
     }
   })
@@ -2730,7 +2773,7 @@ test("an equal-time operation from a restarted SharedWorker is conservatively fe
     configurable: true,
     value: {
       reserveDraftOperationOrder() {
-        return Promise.resolve({ kind: "sharedWorker", generation: "restarted-worker", sequence: 1 })
+        return Promise.resolve({ kind: "sharedWorker", generation: "restarted-worker", workerEpoch: 2, sequence: 1 })
       }
     }
   })
@@ -2755,6 +2798,67 @@ test("an equal-time operation from a restarted SharedWorker is conservatively fe
     else delete globalThis.window
     if (previousPerformance) Object.defineProperty(globalThis, "performance", previousPerformance)
     else delete globalThis.performance
+  }
+})
+
+test("a restarted SharedWorker can update an existing live recovery draft", async () => {
+  const key = "document:new:/documents/new:live-draft-after-worker-restart"
+  const databaseRecords = new Map([[key, {
+    key,
+    snapshot: "# Earlier draft",
+    values: ["# Earlier draft"],
+    updatedAt: 100,
+    requestUpdatedAt: 100,
+    requestContextId: "previous-worker-context",
+    operationOrder: { kind: "sharedWorker", generation: "previous-worker", sequence: 4 }
+  }]])
+  const database = indexedDbFor(databaseRecords)
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      navigator: { locks: { request: (_name, callback) => Promise.resolve().then(callback) } },
+      reserveDraftOperationOrder: () => Promise.resolve({
+        kind: "sharedWorker",
+        generation: "restarted-worker",
+        workerEpoch: 2,
+        sequence: 1
+      })
+    }
+  })
+  const source = { name: "document[source]", value: "# New edit after reload" }
+  const controller = new autosave.default()
+  Object.assign(controller, {
+    localDraftKey: key,
+    database: Promise.resolve(database),
+    fieldTargets: [source],
+    snapshot: () => source.value,
+    lastDraftRequestAt: 100
+  })
+
+  try {
+    assert.equal(await controller.persistLocalDraft(), true)
+    assert.equal(databaseRecords.get(key).snapshot, source.value)
+    assert.equal(databaseRecords.get(key).operationOrder.generation, "restarted-worker")
+    assert.equal(databaseRecords.get(key).operationOrder.workerEpoch, 2)
+
+    controller.reserveDraftOperationOrder = async () => ({
+      kind: "sharedWorker",
+      generation: "previous-worker",
+      sequence: 5
+    })
+    assert.equal(await controller.writeDraftInOrder({
+      key,
+      snapshot: "# Delayed write from the previous worker",
+      values: ["# Delayed write from the previous worker"],
+      updatedAt: 101,
+      requestUpdatedAt: 101,
+      requestContextId: "previous-worker-context"
+    }, Promise.resolve(database)), false)
+    assert.equal(databaseRecords.get(key).snapshot, source.value)
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else delete globalThis.window
   }
 })
 
@@ -2785,7 +2889,22 @@ test("the shared draft order client returns worker-issued key sequences", async 
 
 test("the shared draft worker orders each key across connected contexts", async () => {
   const previousSelf = Object.getOwnPropertyDescriptor(globalThis, "self")
+  const previousIndexedDB = Object.getOwnPropertyDescriptor(globalThis, "indexedDB")
   let connect
+  const workerRecords = new Map()
+  const workerDatabase = indexedDbFor(workerRecords)
+  workerDatabase.objectStoreNames = { contains: () => true }
+  workerDatabase.close = () => {}
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    value: {
+      open() {
+        const request = { result: workerDatabase }
+        queueMicrotask(() => request.onsuccess?.())
+        return request
+      }
+    }
+  })
   Object.defineProperty(globalThis, "self", {
     configurable: true,
     value: { addEventListener(type, listener) { if (type === "connect") connect = listener } }
@@ -2829,12 +2948,28 @@ test("the shared draft worker orders each key across connected contexts", async 
 
     assert.equal(first.generation, otherKey.generation)
     assert.equal(first.generation, second.generation)
+    assert.equal(first.workerEpoch, otherKey.workerEpoch)
+    assert.equal(first.workerEpoch, second.workerEpoch)
     assert.equal(first.sequence, 1)
     assert.equal(otherKey.sequence, 1)
     assert.equal(second.sequence, 2)
+
+    const restartedPair = makePortPair()
+    await importTestModule(operationOrderWorkerEntry)
+    connect({ ports: [restartedPair.worker] })
+    const reserveAfterRestart = operationOrderClient.createDraftOperationOrderClient(() => ({
+      port: restartedPair.client,
+      addEventListener() {}
+    }))
+    const restarted = await reserveAfterRestart("document:one")
+    assert.notEqual(restarted.generation, first.generation)
+    assert.ok(restarted.workerEpoch > first.workerEpoch)
+    assert.equal(restarted.sequence, 1)
   } finally {
     if (previousSelf) Object.defineProperty(globalThis, "self", previousSelf)
     else delete globalThis.self
+    if (previousIndexedDB) Object.defineProperty(globalThis, "indexedDB", previousIndexedDB)
+    else delete globalThis.indexedDB
   }
 })
 
@@ -2853,7 +2988,7 @@ test("shared worker sequence preserves a later cross-context draft despite clock
       reserveDraftOperationOrder(requestedKey) {
         const sequence = (sharedSequences.get(requestedKey) || 0) + 1
         sharedSequences.set(requestedKey, sequence)
-        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", sequence })
+        return Promise.resolve({ kind: "sharedWorker", generation: "test-worker", workerEpoch: 1, sequence })
       }
     }
   })

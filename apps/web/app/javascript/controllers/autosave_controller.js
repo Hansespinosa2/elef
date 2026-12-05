@@ -70,9 +70,22 @@ function newWorkDraftExpired(record, now = Date.now()) {
 function compareDraftOperationOrder(left, right) {
   if (!left || !right) return null
   if (left.kind === "sharedWorker" && right.kind === "sharedWorker") {
-    if (!left.generation || left.generation !== right.generation) return null
+    const leftEpoch = left.workerEpoch
+    const rightEpoch = right.workerEpoch
+    const hasLeftEpoch = Number.isSafeInteger(leftEpoch) && leftEpoch > 0
+    const hasRightEpoch = Number.isSafeInteger(rightEpoch) && rightEpoch > 0
+    if (hasLeftEpoch || hasRightEpoch) {
+      if (!hasLeftEpoch) return -1
+      if (!hasRightEpoch) return 1
+      if (leftEpoch !== rightEpoch) return leftEpoch - rightEpoch
+      if (left.generation !== right.generation) return null
+    } else if (!left.generation || left.generation !== right.generation) {
+      return null
+    }
   } else if (left.kind === "localStorage" && right.kind === "localStorage") {
-    if (!left.generation || left.generation !== right.generation) return null
+    // Older drafts had no generation. Their per-key sequence remains ordered
+    // by the retained localStorage counter while it is migrated.
+    if (left.generation && right.generation && left.generation !== right.generation) return null
   } else if ((left.kind === "indexedDB" || left.kind === "indexedDBLocked") &&
     (right.kind === "indexedDB" || right.kind === "indexedDBLocked")) {
     // Both names use the same per-key IndexedDB sequence record.
@@ -98,11 +111,15 @@ function compareDraftOperationOrder(left, right) {
 function draftWriteIsFenced(operationOrder, fence) {
   if (!fence) return false
   if (!operationOrder) return true
+  if (operationOrder.kind === "sharedWorker" && fence.kind === "sharedWorker" &&
+    operationOrder.generation !== fence.generation) return true
   const comparison = compareDraftOperationOrder(operationOrder, fence)
   return comparison === null || comparison <= 0
 }
 
 function draftOperationIsAfterFence(operationOrder, fence) {
+  if (operationOrder?.kind === "sharedWorker" && fence?.kind === "sharedWorker" &&
+    operationOrder.generation !== fence.generation) return false
   const comparison = compareDraftOperationOrder(operationOrder, fence)
   return comparison !== null && comparison > 0
 }
@@ -2261,14 +2278,19 @@ export default class extends Controller {
   reserveDraftOperationOrder(key, databasePromise = this.database) {
     return reserveSharedDraftOperationOrder(key)
       .catch(() => null)
-      .then(sharedOrder => sharedOrder
-        ? {
+      .then(sharedOrder => {
+        const workerEpoch = Number(sharedOrder?.workerEpoch)
+        if (sharedOrder && Number.isSafeInteger(workerEpoch) && workerEpoch > 0) {
+          return {
             ...sharedOrder,
+            workerEpoch,
             reservedAt: Number.isFinite(Number(sharedOrder.reservedAt))
               ? Number(sharedOrder.reservedAt)
               : Date.now()
           }
-        : this.reserveFallbackDraftOperationOrder(key, databasePromise))
+        }
+        return this.reserveFallbackDraftOperationOrder(key, databasePromise)
+      })
   }
 
   async withFallbackDraftWriteLock(
