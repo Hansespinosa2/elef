@@ -18,8 +18,6 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   if (state.readOnly || state.selection.ranges.length !== 1) return null
 
   const { from, to, anchor, head } = state.selection.main
-  const caretLine = state.doc.lineAt(from)
-  if (/^(?:[ \t]*>[ \t]?)*[ \t]*[-+*][ \t]+/.test(caretLine.text)) return null
   // The parser usually has the visible text ready. Give it a small margin
   // beyond the selection so a list cut off at the parse boundary stays intact.
   const parsed = syntaxTree(state)
@@ -29,24 +27,31 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   // line move could separate a marker from its continuation.
   if (!tree) return state.facet(language) ? state.update() : null
 
-  const itemAt = (position: number, side: -1 | 1) => {
+  // Keep nested code and unordered items from falling through to an enclosing ordered item.
+  type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked" } | { kind: "none" }
+  const itemAt = (position: number, side: -1 | 1): ItemLookup => {
     const line = state.doc.lineAt(position)
-    if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return null
+    if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return { kind: "none" }
     if (side > 0) {
       // Resolve an indentation caret against the marker on its own line.
       const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
       position = Math.max(position, line.from + markerStart)
     }
     for (let item: MarkdownNode | null = tree.resolve(position, side); item; item = item.parent) {
-      if (item.name === "FencedCode" || item.name === "CodeBlock") return null
-      if (item.name === "ListItem") return item.parent?.name === "OrderedList" ? item : null
+      if (item.name === "FencedCode" || item.name === "CodeBlock") return { kind: "blocked" }
+      if (item.name === "ListItem") {
+        return item.parent?.name === "OrderedList" ? { kind: "item", item } : { kind: "blocked" }
+      }
     }
-    return null
+    return { kind: "none" }
   }
 
-  const first = itemAt(from, 1) ?? itemAt(from, -1)
+  const forward = itemAt(from, 1)
+  const firstLookup = forward.kind === "none" ? itemAt(from, -1) : forward
+  const first = firstLookup.kind === "item" ? firstLookup.item : null
   const end = to > from && state.doc.lineAt(to).from === to ? to - 1 : to
-  const last = to === from ? first : itemAt(end, -1)
+  const lastLookup = to === from ? firstLookup : itemAt(end, -1)
+  const last = lastLookup.kind === "item" ? lastLookup.item : null
   if (!first || !last || first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to) return null
 
   const before = direction < 0 ? siblingItem(first, -1) : first

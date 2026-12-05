@@ -59,6 +59,12 @@ test("nested ordered items keep their own markers and the enclosing quote", () =
     "> - 1. Bravo\n>   2. Alpha\n> - Tail")
 })
 
+test("an ordered item nested in an unordered list remains movable", () => {
+  const doc = "> - 1. Alpha\n>   2. Bravo\n> - Tail"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString(),
+    "> - 1. Bravo\n>   2. Alpha\n> - Tail")
+})
+
 test("repeated markers stay repeated, and the shortcut does not cross into a separate list", () => {
   const doc = "1. Alpha\n1. Bravo\n\n1) Charlie"
   assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(), "1. Bravo\n1. Alpha\n\n1) Charlie")
@@ -118,6 +124,12 @@ test("a caret in nested indentation moves the nested item", () => {
 test("a caret on a nested unordered item does not move its ordered parent", () => {
   const doc = "1. Parent\n   - Alpha\n   - Bravo\n2. Tail"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("- Alpha")), 1)
+  assert.ok(!move || !move.docChanged)
+})
+
+test("a caret before fenced-code indentation does not move its ordered parent", () => {
+  const doc = "1. Parent\n   ```\n   code\n   ```\n2. Tail"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("   ```")), 1)
   assert.ok(!move || !move.docChanged)
 })
 
