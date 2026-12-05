@@ -5,7 +5,20 @@ import { measurePaintedAction } from "./performance_measurement.js"
 import { createRequestGuard } from "./request_identity.js"
 import { createInertBlocker } from "../input_blocker.js"
 import { createWorkSession, createTitleSaveFlow, setupAppToolbar, CREATE_WORK_EVENT, chordDisplay, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, shortcutById } from "@elef/client"
-import type { ExportMenuHandle, ExportMenuProps, GraphController, LibraryPaletteCommand } from "@elef/client"
+import type {
+  ElefShell,
+  ExportMenuHandle,
+  ExportMenuProps,
+  GraphController,
+  GraphData,
+  GraphNodeData,
+  LibraryPaletteCommand,
+  NoticeTone,
+  SessionSnapshotNotification,
+  SessionStatus,
+  VimEditorBridge,
+  WorkSession
+} from "@elef/client"
 import type { WorkId } from "@elef/contracts"
 import { createCodeMirrorBinding } from "./editor_binding.js"
 import { followHeadingTitleAfterSave } from "./follow_heading_title.js"
@@ -14,7 +27,27 @@ import { createRendererClient } from "./renderer_worker_client.js"
 import { applyDesktopFeatureFlags } from "./feature_flags.js"
 import { executeDesktopPrint } from "./print.js"
 import { editorFor, waitForEditorController, presentConflictDialog, configureEditorKind, enableVisualModeFromInstalledPreview, focusOpenedEditor, renderEditorView } from "@elef/editor-runtime"
-import type { DesktopPlatform, FileLibraryStatus, WorkFolder } from "./types.js"
+import type {
+  DesktopLibraryEvent,
+  DesktopLibraryHost,
+  DesktopPlatform,
+  DesktopPresentationEditorHandle,
+  DesktopUpdate,
+  FileLibraryStatus,
+  ImportedWork,
+  WorkFolder
+} from "./types.js"
+
+type WorkSessionController = ReturnType<typeof createWorkSession>
+type SessionSaveConflict = NonNullable<WorkSessionController["conflict"]>
+
+function errorRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null ? value as Record<string, unknown> : null
+}
+
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
+  return typeof value === "object" && value !== null && "then" in value && typeof value.then === "function"
+}
 
 function ensureWorkFolderHash(workFolder: Omit<WorkFolder, "content_hash"> & { content_hash?: string }): WorkFolder {
   workFolder.content_hash ??= ""
@@ -112,8 +145,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   // host queries those client-owned nodes fresh at each use site instead of
   // caching them here.
   const mount = document.querySelector("#library-view-mount") as HTMLElement
-  let shell: any = null
-  let libraryHost: any = null
+  let shell: ElefShell | null = null
+  let libraryHost: DesktopLibraryHost | null = null
 
   const elements = {
     libraryName: document.querySelector("#library-name") as HTMLElement,
@@ -171,9 +204,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     activeWorkFolder = work
     activeWorkSessionToken += 1
   }
-  let presentationEditorHandle: any = null
-  let saveFlow: any = null
-  let sessionStatusKind = "clean"
+  let presentationEditorHandle: DesktopPresentationEditorHandle | null = null
+  let saveFlow: WorkSession | null = null
+  let sessionStatusKind: SessionStatus["kind"] = "clean"
   let lastSourceFile: string | null = null
   let e2eNextSaveDelayMs = 0
   const documentGraphCache = desktopFeatures.documentGraph && documentGraphRuntime
@@ -183,7 +216,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   let processingOpenedFiles = false
   let openFilesRequested = false
   let openFilesWaitingForSave = false
-  let titleFlow: any = null
+  let titleFlow: ReturnType<typeof createTitleSaveFlow> | null = null
   const startupUpdateCheck = createIdleUpdateCheck(
     () => checkForUpdates(false),
     () => !elements.workView.hidden
@@ -195,7 +228,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   // previous dialog's open-time load.
   const authoringHostDialog = document.querySelector("#authoring-dialog") as HTMLDialogElement
   const authoringMount = document.querySelector("#authoring-settings-mount") as HTMLElement
-  let authoringShell: any = null
+  let authoringShell: ElefShell | null = null
   function closeAuthoringSettings(): void {
     if (authoringShell) {
       authoringShell.unmount()
@@ -204,8 +237,13 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     if (authoringHostDialog.open) authoringHostDialog.close()
   }
   async function openAuthoringSettings(): Promise<void> {
+    const host = libraryHost
+    if (!host) {
+      showError({ message: "The library is still loading. Try again in a moment." })
+      return
+    }
     closeAuthoringSettings()
-    authoringShell = await mountElef(authoringMount, libraryHost, {
+    authoringShell = await mountElef(authoringMount, host, {
       initialUrl: "/snippets",
       authoring: {
         transport: platform.authoringTransport,
@@ -226,7 +264,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   // native dialog keeps only host chrome (authoring link, close).
   const settingsHostDialog = elements.settingsDialog
   const settingsMount = document.querySelector("#settings-page-mount") as HTMLElement
-  let settingsShell: any = null
+  let settingsShell: ElefShell | null = null
   function closeSettings(): void {
     if (settingsShell) {
       settingsShell.unmount()
@@ -237,8 +275,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   // Device-local vim preferences live-sync into the open editor through
   // this bridge, preserving the previous controller's behavior (same
   // storage keys, same editor push); the shared page owns the UI.
-  function vimEditorBridge(): any {
-    const editorForVim = () => (document.querySelector(".source-field") as any)?.editorController || null
+  function vimEditorBridge(): VimEditorBridge {
+    const editorForVim = () => editorFor(document.querySelector(".source-field"))
     return {
       setVimEnabled: (enabled: boolean) => editorForVim()?.setVimEnabled(enabled),
       setEscapeKey: (key: string) => editorForVim()?.setEscapeKey(key),
@@ -250,11 +288,12 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   async function showSettings(): Promise<void> {
     try {
       closeSettings()
-      if (libraryHost === null) {
+      const host = libraryHost
+      if (host === null) {
         showError({ message: "The library is still loading. Try again in a moment." })
         return
       }
-      settingsShell = await mountElef(settingsMount, libraryHost, {
+      settingsShell = await mountElef(settingsMount, host, {
         initialUrl: "/settings",
         vimEditorBridge: vimEditorBridge(),
         authoring: {
@@ -278,7 +317,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     }
   }
 
-  const transport = createTransportAdapter({ onConflict: (event: any) => saveFlow?.handleConflict(event) })
+  const transport = createTransportAdapter({ onConflict: event => saveFlow?.handleConflict(event) })
   const sessionTransport = {
     ...transport,
     saveSource: async (id: string, source: string) => {
@@ -320,7 +359,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         onError: showError
       }
     })
-    session.onStatus((status: any) => {
+    session.onStatus(status => {
       sessionStatusKind = status.kind
       elements.restoreDraft.hidden = !session.canRestoreDraft
       if (activeWorkFolder && activeWorkFolder.source_file !== lastSourceFile) {
@@ -332,7 +371,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         queueMicrotask(() => void processOpenedFiles())
       }
     })
-    session.onExternalChange((snapshot: any) => {
+    session.onExternalChange((snapshot: SessionSnapshotNotification) => {
       if (snapshot.removed || !activeWorkFolder) return
       if (activeWorkFolder.source_file === "document.md" &&
           (snapshot.baseline.revision !== activeWorkFolder.content_hash || snapshot.sourceFile !== activeWorkFolder.source_file)) {
@@ -362,7 +401,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     getWork: () => activeWorkFolder,
     getTitle: () => elements.titleInput.value,
     renameWork,
-    onRenamed: (renamed: any) => {
+    onRenamed: renamed => {
       elements.workTitle.textContent = renamed.name
       shellElement<HTMLElement>("#breadcrumb-current").textContent = renamed.name
     },
@@ -373,14 +412,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   const bootstrapStages: StageMeasurement[] = []
   const openStageMeasurements: StageMeasurement[] = []
 
-  function measureStage(start: () => () => void, action: () => any): any {
+  function measureStage<T>(start: () => () => void, action: () => T): T {
     if (!(typeof __ELEF_E2E__ !== "undefined" && __ELEF_E2E__)) return action()
 
     const record = start()
     try {
       const result = action()
-      if (result && typeof result.then === "function") {
-        return result.then((value: any) => { record(); return value }, (error: any) => { record(); throw error })
+      if (isPromiseLike<T>(result)) {
+        return result.then(value => { record(); return value }, error => { record(); throw error }) as T
       }
       record()
       return result
@@ -390,14 +429,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     }
   }
 
-  function measureBootstrapStage(name: string, action: () => any): any {
+  function measureBootstrapStage<T>(name: string, action: () => T): T {
     return measureStage(() => {
       const startedAt = performance.now()
       return () => bootstrapStages.push({ name, milliseconds: performance.now() - startedAt })
     }, action)
   }
 
-  function measureOpenStage(name: string, action: () => any): any {
+  function measureOpenStage<T>(name: string, action: () => T): T {
     return measureStage(() => {
       const startedAt = performance.now()
       return () => recordOpenStage(name, startedAt)
@@ -525,8 +564,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     elements.status.closest(".statusbar")?.classList.toggle("is-save-error", /\b(fail|failed|error|conflict|retrying)\b/i.test(message))
   }
 
-  function showNotice(message: string, tone = "info"): void {
-    shell?.notify(message, tone)
+  function showNotice(message: string, tone: string = "info"): void {
+    const noticeTone: NoticeTone = tone === "warning" || tone === "error" ? tone : "info"
+    shell?.notify(message, noticeTone)
   }
 
   function clearNotice(): void {
@@ -540,8 +580,11 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     document.documentElement.dataset.theme = ["system", "light", "dark"].includes(normalized) ? normalized : "system"
   }
 
-  function showError(error: any): void {
-    const message = typeof error?.message === "string" ? error.message : "The operation could not be completed."
+  function showError(error: unknown): void {
+    const messageValue = errorRecord(error)?.message
+    const message = error instanceof Error
+      ? error.message
+      : typeof messageValue === "string" ? messageValue : "The operation could not be completed."
     setStatus(message)
     showNotice(message, "error")
   }
@@ -573,7 +616,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // sources on every return; the client caches by revision and needs
     // the explicit reload to see them).
     if (libraryShown) {
-      shell.setFilter("all")
+      shell?.setFilter("all")
       void refreshLibrary()
     } else libraryShown = true
     if (updateEnabled) void startupUpdateCheck.resume()
@@ -585,11 +628,11 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     return mount.querySelector<HTMLElement>("[data-library-tab][aria-current='page']")?.dataset.libraryTab ?? "all"
   }
 
-  async function documentGraphData(): Promise<any> {
-    return documentGraphCache?.get() || { nodes: [], edges: [] }
+  async function documentGraphData(): Promise<GraphData> {
+    return documentGraphCache?.get() ?? { nodes: [], edges: [] }
   }
 
-  async function previewDocumentNodes(source: string): Promise<any[]> {
+  async function previewDocumentNodes(source: string): Promise<GraphNodeData[]> {
     if (!desktopFeatures.documentGraph || !source.includes("[[")) return []
     try {
       return (await documentGraphData()).nodes
@@ -636,7 +679,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       workFolders = listedWorkFolders.map(ensureWorkFolderHash)
       documentGraphCache?.invalidate()
       libraryHost?.noteListedWorkFolders(listedWorkFolders)
-      await shell.refresh()
+      await shell?.refresh()
       if (currentFilter() === "documents") await showDocumentGraph()
       setStatus(`${workFolders.length} ${workFolders.length === 1 ? "Work" : "Works"}`)
       clearNotice()
@@ -700,8 +743,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   // library-scoped anyway (editor-scoped actions ride the native menu and
   // editor chrome, exactly as before).
   function desktopPaletteCommands(): LibraryPaletteCommand[] {
+    const navigatorWithUserAgentData = navigator as Navigator & { userAgentData?: { platform?: string } }
     const platform = /Mac|iPhone|iPad|iPod/i.test(
-      ((navigator as any).userAgentData?.platform || navigator.platform || "")
+      (navigatorWithUserAgentData.userAgentData?.platform || navigator.platform || "")
     ) ? "mac" : "other"
     const command = (id: string, run: () => void): LibraryPaletteCommand => {
       const action = shortcutById(id)
@@ -765,7 +809,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
             if (desktopFeatures.documentGraph && (work.source_file === "document.md" || work.source.includes("[["))) {
               try {
                 const graph = await documentGraphData()
-                documentTitles = work.source_file === "document.md" ? graph.nodes.map((node: any) => node.title) : []
+                documentTitles = work.source_file === "document.md"
+                  ? graph.nodes.map(node => node.title).filter((title): title is string => typeof title === "string")
+                  : []
               } catch (_error) {
                 documentTitles = work.source_file === "document.md"
                   ? workFolders.filter(item => item.kind === "document").map(item => item.name) : []
@@ -807,7 +853,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       if (work.id !== id) {
         workFolders = workFolders.map(item => item.id === id ? { ...item, id: work.id } : item)
         documentGraphCache?.invalidate()
-        void shell.refresh()
+        void shell?.refresh()
       }
       // Input remains blocked through the buffer and save-ownership swap, so
       // no stale A buffer can schedule a write for B during installation.
@@ -827,6 +873,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         const editor = await measureOpenStage("editorReady", () => editorFor(elements.editorField)?.editorReady
           ? editorFor(elements.editorField)
           : waitForEditorController(elements.editorField, editorFor))
+        if (!editor) throw new Error("The work editor could not be initialized.")
         measureOpenStage("loadDocument", () => {
           editor.loadDocument(work.source)
           editor.setEditingMode("source", { restoreCaret: false })
@@ -909,18 +956,18 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     }
   }
 
-  async function renameWork(workFolder: WorkFolder, name: string): Promise<any> {
-    if (typeof name !== "string" || name.trim() === workFolder.name) return
+  async function renameWork(workFolder: WorkFolder, name: string): Promise<WorkFolder> {
+    if (typeof name !== "string" || name.trim() === workFolder.name) return workFolder
     const renamed = await fileLibrary.renameWorkFolder(workFolder.id, name.trim())
     if (activeWorkFolder && activeWorkFolder.id === workFolder.id) Object.assign(activeWorkFolder, renamed)
     workFolders = workFolders.map(item => item.id === workFolder.id ? { ...item, ...renamed } : item)
-    await shell.refresh()
+    await shell?.refresh()
     return renamed
   }
 
   // Card rename/delete run inside the client through the host adapter; the
   // host only keeps its editor-side caches consistent and reports status.
-  function handleLibraryEvent(event: any): void {
+  function handleLibraryEvent(event: DesktopLibraryEvent): void {
     if (event.type === "renamed") {
       if (activeWorkFolder && activeWorkFolder.id === event.work.id) {
         Object.assign(activeWorkFolder, { name: event.work.title })
@@ -942,14 +989,15 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     if (currentFilter() === "documents") void showDocumentGraph()
   }
 
-  function showImportConflict(error: any): void {
-    const incoming = error.details?.incoming_name || "This Work"
-    const existing = error.details?.existing_name || "an existing Work"
+  function showImportConflict(error: unknown): void {
+    const details = errorRecord(errorRecord(error)?.details)
+    const incoming = typeof details?.incoming_name === "string" ? details.incoming_name : "This Work"
+    const existing = typeof details?.existing_name === "string" ? details.existing_name : "an existing Work"
     elements.importConflictMessage.textContent = `“${incoming}” has the same identity as “${existing}”.`
     elements.importConflictDialog.showModal()
   }
 
-  async function completeImport(imported: any): Promise<void> {
+  async function completeImport(imported: ImportedWork): Promise<void> {
     if (imported.replaced && activeWorkFolder?.id === imported.work_folder.id) {
       setActiveWorkFolder(null)
       closeSession()
@@ -1017,7 +1065,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     return Boolean(saveFlow?.dirty || titleFlow?.isDirty())
   }
 
-  async function flushSave(options?: any): Promise<boolean> {
+  async function flushSave(options?: { force?: boolean }): Promise<boolean> {
     hasUnsavedChanges()
     if (titleFlow && !(await titleFlow.flush(options))) return false
     if (!saveFlow) return true
@@ -1035,13 +1083,13 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     return "failed"
   }
 
-  function showConflict(conflict: any): void {
+  function showConflict(conflict: SessionSaveConflict): void {
     const dialog = elements.editorForm.querySelector("#conflict-dialog") as HTMLDialogElement
     presentConflictDialog(dialog, {
       message: "The source file changed outside Elef. Choose which version to keep, or edit a merge.",
       localSource: conflict.localSource,
       diskSource: conflict.diskSource,
-      diskSourceFile: conflict.diskSourceFile,
+      ...(conflict.diskSourceFile === undefined ? {} : { diskSourceFile: conflict.diskSourceFile }),
       mergeSource: currentSource()
     })
   }
@@ -1101,7 +1149,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         status.textContent = ""
       }
     } catch (error) {
-      status.textContent = (error as { message?: unknown } | null)?.message as string || "The PowerPoint export failed."
+      status.textContent = String(errorRecord(error)?.message || "The PowerPoint export failed.")
       // Keep the failure diagnosable where the status toast cannot go: the
       // e2e harness cannot read the console, so the stack rides along.
       status.dataset.errorStack = String((error as { stack?: unknown } | null)?.stack ?? error).slice(0, 2000)
@@ -1132,17 +1180,31 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
 
   async function resolveImportConflict(resolution: string): Promise<void> {
     let resolved = false
+    const buttons = [
+      shellElement<HTMLButtonElement>("#import-conflict-replace"),
+      shellElement<HTMLButtonElement>("#import-conflict-keep-both"),
+      shellElement<HTMLButtonElement>("#import-conflict-cancel")
+    ]
+    buttons.forEach(button => { button.disabled = true })
     try {
       await withEditorInputBlocked(async () => {
         if (resolution !== "cancel" && hasUnsavedChanges() && !(await flushSave())) return
-        elements.importConflictDialog.close()
         const imported = await fileLibrary.resolveImportConflict(resolution)
-        if (imported) await completeImport(imported)
-        resolved = true
+        if (imported || resolution === "cancel") elements.importConflictDialog.close()
+        if (imported) {
+          await completeImport(imported)
+          resolved = true
+        } else if (resolution === "cancel") {
+          resolved = true
+        } else if (!elements.importConflictDialog.open) {
+          elements.importConflictDialog.showModal()
+        }
       })
       if (resolved) void processOpenedFiles()
     } catch (error) {
       showError(error)
+    } finally {
+      buttons.forEach(button => { button.disabled = false })
     }
   }
 
@@ -1177,11 +1239,11 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
 
   // The native offer is the only consent prompt. Download in the background;
   // the armed handle makes a quit during preparation wait safely for it.
-  async function armUpdateForQuit(update: any): Promise<void> {
+  async function armUpdateForQuit(update: DesktopUpdate): Promise<void> {
     if (!updateRuntime) return
     let received = 0
     const prepared = await updateRuntime.armPendingUpdate(update, {
-      onProgress: (event: any) => {
+      onProgress: event => {
         if (event.event === "Progress") {
           received += event.data.chunkLength
           const total = event.data.contentLength
@@ -1236,7 +1298,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   // Stimulus "presentation" controller is gone). The mount persists across
   // works on this form; start() re-discovers the live projection slides and
   // preview re-renders resync scaling plus navigation while presenting.
-  let presentationMount: any = null
+  let presentationMount: ReturnType<typeof mountPresentation> | null = null
 
   function presentationStage(): HTMLElement | null {
     return elements.editorForm.querySelector(".presentation-editor-projection") as HTMLElement | null
@@ -1246,7 +1308,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   // present starts from a fresh mount bound to the live projection element.
   let presentationResyncListening = false
 
-  function mountFreshPresentation(): any {
+  function mountFreshPresentation(): ReturnType<typeof mountPresentation> {
     presentationMount?.destroy()
     presentationMount = mountPresentation(elements.editorForm, {
       getStage: presentationStage,
@@ -1330,22 +1392,26 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   }
 
   async function resolveConflictWithDisk(): Promise<void> {
-    if (!await saveFlow.useDiskVersion()) return
+    const session = saveFlow
+    if (!session || !await session.useDiskVersion()) return
     syncSourceLabel()
     const conflictDialog = elements.editorForm.querySelector("#conflict-dialog") as HTMLDialogElement
     conflictDialog.close()
   }
 
   function resolveConflictWithLocal(): void {
-    if (!saveFlow.keepLocalVersion()) return
+    const session = saveFlow
+    if (!session?.keepLocalVersion()) return
     syncSourceLabel()
     const conflictDialog = elements.editorForm.querySelector("#conflict-dialog") as HTMLDialogElement
     conflictDialog.close()
   }
 
   async function resolveConflictWithMerge(): Promise<void> {
+    const session = saveFlow
+    if (!session) return
     const mergedSource = (elements.editorForm.querySelector("#conflict-merge") as HTMLTextAreaElement).value
-    if (!await saveFlow.saveMergedVersion(mergedSource)) return
+    if (!await session.saveMergedVersion(mergedSource)) return
     syncSourceLabel()
     const conflictDialog = elements.editorForm.querySelector("#conflict-dialog") as HTMLDialogElement
     conflictDialog.close()
@@ -1386,7 +1452,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     exportMenu?.update(exportMenuProps())
   }
 
-  async function handleMenuAction(action: string): Promise<any> {
+  async function handleMenuAction(action: string): Promise<unknown> {
     if (document.body.inert && action !== "quit") return
     if (action === "quit") return getCurrentWindow().close()
     if (action === "choose-library") return chooseLibrary()
@@ -1479,6 +1545,10 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   shellElement<HTMLElement>("#import-conflict-replace").addEventListener("click", () => void resolveImportConflict("replace"))
   shellElement<HTMLElement>("#import-conflict-keep-both").addEventListener("click", () => void resolveImportConflict("keep_both"))
   shellElement<HTMLElement>("#import-conflict-cancel").addEventListener("click", () => void resolveImportConflict("cancel"))
+  elements.importConflictDialog.addEventListener("cancel", event => {
+    event.preventDefault()
+    void resolveImportConflict("cancel")
+  })
   elements.editorField.addEventListener("input", () => scheduleSave())
   elements.titleInput.addEventListener("input", () => titleFlow.noteChange())
   const useDiskButton = elements.editorForm.querySelector("#use-disk-version") as HTMLElement
@@ -1568,14 +1638,15 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     }
   })
 
-  void listen("desktop-menu-action", (event: any) => void handleMenuAction(event.payload))
+  void listen("desktop-menu-action", event => void handleMenuAction(event.payload))
   const openedFileListener = listen("desktop-open-elef", () => void processOpenedFiles())
-  async function mountLibrary(status: any): Promise<void> {
+  async function mountLibrary(status: FileLibraryStatus | null): Promise<void> {
     // The desktop writes #library/<filter> hashes on tab switches; boot from
     // the live URL so a reload restores the same filter.
     libraryHost = createLibraryHost(status)
-    const deleteWork = libraryHost.library.deleteWork.bind(libraryHost.library)
-    libraryHost.library.deleteWork = async (workId: WorkId) => {
+    const host = libraryHost
+    const deleteWork = host.library.deleteWork.bind(host.library)
+    host.library.deleteWork = async (workId: WorkId) => {
       const activeSession = activeWorkFolder?.id === workId ? saveFlow : null
       if (!activeSession) return deleteWork(workId)
       return deleteActiveWorkSafely({
@@ -1663,11 +1734,11 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       const removed = await measureBootstrapStage("native-ready-ack", () => fileLibrary.confirmAppReady())
       if ((typeof __ELEF_E2E__ !== "undefined" && __ELEF_E2E__)) window.__elefPerformanceTestHooks?.ready(removed)
       void fileLibrary.pendingOpenedElefCount()
-        .then((count: any) => { if (count) void processOpenedFiles() })
+        .then(count => { if (count) void processOpenedFiles() })
         .catch(showError)
       if (updateEnabled) startupUpdateCheck.schedule(10_000)
     }
-  }).catch((error: any) => {
+  }).catch((error: unknown) => {
     recordBootstrapFailure?.()
     showError(error)
   })
