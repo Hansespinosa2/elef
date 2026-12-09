@@ -568,7 +568,7 @@ test("gap offsets on a concealed marker resolve to the following block", () => {
   assert.equal(eol?.blockId, "b1");
 });
 
-test("document accepts a Vim caret mapped onto concealed Markdown syntax", () => {
+test("document accepts concealed-marker and source-aligned Vim caret mappings", () => {
   const { editor, projection } = mountDocument();
   const block = projection.querySelector<HTMLElement>("[data-editor-block-id='b1']");
   assert.ok(block);
@@ -599,6 +599,20 @@ test("document accepts a Vim caret mapped onto concealed Markdown syntax", () =>
     focusOffset: 0,
   }) } });
   try {
+    assert.equal(editor.projectionSelectionMatchesEngine(), true);
+    const engine = editor.editorController as NonNullable<typeof editor.editorController> & {
+      selectionStart: number;
+      selectionEnd: number;
+      selectionHead: number;
+      selectionRanges: Array<{ anchor: number; head: number }>;
+    };
+    // At a formatting boundary the visible DOM point may stay at the end
+    // of one text node while the source mapper attaches it to the next.
+    engine.selectionStart = 9;
+    engine.selectionEnd = 9;
+    engine.selectionHead = 9;
+    engine.selectionRanges = [{ anchor: 9, head: 9 }];
+    editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 });
     assert.equal(editor.projectionSelectionMatchesEngine(), true);
   } finally {
     if (previous) Object.defineProperty(globalThis, "window", previous);

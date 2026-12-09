@@ -507,7 +507,7 @@ test("presentation distinguishes its Vim range from a stale native projection ra
   mount.destroy();
 });
 
-test("presentation accepts a Vim caret mapped onto concealed Markdown syntax", () => {
+test("presentation accepts concealed-marker and source-aligned Vim caret mappings", () => {
   const { mount, editor, block } = syncFixture();
   editor.vimEnabled = true;
   editor.insertMode = false;
@@ -531,6 +531,13 @@ test("presentation accepts a Vim caret mapped onto concealed Markdown syntax", (
     focusOffset: 0,
   }) as unknown as Selection;
 
+  assert.equal(mount.editor.projectionSelectionMatchesEngine(), true);
+  // At a formatting boundary the visible DOM point may stay at the end
+  // of one text node while the source mapper attaches it to the next.
+  editor.selectionStart = 9;
+  editor.selectionEnd = 9;
+  editor.selectionHead = 9;
+  mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 });
   assert.equal(mount.editor.projectionSelectionMatchesEngine(), true);
   mount.destroy();
 });

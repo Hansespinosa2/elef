@@ -60,6 +60,13 @@ test("nested ordered items keep their own markers and the enclosing quote", () =
     "> - 1. Bravo\n>   2. Alpha\n> - Tail")
 })
 
+test("the ordered-list context includes a caret on a blockquote marker", () => {
+  const doc = "> 1. Alpha\n> 2. Bravo"
+  assert.equal(hasOrderedListItemContext(editor(doc, 0)), true)
+  const nestedDoc = "> 1. Parent\n>    - Child"
+  assert.equal(hasOrderedListItemContext(editor(nestedDoc, nestedDoc.indexOf(">    -"))), true)
+})
+
 test("an ordered item nested in an unordered list remains movable", () => {
   const doc = "> - 1. Alpha\n>   2. Bravo\n> - Tail"
   const expected = "> - 1. Bravo\n>   2. Alpha\n> - Tail"

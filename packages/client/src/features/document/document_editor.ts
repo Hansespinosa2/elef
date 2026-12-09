@@ -1214,9 +1214,12 @@ export class DocumentEditor {
       const range = editor.selectionRanges?.[0]
       const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
       const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
-      return Boolean(engineAnchor && engineHead &&
+      if (engineAnchor && engineHead &&
         selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
-        selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset)
+        selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return true
+      const caret = this.captureCaret()
+      return Boolean(selection.isCollapsed && editor.selectionStart === editor.selectionEnd &&
+        caret && editor.selectionStart === caret.sourceOffset)
     }
     if (!selection?.isCollapsed) return false
     const caret = this.captureCaret()

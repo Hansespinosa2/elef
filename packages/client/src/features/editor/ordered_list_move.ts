@@ -5,6 +5,7 @@ import { keymap } from "@codemirror/view"
 import type { Command } from "@codemirror/view"
 
 type MarkdownNode = ReturnType<ReturnType<typeof syntaxTree>["resolve"]>
+type MarkdownTree = ReturnType<typeof syntaxTree>
 type OrderedListMoveView = {
   state: EditorState
   dispatch(transaction: Transaction): void
@@ -16,6 +17,28 @@ function siblingItem(item: MarkdownNode, direction: -1 | 1): MarkdownNode | null
     sibling = direction < 0 ? sibling.prevSibling : sibling.nextSibling
   }
   return sibling
+}
+
+function orderedItemAtNestedPrefix(
+  state: EditorState,
+  tree: MarkdownTree,
+  line: { from: number; to: number },
+  start: number
+): MarkdownNode | null {
+  let position = start
+  while (position < line.to) {
+    let mark: MarkdownNode | null = tree.resolve(position, 1)
+    while (mark && mark.name !== "ListMark") mark = mark.parent
+    if (!mark || mark.parent?.name !== "ListItem") return null
+    const item = mark.parent
+    if (item.parent?.name === "OrderedList") return item
+    if (item.parent?.name !== "BulletList") return null
+    position = mark.to
+    const padding = /^[ \t]+/.exec(state.doc.sliceString(position, line.to))?.[0]
+    if (!padding) return null
+    position += padding.length
+  }
+  return null
 }
 
 export function hasOrderedListItemContext(state: EditorState): boolean {
@@ -30,6 +53,20 @@ export function hasOrderedListItemContext(state: EditorState): boolean {
   if (!tree || tree.length < to) return Boolean(state.facet(language))
   const positions = from === to ? [head] : [head, from, to - 1]
   for (const position of positions) {
+    const line = state.doc.lineAt(position)
+    if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) continue
+    const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
+    if (position <= line.from + markerStart) {
+      const prefixPosition = line.from + markerStart
+      if (orderedItemAtNestedPrefix(state, tree, line, prefixPosition)) return true
+      for (let node: MarkdownNode | null = tree.resolve(prefixPosition, 1); node; node = node.parent) {
+        if (node.name === "FencedCode" || node.name === "CodeBlock") break
+        if (node.name === "ListItem") {
+          if (node.parent?.name === "OrderedList" || insideOrderedList(node)) return true
+          break
+        }
+      }
+    }
     for (let node: MarkdownNode | null = tree.resolve(position, position === to - 1 && from !== to ? -1 : 1); node; node = node.parent) {
       if (node.name === "FencedCode" || node.name === "CodeBlock") break
       if (node.name === "ListItem") {
@@ -63,22 +100,6 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
 
   // Keep nested code and unordered items from falling through to an enclosing ordered item.
   type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked"; consume: boolean } | { kind: "none" }
-  const orderedItemAtNestedPrefix = (line: { from: number; to: number }, start: number): MarkdownNode | null => {
-    let position = start
-    while (position < line.to) {
-      let mark: MarkdownNode | null = tree.resolve(position, 1)
-      while (mark && mark.name !== "ListMark") mark = mark.parent
-      if (!mark || mark.parent?.name !== "ListItem") return null
-      const item = mark.parent
-      if (item.parent?.name === "OrderedList") return item
-      if (item.parent?.name !== "BulletList") return null
-      position = mark.to
-      const padding = /^[ \t]+/.exec(state.doc.sliceString(position, line.to))?.[0]
-      if (!padding) return null
-      position += padding.length
-    }
-    return null
-  }
   const itemAt = (position: number, side: -1 | 1): ItemLookup => {
     const line = state.doc.lineAt(position)
     if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return { kind: "none" }
@@ -88,7 +109,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       // same-line nested list would incorrectly resolve to its outer item.
       const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
       if (position <= line.from + markerStart) {
-        const wrappedItem = orderedItemAtNestedPrefix(line, line.from + markerStart)
+        const wrappedItem = orderedItemAtNestedPrefix(state, tree, line, line.from + markerStart)
         if (wrappedItem) return { kind: "item", item: wrappedItem }
         position = line.from + markerStart
       }
