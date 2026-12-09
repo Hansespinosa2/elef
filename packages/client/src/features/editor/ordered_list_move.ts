@@ -5,6 +5,10 @@ import { keymap } from "@codemirror/view"
 import type { Command } from "@codemirror/view"
 
 type MarkdownNode = ReturnType<ReturnType<typeof syntaxTree>["resolve"]>
+type OrderedListMoveView = {
+  state: EditorState
+  dispatch(transaction: Transaction): void
+}
 
 function siblingItem(item: MarkdownNode, direction: -1 | 1): MarkdownNode | null {
   let sibling = direction < 0 ? item.prevSibling : item.nextSibling
@@ -12,6 +16,36 @@ function siblingItem(item: MarkdownNode, direction: -1 | 1): MarkdownNode | null
     sibling = direction < 0 ? sibling.prevSibling : sibling.nextSibling
   }
   return sibling
+}
+
+export function hasOrderedListItemContext(state: EditorState): boolean {
+  if (state.selection.ranges.length !== 1) return false
+  const { from, to, head } = state.selection.main
+  const parsed = syntaxTree(state)
+  const target = Math.min(state.doc.length, to + 2048)
+  const tree = parsed.length >= target ? parsed : ensureSyntaxTree(state, target)
+  // An incomplete Markdown parse cannot distinguish an ordered-list item
+  // from nearby source. Route the shortcut to the shared keymap so its
+  // move command can consume the key without moving a presentation block.
+  if (!tree || tree.length < to) return Boolean(state.facet(language))
+  const positions = from === to ? [head] : [head, from, to - 1]
+  for (const position of positions) {
+    for (let node: MarkdownNode | null = tree.resolve(position, position === to - 1 && from !== to ? -1 : 1); node; node = node.parent) {
+      if (node.name === "FencedCode" || node.name === "CodeBlock") break
+      if (node.name === "ListItem") {
+        if (node.parent?.name === "OrderedList" || insideOrderedList(node)) return true
+        break
+      }
+    }
+  }
+  return false
+}
+
+function insideOrderedList(node: MarkdownNode): boolean {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.name === "OrderedList") return true
+  }
+  return false
 }
 
 export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Transaction | null {
@@ -28,7 +62,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   if (!tree) return state.facet(language) ? state.update() : null
 
   // Keep nested code and unordered items from falling through to an enclosing ordered item.
-  type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked" } | { kind: "none" }
+  type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked"; consume: boolean } | { kind: "none" }
   const orderedItemAtNestedPrefix = (line: { from: number; to: number }, start: number): MarkdownNode | null => {
     let position = start
     while (position < line.to) {
@@ -49,16 +83,22 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     const line = state.doc.lineAt(position)
     if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return { kind: "none" }
     if (side > 0) {
-      // Resolve an indentation caret against the marker on its own line.
+      // Resolve the actual caret first. Only use the line prefix when the
+      // caret is still in indentation or a quote/list marker; otherwise a
+      // same-line nested list would incorrectly resolve to its outer item.
       const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
-      const wrappedItem = orderedItemAtNestedPrefix(line, line.from + markerStart)
-      if (wrappedItem) return { kind: "item", item: wrappedItem }
-      position = Math.max(position, line.from + markerStart)
+      if (position <= line.from + markerStart) {
+        const wrappedItem = orderedItemAtNestedPrefix(line, line.from + markerStart)
+        if (wrappedItem) return { kind: "item", item: wrappedItem }
+        position = line.from + markerStart
+      }
     }
     for (let item: MarkdownNode | null = tree.resolve(position, side); item; item = item.parent) {
-      if (item.name === "FencedCode" || item.name === "CodeBlock") return { kind: "blocked" }
+      if (item.name === "FencedCode" || item.name === "CodeBlock") return { kind: "blocked", consume: false }
       if (item.name === "ListItem") {
-        return item.parent?.name === "OrderedList" ? { kind: "item", item } : { kind: "blocked" }
+        return item.parent?.name === "OrderedList"
+          ? { kind: "item", item }
+          : { kind: "blocked", consume: insideOrderedList(item) }
       }
     }
     return { kind: "none" }
@@ -70,7 +110,11 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   const end = to > from && state.doc.lineAt(to).from === to ? to - 1 : to
   const lastLookup = to === from ? firstLookup : itemAt(end, -1)
   const last = lastLookup.kind === "item" ? lastLookup.item : null
-  if (!first || !last || first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to) return null
+  if (!first || !last || first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to) {
+    return firstLookup.kind === "blocked" && firstLookup.consume || lastLookup.kind === "blocked" && lastLookup.consume
+      ? state.update()
+      : null
+  }
 
   const before = direction < 0 ? siblingItem(first, -1) : first
   const after = direction > 0 ? siblingItem(last, 1) : last
@@ -177,19 +221,30 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
           const prefixWidth = countColumn(line.text.slice(0, quoteEnd), 4)
           const width = countColumn(line.text.slice(0, end), 4) - prefixWidth
           if (width >= oldStart) {
-            // Replace only the indentation consumed by the container. A code
-            // block can contain significant whitespace after that boundary.
+            const node = tree.resolve(line.from + end, end === line.length ? -1 : 1)
+            const code = enclosingCode(node)
+            if (code) {
+              const replacement = codeIndentReplacement(
+                state, code, line, quoteEnd, end, quoteDepth, prefixWidth, oldStart, newStart
+              )
+              if (!replacement) return state.update()
+              indentChanges.push({
+                from: replacement.from - entry.marker.to,
+                to: replacement.to - entry.marker.to,
+                insert: replacement.insert
+              })
+              continue
+            }
             let structuralEnd = quoteEnd
             let structuralWidth = 0
             while (structuralWidth < oldStart) {
               structuralEnd++
               structuralWidth = countColumn(line.text.slice(0, structuralEnd), 4) - prefixWidth
             }
-            // Expand tabs that affect Markdown indentation. Inside a fence,
-            // tabs after the item's indent are part of the code itself.
+            // Tabs that contribute to Markdown indentation must become
+            // spaces when a move changes the tab-stop alignment.
             if ((newStart - oldStart) % 4 !== 0 &&
-                line.text.slice(structuralEnd, end).includes("\t") &&
-                !isCodeContent(state, tree.resolve(line.from + end, end === line.length ? -1 : 1), number)) {
+                line.text.slice(structuralEnd, end).includes("\t")) {
               structuralEnd = end
               structuralWidth = width
             }
@@ -241,7 +296,8 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       let following = slot.item.parent?.nextSibling
       while (following?.name === "QuoteMark") following = following.nextSibling
       const lastLine = state.doc.lineAt(slot.end)
-      if (following?.name === "Paragraph" && state.doc.lineAt(following.from).number === lastLine.number + 1) {
+      if ((following?.name === "Paragraph" || following?.name === "SetextHeading1" || following?.name === "SetextHeading2") &&
+          state.doc.lineAt(following.from).number === lastLine.number + 1) {
         // A paragraph following the list could become a lazy continuation
         // after a heading or another non-paragraph item moves away.
         const quoteEnd = slotPrefix.lastIndexOf(">") + 1
@@ -277,6 +333,74 @@ function leadingWhitespace(text: string): string {
   return /^[ \t]*/.exec(text)?.[0] ?? ""
 }
 
+function enclosingCode(node: MarkdownNode): MarkdownNode | null {
+  for (let current: MarkdownNode | null = node; current; current = current.parent) {
+    if (current.name === "FencedCode" || current.name === "CodeBlock") return current
+  }
+  return null
+}
+
+function indentationPayload(text: string, startColumn: number, consumedColumn: number): string {
+  let column = startColumn
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index]
+    if (column >= consumedColumn) return text.slice(index)
+    const next = character === "\t" ? column + 4 - column % 4 : column + 1
+    if (next > consumedColumn) {
+      return character === "\t" ? " ".repeat(next - consumedColumn) + text.slice(index + 1) : text.slice(index)
+    }
+    column = next
+  }
+  return ""
+}
+
+function codeIndentReplacement(
+  state: EditorState,
+  code: MarkdownNode,
+  line: { from: number; number: number; text: string },
+  quoteEnd: number,
+  indentEnd: number,
+  quoteDepth: number,
+  prefixWidth: number,
+  oldStart: number,
+  newStart: number
+): { from: number; to: number; insert: string } | null {
+  const indent = line.text.slice(quoteEnd, indentEnd)
+  const delta = newStart - oldStart
+  if (code.name === "CodeBlock") {
+    const consumed = prefixWidth + oldStart + 4
+    const payload = indentationPayload(indent, prefixWidth, consumed)
+    return { from: line.from + quoteEnd, to: line.from + indentEnd, insert: " ".repeat(newStart + 4) + payload }
+  }
+
+  let openingMark: MarkdownNode | null = null
+  for (let child = code.firstChild; child; child = child.nextSibling) {
+    if (child.name === "CodeMark") { openingMark = child; break }
+  }
+  if (!openingMark) return null
+  const openingLine = state.doc.lineAt(openingMark.from)
+  const openingQuoteEnd = afterQuotes(openingLine.text, quoteDepth)
+  if (openingQuoteEnd === null) return null
+  const openingMarkerOffset = openingMark.from - openingLine.from
+  const openingPrefixWidth = countColumn(openingLine.text.slice(0, openingQuoteEnd), 4)
+  const fenceIndent = countColumn(openingLine.text.slice(0, openingMarkerOffset), 4) - openingPrefixWidth
+  const marksThisLine = [...code.getChildren("CodeMark")].some(mark => state.doc.lineAt(mark.from).number === line.number)
+  const currentIndentWidth = countColumn(line.text.slice(0, indentEnd), 4) - prefixWidth
+  if (marksThisLine) {
+    return {
+      from: line.from + quoteEnd,
+      to: line.from + indentEnd,
+      insert: " ".repeat(Math.max(0, currentIndentWidth + delta))
+    }
+  }
+  const payload = indentationPayload(indent, prefixWidth, prefixWidth + fenceIndent)
+  return {
+    from: line.from + quoteEnd,
+    to: line.from + indentEnd,
+    insert: " ".repeat(Math.max(0, fenceIndent + delta)) + payload
+  }
+}
+
 function isCodeContent(state: EditorState, node: MarkdownNode, lineNumber: number): boolean {
   for (let parent: MarkdownNode | null = node; parent; parent = parent.parent) {
     if (parent.name === "FencedCode") {
@@ -302,13 +426,15 @@ function afterQuotes(line: string, depth: number): number | null {
   return offset
 }
 
+export function runOrderedListMove(view: OrderedListMoveView, direction: -1 | 1): boolean {
+  const transaction = moveOrderedListItems(view.state, direction)
+  if (!transaction) return false
+  view.dispatch(transaction)
+  return true
+}
+
 function move(direction: -1 | 1): Command {
-  return (view) => {
-    const transaction = moveOrderedListItems(view.state, direction)
-    if (!transaction) return false
-    view.dispatch(transaction)
-    return true
-  }
+  return view => runOrderedListMove(view, direction)
 }
 
 export const orderedListMoveKeymap = Prec.high(keymap.of([

@@ -32,6 +32,7 @@ export interface ProjectionKeyEditor {
   setSelectionRange(anchor: number, head?: number): void
   handleVimKey(event: ProjectionKeyEventLike): boolean
   runKeymap(event: ProjectionKeyEventLike): boolean
+  hasOrderedListMoveContext?(): boolean
 }
 
 export interface ProjectionKeyHost {
@@ -45,11 +46,18 @@ export interface ProjectionKeyHost {
   refreshVimNormalCaret?(): void
   restoreSelections?(): void
   syncEngineSelectionFromCaret?(): void
+  hasProjectionRangeSelection?(): boolean
+  projectionSelectionMatchesEngine?(): boolean
   regionRangeForBlock?(blockId: string | null): { start: number; end: number } | null
 }
 
 function hasModifier(event: ProjectionKeyEventLike): boolean {
   return event.altKey || event.ctrlKey || event.metaKey
+}
+
+function isOrderedListMove(event: ProjectionKeyEventLike): boolean {
+  return event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+    (event.key === "ArrowUp" || event.key === "ArrowDown")
 }
 
 // Ctrl/Command-C must reach the browser even when the Vim layer would
@@ -171,6 +179,11 @@ export function routeProjectionVimKey(
   if (!editor || !editor.vimEnabled) return false
   if ((blockElement as HTMLElement).contentEditable !== "true") return false
   if (event.isComposing || isClipboardCopy(event)) return false
+  const orderedListMove = isOrderedListMove(event)
+  if (orderedListMove && host.hasProjectionRangeSelection?.()) {
+    event.preventDefault()
+    return true
+  }
   const modified = hasModifier(event)
   if (editor.insertMode && event.key !== "Escape" && !modified) return false
   if (host.pendingProjectionEdits?.size) host.flushPendingProjectionEdits()
@@ -178,6 +191,10 @@ export function routeProjectionVimKey(
   // first, or motions replay from a stale head and land apparently at
   // random. Visual ranges stay engine-owned (the sync skips them).
   host.syncEngineSelectionFromCaret?.()
+  if (orderedListMove && host.projectionSelectionMatchesEngine?.() === false) {
+    event.preventDefault()
+    return true
+  }
   const valueBefore = editor.value
   const headBefore = editor.selectionHead
   if (!editor.handleVimKey(event)) {
@@ -210,6 +227,17 @@ export function routeProjectionKeymapKey(
   const multipleEdit = editor.selectionRangeCount > 1 && ["Backspace", "Delete", "Enter"].includes(event.key)
   if (!modified && event.key !== "Tab" && !multipleEdit) return false
   if (host.pendingProjectionEdits?.size) host.flushPendingProjectionEdits()
+  if (isOrderedListMove(event)) {
+    if (host.hasProjectionRangeSelection?.()) {
+      event.preventDefault()
+      return true
+    }
+    host.syncEngineSelectionFromCaret?.()
+    if (host.projectionSelectionMatchesEngine?.() === false) {
+      event.preventDefault()
+      return true
+    }
+  }
   const valueBefore = editor.value
   const headBefore = editor.selectionHead
   if (!editor.runKeymap(event)) return false

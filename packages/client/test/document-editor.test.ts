@@ -568,6 +568,44 @@ test("gap offsets on a concealed marker resolve to the following block", () => {
   assert.equal(eol?.blockId, "b1");
 });
 
+test("document accepts a Vim caret mapped onto concealed Markdown syntax", () => {
+  const { editor, projection } = mountDocument();
+  const block = projection.querySelector<HTMLElement>("[data-editor-block-id='b1']");
+  assert.ok(block);
+  const text = block.firstChild as unknown as Node;
+  editor.readyEditor = {
+    value: "1. # Heading\n2. Next",
+    selectionStart: 10,
+    selectionEnd: 10,
+    selectionHead: 10,
+    selectionRanges: [{ anchor: 10, head: 10 }],
+    vimEnabled: true,
+    insertMode: false,
+  } as unknown as NonNullable<typeof editor.editorController>;
+  editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 });
+  editor.selectionPointForSourceOffset = (sourceOffset) => ({
+    element: block,
+    node: text,
+    offset: sourceOffset === 10 ? 0 : sourceOffset,
+    visibleOffset: 0,
+    blockId: "b1",
+  });
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { getSelection: () => ({
+    isCollapsed: true,
+    anchorNode: text,
+    anchorOffset: 0,
+    focusNode: text,
+    focusOffset: 0,
+  }) } });
+  try {
+    assert.equal(editor.projectionSelectionMatchesEngine(), true);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
 test("document visual wrapping on an opaque selection prevents default without committing, blurring, or stranding caret restore", () => {
   const { document } = parseHTML(
     `<div id="host" data-editor-mode="visual"><div id="projection">` +

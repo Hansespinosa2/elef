@@ -274,6 +274,62 @@ test("Alt combinations route through the shared keymap", () => {
   assert.deepEqual(host.restored, [[6, "b1"]]);
 });
 
+test("ordered-list moves sync the visible collapsed caret before running the keymap", () => {
+  const editor = stubEditor({ selectionHead: 6 });
+  const host = stubHost(editor) as unknown as ProjectionKeyHost & { order: string[]; block: Element };
+  host.order = [];
+  host.syncEngineSelectionFromCaret = () => {
+    host.order.push("sync");
+    (editor as unknown as { selectionHead: number }).selectionHead = 12;
+  };
+  host.projectionSelectionMatchesEngine = () => {
+    host.order.push("ready");
+    return true;
+  };
+  editor.runKeymap = (event) => {
+    host.order.push("keymap");
+    assert.equal(editor.selectionHead, 12);
+    editor.keymapCalls.push(event.key);
+    return true;
+  };
+
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
+  assert.deepEqual(host.order, ["sync", "ready", "keymap"]);
+});
+
+test("ordered-list moves consume an unmapped native projection range without running the keymap", () => {
+  const editor = stubEditor();
+  const host = stubHost(editor);
+  host.hasProjectionRangeSelection = () => true;
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionKeymapKey(host, event, host.block), true);
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(editor.keymapCalls, []);
+});
+
+test("ordered-list moves consume a collapsed caret that cannot be synced to engine source", () => {
+  const editor = stubEditor();
+  const host = stubHost(editor);
+  host.projectionSelectionMatchesEngine = () => false;
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionKeymapKey(host, event, host.block), true);
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(editor.keymapCalls, []);
+});
+
+test("Vim cannot reorder from a stale engine selection under a native projection range", () => {
+  const editor = stubEditor({ vimEnabled: true, insertMode: false });
+  const host = stubHost(editor);
+  host.hasProjectionRangeSelection = () => true;
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionVimKey(host, event, host.block), true);
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(editor.vimCalls, []);
+});
+
 test("unbound Alt combinations fall through to native input", () => {
   const editor = stubEditor();
   const host = stubHost(editor);

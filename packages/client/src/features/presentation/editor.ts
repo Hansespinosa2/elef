@@ -111,6 +111,7 @@ export interface PresentationEditorSeam {
   setSelectionRange(anchor: number, head?: number): void
   handleVimKey(event: ProjectionKeyEvent): boolean
   runKeymap(event: ProjectionKeyEvent): boolean
+  hasOrderedListMoveContext?(): boolean
 }
 
 export interface ProjectionEvent {
@@ -941,6 +942,49 @@ export class PresentationEditor {
     this.caretSyncEstablished = true
   }
 
+  hasProjectionRangeSelection(): boolean {
+    const editor = this.editorController
+    const selection = this.getSelection()
+    if (!selection || selection.isCollapsed) return false
+    const canvas = this.canvas()
+    if (!canvas) return false
+    const anchor = selection.anchorNode?.nodeType === this.Node.ELEMENT_NODE
+      ? selection.anchorNode as Element
+      : selection.anchorNode?.parentElement
+    const focus = selection.focusNode?.nodeType === this.Node.ELEMENT_NODE
+      ? selection.focusNode as Element
+      : selection.focusNode?.parentElement
+    const insideCanvas = Boolean(anchor && canvas.contains(anchor) || focus && canvas.contains(focus))
+    if (!insideCanvas) return false
+    if (editor?.vimEnabled && !editor.insertMode && editor.selectionStart !== editor.selectionEnd) {
+      const range = editor.selectionRanges?.[0]
+      const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
+      if (engineAnchor && engineHead &&
+          selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
+          selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return false
+    }
+    return true
+  }
+
+  projectionSelectionMatchesEngine(): boolean {
+    const editor = this.editorController
+    if (!editor) return false
+    const selection = this.getSelection()
+    if (!selection) return false
+    if (editor.vimEnabled && !editor.insertMode) {
+      const range = editor.selectionRanges?.[0]
+      const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
+      return Boolean(engineAnchor && engineHead &&
+        selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
+        selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset)
+    }
+    if (!selection?.isCollapsed) return false
+    const caret = this.captureCaret()
+    return Boolean(caret && editor.selectionStart === caret.sourceOffset && editor.selectionEnd === caret.sourceOffset)
+  }
+
   // Routes visual-mode keys through the live Vim machinery when Vim is
   // Shared visual key routing (session/projection_keys); documents and
   // presentations execute identical behavior through these delegates.
@@ -1301,6 +1345,12 @@ export class PresentationEditor {
   moveBlockWithKeyboard(event: ProjectionKeyEvent): boolean {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false
+    if (this.hasProjectionRangeSelection()) {
+      event.preventDefault()
+      return true
+    }
+    this.syncEngineSelectionFromCaret()
+    if (this.editorController?.hasOrderedListMoveContext?.()) return false
     const caret = this.captureCaret()
     const located = caret && this.locateBlock(caret.blockId)
     // Placeless keys stay with the engine; inside a block Alt always means

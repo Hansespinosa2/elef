@@ -48,7 +48,7 @@ interface SourceChange extends MediaInsertRange {
 import { snippetStopsField } from "./snippet_stops.js"
 import { editorTabKeymap } from "./tab_keymap.js"
 import { markdownSelectionWrapping } from "./markdown_wrap.js"
-import { orderedListMoveKeymap } from "./ordered_list_move.js"
+import { hasOrderedListItemContext, orderedListMoveKeymap } from "./ordered_list_move.js"
 import { editorLineNumbers } from "./line_numbers.js"
 import {
   caretAfterInsert,
@@ -618,6 +618,10 @@ export class EditorEngine {
   }): boolean {
     if (this.destroyed || !this.view) return false
     return runScopeHandlers(this.view, event as KeyboardEvent, "editor")
+  }
+
+  hasOrderedListMoveContext(): boolean {
+    return !this.destroyed && Boolean(this.view) && hasOrderedListItemContext(this.view.state)
   }
 
   get projectionPanelFocused(): boolean {

@@ -1180,6 +1180,49 @@ export class DocumentEditor {
     this.caretSyncEstablished = true
   }
 
+  hasProjectionRangeSelection(): boolean {
+    const editor = this.editorController
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed) return false
+    const root = this.projectionTarget
+    if (!root) return false
+    const anchor = selection.anchorNode?.nodeType === 1
+      ? selection.anchorNode as Element
+      : selection.anchorNode?.parentElement
+    const focus = selection.focusNode?.nodeType === 1
+      ? selection.focusNode as Element
+      : selection.focusNode?.parentElement
+    const insideProjection = Boolean(anchor && root.contains(anchor) || focus && root.contains(focus))
+    if (!insideProjection) return false
+    if (editor?.vimEnabled && !editor.insertMode && editor.selectionStart !== editor.selectionEnd) {
+      const range = editor.selectionRanges?.[0]
+      const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
+      if (engineAnchor && engineHead &&
+          selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
+          selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return false
+    }
+    return true
+  }
+
+  projectionSelectionMatchesEngine(): boolean {
+    const editor = this.editorController
+    if (!editor) return false
+    const selection = window.getSelection()
+    if (!selection) return false
+    if (editor.vimEnabled && !editor.insertMode) {
+      const range = editor.selectionRanges?.[0]
+      const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
+      return Boolean(engineAnchor && engineHead &&
+        selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
+        selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset)
+    }
+    if (!selection?.isCollapsed) return false
+    const caret = this.captureCaret()
+    return Boolean(caret && editor.selectionStart === caret.sourceOffset && editor.selectionEnd === caret.sourceOffset)
+  }
+
   blockMarkdown(blockElement: Element, region: DocumentEditorRegion, block: DocumentEditorBlock, source: string): { markdown: string; kind: string; start: number; end: number } {
     const { start, end } = region.content_range
     const sourceMarkdown = source.slice(start, end)

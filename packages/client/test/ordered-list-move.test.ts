@@ -4,9 +4,10 @@ import { history, undo } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
 import { syntaxTree } from "@codemirror/language"
 import { EditorState } from "@codemirror/state"
+import type { Transaction } from "@codemirror/state"
 import { renderMarkdownBlock } from "@elef/renderer/projection"
 import { elefMetadata } from "../src/features/editor/engine.js"
-import { moveOrderedListItems } from "../src/features/editor/ordered_list_move.js"
+import { hasOrderedListItemContext, moveOrderedListItems, runOrderedListMove } from "../src/features/editor/ordered_list_move.js"
 import { elefMath } from "../src/features/editor/source_highlighting.js"
 
 const markdownSupport = markdown({ extensions: [elefMetadata, elefMath] })
@@ -122,10 +123,35 @@ test("a caret in nested indentation moves the nested item", () => {
     "1. Parent\n    1. Bravo\n    2. Alpha\n2. Tail")
 })
 
+test("a caret in same-line nested ordered content moves the inner item", () => {
+  const doc = "1. 1. Alpha\n   2. Bravo\n2. Tail"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString(),
+    "1. 1. Bravo\n   2. Alpha\n2. Tail")
+})
+
 test("a caret on a nested unordered item does not move its ordered parent", () => {
   const doc = "1. Parent\n   - Alpha\n   - Bravo\n2. Tail"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("- Alpha")), 1)
-  assert.ok(!move || !move.docChanged)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+  let changed = true
+  assert.equal(runOrderedListMove({
+    state: editor(doc, doc.indexOf("Alpha")),
+    dispatch(transaction: Transaction) { changed = transaction.docChanged }
+  }, 1), true)
+  assert.equal(changed, false)
+})
+
+test("a same-line nested unordered item cannot fall through to the default line move", () => {
+  const doc = "1. - Bullet\n2. Tail"
+  const original = editor(doc, doc.indexOf("Bullet"))
+  let dispatched = false
+  const consumed = runOrderedListMove({
+    state: original,
+    dispatch(transaction: Transaction) { dispatched = transaction.docChanged },
+  }, 1)
+  assert.equal(consumed, true)
+  assert.equal(dispatched, false)
 })
 
 test("a caret before fenced-code indentation does not move its ordered parent", () => {
@@ -185,6 +211,24 @@ test("literal tabs in indented code survive a change in marker width", () => {
   assert.equal(code(moved), code(doc))
 })
 
+test("tabs in indented-code structural indentation do not change the rendered payload", () => {
+  const doc = "9. First\n\n   \t\ttext\n10. Second"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
+  assert.ok(move)
+  const code = (source: string) => renderMarkdownBlock(source).match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/)?.[1]
+  assert.equal(code(doc), " text\n")
+  assert.equal(code(move.newDoc.toString()), code(doc))
+})
+
+test("tabs contributing to fenced-code indentation do not change the rendered payload", () => {
+  const doc = "9. First\n\n    ```\n   \ttext\n    ```\n10. Second"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
+  assert.ok(move)
+  const code = (source: string) => renderMarkdownBlock(source).match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/)?.[1]
+  assert.equal(code(doc), "text\n")
+  assert.equal(code(move.newDoc.toString()), code(doc))
+})
+
 test("moving a list near the start of a large document uses the parsed list", () => {
   const trailing = "\n\n" + "Some paragraph content.\n\n".repeat(30000)
   const state = editor("1. Alpha\n2. Bravo" + trailing, 3)
@@ -195,6 +239,12 @@ test("reordering preserves a standalone paragraph after a list item heading", ()
   const doc = "1. Alpha\n2. # Bravo\nOutside"
   assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(),
     "1. # Bravo\n2. Alpha\n\nOutside")
+})
+
+test("a following setext heading stays outside the reordered list", () => {
+  const doc = "1. Alpha\n2. # Bravo\nOutside\n---"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString(),
+    "1. # Bravo\n2. Alpha\n\nOutside\n---")
 })
 
 test("trailing spaces on an empty marker do not count as structural padding", () => {
@@ -228,5 +278,6 @@ test("an unfinished Markdown parse cannot fall through to a raw line move", ({ m
   const caret = doc.indexOf("continuation")
   const state = editor(doc, caret)
   assert.ok(syntaxTree(state).length < caret)
+  assert.equal(hasOrderedListItemContext(state), true)
   assert.equal(moveOrderedListItems(state, 1)?.docChanged, false)
 })
