@@ -828,14 +828,37 @@ test("a native visual range consumes Alt movement instead of moving a presentati
   mount.destroy();
 });
 
+test("presentation multi-cursors in an ordered list consume Alt before caret sync or block movement", () => {
+  const { mount, editor, block } = syncFixture();
+  editor.selectionRangeCount = 2;
+  (editor as unknown as { hasOrderedListMoveContext: () => boolean }).hasOrderedListMoveContext = () => true;
+  let syncs = 0;
+  mount.editor.syncEngineSelectionFromCaret = () => { syncs += 1; };
+  const moved: number[] = [];
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(syncs, 0);
+  assert.deepEqual(moved, []);
+  mount.destroy();
+});
+
 test("a native text range outside an ordered list still moves its presentation block", () => {
   const { mount, editor, block } = syncFixture({ collapsed: false });
+  editor.vimEnabled = true;
+  editor.insertMode = false;
   (editor as unknown as {
     hasOrderedListMoveContext: () => boolean;
     hasOrderedListMoveContextAt: (sourceOffset: number) => boolean;
+    hasOrderedListMoveContextInRange: (from: number, to: number) => boolean;
   }).hasOrderedListMoveContext = () => true;
   (editor as unknown as { hasOrderedListMoveContextAt: (sourceOffset: number) => boolean })
     .hasOrderedListMoveContextAt = () => false;
+  (editor as unknown as { hasOrderedListMoveContextInRange: (from: number, to: number) => boolean })
+    .hasOrderedListMoveContextInRange = () => false;
   mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 12 });
   mount.editor.locateBlock = () => ({ block: { id: "b1", range: { start: 0, end: 1 } }, slideIndex: 0 });
   const moved: number[] = [];
@@ -862,10 +885,16 @@ test("a native range crossing an ordered list consumes Alt movement in either di
       focusOffset,
     }) as unknown as Selection;
     mount.editor.deps.visibleOffsetAtPoint = (_block, _node, offset) => offset;
-    (editor as unknown as { hasOrderedListMoveContext: () => boolean; hasOrderedListMoveContextAt: (offset: number) => boolean })
+    (editor as unknown as {
+      hasOrderedListMoveContext: () => boolean;
+      hasOrderedListMoveContextAt: (offset: number) => boolean;
+      hasOrderedListMoveContextInRange: (from: number, to: number) => boolean;
+    })
       .hasOrderedListMoveContext = () => false;
     (editor as unknown as { hasOrderedListMoveContextAt: (offset: number) => boolean })
-      .hasOrderedListMoveContextAt = (offset) => offset === 9;
+      .hasOrderedListMoveContextAt = () => false;
+    (editor as unknown as { hasOrderedListMoveContextInRange: (from: number, to: number) => boolean })
+      .hasOrderedListMoveContextInRange = (from, to) => Math.min(from, to) === 9 && Math.max(from, to) === 12;
     mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 + focusOffset });
     mount.editor.locateBlock = () => ({ block: { id: "b1", range: { start: 0, end: 1 } }, slideIndex: 0 });
     const moved: number[] = [];

@@ -118,6 +118,7 @@ export interface PresentationEditorSeam {
   runKeymap(event: ProjectionKeyEvent): boolean
   hasOrderedListMoveContext?(): boolean
   hasOrderedListMoveContextAt?(sourceOffset: number): boolean
+  hasOrderedListMoveContextInRange?(from: number, to: number): boolean
 }
 
 export interface ProjectionEvent {
@@ -999,6 +1000,18 @@ export class PresentationEditor {
     return true
   }
 
+  hasProjectionOrderedListMoveContext(): boolean {
+    const editor = this.editorController
+    if (!editor) return false
+    const selection = this.getSelection()
+    const positions = [
+      this.sourceOffsetForNativePoint(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0),
+      this.sourceOffsetForNativePoint(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
+    ].filter((position): position is number => position !== null)
+    if (positions.length !== 2 || !editor.hasOrderedListMoveContextInRange) return true
+    return editor.hasOrderedListMoveContextInRange(positions[0]!, positions[1]!)
+  }
+
   projectionSelectionMatchesEngine(): boolean {
     const editor = this.editorController
     if (!editor) return false
@@ -1380,20 +1393,20 @@ export class PresentationEditor {
   moveBlockWithKeyboard(event: ProjectionKeyEvent): boolean {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false
+    const editor = this.editorController
+    if (editor?.selectionRangeCount && editor.selectionRangeCount > 1) {
+      if (editor.hasOrderedListMoveContext?.()) {
+        event.preventDefault()
+        return true
+      }
+      return false
+    }
     this.syncEngineSelectionFromCaret()
     const caret = this.captureCaret()
-    const editor = this.editorController
     const projectionRange = this.hasProjectionRangeSelection()
     let listContext = false
-    if (projectionRange && editor?.hasOrderedListMoveContextAt) {
-      const selection = this.getSelection()
-      const positions = [
-        this.sourceOffsetForNativePoint(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0),
-        this.sourceOffsetForNativePoint(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
-      ].filter((position): position is number => position !== null)
-      listContext = positions.length
-        ? positions.some((position) => editor.hasOrderedListMoveContextAt?.(position) ?? false)
-        : Boolean(editor.hasOrderedListMoveContext?.())
+    if (projectionRange) {
+      listContext = this.hasProjectionOrderedListMoveContext()
     } else if (caret && editor?.hasOrderedListMoveContextAt) {
       listContext = Boolean(editor.hasOrderedListMoveContext?.()) || editor.hasOrderedListMoveContextAt(caret.sourceOffset)
     } else {

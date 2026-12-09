@@ -330,6 +330,45 @@ test("Vim cannot reorder from a stale engine selection under a native projection
   assert.deepEqual(editor.vimCalls, []);
 });
 
+test("Vim lets a non-list projection range reach the host move handler", () => {
+  const editor = stubEditor({ vimEnabled: true, insertMode: false });
+  const host = stubHost(editor);
+  host.hasProjectionRangeSelection = () => true;
+  host.hasProjectionOrderedListMoveContext = () => false;
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionVimKey(host, event, host.block), false);
+  assert.equal(event.defaultPrevented, false);
+  assert.deepEqual(editor.vimCalls, []);
+});
+
+test("ordered-list moves consume engine multi-cursors before syncing the projection caret", () => {
+  const editor = stubEditor({ selectionRangeCount: 2, hasOrderedListMoveContext: () => true });
+  const host = stubHost(editor);
+  let syncs = 0;
+  host.syncEngineSelectionFromCaret = () => { syncs += 1; };
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionVimKey(host, event, host.block), true);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(syncs, 0);
+  assert.deepEqual(editor.vimCalls, []);
+});
+
+test("ordinary engine multi-cursors reach the keymap without projection caret sync", () => {
+  const editor = stubEditor({ selectionRangeCount: 2, hasOrderedListMoveContext: () => false });
+  editor.runKeymap = (event) => { editor.keymapCalls.push(event.key); return true; };
+  const host = stubHost(editor);
+  let syncs = 0;
+  host.syncEngineSelectionFromCaret = () => { syncs += 1; };
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionKeymapKey(host, event, host.block), true);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(syncs, 0);
+  assert.deepEqual(editor.keymapCalls, ["ArrowDown"]);
+});
+
 test("unbound Alt combinations fall through to native input", () => {
   const editor = stubEditor();
   const host = stubHost(editor);

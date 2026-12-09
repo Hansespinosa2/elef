@@ -48,6 +48,7 @@ export interface ProjectionKeyEditor {
   runKeymap(event: ProjectionKeyEventLike): boolean
   hasOrderedListMoveContext?(): boolean
   hasOrderedListMoveContextAt?(sourceOffset: number): boolean
+  hasOrderedListMoveContextInRange?(from: number, to: number): boolean
 }
 
 export interface ProjectionKeyHost {
@@ -62,6 +63,7 @@ export interface ProjectionKeyHost {
   restoreSelections?(): void
   syncEngineSelectionFromCaret?(): void
   hasProjectionRangeSelection?(): boolean
+  hasProjectionOrderedListMoveContext?(): boolean
   projectionSelectionMatchesEngine?(): boolean
   regionRangeForBlock?(blockId: string | null): { start: number; end: number } | null
 }
@@ -218,8 +220,24 @@ export function routeProjectionVimKey(
   if (event.isComposing || isClipboardCopy(event)) return false
   const orderedListMove = isOrderedListMove(event)
   if (orderedListMove && host.hasProjectionRangeSelection?.()) {
-    event.preventDefault()
-    return true
+    // Native ranges are not mirrored into the engine selection. Keep list
+    // moves away from stale engine state, but let the host handle ordinary
+    // projection ranges (for example, presentation block movement).
+    if (host.hasProjectionOrderedListMoveContext?.() ?? true) {
+      event.preventDefault()
+      return true
+    }
+    return false
+  }
+  if (orderedListMove && editor.selectionRangeCount > 1) {
+    // Keep an engine-owned multi-cursor selection intact. If any cursor is
+    // in an ordered list, consume the chord until multi-range list moves are
+    // supported; otherwise let the shared keymap handle all cursors.
+    if (editor.hasOrderedListMoveContext?.()) {
+      event.preventDefault()
+      return true
+    }
+    return false
   }
   const modified = hasModifier(event)
   if (editor.insertMode && event.key !== "Escape" && !modified) return false
@@ -270,12 +288,20 @@ export function routeProjectionKeymapKey(
       event.preventDefault()
       return true
     }
-    host.syncEngineSelectionFromCaret?.()
-    if (host.projectionSelectionMatchesEngine?.() === false) {
-      event.preventDefault()
-      return true
+    if (editor.selectionRangeCount > 1) {
+      orderedListMoveWithContext = Boolean(editor.hasOrderedListMoveContext?.())
+      if (orderedListMoveWithContext) {
+        event.preventDefault()
+        return true
+      }
+    } else {
+      host.syncEngineSelectionFromCaret?.()
+      if (host.projectionSelectionMatchesEngine?.() === false) {
+        event.preventDefault()
+        return true
+      }
+      orderedListMoveWithContext = Boolean(editor.hasOrderedListMoveContext?.())
     }
-    orderedListMoveWithContext = Boolean(editor.hasOrderedListMoveContext?.())
   }
   const valueBefore = editor.value
   const headBefore = editor.selectionHead

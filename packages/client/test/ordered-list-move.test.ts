@@ -3,13 +3,14 @@ import assert from "node:assert/strict"
 import { history, undo } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
 import { syntaxTree } from "@codemirror/language"
-import { EditorState } from "@codemirror/state"
+import { EditorSelection, EditorState } from "@codemirror/state"
 import type { Transaction } from "@codemirror/state"
 import { renderMarkdownBlock } from "@elef/renderer/projection"
 import { elefMetadata } from "../src/features/editor/engine.js"
 import {
   hasOrderedListItemContext,
   hasOrderedListItemContextAt,
+  hasOrderedListItemContextInRange,
   moveOrderedListItems,
   runOrderedListMove
 } from "../src/features/editor/ordered_list_move.js"
@@ -77,6 +78,51 @@ test("a selection crossing from an ordered item into its fenced code consumes th
   assert.equal(changed, false)
 })
 
+test("a selection spanning an ordered list is detected even when both endpoints are outside it", () => {
+  const doc = "Before\n1. Alpha\n2. Bravo\nAfter"
+  const state = editor(doc, doc.indexOf("Before") + 2, doc.indexOf("After") + 2)
+  assert.equal(hasOrderedListItemContext(state), true)
+  assert.equal(hasOrderedListItemContextInRange(state, state.selection.main.from, state.selection.main.to), true)
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+})
+
+test("multiple cursors consume the move if any range touches an ordered list", () => {
+  const doc = "1. Alpha\n   Details\n2. Bravo\n\nOutside"
+  const state = EditorState.create({
+    doc,
+    selection: EditorSelection.create([
+      EditorSelection.cursor(doc.indexOf("Alpha") + 2),
+      EditorSelection.cursor(doc.indexOf("Outside") + 2)
+    ]),
+    extensions: [markdownSupport, history(), EditorState.allowMultipleSelections.of(true)]
+  })
+  assert.equal(hasOrderedListItemContext(state), true)
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+  let changed = true
+  assert.equal(runOrderedListMove({ state, dispatch(transaction) { changed = transaction.docChanged } }, 1), true)
+  assert.equal(changed, false)
+
+  const plain = EditorState.create({
+    doc: "Alpha\nDetails\nOutside",
+    selection: EditorSelection.create([EditorSelection.cursor(2), EditorSelection.cursor(9)]),
+    extensions: [markdownSupport, history(), EditorState.allowMultipleSelections.of(true)]
+  })
+  assert.equal(hasOrderedListItemContext(plain), false)
+  assert.equal(moveOrderedListItems(plain, 1), null)
+})
+
+test("a closing code fence inside an ordered item consumes the move", () => {
+  const doc = "1. Alpha\n   ```\n   code\n   ```\n2. Bravo"
+  const state = editor(doc, doc.lastIndexOf("```") + 2)
+  let changed = true
+  assert.equal(runOrderedListMove({ state, dispatch(transaction) { changed = transaction.docChanged } }, 1), true)
+  assert.equal(changed, false)
+})
+
 test("moving an item carries its nested list and adjusts continuation indentation", () => {
   const doc = "9. First\n   1. Child\n\n10. Second\n    continued\n\n    More"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
@@ -139,6 +185,14 @@ test("the blank line for an empty first item uses the original line separator", 
   const move = moveOrderedListItems(state, 1)
   assert.equal(move?.state.sliceDoc(), "Intro\r\n\r\n1.\r\n2. Alpha")
   assert.equal(move?.newDoc.lines, 4)
+})
+
+test("moving the last item keeps a following link reference definition outside the list", () => {
+  const doc = "1. Alpha\n2. # Bravo\n[foo]: /url\n\n[foo]"
+  const moved = moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString()
+  assert.ok(moved)
+  assert.match(moved, /2\. Alpha\n\n\[foo\]: \/url/)
+  assert.match(renderMarkdownBlock(moved), /<a[^>]+href="\/url"/)
 })
 
 test("literal fenced code whitespace survives a change in marker width", () => {

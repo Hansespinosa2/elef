@@ -63,7 +63,9 @@ function orderedListItemAt(state: EditorState, tree: MarkdownTree, position: num
     }
   }
   for (let item: MarkdownNode | null = tree.resolve(position, side); item; item = item.parent) {
-    if (item.name === "FencedCode" || item.name === "CodeBlock") return { kind: "blocked", consume: false }
+    if (item.name === "FencedCode" || item.name === "CodeBlock") {
+      return { kind: "blocked", consume: insideOrderedList(item) }
+    }
     if (item.name === "ListItem") {
       return item.parent?.name === "OrderedList"
         ? { kind: "item", item }
@@ -85,6 +87,31 @@ function routesOrderedListMove(lookup: ItemLookup): boolean {
   return lookup.kind === "item" || (lookup.kind === "blocked" && lookup.consume)
 }
 
+function orderedListContextInTree(tree: MarkdownTree, from: number, to: number): boolean {
+  if (from === to) return false
+  let found = false
+  tree.iterate({
+    from,
+    to,
+    enter(node) {
+      if (node.name === "OrderedList" && node.from < to && node.to > from) found = true
+      return !found
+    }
+  })
+  return found
+}
+
+export function hasOrderedListItemContextInRange(state: EditorState, from: number, to: number): boolean {
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return Boolean(state.facet(language))
+  from = Math.max(0, Math.min(state.doc.length, Math.trunc(from)))
+  to = Math.max(0, Math.min(state.doc.length, Math.trunc(to)))
+  if (from > to) [from, to] = [to, from]
+  if (from === to) return hasOrderedListItemContextAt(state, from)
+  const tree = parsedTree(state, to)
+  if (!tree || tree.length < to) return Boolean(state.facet(language))
+  return orderedListContextInTree(tree, from, to)
+}
+
 export function hasOrderedListItemContextAt(state: EditorState, position: number): boolean {
   if (!Number.isFinite(position)) return false
   position = Math.max(0, Math.min(state.doc.length, Math.trunc(position)))
@@ -97,13 +124,16 @@ export function hasOrderedListItemContextAt(state: EditorState, position: number
 }
 
 export function hasOrderedListItemContext(state: EditorState): boolean {
-  if (state.selection.ranges.length !== 1) return false
+  if (state.selection.ranges.length !== 1) {
+    return state.selection.ranges.some(({ from, to }) => hasOrderedListItemContextInRange(state, from, to))
+  }
   const { from, to, head } = state.selection.main
   const tree = parsedTree(state, to)
   // An incomplete Markdown parse cannot distinguish an ordered-list item
   // from nearby source. Route the shortcut to the shared keymap so its
   // move command can consume the key without moving a presentation block.
   if (!tree || tree.length < to) return Boolean(state.facet(language))
+  if (orderedListContextInTree(tree, from, to)) return true
   const positions = from === to ? [head] : [head, from, to - 1]
   for (const position of positions) {
     const side = position === to - 1 && from !== to ? -1 : 1
@@ -122,7 +152,12 @@ function insideOrderedList(node: MarkdownNode): boolean {
 }
 
 export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Transaction | null {
-  if (state.readOnly || state.selection.ranges.length !== 1) return null
+  if (state.readOnly) return null
+  if (state.selection.ranges.length !== 1) {
+    return state.selection.ranges.some(({ from, to }) => hasOrderedListItemContextInRange(state, from, to))
+      ? state.update()
+      : null
+  }
 
   const { from, to, anchor, head } = state.selection.main
   // The parser usually has the visible text ready. Give it a small margin
@@ -139,6 +174,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   const end = to > from && state.doc.lineAt(to).from === to ? to - 1 : to
   const lastLookup = to === from ? firstLookup : orderedListItemAt(state, tree, end, -1)
   const last = lastLookup.kind === "item" ? lastLookup.item : null
+  const overlapsOrderedList = orderedListContextInTree(tree, from, to)
   if ((firstLookup.kind === "item") !== (lastLookup.kind === "item")) return state.update()
   if (first && last && (first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to)) {
     // A selected range can cross an outer list and a nested list. Moving its
@@ -146,7 +182,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     return state.update()
   }
   if (!first || !last || first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to) {
-    return firstLookup.kind === "blocked" && firstLookup.consume || lastLookup.kind === "blocked" && lastLookup.consume
+    return overlapsOrderedList || firstLookup.kind === "blocked" && firstLookup.consume || lastLookup.kind === "blocked" && lastLookup.consume
       ? state.update()
       : null
   }
@@ -352,9 +388,9 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       let following = slot.item.parent?.nextSibling
       while (following?.name === "QuoteMark") following = following.nextSibling
       const lastLine = state.doc.lineAt(slot.end)
-      if ((following?.name === "Paragraph" || following?.name === "SetextHeading1" || following?.name === "SetextHeading2" || following?.name === "HTMLBlock") &&
+      if ((following?.name === "Paragraph" || following?.name === "SetextHeading1" || following?.name === "SetextHeading2" || following?.name === "HTMLBlock" || following?.name === "LinkReference") &&
           state.doc.lineAt(following.from).number === lastLine.number + 1) {
-        // A paragraph following the list could become a lazy continuation
+        // A following block could become a lazy continuation
         // after a heading or another non-paragraph item moves away.
         const quoteEnd = slotPrefix.lastIndexOf(">") + 1
         const separator = state.toText(state.lineBreak + slotPrefix.slice(0, quoteEnd))
