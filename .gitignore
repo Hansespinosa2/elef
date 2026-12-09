@@ -76,3 +76,4 @@ packages/*/dist/
 /apps/desktop/e2e/test-results/
 /apps/desktop/e2e/playwright-report/
 /apps/desktop/e2e/native-scenarios.log
+/apps/cli/dist/
