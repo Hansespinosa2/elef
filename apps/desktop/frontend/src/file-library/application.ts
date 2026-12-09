@@ -928,10 +928,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       const notice = document.querySelector("#work-notice") as HTMLElement
       notice.textContent = work.notices.join(" ")
       notice.hidden = work.notices.length === 0
-      delete document.body.dataset.desktopSidebar
-      editorLibrarySidebarOpen = false
-      shellElement<HTMLButtonElement>("#toggle-desktop-library-sidebar").setAttribute("aria-pressed", "false")
-      elements.library.hidden = true
+      elements.library.hidden = !editorLibrarySidebarOpen
       elements.workView.hidden = false
       elements.presentationStart.hidden = isDocument
       document.body.dataset.desktopView = "editor"
