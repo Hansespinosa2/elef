@@ -1583,11 +1583,6 @@ fn context_for_overflow_match(text: &str, clause: &str) -> String {
         return String::new();
     };
     if source_match.chars().take(2049).count() > 2048 {
-        if clause.chars().take(181).count() <= 180 {
-            let prefix = if start > 0 { "…" } else { "" };
-            let suffix = if end < text.len() { "…" } else { "" };
-            return format!("{prefix}{clause}{suffix}");
-        }
         let (snippet, has_more) = collapse_excerpt(source_match, 0, 180);
         let prefix = if start > 0 { "…" } else { "" };
         let suffix = if has_more || end < text.len() {
@@ -2956,11 +2951,11 @@ mod tests {
 
     #[test]
     fn overflow_excerpt_keeps_a_short_phrase_across_a_very_large_whitespace_gap() {
-        let source = format!("left{}right", " ".repeat(1_000_000));
+        let source = format!("LEFT{}RIGHT", " ".repeat(1_000_000));
 
         assert_eq!(
             context_for_overflow_match(&source, "left right"),
-            "left right"
+            "LEFT RIGHT"
         );
     }
 
