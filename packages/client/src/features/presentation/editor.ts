@@ -27,7 +27,12 @@ import {
   removeBlock as removeBlockFromSource
 } from "@elef/work-model/document-transforms"
 import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
-import { routeProjectionKeymapKey, routeProjectionVimKey } from "../../session/projection_keys.js"
+import {
+  projectionCaretRestoreFocusMatches,
+  routeProjectionKeymapKey,
+  routeProjectionVimKey,
+  type PendingProjectionCaretRestore
+} from "../../session/projection_keys.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
 import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/projection_assist.js"
 import { tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource } from "../../session/table_motion.js"
@@ -112,6 +117,7 @@ export interface PresentationEditorSeam {
   handleVimKey(event: ProjectionKeyEvent): boolean
   runKeymap(event: ProjectionKeyEvent): boolean
   hasOrderedListMoveContext?(): boolean
+  hasOrderedListMoveContextAt?(sourceOffset: number): boolean
 }
 
 export interface ProjectionEvent {
@@ -259,7 +265,7 @@ export class PresentationEditor {
   // constructs alike). Reset on flush and reinstall (below).
   lastRevealSyncBlockId: string | null | undefined
   lastRevealSyncSpan: Element | null | undefined
-  pendingCaretRestore: { sourceOffset: number; preferredBlockId: string | null; relativeOffset?: number; anchorSourceOffset?: number } | null | undefined
+  pendingCaretRestore: (PendingProjectionCaretRestore & { relativeOffset?: number }) | null | undefined
   caretSyncEstablished = false
   suppressProjectionInput = false
 
@@ -1348,13 +1354,18 @@ export class PresentationEditor {
   moveBlockWithKeyboard(event: ProjectionKeyEvent): boolean {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false
-    if (this.hasProjectionRangeSelection()) {
-      event.preventDefault()
-      return true
-    }
     this.syncEngineSelectionFromCaret()
-    if (this.editorController?.hasOrderedListMoveContext?.()) return false
     const caret = this.captureCaret()
+    const listContext = caret && this.editorController?.hasOrderedListMoveContextAt
+      ? this.editorController.hasOrderedListMoveContextAt(caret.sourceOffset)
+      : this.editorController?.hasOrderedListMoveContext?.() ?? false
+    if (listContext) {
+      if (this.hasProjectionRangeSelection()) {
+        event.preventDefault()
+        return true
+      }
+      return false
+    }
     const located = caret && this.locateBlock(caret.blockId)
     // Placeless keys stay with the engine; inside a block Alt always means
     // the block move, so busy/boundary presses swallow instead of flipping
@@ -1643,6 +1654,7 @@ export class PresentationEditor {
     const pending = this.pendingCaretRestore
     if (!pending || this.element.dataset.editorMode !== "visual") return
     this.pendingCaretRestore = null
+    if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
     let sourceOffset = pending.sourceOffset
     const preferredBlockId = pending.preferredBlockId
     // Block moves resolve against the fresh map: the moved block inherits
@@ -1656,6 +1668,7 @@ export class PresentationEditor {
       sourceOffset = region.content_range.start + Math.max(0, Math.min(pending.relativeOffset, length))
     }
     this.scheduleFrame(() => {
+      if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
       this.restoreCaret(sourceOffset, preferredBlockId)
       if (pending.anchorSourceOffset !== undefined) this.restoreSelection(pending.anchorSourceOffset, sourceOffset, preferredBlockId)
       this.restoreSelections()

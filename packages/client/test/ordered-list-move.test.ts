@@ -7,7 +7,12 @@ import { EditorState } from "@codemirror/state"
 import type { Transaction } from "@codemirror/state"
 import { renderMarkdownBlock } from "@elef/renderer/projection"
 import { elefMetadata } from "../src/features/editor/engine.js"
-import { hasOrderedListItemContext, moveOrderedListItems, runOrderedListMove } from "../src/features/editor/ordered_list_move.js"
+import {
+  hasOrderedListItemContext,
+  hasOrderedListItemContextAt,
+  moveOrderedListItems,
+  runOrderedListMove
+} from "../src/features/editor/ordered_list_move.js"
 import { elefMath } from "../src/features/editor/source_highlighting.js"
 
 const markdownSupport = markdown({ extensions: [elefMetadata, elefMath] })
@@ -60,6 +65,18 @@ test("a selection crossing ordered-list parents consumes the move", () => {
   assert.equal(changed, false)
 })
 
+test("a selection crossing from an ordered item into its fenced code consumes the move", () => {
+  const doc = "1. Alpha\n   ```\n   code\n   ```\n2. Bravo"
+  const state = editor(doc, doc.indexOf("Alpha"), doc.indexOf("code") + 2)
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+
+  let changed = true
+  assert.equal(runOrderedListMove({ state, dispatch(transaction) { changed = transaction.docChanged } }, 1), true)
+  assert.equal(changed, false)
+})
+
 test("moving an item carries its nested list and adjusts continuation indentation", () => {
   const doc = "9. First\n   1. Child\n\n10. Second\n    continued\n\n    More"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
@@ -77,6 +94,16 @@ test("the ordered-list context includes a caret on a blockquote marker", () => {
   assert.equal(hasOrderedListItemContext(editor(doc, 0)), true)
   const nestedDoc = "> 1. Parent\n>    - Child"
   assert.equal(hasOrderedListItemContext(editor(nestedDoc, nestedDoc.indexOf(">    -"))), true)
+})
+
+test("the ordered-list context includes the end of the final item", () => {
+  const doc = "Intro\n\n1. Alpha\n2. Bravo"
+  const state = editor(doc, doc.length)
+  assert.equal(hasOrderedListItemContext(state), true)
+  assert.equal(hasOrderedListItemContextAt(state, doc.length), true)
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
 })
 
 test("an ordered item nested in an unordered list remains movable", () => {
@@ -151,6 +178,7 @@ test("a caret in same-line nested ordered content moves the inner item", () => {
 test("a caret on a nested unordered item does not move its ordered parent", () => {
   const doc = "1. Parent\n   - Alpha\n   - Bravo\n2. Tail"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("- Alpha")), 1)
+  assert.equal(hasOrderedListItemContext(editor(doc, doc.indexOf("- Alpha"))), true)
   assert.ok(move)
   assert.equal(move.docChanged, false)
   let changed = true
@@ -280,6 +308,17 @@ test("a following setext heading stays outside the reordered list", () => {
   const doc = "1. Alpha\n2. # Bravo\nOutside\n---"
   assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString(),
     "1. # Bravo\n2. Alpha\n\nOutside\n---")
+})
+
+test("a following HTML block stays outside the reordered list", () => {
+  const doc = "1. Alpha\n2. # Bravo\n<custom>\nOutside\n</custom>"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)
+  assert.ok(move)
+  assert.match(move.newDoc.toString(), /\n\n<custom>/)
+  const rendered = renderMarkdownBlock(move.newDoc.toString())
+  const listEnd = rendered.indexOf("</ol>")
+  assert.ok(listEnd >= 0)
+  assert.ok(rendered.indexOf("Outside") > listEnd)
 })
 
 test("trailing spaces on an empty marker do not count as structural padding", () => {

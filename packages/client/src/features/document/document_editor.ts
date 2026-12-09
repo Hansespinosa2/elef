@@ -6,7 +6,12 @@
 // actions. The web Stimulus controller is the thin adapter.
 import { blockOperationRange, directiveLineSpan, exciseRange, insertAlignDirective } from "@elef/work-model/document-transforms"
 import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
-import { routeProjectionKeymapKey, routeProjectionVimKey } from "../../session/projection_keys.js"
+import {
+  projectionCaretRestoreFocusMatches,
+  routeProjectionKeymapKey,
+  routeProjectionVimKey,
+  type PendingProjectionCaretRestore
+} from "../../session/projection_keys.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
 import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/projection_assist.js"
 import { fragmentedTableSourceOffset, tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource } from "../../session/table_motion.js"
@@ -223,7 +228,7 @@ export class DocumentEditor {
   hasPresentationProjection: boolean | undefined
   pendingProjectionFrame: number | undefined
   pendingProjectionEdits: Map<string, DocumentProjectionEdit> | undefined
-  pendingCaretRestore: { sourceOffset: number; preferredBlockId: string | null; anchorSourceOffset?: number } | null | undefined
+  pendingCaretRestore: PendingProjectionCaretRestore | null | undefined
   suppressProjectionInput = false
   pendingTableInput: TableInputSnapshot | null = null
   // A pending caret is scoped to the transaction that armed it: sourceLength
@@ -1324,7 +1329,9 @@ export class DocumentEditor {
     const pending = this.pendingCaretRestore
     if (!pending || this.element.dataset.editorMode !== "visual") return
     this.pendingCaretRestore = null
+    if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
     requestAnimationFrame(() => {
+      if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
       this.restoreCaret(pending.sourceOffset, pending.preferredBlockId)
       if (pending.anchorSourceOffset !== undefined) this.restoreSelection(pending.anchorSourceOffset, pending.sourceOffset, pending.preferredBlockId)
       this.restoreSelections()

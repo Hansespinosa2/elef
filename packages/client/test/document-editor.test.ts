@@ -419,6 +419,51 @@ test("a superseded pending caret drops instead of teleporting", () => {
   assert.equal(editor.pendingCaret, null);
 });
 
+test("projection caret restore yields when focus moved after a list reorder", () => {
+  const { editor, host } = mountDocument();
+  const expectedFocus = {} as Element;
+  const toolbar = {} as Element;
+  let activeElement: Element | null = expectedFocus;
+  Object.defineProperty(host.ownerDocument, "activeElement", {
+    configurable: true,
+    get: () => activeElement,
+  });
+  const callbacks: FrameRequestCallback[] = [];
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    configurable: true,
+    value: (callback: FrameRequestCallback) => { callbacks.push(callback); return callbacks.length; },
+  });
+  let restores = 0;
+  editor.restoreCaret = () => { restores += 1; return true; };
+  editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedActiveElementAfterBlur: expectedFocus,
+  };
+
+  try {
+    editor.restoreProjectionCaret();
+    assert.equal(callbacks.length, 1);
+    activeElement = toolbar;
+    callbacks[0]?.(0);
+    assert.equal(restores, 0);
+
+    editor.pendingCaretRestore = {
+      sourceOffset: 12,
+      preferredBlockId: "b1",
+      expectedActiveElementAfterBlur: toolbar,
+    };
+    activeElement = expectedFocus;
+    editor.restoreProjectionCaret();
+    assert.equal(callbacks.length, 1, "a focus mismatch before scheduling must discard the restore");
+    assert.equal(editor.pendingCaretRestore, null);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "requestAnimationFrame", previous);
+    else delete (globalThis as Record<string, unknown>).requestAnimationFrame;
+  }
+});
+
 test("structural edits request an immediate preview refresh", () => {
   // Enter splits must not wait out the typing debounce (each following
   // keystroke resets it, pushing the consequence back indefinitely).

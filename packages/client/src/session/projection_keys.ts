@@ -20,6 +20,20 @@ export interface ProjectionKeyEventLike {
   preventDefault(): void
 }
 
+export interface PendingProjectionCaretRestore {
+  sourceOffset: number
+  preferredBlockId: string | null
+  anchorSourceOffset?: number
+  expectedActiveElementAfterBlur?: Element | null
+}
+
+export function projectionCaretRestoreFocusMatches(
+  pending: PendingProjectionCaretRestore,
+  activeElement: Element | null
+): boolean {
+  return pending.expectedActiveElementAfterBlur === undefined || pending.expectedActiveElementAfterBlur === activeElement
+}
+
 export interface ProjectionKeyEditor {
   readonly value: string
   readonly selectionStart: number
@@ -33,12 +47,13 @@ export interface ProjectionKeyEditor {
   handleVimKey(event: ProjectionKeyEventLike): boolean
   runKeymap(event: ProjectionKeyEventLike): boolean
   hasOrderedListMoveContext?(): boolean
+  hasOrderedListMoveContextAt?(sourceOffset: number): boolean
 }
 
 export interface ProjectionKeyHost {
   editorController: ProjectionKeyEditor | null | undefined
   pendingProjectionEdits: { readonly size: number } | null | undefined
-  pendingCaretRestore: { sourceOffset: number; preferredBlockId: string | null; anchorSourceOffset?: number } | null | undefined
+  pendingCaretRestore: PendingProjectionCaretRestore | null | undefined
   suppressProjectionInput: boolean
   flushPendingProjectionEdits(): void
   restoreCaret(sourceOffset: number, preferredBlockId: string | null): boolean
@@ -133,8 +148,12 @@ function afterProjectionEngineKey(
     // The preview controller defers projection replacement while an
     // editable has focus. Save the mapped source caret first, then blur the
     // active editable so the input refresh can install the reordered list.
-    const active = (blockElement as HTMLElement).ownerDocument?.activeElement as HTMLElement | null | undefined
-    if (active && blockElement.contains(active)) active.blur?.()
+    const ownerDocument = (blockElement as HTMLElement).ownerDocument
+    const active = ownerDocument?.activeElement as HTMLElement | null | undefined
+    if (active && blockElement.contains(active)) {
+      active.blur?.()
+      pending.expectedActiveElementAfterBlur = ownerDocument?.activeElement ?? null
+    }
   } else {
     if (!editor.projectionPanelFocused) host.restoreCaret(head, preferredBlockId)
     // A ranged main selection (Vim visual) paints on the rendered text;

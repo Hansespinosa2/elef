@@ -6,6 +6,7 @@ import type { Command } from "@codemirror/view"
 
 type MarkdownNode = ReturnType<ReturnType<typeof syntaxTree>["resolve"]>
 type MarkdownTree = ReturnType<typeof syntaxTree>
+type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked"; consume: boolean } | { kind: "none" }
 type OrderedListMoveView = {
   state: EditorState
   dispatch(transaction: Transaction): void
@@ -41,39 +42,74 @@ function orderedItemAtNestedPrefix(
   return null
 }
 
+function parsedTree(state: EditorState, position: number): MarkdownTree | null {
+  const parsed = syntaxTree(state)
+  const target = Math.min(state.doc.length, position + 2048)
+  return parsed.length >= target ? parsed : ensureSyntaxTree(state, target)
+}
+
+function orderedListItemAt(state: EditorState, tree: MarkdownTree, position: number, side: -1 | 1): ItemLookup {
+  const line = state.doc.lineAt(position)
+  if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return { kind: "none" }
+  if (side > 0) {
+    // Resolve the actual caret first. Only use the line prefix when the
+    // caret is still in indentation or a quote/list marker; otherwise a
+    // same-line nested list would incorrectly resolve to its outer item.
+    const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
+    if (position <= line.from + markerStart) {
+      const wrappedItem = orderedItemAtNestedPrefix(state, tree, line, line.from + markerStart)
+      if (wrappedItem) return { kind: "item", item: wrappedItem }
+      position = line.from + markerStart
+    }
+  }
+  for (let item: MarkdownNode | null = tree.resolve(position, side); item; item = item.parent) {
+    if (item.name === "FencedCode" || item.name === "CodeBlock") return { kind: "blocked", consume: false }
+    if (item.name === "ListItem") {
+      return item.parent?.name === "OrderedList"
+        ? { kind: "item", item }
+        : { kind: "blocked", consume: insideOrderedList(item) }
+    }
+  }
+  return { kind: "none" }
+}
+
+function orderedListItemAtCaret(state: EditorState, tree: MarkdownTree, position: number): ItemLookup {
+  const forward = orderedListItemAt(state, tree, position, 1)
+  // At the end of an item, Lezer's forward-biased lookup can resolve to the
+  // surrounding document. Retry left only when the forward position is not
+  // inside code or an unordered item.
+  return forward.kind === "none" ? orderedListItemAt(state, tree, position, -1) : forward
+}
+
+function routesOrderedListMove(lookup: ItemLookup): boolean {
+  return lookup.kind === "item" || (lookup.kind === "blocked" && lookup.consume)
+}
+
+export function hasOrderedListItemContextAt(state: EditorState, position: number): boolean {
+  if (!Number.isFinite(position)) return false
+  position = Math.max(0, Math.min(state.doc.length, Math.trunc(position)))
+  const tree = parsedTree(state, position)
+  // An incomplete Markdown parse cannot distinguish an ordered-list item
+  // from nearby source. Route the shortcut to the shared keymap so its
+  // move command can consume the key without moving a presentation block.
+  if (!tree || tree.length < position) return Boolean(state.facet(language))
+  return routesOrderedListMove(orderedListItemAtCaret(state, tree, position))
+}
+
 export function hasOrderedListItemContext(state: EditorState): boolean {
   if (state.selection.ranges.length !== 1) return false
   const { from, to, head } = state.selection.main
-  const parsed = syntaxTree(state)
-  const target = Math.min(state.doc.length, to + 2048)
-  const tree = parsed.length >= target ? parsed : ensureSyntaxTree(state, target)
+  const tree = parsedTree(state, to)
   // An incomplete Markdown parse cannot distinguish an ordered-list item
   // from nearby source. Route the shortcut to the shared keymap so its
   // move command can consume the key without moving a presentation block.
   if (!tree || tree.length < to) return Boolean(state.facet(language))
   const positions = from === to ? [head] : [head, from, to - 1]
   for (const position of positions) {
-    const line = state.doc.lineAt(position)
-    if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) continue
-    const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
-    if (position <= line.from + markerStart) {
-      const prefixPosition = line.from + markerStart
-      if (orderedItemAtNestedPrefix(state, tree, line, prefixPosition)) return true
-      for (let node: MarkdownNode | null = tree.resolve(prefixPosition, 1); node; node = node.parent) {
-        if (node.name === "FencedCode" || node.name === "CodeBlock") break
-        if (node.name === "ListItem") {
-          if (node.parent?.name === "OrderedList" || insideOrderedList(node)) return true
-          break
-        }
-      }
-    }
-    for (let node: MarkdownNode | null = tree.resolve(position, position === to - 1 && from !== to ? -1 : 1); node; node = node.parent) {
-      if (node.name === "FencedCode" || node.name === "CodeBlock") break
-      if (node.name === "ListItem") {
-        if (node.parent?.name === "OrderedList" || insideOrderedList(node)) return true
-        break
-      }
-    }
+    const side = position === to - 1 && from !== to ? -1 : 1
+    const lookup = orderedListItemAt(state, tree, position, side)
+    if (routesOrderedListMove(lookup)) return true
+    if (lookup.kind === "none" && side > 0 && routesOrderedListMove(orderedListItemAt(state, tree, position, -1))) return true
   }
   return false
 }
@@ -91,46 +127,19 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   const { from, to, anchor, head } = state.selection.main
   // The parser usually has the visible text ready. Give it a small margin
   // beyond the selection so a list cut off at the parse boundary stays intact.
-  const parsed = syntaxTree(state)
-  const target = Math.min(state.doc.length, to + 2048)
-  const tree = parsed.length >= target ? parsed : ensureSyntaxTree(state, target)
+  const tree = parsedTree(state, to)
   // Without enough syntax to identify the item and its neighbor, a raw
   // line move could separate a marker from its continuation.
   if (!tree) return state.facet(language) ? state.update() : null
 
   // Keep nested code and unordered items from falling through to an enclosing ordered item.
-  type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked"; consume: boolean } | { kind: "none" }
-  const itemAt = (position: number, side: -1 | 1): ItemLookup => {
-    const line = state.doc.lineAt(position)
-    if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return { kind: "none" }
-    if (side > 0) {
-      // Resolve the actual caret first. Only use the line prefix when the
-      // caret is still in indentation or a quote/list marker; otherwise a
-      // same-line nested list would incorrectly resolve to its outer item.
-      const markerStart = /^(?:[ \t]*>)*[ \t]*/.exec(line.text)?.[0].length ?? 0
-      if (position <= line.from + markerStart) {
-        const wrappedItem = orderedItemAtNestedPrefix(state, tree, line, line.from + markerStart)
-        if (wrappedItem) return { kind: "item", item: wrappedItem }
-        position = line.from + markerStart
-      }
-    }
-    for (let item: MarkdownNode | null = tree.resolve(position, side); item; item = item.parent) {
-      if (item.name === "FencedCode" || item.name === "CodeBlock") return { kind: "blocked", consume: false }
-      if (item.name === "ListItem") {
-        return item.parent?.name === "OrderedList"
-          ? { kind: "item", item }
-          : { kind: "blocked", consume: insideOrderedList(item) }
-      }
-    }
-    return { kind: "none" }
-  }
-
-  const forward = itemAt(from, 1)
-  const firstLookup = forward.kind === "none" ? itemAt(from, -1) : forward
+  const forward = orderedListItemAt(state, tree, from, 1)
+  const firstLookup = forward.kind === "none" ? orderedListItemAt(state, tree, from, -1) : forward
   const first = firstLookup.kind === "item" ? firstLookup.item : null
   const end = to > from && state.doc.lineAt(to).from === to ? to - 1 : to
-  const lastLookup = to === from ? firstLookup : itemAt(end, -1)
+  const lastLookup = to === from ? firstLookup : orderedListItemAt(state, tree, end, -1)
   const last = lastLookup.kind === "item" ? lastLookup.item : null
+  if ((firstLookup.kind === "item") !== (lastLookup.kind === "item")) return state.update()
   if (first && last && (first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to)) {
     // A selected range can cross an outer list and a nested list. Moving its
     // raw lines would detach continuation content from either list item.
@@ -343,7 +352,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       let following = slot.item.parent?.nextSibling
       while (following?.name === "QuoteMark") following = following.nextSibling
       const lastLine = state.doc.lineAt(slot.end)
-      if ((following?.name === "Paragraph" || following?.name === "SetextHeading1" || following?.name === "SetextHeading2") &&
+      if ((following?.name === "Paragraph" || following?.name === "SetextHeading1" || following?.name === "SetextHeading2" || following?.name === "HTMLBlock") &&
           state.doc.lineAt(following.from).number === lastLine.number + 1) {
         // A paragraph following the list could become a lazy continuation
         // after a heading or another non-paragraph item moves away.

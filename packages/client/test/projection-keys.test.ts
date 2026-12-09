@@ -429,13 +429,15 @@ test("a source-changing ordered-list move releases projection focus before reque
   };
   const host = stubHost(editor);
   const order: string[] = [];
-  const active = { blur: () => order.push("blur") };
+  const active = { blur: () => { order.push("blur"); activeElement = afterBlur } };
+  const afterBlur = {} as Element;
+  let activeElement: object = active;
   const block = host.block as unknown as {
     ownerDocument: { activeElement: object };
     contains(value: unknown): boolean;
     dispatchEvent(event: { type: string }): boolean;
   };
-  block.ownerDocument = { activeElement: active };
+  block.ownerDocument = { get activeElement() { return activeElement } };
   block.contains = (value) => value === active;
   block.dispatchEvent = (event) => {
     order.push(event.type);
@@ -446,7 +448,11 @@ test("a source-changing ordered-list move releases projection focus before reque
 
   assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
   assert.deepEqual(order, ["blur", "input"]);
-  assert.deepEqual(host.pendingCaretRestore, { sourceOffset: 12, preferredBlockId: "b1" });
+  assert.deepEqual(host.pendingCaretRestore, {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedActiveElementAfterBlur: afterBlur
+  });
   assert.deepEqual(host.restored, []);
   assert.equal(host.suppressedDuringDispatch, true);
 });

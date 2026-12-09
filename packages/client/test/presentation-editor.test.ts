@@ -828,6 +828,65 @@ test("a native visual range consumes Alt movement instead of moving a presentati
   mount.destroy();
 });
 
+test("a native text range outside an ordered list still moves its presentation block", () => {
+  const { mount, editor, block } = syncFixture({ collapsed: false });
+  (editor as unknown as {
+    hasOrderedListMoveContext: () => boolean;
+    hasOrderedListMoveContextAt: (sourceOffset: number) => boolean;
+  }).hasOrderedListMoveContext = () => true;
+  (editor as unknown as { hasOrderedListMoveContextAt: (sourceOffset: number) => boolean })
+    .hasOrderedListMoveContextAt = () => false;
+  mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 12 });
+  mount.editor.locateBlock = () => ({ block: { id: "b1", range: { start: 0, end: 1 } }, slideIndex: 0 });
+  const moved: number[] = [];
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.deepEqual(moved, [1]);
+  assert.equal(event.defaultPrevented, true);
+  mount.destroy();
+});
+
+test("presentation caret restore yields when focus moved after a list reorder", () => {
+  const { form } = mountForm();
+  const mount = mountEditor(form);
+  const expectedFocus = {} as Element;
+  const toolbar = {} as Element;
+  let activeElement: Element | null = expectedFocus;
+  Object.defineProperty(form.ownerDocument, "activeElement", {
+    configurable: true,
+    get: () => activeElement,
+  });
+  const callbacks: Array<() => void> = [];
+  mount.editor.scheduleFrame = (callback) => { callbacks.push(callback); return callbacks.length; };
+  let restores = 0;
+  mount.editor.restoreCaret = () => { restores += 1; return true; };
+  mount.editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedActiveElementAfterBlur: expectedFocus,
+  };
+
+  mount.editor.restorePendingCaret();
+  assert.equal(callbacks.length, 1);
+  activeElement = toolbar;
+  callbacks[0]?.();
+  assert.equal(restores, 0);
+
+  mount.editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedActiveElementAfterBlur: toolbar,
+  };
+  activeElement = expectedFocus;
+  mount.editor.restorePendingCaret();
+  assert.equal(callbacks.length, 1, "a focus mismatch before scheduling must discard the restore");
+  assert.equal(mount.editor.pendingCaretRestore, null);
+  mount.destroy();
+});
+
 test("presentation leaves an assist-consumed Tab out of its engine keymap", () => {
   const { mount, editor, block } = syncFixture();
   (block as unknown as { dispatchEvent: unknown }).dispatchEvent = () => true;
