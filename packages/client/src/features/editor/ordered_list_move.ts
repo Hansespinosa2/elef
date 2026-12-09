@@ -131,6 +131,11 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   const end = to > from && state.doc.lineAt(to).from === to ? to - 1 : to
   const lastLookup = to === from ? firstLookup : itemAt(end, -1)
   const last = lastLookup.kind === "item" ? lastLookup.item : null
+  if (first && last && (first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to)) {
+    // A selected range can cross an outer list and a nested list. Moving its
+    // raw lines would detach continuation content from either list item.
+    return state.update()
+  }
   if (!first || !last || first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to) {
     return firstLookup.kind === "blocked" && firstLookup.consume || lastLookup.kind === "blocked" && lastLookup.consume
       ? state.update()
@@ -205,6 +210,27 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     const paddingWidth = countColumn(entry.line.text.slice(0, entryMarkerEnd + padding.length), 4) - originColumn
     const slotPaddingWidth = countColumn(slotPrefix + slotPadding, 4) - destinationColumn
     if (entryTail.trim() && (paddingWidth > 4 || slotPaddingWidth > 4)) return state.update()
+
+    // An empty marker has an implicit one-space content column. Moving it
+    // above an indented sibling block could make that outside block part of
+    // the empty list item, so leave the source untouched at this boundary.
+    if (!entryTail.trim() && entry.end === entry.line.to && !siblingItem(slot.item, 1)) {
+      let following = slot.item.parent?.nextSibling
+      while (following?.name === "QuoteMark") following = following.nextSibling
+      if (following) {
+        const followingLine = state.doc.lineAt(following.from)
+        const followingQuoteEnd = afterQuotes(followingLine.text, quoteDepth)
+        if (followingQuoteEnd !== null) {
+          const followingIndent = leadingWhitespace(followingLine.text.slice(followingQuoteEnd))
+          const followingPrefixWidth = countColumn(followingLine.text.slice(0, followingQuoteEnd), 4)
+          const followingIndentWidth = countColumn(
+            followingLine.text.slice(0, followingQuoteEnd + followingIndent.length), 4
+          ) - followingPrefixWidth
+          if (followingIndentWidth >= contentColumn(slotPrefix, markerEnd)) return state.update()
+        }
+      }
+    }
+
     let newPadding = padding
     if (entryTail.trim() && paddingWidth <= 4 && slotPaddingWidth <= 4) {
       // The slot's indent also determines whether following blocks are part
@@ -389,9 +415,21 @@ function codeIndentReplacement(
   const indent = line.text.slice(quoteEnd, indentEnd)
   const delta = newStart - oldStart
   if (code.name === "CodeBlock") {
-    const consumed = prefixWidth + oldStart + 4
+    let listItem: MarkdownNode | null = code.parent
+    while (listItem && listItem.name !== "ListItem") listItem = listItem.parent
+    const listMark = listItem?.getChild("ListMark")
+    const markerLine = listMark ? state.doc.lineAt(listMark.from) : null
+    const markerQuoteEnd = markerLine ? afterQuotes(markerLine.text, quoteDepth) : null
+    const nestedContentColumn = markerLine && listMark && markerQuoteEnd !== null
+      ? contentColumn(markerLine.text, listMark.to - markerLine.from)
+      : oldStart
+    const consumed = prefixWidth + nestedContentColumn + 4
     const payload = indentationPayload(indent, prefixWidth, consumed)
-    return { from: line.from + quoteEnd, to: line.from + indentEnd, insert: " ".repeat(newStart + 4) + payload }
+    return {
+      from: line.from + quoteEnd,
+      to: line.from + indentEnd,
+      insert: " ".repeat(nestedContentColumn + delta + 4) + payload
+    }
   }
 
   let openingMark: MarkdownNode | null = null

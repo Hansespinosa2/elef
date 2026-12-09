@@ -406,6 +406,66 @@ test("handled shortcuts preventDefault and follow with the caret", () => {
   assert.deepEqual(host.dispatched, []);
 });
 
+test("a source-changing ordered-list move releases projection focus before requesting refresh", () => {
+  const editor = stubEditor({
+    value: "1. Alpha\n2. Bravo",
+    selectionStart: 3,
+    selectionEnd: 3,
+    selectionHead: 3,
+    hasOrderedListMoveContext: () => true,
+  });
+  const mutable = editor as unknown as {
+    value: string;
+    selectionStart: number;
+    selectionEnd: number;
+    selectionHead: number;
+  };
+  editor.runKeymap = () => {
+    mutable.value = "1. Bravo\n2. Alpha";
+    mutable.selectionStart = 12;
+    mutable.selectionEnd = 12;
+    mutable.selectionHead = 12;
+    return true;
+  };
+  const host = stubHost(editor);
+  const order: string[] = [];
+  const active = { blur: () => order.push("blur") };
+  const block = host.block as unknown as {
+    ownerDocument: { activeElement: object };
+    contains(value: unknown): boolean;
+    dispatchEvent(event: { type: string }): boolean;
+  };
+  block.ownerDocument = { activeElement: active };
+  block.contains = (value) => value === active;
+  block.dispatchEvent = (event) => {
+    order.push(event.type);
+    host.suppressedDuringDispatch = host.suppressProjectionInput;
+    host.dispatched.push(event.type);
+    return true;
+  };
+
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
+  assert.deepEqual(order, ["blur", "input"]);
+  assert.deepEqual(host.pendingCaretRestore, { sourceOffset: 12, preferredBlockId: "b1" });
+  assert.deepEqual(host.restored, []);
+  assert.equal(host.suppressedDuringDispatch, true);
+});
+
+test("a consumed ordered-list boundary no-op keeps projection focus", () => {
+  const editor = stubEditor({ hasOrderedListMoveContext: () => true, runKeymap: () => true });
+  const host = stubHost(editor);
+  let blurred = false;
+  const active = { blur: () => { blurred = true } };
+  const block = host.block as unknown as { ownerDocument: { activeElement: object }; contains(value: unknown): boolean };
+  block.ownerDocument = { activeElement: active };
+  block.contains = (value) => value === active;
+
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
+  assert.equal(blurred, false);
+  assert.equal(host.pendingCaretRestore, null);
+  assert.deepEqual(host.dispatched, []);
+});
+
 test("Tab runs through the shared keymap", () => {
   const editor = stubEditor({ selectionHead: 5 });
   editor.runKeymap = (event) => {

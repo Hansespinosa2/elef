@@ -48,6 +48,18 @@ test("a backwards selection of sibling items moves together", () => {
   assert.deepEqual([move.newSelection.main.anchor, move.newSelection.main.head], [13, 3])
 })
 
+test("a selection crossing ordered-list parents consumes the move", () => {
+  const doc = "1. Alpha\n   1. Child\n2. Bravo\n   Details"
+  const state = editor(doc, 3, 18)
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+
+  let changed = true
+  assert.equal(runOrderedListMove({ state, dispatch(transaction) { changed = transaction.docChanged } }, 1), true)
+  assert.equal(changed, false)
+})
+
 test("moving an item carries its nested list and adjusts continuation indentation", () => {
   const doc = "9. First\n   1. Child\n\n10. Second\n    continued\n\n    More"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
@@ -200,6 +212,14 @@ test("the destination padding keeps following blocks outside the list", () => {
     "1. Bravo\n2.   Alpha\n\n   - Outside")
 })
 
+test("moving across an empty item preserves the following outside list", () => {
+  const doc = "1.\n2.   Bravo\n\n   - Outside"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+  assert.equal(move.newDoc.toString(), doc)
+})
+
 test("ambiguous padding wider than four columns consumes the move", () => {
   const doc = "1.     Alpha\n       more\n2.   Bravo\n\n   - Outside"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)
@@ -224,6 +244,14 @@ test("tabs in indented-code structural indentation do not change the rendered pa
   assert.ok(move)
   const code = (source: string) => renderMarkdownBlock(source).match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/)?.[1]
   assert.equal(code(doc), " text\n")
+  assert.equal(code(move.newDoc.toString()), code(doc))
+})
+
+test("nested indented code keeps its rendered payload when the outer marker width changes", () => {
+  const doc = "9. First\n\n   - Child\n\n     \t\ttext\n10. Second"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
+  assert.ok(move)
+  const code = (source: string) => renderMarkdownBlock(source).match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/)?.[1]
   assert.equal(code(move.newDoc.toString()), code(doc))
 })
 
