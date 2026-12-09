@@ -34,6 +34,7 @@ test("the file library transport keeps native command names and payloads at the 
   await transport.confirmAppReady()
   await transport.exportDiagnostics()
   await transport.printWork()
+  await transport.printWork({ kind: "document", mode: "pdf", filename: "Notes.pdf" })
 
   assert.deepEqual(calls, [
     ["get_library_status", undefined],
@@ -55,7 +56,8 @@ test("the file library transport keeps native command names and payloads at the 
     ["pending_open_elef_count", undefined],
     ["confirm_app_ready", undefined],
     ["export_diagnostics", undefined],
-    ["print_work", undefined]
+    ["print_work", undefined],
+    ["print_work", { kind: "document", mode: "pdf", filename: "Notes.pdf" }]
   ])
 })
 

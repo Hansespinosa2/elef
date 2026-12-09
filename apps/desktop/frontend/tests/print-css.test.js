@@ -5,7 +5,7 @@ import test from "node:test"
 // Desktop PDF must export the Work, never an app-UI copy, with web-quality
 // output: the print stylesheet hides every shell/editor surface and the
 // presentation geometry matches the web print views exactly, while the
-// editor runtime prepares printing through the shared print contract.
+// the desktop application prepares printing through the shared print contract.
 const hostCss = await readFile(
   new URL("../../../web/app/assets/stylesheets/file_library_host.css", import.meta.url),
   "utf8",
@@ -19,7 +19,11 @@ const slidesCss = await readFile(
   "utf8",
 )
 const printFlow = await readFile(
-  new URL("../../../../packages/editor-runtime/src/lib/file_library_application.ts", import.meta.url),
+  new URL("../src/file-library/print.ts", import.meta.url),
+  "utf8",
+)
+const application = await readFile(
+  new URL("../src/file-library/application.ts", import.meta.url),
   "utf8",
 )
 
@@ -100,7 +104,7 @@ test("the desktop document print neutralizes the paginated editor projection at 
     ".printing-work.printing-document .document-page-frame > .document-page",
     "container-type: normal !important",
     "width: 210mm !important",
-    "height: 297mm !important",
+    "height: 296.8mm !important",
     "box-sizing: border-box !important",
     "padding: 16mm !important",
     "content-visibility: visible !important",
@@ -122,7 +126,7 @@ test("the desktop print flow prepares through the shared print contract", () => 
   for (const token of ["pausePrintVideos", "printMarkerClasses", "printWorkKindForSourceFile", "ALL_PRINT_MARKERS", "syncPrintPageSizeStyle", "elef:document-pages-settled"]) {
     assert.ok(printFlow.includes(token), `expected printCurrentWork to use the shared ${token}`)
   }
-  assert.ok(printFlow.includes("elements.workView.hidden"), "expected printCurrentWork to require an open visible work view")
+  assert.ok(application.includes("elements.workView.hidden"), "expected printCurrentWork to require an open visible work view")
   assert.ok(printFlow.includes('document.body.classList.contains("presenting-work")) await exitPresentation()'), "expected printCurrentWork to exit presentation mode before printing")
   assert.ok(printFlow.includes("kind: printKind"), "expected the harness probe to carry the work kind")
 })
@@ -137,23 +141,23 @@ test("presentation-mode hiding stays screen-scoped so printing never drops slide
   assert.ok(/@media screen\s*\{[^}]*is-presentation-reveal-hidden/s.test(slidesCss), "expected reveal-hidden hiding to be scoped to @media screen")
 })
 
-test("the desktop presentation print neutralizes the editor projection so one slide fills one page", () => {
-  // The desktop prints the live editor projection (scaled canvas, flex
-  // slide internals, positioned blocks, shell padding and borders) while
-  // the web prints a dedicated block-layout partial. Without
-  // neutralization Chromium drops flex-column projection content when
-  // fragmenting it (blank first page, clipped oversized title, missing
-  // blocks) and the shell chain offsets the frame past the page fold.
+test("the desktop presentation print neutralizes the grid wrapper without destroying slide flex layout", () => {
   const print = printBlock(hostCss)
   for (const selector of [
-    ".printing-work .slide,",
-    ".printing-work .slide-block { display: block",
+    ".printing-work.printing-presentation #desktop-preview .slides",
+    "display: block !important",
+    "gap: 0 !important",
     ".printing-work #desktop-preview,",
-    ".printing-work .slide-frame { margin: 0",
+    ".printing-work .slide-frame {",
     ".printing-work .slide-frame:last-of-type",
+    ".printing-work .slide-frame > .slide { position: relative !important;",
   ]) {
-    assert.ok(print.includes(selector), `expected the print stylesheet to neutralize the projection: ${selector}`)
+    assert.ok(print.includes(selector), `expected the print stylesheet to include: ${selector}`)
   }
+  assert.ok(
+    !/\.printing-work\s+\.slide\s*,\s*\.printing-work\s+\.slide-content/.test(print),
+    "expected @media print NOT to flatten .slide/.slide-content to display: block",
+  )
 })
 
 test("the print markers stay print-media-only so persisting them is screen-safe", () => {

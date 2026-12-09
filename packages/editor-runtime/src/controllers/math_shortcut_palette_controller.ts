@@ -8,6 +8,7 @@ import { authoringRegistryFor } from "./authoring_registry.js"
 import type { RegistryEntry } from "../lib/authoring_registry_merge.js"
 import type { MathShorthandKeyEvent } from "./math_shorthand_controller.js"
 import { snippetStopsEffect } from "./snippet_stops.js"
+import type { EditorHandle } from "@elef/client/editor"
 
 export const MAX_PREVIEW_LENGTH = 48
 
@@ -19,8 +20,42 @@ export interface MathShortcutQuery {
   baseStart: number;
 }
 
+interface PlaceholderStop {
+  number: number;
+  start: number;
+  end: number;
+  parentStop?: PlaceholderStop | null;
+}
+
+interface MathShorthandControllerHandle {
+  commitVisualEdit(editor: EditorHandle, from: number, to: number, replacement: string, caret: number): void;
+  hasRecognizedAppendedModifiers(editor: EditorHandle, caret: number): boolean;
+}
+
 export default class extends Controller<HTMLElement> {
   static targets = ["editor", "palette"]
+
+  declare registry: RegistryEntry[]
+  declare matches: RegistryEntry[]
+  declare selectedIndex: number
+  declare stops: PlaceholderStop[]
+  declare activeStop: PlaceholderStop | null
+  declare editorController: EditorHandle | null
+  declare editorReady: () => void
+  declare editorSelectionChange: () => void
+  declare editorModeChange: () => void
+  declare assistTriggerInserted: () => void
+  declare editorForm: HTMLFormElement | null
+  declare visualKeydown: (event: Event) => void
+  declare paletteTarget: HTMLElement
+  declare visualScroll: () => void
+  declare scrollBound: boolean
+  declare keydownBound: boolean
+  declare handleEditorKeydown: (event: Event) => void
+  declare stopPruneScheduled: boolean
+  declare query: MathShortcutQuery | null
+  declare refreshScheduled: boolean
+  declare selectionMoved: boolean
 
   connect() {
     this.registry = authoringRegistryFor(this.element)
@@ -142,7 +177,7 @@ export default class extends Controller<HTMLElement> {
   pruneStops() {
     if (!this.stops.length) return
     const editor = this.editorController
-    if (!assistsInMode(editor) || editor?.destroyed) return this.endStops()
+    if (!editor || !assistsInMode(editor) || editor.destroyed) return this.endStops()
     const active = this.activeStop
     if (!active) return this.endStops()
     const from = editor.selectionStart
@@ -161,7 +196,7 @@ export default class extends Controller<HTMLElement> {
       return
     }
     const editor = this.editorController
-    if (!assistsInMode(editor) || !editor?.insertMode) {
+    if (!editor || !assistsInMode(editor) || !editor.insertMode) {
       this.close()
       if (this.stops.length) this.endStops()
       return
@@ -169,7 +204,7 @@ export default class extends Controller<HTMLElement> {
 
     if (!this.paletteTarget.hidden) {
       const currentQuery = this.queryAtCaret()
-      if (!currentQuery || currentQuery.prefix !== this.query.prefix || currentQuery.text !== this.query.text || currentQuery.start !== this.query.start) {
+      if (!currentQuery || !this.query || currentQuery.prefix !== this.query.prefix || currentQuery.text !== this.query.text || currentQuery.start !== this.query.start) {
         this.close()
         return
       }
@@ -178,19 +213,20 @@ export default class extends Controller<HTMLElement> {
     if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing && this.paletteTarget.hidden && editor.selectionStart === editor.selectionEnd) {
       const caret = editor.selectionStart
       const trigger = editor.value.slice(caret - 2, caret)
-      const shorthand = application.getControllerForElementAndIdentifier(this.element, "math-shorthand")
+      const shorthand = application.getControllerForElementAndIdentifier(this.element, "math-shorthand") as (Controller & MathShorthandControllerHandle) | null
       if ((trigger === "__" || trigger === "^^") && editorInsideMath(editor, caret) && shorthand) {
         event.preventDefault()
         const parent = this.activeStop
         const parents = new Set()
-        for (let stop = parent; stop; stop = stop.parentStop) parents.add(stop)
+        for (let stop: PlaceholderStop | null | undefined = parent; stop; stop = stop.parentStop) parents.add(stop)
         this.stops.forEach((stop: any) => {
           if (parents.has(stop)) stop.end += 1
           else if (stop.start >= caret) { stop.start += 1; stop.end += 1 }
         })
         shorthand.commitVisualEdit(editor, caret - 2, caret, `${trigger[0]}{}`, caret)
         this.stops.unshift({ number: 1, start: caret, end: caret, parentStop: parent })
-        this.selectStop(this.stops[0])
+        const firstStop = this.stops[0]
+        if (firstStop) this.selectStop(firstStop)
         return
       }
     }
@@ -252,7 +288,7 @@ export default class extends Controller<HTMLElement> {
 
   queryAtCaret(): MathShortcutQuery | null {
     const editor = this.editorController
-    if (!assistsInMode(editor) || editor.selectionStart !== editor.selectionEnd) return null
+    if (!editor || !assistsInMode(editor) || editor.selectionStart !== editor.selectionEnd) return null
     const caret = editor.selectionStart
     const line = editor.view.state.doc.lineAt(caret)
     const before = line.text.slice(0, caret - line.from)
@@ -302,7 +338,7 @@ export default class extends Controller<HTMLElement> {
     const editor = this.editorController
     if (!editor) return false
 
-    const shorthand = application.getControllerForElementAndIdentifier(this.element, "math-shorthand")
+    const shorthand = application.getControllerForElementAndIdentifier(this.element, "math-shorthand") as (Controller & MathShorthandControllerHandle) | null
     return Boolean(shorthand?.hasRecognizedAppendedModifiers(editor, editor.selectionStart) || mathShorthandAtEditor(editor, editor.selectionStart)?.status === "valid")
   }
 
@@ -345,6 +381,8 @@ export default class extends Controller<HTMLElement> {
   }
 
   render() {
+    const query = this.query
+    if (!query) return this.close()
     this.paletteTarget.replaceChildren()
     this.matches.forEach((shortcut: any, index: number) => {
       const option = document.createElement("button")
@@ -357,11 +395,11 @@ export default class extends Controller<HTMLElement> {
 
       const trigger = document.createElement("code")
       trigger.className = "math-shortcut-trigger"
-      trigger.textContent = this.triggerFor(shortcut, this.query)
+      trigger.textContent = this.triggerFor(shortcut, query)
       const name = document.createElement("strong")
       name.className = "math-shortcut-name"
       name.textContent = shortcut.name
-      const latex = this.expansionPreview(shortcut, this.query)
+      const latex = this.expansionPreview(shortcut, query)
       const expansion = document.createElement("code")
       expansion.className = "math-shortcut-expansion"
       expansion.textContent = latex.text
@@ -451,7 +489,8 @@ export default class extends Controller<HTMLElement> {
 
     if (shortcut.prefix === ".") {
       const canonical = { "default-bold": "b", "default-blackboard": "bb", "default-vector": "vec", "default-transpose": "t", "default-inverse": "inv" }
-      const operation = (canonical as Record<string, string>)[shortcut.id] || shortcut.aliases?.[0]
+      const operation = (typeof shortcut.id === "string" ? (canonical as Record<string, string>)[shortcut.id] : undefined) || shortcut.aliases?.[0]
+      if (!operation) return this.close()
       const source = query.base ? `${query.base}.${operation}` : `.${operation}`
       const queryEnd = this.editorController.selectionStart
       this.close()
@@ -515,6 +554,7 @@ export default class extends Controller<HTMLElement> {
     const next = this.stops[0]
     if (next && current.parentStop === next) {
       const editor = this.editorController
+      if (!editor) return this.endStops()
       const exit = editor.value[current.end] === "}" ? current.end + 1 : current.end
       this.activeStop = next
       editor.setSelectionRange(exit, exit)
@@ -577,7 +617,7 @@ export default class extends Controller<HTMLElement> {
   updateStopDecorations() {
     const editor = this.editorController
     const view = editor?.view
-    if (!editor || editor.destroyed || !view || view.destroyed) return
+    if (!editor || editor.destroyed || !view) return
 
     const length = view.state.doc.length
     const decorations = this.stops.map((stop: any, index: number) => ({

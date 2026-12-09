@@ -27,7 +27,8 @@ import { artRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/ar
 import { pythonRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/python-rendering.js"
 import { richRenderingMediaWorkflow } from "../../../../apps/web/test/e2e/scenarios/rich-rendering-media.js"
 import { setupRichRenderingWork, teardownRichRenderingWork } from "../seed-rich-rendering.mjs"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs"
 import { answerMacNativeDialog } from "../mac-native-dialog.js"
 
 async function openDesktopAuthoringSettings() {
@@ -2639,6 +2640,8 @@ class DesktopLibraryUi {
 
 describe("desktop binary workflows and native boundaries", () => {
   it("zooms and resets the desktop webview from the keyboard and View menu", async () => {
+    const library = new DesktopLibraryUi()
+    const editor = new DesktopEditorUi()
     const search = $("#library-search")
     await $("#library-view").waitForDisplayed()
     await search.click()
@@ -2647,6 +2650,14 @@ describe("desktop binary workflows and native boundaries", () => {
     const initialWidth = await width()
     const expectZoom = (factor, timeoutMsg) => browser.waitUntil(async () =>
       Math.abs(await width() - initialWidth / factor) <= 2, { timeoutMsg })
+    const expectFullWidth = (selectors, timeoutMsg) => browser.waitUntil(async () =>
+      browser.execute(sels => {
+        const vw = window.innerWidth
+        return vw > 1440 && sels.every(sel => {
+          const rect = document.querySelector(sel)?.getBoundingClientRect()
+          return rect && Math.abs(rect.left) <= 2 && Math.abs(rect.width - vw) <= 2
+        })
+      }, selectors), { timeoutMsg })
     const pressZoom = (linuxKey, macKeyCode, shift = false) => {
       if (process.platform === "darwin") {
         const modifiers = shift ? "command down, shift down" : "command down"
@@ -2665,6 +2676,36 @@ describe("desktop binary workflows and native boundaries", () => {
       assert.equal(await search.isFocused(), true)
       pressZoom("ctrl+0", 29)
       await expectZoom(1, "The zero key should reset zoom to 100%")
+      for (let step = 0; step < 5; step++) pressZoom("ctrl+minus", 27)
+      await expectZoom(0.5, "Five minus presses should zoom out to 50%")
+      await expectFullWidth(
+        ["main.desktop-app-shell", ".library-arc-shell"],
+        "Library shell should fill the zoomed-out viewport past 1440px"
+      )
+      pressZoom("ctrl+0", 29)
+      await expectZoom(1, "The zero key should reset library zoom to 100%")
+
+      await editor.openWork("E2E seed")
+      await editor.showSourceMode()
+      focusDesktopWindow()
+      for (let step = 0; step < 5; step++) pressZoom("ctrl+minus", 27)
+      await expectZoom(0.5, "Five minus presses in the editor should zoom out to 50%")
+      await expectFullWidth(
+        ["main.desktop-app-shell", ".editor-shell", ".editor-layout", ".editor-footer"],
+        "Source editor should fill the zoomed-out viewport without right-side clipping"
+      )
+      const footerOverlap = await browser.execute(() => {
+        const toolbar = document.querySelector(".editor-toolbar")?.getBoundingClientRect()
+        const actions = document.querySelector(".editor-actions")?.getBoundingClientRect()
+        const leftRail = document.querySelector(".editor-micro-rail-left")?.getBoundingClientRect()
+        return {
+          actions: Boolean(toolbar && actions && toolbar.right > actions.left && toolbar.left < actions.right),
+          leftRail: Boolean(toolbar && leftRail && toolbar.left < leftRail.right && toolbar.right > leftRail.left)
+        }
+      })
+      assert.deepEqual(footerOverlap, { actions: false, leftRail: false })
+      pressZoom("ctrl+0", 29)
+      await expectZoom(1, "The zero key should reset editor zoom to 100%")
       if (process.platform === "darwin") {
         execFileSync("osascript", ["-e", `tell application "System Events"
           tell first application process whose unix id is ${desktopProcessId()}
@@ -2675,8 +2716,9 @@ describe("desktop binary workflows and native boundaries", () => {
       }
     } finally {
       pressZoom("ctrl+0", 29)
+      await expectZoom(1, "Reset Zoom should restore the starting viewport")
+      await library.openLibrary()
     }
-    await expectZoom(1, "Reset Zoom should restore the starting viewport")
   })
 
   it("uses the same hideable toolbar in the library and both editor kinds", async () => {
@@ -2707,6 +2749,91 @@ describe("desktop binary workflows and native boundaries", () => {
     assert.equal(await $("#export-menu-button").isDisplayed(), true)
     assert.equal(await $("#start-presentation").isDisplayed(), true)
     await library.openLibrary()
+  })
+
+  it("scrolls the same Library list beside a document in source and visual modes", async () => {
+    const root = process.env.ELEF_E2E_LIBRARY_ROOT
+    const prefix = "Sidebar scroll fixture"
+    const windowSize = await browser.getWindowSize()
+    const folders = Array.from({ length: 20 }, (_, index) => path.join(root, `${prefix} ${index + 1}`))
+    const list = "#library-view .library-browser"
+    const toggle = $("#toggle-desktop-library-sidebar")
+
+    async function assertListScrolls() {
+      const geometry = await browser.execute(selector => {
+        const element = document.querySelector(selector)
+        element.scrollTop = 0
+        const top = element.getBoundingClientRect().top
+        element.scrollTop = element.scrollHeight
+        const last = element.querySelector(".library-card:last-child").getBoundingClientRect()
+        const bottom = top + element.clientHeight
+        return { scrolled: element.scrollTop, top, bottom, lastTop: last.top, lastBottom: last.bottom, viewport: innerHeight }
+      }, list)
+      assert.ok(geometry.scrolled > 0 && geometry.bottom <= geometry.viewport + 1, JSON.stringify(geometry))
+      assert.ok(geometry.lastTop >= geometry.top && geometry.lastBottom <= geometry.bottom + 1, JSON.stringify(geometry))
+    }
+
+    try {
+      for (const folder of folders) {
+        await mkdir(folder)
+        await writeFile(path.join(folder, "document.md"), `# ${path.basename(folder)}\n`)
+        await writeFile(path.join(folder, "elef.json"), JSON.stringify({ id: randomUUID(), schema_version: 1 }))
+      }
+      await $("#refresh-library").click()
+      await $(`[aria-label="Edit ${prefix} 20"]`).waitForDisplayed()
+      await assertListScrolls()
+      await new DesktopEditorUi().openWork("E2E document")
+      await $("#source-mode").click()
+      await $(".visual-editor-form[data-editor-mode='source']").waitForDisplayed()
+
+      focusDesktopWindow()
+      if (process.platform === "darwin") {
+        execFileSync("osascript", ["-e", 'tell application "System Events" to keystroke "b" using {command down}'], { timeout: 5_000 })
+      } else {
+        execFileSync("xdotool", ["key", "--clearmodifiers", "ctrl+b"], { timeout: 5_000 })
+      }
+      await $(list).waitForDisplayed()
+      assert.equal(await toggle.getAttribute("aria-pressed"), "true")
+      await assertListScrolls()
+
+      await browser.setWindowSize(910, 660)
+      await assertListScrolls()
+      await browser.execute(selector => { document.querySelector(selector).scrollTop = 0 }, list)
+      const cardMenu = $(".library-card .library-card-menu-trigger")
+      await cardMenu.click()
+      const menuFits = await browser.execute(selector => {
+        const scrollport = document.querySelector(selector)
+        const left = scrollport.getBoundingClientRect().left
+        const menu = document.querySelector(".library-card-menu[open] .library-card-menu-options").getBoundingClientRect()
+        return menu.left >= left && menu.right <= left + scrollport.clientWidth
+      }, list)
+      assert.equal(menuFits, true)
+      await cardMenu.click()
+      const toolbarToggle = $("label.app-toolbar-toggle")
+      await toolbarToggle.click()
+      try {
+        await assertListScrolls()
+      } finally {
+        await toolbarToggle.click()
+      }
+      await $("#visual-mode").click()
+      await $(".visual-editor-form[data-editor-mode='visual']").waitForDisplayed()
+      await assertListScrolls()
+
+      // Changing works from the dock keeps the mounted directory and its controls available.
+      await $('[aria-label="Edit E2E linked"]').click()
+      await browser.waitUntil(async () => (await $("#work-title").getText()) === "E2E linked")
+      assert.equal(await toggle.getAttribute("aria-pressed"), "true")
+      await assertListScrolls()
+      await toggle.click()
+      await $(list).waitForDisplayed({ reverse: true })
+    } finally {
+      await browser.setWindowSize(windowSize.width, windowSize.height)
+      if (await $("#work-view").isDisplayed()) await $("#back-to-library").click()
+      await $(list).waitForDisplayed()
+      await Promise.all(folders.map(folder => rm(folder, { recursive: true, force: true })))
+      await $("#refresh-library").click()
+    }
   })
 
   it("creates a presentation directly from the native menu accelerator", async () => {
@@ -2846,11 +2973,15 @@ describe("desktop binary workflows and native boundaries", () => {
     // dialog, so the command resolves without opening one there, and the
     // app records which delivery seam it used for the driver to assert.
     async function expectPrintOptionReachesPipeline(expectedKindMarker) {
+      const pdfPath = process.env.ELEF_E2E_PDF_EXPORT_PATH
+      if (process.platform === "darwin" && pdfPath) {
+        await rm(pdfPath, { force: true })
+      }
       await browser.execute(() => { delete window.__elefPrintResult })
       await ui.openExportMenu()
       await $("#print-work").click()
       await browser.waitUntil(async () => browser.execute(() => window.__elefPrintResult?.native === true), {
-        timeout: 10_000,
+        timeout: 15_000,
         timeoutMsg: "The PDF option did not reach the native print command"
       })
       await ui.assertExportMenuClosed("the print option")
@@ -2863,6 +2994,28 @@ describe("desktop binary workflows and native boundaries", () => {
       const expected = ["printing-work", expectedKindMarker].sort()
       if (JSON.stringify(markers) !== JSON.stringify(expected)) {
         throw new Error(`The render-time print markers were ${JSON.stringify(markers)} instead of ${JSON.stringify(expected)} after the native print command resolved`)
+      }
+      if (process.platform === "darwin" && pdfPath) {
+        const bytes = await readFile(pdfPath)
+        assert.ok(bytes.subarray(0, 5).toString("latin1") === "%PDF-", "expected real PDF bytes from macOS WKWebView")
+        const isDoc = expectedKindMarker === "printing-document"
+        const frameSelector = isDoc ? "#desktop-preview .document-page-frame" : "#desktop-preview .slide-frame"
+        const expectedFrames = await browser.execute(sel => document.querySelectorAll(sel).length, frameSelector)
+        assert.ok(expectedFrames >= 1, `expected at least 1 preview frame for ${expectedKindMarker}`)
+        const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise
+        assert.equal(pdf.numPages, expectedFrames, `expected ${expectedFrames} PDF pages for ${expectedKindMarker}, got ${pdf.numPages}`)
+        const expectedW = isDoc ? 595.28 : 960
+        const expectedH = isDoc ? 841.89 : 540
+        for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
+          const page = await pdf.getPage(pageNum)
+          const viewport = page.getViewport({ scale: 1 })
+          assert.ok(Math.abs(viewport.width - expectedW) <= 1.5, `page ${pageNum} width ${viewport.width} != ${expectedW}`)
+          assert.ok(Math.abs(viewport.height - expectedH) <= 1.5, `page ${pageNum} height ${viewport.height} != ${expectedH}`)
+          const content = await page.getTextContent()
+          const pageText = content.items.map(item => item.str).join(" ")
+          assert.ok(!pageText.includes("Desktop save note"), `page ${pageNum} leaked desktop chrome`)
+          assert.ok(!pageText.includes("Export"), `page ${pageNum} leaked Export button`)
+        }
       }
     }
 

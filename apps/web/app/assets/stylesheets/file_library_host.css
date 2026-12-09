@@ -97,16 +97,16 @@
 }
 
 body { display: flex; flex-direction: column; margin: 0; min-width: 0; min-height: 100vh; }
-/* Keep shared component typography above this host reset. */
+/* Keep shared component typography and full-bleed layout overrides above host defaults. */
 @layer elef-desktop-reset {
   button, input, select { font: inherit; }
+  .desktop-app-shell { flex: 1; max-width: 1440px; min-width: 0; width: 100%; }
 }
 button:disabled { cursor: not-allowed; opacity: 0.48; }
 [hidden] { display: none !important; }
 .desktop-app-header .app-header-inner { gap: 4px; }
 body[data-desktop-view="editor"] .desktop-library-location,
 body[data-desktop-view="editor"] .desktop-header-actions { display: none; }
-.desktop-app-shell { flex: 1; max-width: 1440px; min-width: 0; width: 100%; }
 .library-view, .work-view { margin: 0; max-width: none; padding: 0; width: 100%; }
 .native-eyebrow { color: var(--accent); font-size: 0.7rem; font-weight: 760; letter-spacing: .15em; margin: 0 0 0.625rem; }
 .statusbar { align-items: center; border-top: 1px solid var(--line); color: var(--faint); display: flex; font-size: 0.65rem; justify-content: space-between; min-height: 2rem; padding: 0 clamp(1rem, 4vw, 3rem); }
@@ -191,7 +191,7 @@ body[data-desktop-view="editor"] .desktop-header-actions { display: none; }
 @media print {
   @page { size: A4 portrait; margin: 0; }
   html:has(> body.printing-work),
-  body.printing-work { display: block !important; min-width: 0; min-height: 0 !important; height: auto !important; color: #000; background: #fff; }
+  body.printing-work { display: block !important; min-width: 0; min-height: 0 !important; height: auto !important; color: #000; background: #fff; color-adjust: exact; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   body.printing-work.elef-app { background: #fff !important; color: #000 !important; }
   /* The body margin would overflow the fixed print pages and emit a trailing
      blank page; the web print views zero it the same way. */
@@ -261,19 +261,25 @@ body[data-desktop-view="editor"] .desktop-header-actions { display: none; }
      page lives on the body: naming it on the deep preview node would force a
      break that emits a blank first page. */
   body.printing-work.printing-presentation { page: desktop-presentation; }
-  .printing-work .slide-frame { aspect-ratio: auto; width: 13.333in; height: 7.5in; overflow: hidden; break-after: page; page-break-after: always; }
+  .printing-work .slide-frame { display: block !important; position: relative !important; box-sizing: border-box !important; aspect-ratio: auto; width: 13.333in; height: 7.5in; overflow: hidden; break-inside: avoid; page-break-inside: avoid; break-after: page; page-break-after: always; }
   .printing-work .slide-frame:last-child { break-after: auto; page-break-after: auto; }
-  /* The desktop prints the live editor projection (scaled canvas, flex
-     slide internals, positioned blocks) while the web prints a dedicated
-     block-layout partial: neutralize the projection extras so one slide
-     fills exactly one fixed page. Chromium drops flex-column projection
-     content when fragmenting it (blank first page, clipped oversized
-     title, missing blocks), and the shell chain above the preview offsets
-     the frame past the page fold. */
-  .printing-work .slide,
-  .printing-work .slide-content,
-  .printing-work .slide-block-shell,
-  .printing-work .slide-block { display: block !important; }
+  /* Neutralize the editor projection grid and shell wrappers so WebKit honors
+     per-slide page breaks while keeping .slide / .slide-content flexbox
+     layouts (vertical centering, middle/bottom lanes, image alignment) 1:1
+     with the live preview and web presentation print view. */
+  .printing-work.printing-presentation #desktop-preview .presentation-editor-projection,
+  .printing-work.printing-presentation #desktop-preview .presentation-surface,
+  .printing-work.printing-presentation #desktop-preview .slides {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    gap: 0 !important;
+    border: 0 !important;
+    overflow: visible !important;
+  }
   .printing-work .editor-shell,
   .printing-work .editor-layout,
   .printing-work #desktop-preview,
@@ -288,7 +294,7 @@ body[data-desktop-view="editor"] .desktop-header-actions { display: none; }
   /* Trailing editor chrome after the frames defeats :last-child, leaving
      a blank trailing page: match the last frame by type instead. */
   .printing-work .slide-frame:last-of-type { break-after: auto; page-break-after: auto; }
-  .printing-work .slide-frame > .slide { position: static; width: 13.333in; height: 7.5in; padding: 5rem; border: 0; border-radius: 0; box-shadow: none; transform: none; overflow: hidden; }
+  .printing-work .slide-frame > .slide { position: relative !important; box-sizing: border-box !important; width: 13.333in; height: 7.5in; padding: 5rem; border: 0; border-radius: 0; box-shadow: none; transform: none; overflow: hidden; }
   .printing-work .slide-frame.is-overflowing > .slide { outline: none; }
   .printing-work .slide.is-overflowing::after { display: none; }
   .printing-work video::-webkit-media-controls { display: none; }
@@ -340,7 +346,10 @@ body[data-desktop-view="editor"] .desktop-header-actions { display: none; }
     box-sizing: border-box !important;
     aspect-ratio: auto !important;
     width: 210mm !important;
-    height: 297mm !important;
+    /* WebKit rounds 297mm (1122.52px) up to 1123px (842.25pt > 841.89pt A4),
+       spawning a blank/footer spillover page after every frame. 296.8mm
+       (1121.76px -> 1122px = 841.5pt) fits cleanly inside 841.89pt A4. */
+    height: 296.8mm !important;
     max-width: none !important;
     margin: 0 !important;
     padding: 0 !important;
@@ -403,7 +412,7 @@ body[data-desktop-view="editor"] .desktop-header-actions { display: none; }
   .printing-work.printing-document .document-page-frame > .document-page.is-overflowing-content {
     display: block !important;
     height: auto !important;
-    min-height: 297mm !important;
+    min-height: 296.8mm !important;
     overflow: visible !important;
     break-inside: auto;
     page-break-inside: auto;

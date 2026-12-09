@@ -7,6 +7,13 @@
 // documents.css) so desktop CSS parity is machine-checked, never eyeballed.
 
 export type PrintWorkKind = "document" | "presentation"
+export type PrintDeliveryMode = "pdf" | "dialog"
+
+export interface DesktopPrintRequest {
+  readonly kind: PrintWorkKind
+  readonly mode: PrintDeliveryMode
+  readonly filename?: string
+}
 
 export const PRINT_MARKER = "printing-work"
 export const PRINT_DOCUMENT_MARKER = "printing-document"
@@ -35,6 +42,18 @@ export function printWorkKindForSourceFile(sourceFile: string | null | undefined
 
 export function printMarkerClasses(kind: PrintWorkKind): Array<string> {
   return [PRINT_MARKER, kind === "document" ? PRINT_DOCUMENT_MARKER : PRINT_PRESENTATION_MARKER]
+}
+
+export function suggestedPdfFilename(
+  name: string | null | undefined,
+  kind: PrintWorkKind,
+): string {
+  const fallback = kind === "document" ? "document.pdf" : "presentation.pdf"
+  const trimmed = typeof name === "string" ? name.trim() : ""
+  if (!trimmed) return fallback
+  const sanitized = trimmed.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").trim()
+  if (!sanitized) return fallback
+  return sanitized.toLowerCase().endsWith(".pdf") ? sanitized : `${sanitized}.pdf`
 }
 
 // Web print geometry, duplicated here as the single checked source of truth.

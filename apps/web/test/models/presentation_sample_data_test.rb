@@ -19,7 +19,7 @@ class PresentationSampleDataTest < ActiveSupport::TestCase
     assert samples.any? { |presentation| presentation.source.include?("$$") }
     assert samples.any? { |presentation| presentation.source.include?("| Workflow | Authoring speed |") }
     refute samples.any? { |presentation| presentation.source.include?("slide-layout") }
-    layouts = Presentation.find_by!(sample_id: "layouts-and-themes")
+    layouts = Presentation.with_sample_id("layouts-and-themes").first!
     assert_includes layouts.slides.map(&:layout), "two-column"
     assert_includes layouts.slides.map(&:layout), "three-column"
     assert_includes layouts.slides.map(&:layout), "statement"
@@ -31,28 +31,28 @@ class PresentationSampleDataTest < ActiveSupport::TestCase
     assert layouts.slides.any? { |slide| slide.blocks.any? { |block| block.position&.horizontal == "right" && block.position.vertical == "bottom" } }
     assert_equal ["center", "middle"], [layouts.slides.first.blocks.first.position.horizontal, layouts.slides.first.blocks.first.position.vertical]
     assert_equal ["center", "top"], [layouts.slides.first.blocks.second.position.horizontal, layouts.slides.first.blocks.second.position.vertical]
-    assert_includes Presentation.find_by!(sample_id: "tables-and-media").slides.map(&:layout), "image"
-    assert_includes Presentation.find_by!(sample_id: "code-and-math").slides.map(&:layout), "code"
-    assert_includes Presentation.find_by!(sample_id: "tables-and-media").slides.map(&:layout), "table"
+    assert_includes Presentation.with_sample_id("tables-and-media").first!.slides.map(&:layout), "image"
+    assert_includes Presentation.with_sample_id("code-and-math").first!.slides.map(&:layout), "code"
+    assert_includes Presentation.with_sample_id("tables-and-media").first!.slides.map(&:layout), "table"
     assert samples.any? { |presentation| presentation.source.include?("Fenced") }
   end
   test "renders every sample's representative content" do
     Presentations::SampleData.load!
 
     code_and_math = Source::Renderer.render(
-      Presentation.find_by!(sample_id: "code-and-math").source
+      Presentation.with_sample_id("code-and-math").first!.source
     )
     assert_includes code_and_math, "katex"
     assert_includes code_and_math, "process_records"
     tables_and_media = Source::Renderer.render(
-      Presentation.find_by!(sample_id: "tables-and-media").source
+      Presentation.with_sample_id("tables-and-media").first!.source
     )
 
     assert_includes tables_and_media, "<table>"
     assert_includes tables_and_media, 'src="https://example.com/elef-workflow.png"'
     assert_includes tables_and_media, 'href="https://example.com/elef"'
     assert_includes Source::Renderer.render(
-      Presentation.find_by!(sample_id: "code-and-math").source
+      Presentation.with_sample_id("code-and-math").first!.source
     ), "$not_math$"
   end
 end
