@@ -7,17 +7,19 @@ import { parseHTML } from "linkedom"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../..")
 const read = relative => readFile(path.join(root, relative), "utf8")
-const [hostTemplate, shellStyles, applicationStylesheetIndex, application, bootstrap, editorRuntime, build, editorView, clientLibrary, fileLibraryTransport] = await Promise.all([
+const [hostTemplate, shellStyles, applicationStylesheetIndex, application, bootstrap, editorRuntime, build, editorView, clientLibrary, fileLibraryTransport, authoringRegistryLoader, tauriAdapters] = await Promise.all([
   read("apps/web/app/views/desktop_host.html"),
   read("apps/web/app/assets/stylesheets/file_library_host.css"),
   read("apps/web/app/assets/stylesheets/application.css"),
-  read("packages/editor-runtime/src/lib/file_library_application.ts"),
+  read("apps/desktop/frontend/src/file-library/application.ts"),
   read("apps/desktop/frontend/src/main.js"),
   read("packages/editor-runtime/src/lib/editor_runtime.ts"),
   read("apps/desktop/frontend/build.mjs"),
   read("packages/editor-runtime/src/lib/editor_view.ts"),
   read("packages/client/src/features/library/LibraryApp.tsx"),
-  read("apps/desktop/frontend/src/file-library-transport.js")
+  read("apps/desktop/frontend/src/file-library-transport.js"),
+  read("apps/desktop/frontend/src/authoring-registry-loader.js"),
+  read("apps/desktop/frontend/src/tauri-adapters.js")
 ])
 const fileLibraryTransportBase = await read("apps/desktop/frontend/src/file-library-transport-base.js")
 const stableFileLibraryTransport = await read("apps/desktop/frontend/src/file-library-transport-stable.js")
@@ -109,9 +111,11 @@ test("desktop uses the Rails app shell and shared editor width instead of a seco
 
 test("the native entry point only wires Tauri APIs into the shared application", () => {
   assert.match(bootstrap, /startFileLibraryApplication\(/)
+  assert.match(tauriAdapters, /createTauriCommandClient\(invoke\)/)
+  assert.match(tauriAdapters, /createFileLibraryTransport\(\{ invoke: command \}\)/)
   assert.doesNotMatch(bootstrap, /document\.querySelector|innerHTML|\.textContent|\.classList/)
   assert.doesNotMatch(bootstrap, /desktop-shell\.css|desktop-rendered-content\.css/)
-  assert.match(bootstrap, /createFileLibraryTransport\(\{ invoke \}\)/)
+  assert.match(bootstrap, /createDesktopTauriAdapters\(invoke\)/)
   assert.match(application, /fileLibrary\.listWorkFolders\(\)/)
   assert.doesNotMatch(application, /\binvoke\s*\(/)
   assert.doesNotMatch(application, /["'](?:get_library_status|list_work_folders|create_work_folder|save_source|install_update)["']/)
@@ -120,16 +124,21 @@ test("the native entry point only wires Tauri APIs into the shared application",
   assert.match(fileLibraryTransport, /readDocumentGraph: \(\) => invoke\("document_graph"\)/)
   assert.match(stableFileLibraryTransport, /createBaseFileLibraryTransport\(\{ invoke \}\)/)
   assert.doesNotMatch(stableFileLibraryTransport, /document_graph/)
+  assert.doesNotMatch(authoringRegistryLoader, /^await\b/m)
+  assert.doesNotMatch(authoringRegistryLoader, /get_library_status/)
+  assert.match(application, /if \(status\) await loadDesktopAuthoringRegistry\(\)/)
 })
 
-test("desktop media URLs and fetch interception stay in native transport", async () => {
+test("desktop media URLs and fetch injection stay in native transport", async () => {
   const mediaTransport = await read("apps/desktop/frontend/src/media-transport.js")
   assert.doesNotMatch(application, /elef(?:-preview|-upload|asset):\/\//)
   assert.doesNotMatch(application, /globalThis\.fetch\s*=/)
   assert.doesNotMatch(application, /__elefPreviewTrace/)
   assert.equal(document.querySelector("#desktop-editor-form").dataset.previewUrlValue, "")
   assert.match(mediaTransport, /export function mediaUrlsForWorkFolder\(/)
-  assert.match(bootstrap, /globalThis\.fetch = createPreviewFetch/)
+  assert.match(bootstrap, /const fetchImpl = createPreviewFetch/)
+  assert.match(bootstrap, /return \{ fetchImpl, readTrace: \(\) => previewTrace\.slice\(\) \}/)
+  assert.doesNotMatch(bootstrap, /globalThis\.fetch\s*=/)
   assert.match(bootstrap, /mediaUrlsForWorkFolder,/)
 })
 
@@ -137,10 +146,10 @@ test("Rails and desktop consume the same client-owned save state machine", () =>
   assert.match(autosaveController, /import \{ createWorkSession \} from "@elef\/client"/)
   assert.match(autosaveController, /createSession\(\)/)
   assert.doesNotMatch(autosaveController, /createSaveFlow/)
-  assert.match(application, /import \{ createWorkSession, createTitleSaveFlow \} from "@elef\/client"/)
+  assert.match(application, /import \{[^}]*createWorkSession[^}]*createTitleSaveFlow[^}]*\} from "@elef\/client"/)
   assert.match(workSession, /import \{[^}]*createSaveFlow[^}]*\} from "\.\/save_flow\.js"/)
   assert.match(autosaveController, /import \{ presentConflictDialog \} from "@elef\/editor-runtime"/)
-  assert.match(application, /import \{ presentConflictDialog \} from "\.\/conflict_dialog\.js"/)
+  assert.match(application, /import \{[^}]*presentConflictDialog[^}]*\} from "@elef\/editor-runtime"/)
   assert.doesNotMatch(bootstrap, /createSaveFlow|conflict-dialog|autosave#schedule/)
   assert.match(bootstrap, /quietSavePolicy: createQuietSavePolicy\(\)/)
   assert.match(application, /quietSavePolicy\.saveDelay/)
@@ -269,12 +278,14 @@ test("both hosts render the graph through the shared client module, never Stimul
 })
 
 test("the shared application registers shared editor controllers synchronously from the bundle; the graph lives in the client", () => {
-  assert.match(application, /registerEditorRuntime\(\)/)
+  assert.match(application, /registerEditorRuntime\(fetchTransport\.fetchImpl\)/)
   assert.doesNotMatch(application, /loadLibraryRuntime\(\)/)
-  assert.match(bootstrap, /from "@elef\/editor-runtime"/)
+  assert.match(bootstrap, /from "#desktop\/editor-runtime"/)
   assert.match(editorRuntime, /^import editorController from "\.\.\/controllers\/editor_controller\.js"$/m)
   assert.match(editorRuntime, /register\("editor", editorController\)/)
-  assert.match(editorRuntime, /export function registerEditorRuntime\(\): void/)
+  assert.match(editorRuntime, /export function registerEditorRuntime\(/)
+  assert.match(editorRuntime, /configureRuntimeFetch\(application, options\.fetchImpl\)/)
+  assert.doesNotMatch(editorRuntime, /export async function registerEditorRuntime/)
   assert.doesNotMatch(editorRuntime, /import\("\.\.\/controllers\//)
   assert.doesNotMatch(editorRuntime, /document_graph_controller/)
   assert.doesNotMatch(editorRuntime, /loadLibraryRuntime/)
@@ -318,7 +329,9 @@ test("structural source operations commit through the bound session", async () =
   assert.match(application, /attachSession\?\. *\(session\)/)
   assert.match(application, /detachSession\?\. *\(saveFlow\)/)
   assert.match(autosaveController, /attachSessionToEditor\(\)/)
-  assert.match(autosaveController, /detachSession\?\. *\(this\.flow\)/)
+  assert.match(autosaveController, /if \(session\?\.hasPendingEditorEdits\)/)
+  assert.match(autosaveController, /session\.waitForPendingEdits\(\)\.then\(disposeSession, disposeSession\)/)
+  assert.match(autosaveController, /detachSession\?\. *\(session\)/)
   // The session carries identity so commits can refuse stale sessions.
   assert.match(workSession, /get epoch\(\)/)
   assert.match(workSession, /get disposed\(\)/)
@@ -390,7 +403,7 @@ test("the desktop editor offers a shared present-mode entry for presentation wor
 })
 
 test("opening a work restores the visual toggle after the awaited refresh", () => {
-  assert.match(application, /import \{[^}]*enableVisualModeFromInstalledPreview[^}]*\} from "\.\/editor_view\.js"/)
+  assert.match(application, /import \{[^}]*enableVisualModeFromInstalledPreview[^}]*\} from "@elef\/editor-runtime"/)
   const refresh = application.indexOf('measureOpenStage("previewRefresh"')
   const restore = application.indexOf("enableVisualModeFromInstalledPreview(elements.editorForm)")
   assert.ok(refresh > 0 && restore > refresh, "the restore runs after the awaited preview refresh")

@@ -5,7 +5,7 @@ import test from "node:test"
 // Desktop PDF must export the Work, never an app-UI copy, with web-quality
 // output: the print stylesheet hides every shell/editor surface and the
 // presentation geometry matches the web print views exactly, while the
-// editor runtime prepares printing through the shared print contract.
+// the desktop application prepares printing through the shared print contract.
 const hostCss = await readFile(
   new URL("../../../web/app/assets/stylesheets/file_library_host.css", import.meta.url),
   "utf8",
@@ -19,7 +19,11 @@ const slidesCss = await readFile(
   "utf8",
 )
 const printFlow = await readFile(
-  new URL("../../../../packages/editor-runtime/src/lib/file_library_application.ts", import.meta.url),
+  new URL("../src/file-library/print.ts", import.meta.url),
+  "utf8",
+)
+const application = await readFile(
+  new URL("../src/file-library/application.ts", import.meta.url),
   "utf8",
 )
 
@@ -122,7 +126,7 @@ test("the desktop print flow prepares through the shared print contract", () => 
   for (const token of ["pausePrintVideos", "printMarkerClasses", "printWorkKindForSourceFile", "ALL_PRINT_MARKERS", "syncPrintPageSizeStyle", "elef:document-pages-settled"]) {
     assert.ok(printFlow.includes(token), `expected printCurrentWork to use the shared ${token}`)
   }
-  assert.ok(printFlow.includes("elements.workView.hidden"), "expected printCurrentWork to require an open visible work view")
+  assert.ok(application.includes("elements.workView.hidden"), "expected printCurrentWork to require an open visible work view")
   assert.ok(printFlow.includes('document.body.classList.contains("presenting-work")) await exitPresentation()'), "expected printCurrentWork to exit presentation mode before printing")
   assert.ok(printFlow.includes("kind: printKind"), "expected the harness probe to carry the work kind")
 })

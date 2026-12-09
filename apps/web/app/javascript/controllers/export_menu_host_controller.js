@@ -1,5 +1,6 @@
 import { Controller } from "@hotwired/stimulus"
 import { downloadBlob, exportMenuOptionsFor, exportPptxModel, mountExportMenu } from "@elef/client"
+import { downloadRailsPptx } from "host/rails-pptx-export"
 
 // Rails host mount for the shared client Export menu on the work edit page.
 // Labels, option visibility, and dismissal live in @elef/client
@@ -49,30 +50,17 @@ export default class extends Controller {
     const currentDraft = edition === "draft"
     try {
       this.setStatus("Preparing PowerPoint…")
-      const model = await this.fetchModel(url, currentDraft)
-      const blob = await exportPptxModel(model, { libraryUrl: this.libraryUrlValue })
-      downloadBlob(blob, model.filename)
+      await downloadRailsPptx({
+        url,
+        currentDraft,
+        libraryUrl: this.libraryUrlValue,
+        exportPptxModel,
+        downloadBlob,
+      })
       this.setStatus("PowerPoint downloaded.")
     } catch (error) {
       console.error("PPTX export failed", error)
       this.setStatus(error.message || "The PowerPoint export failed.")
     }
-  }
-
-  async fetchModel(url, currentDraft) {
-    const request = { headers: { Accept: "application/json" }, credentials: "same-origin" }
-    if (currentDraft) {
-      const form = document.querySelector('form[data-controller~="autosave"]')
-      if (!form) throw new Error("The current draft form is unavailable for export.")
-
-      request.method = "POST"
-      request.headers["X-CSRF-Token"] = document.querySelector('meta[name="csrf-token"]')?.content || ""
-      request.body = new FormData(form)
-      request.body.delete("_method")
-    }
-    const response = await fetch(url, request)
-    const model = await response.json()
-    if (!response.ok) throw new Error(model.error || "The PowerPoint export could not be prepared.")
-    return model
   }
 }

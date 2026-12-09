@@ -52,7 +52,9 @@ const RUNTIME_BUNDLE = (
     stdin: {
       contents: `
         export { registerEditorRuntime } from "@elef/editor-runtime"
-        export { executeDesktopPrint, flushDesktopPreviewForPrint, installPreviewHtml, renderEditorView } from "@elef/editor-runtime/test-internals"
+        export { executeDesktopPrint, flushDesktopPreviewForPrint } from "../../frontend/src/file-library/print.ts"
+        export { renderEditorView } from "@elef/editor-runtime"
+        export { installPreviewHtml } from "@elef/editor-runtime/test-internals"
         export { ALL_PRINT_MARKERS, mountPresentation, pausePrintVideos, printMarkerClasses, syncPrintPageSizeStyle } from "@elef/client"
       `,
       resolveDir: SPEC_DIR,

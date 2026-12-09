@@ -8,9 +8,50 @@ import { snippetStopsEffect } from "./snippet_stops.js"
 import { parseAssistQuery, parseTableDimensions, tableGridBody } from "./snippet_table_dimensions.js"
 import { expandSnippet } from "@elef/work-model/document-transforms"
 import type { RegistryEntry } from "../lib/authoring_registry_merge.js"
+import type { EditorHandle } from "@elef/client/editor"
+import type { TableDimensions } from "./snippet_table_dimensions.js"
+
+interface SnippetStop {
+  number: number;
+  start: number;
+  end: number;
+  parentStop?: SnippetStop | null;
+}
+
+interface DirectiveArgumentQuery {
+  prefix: string;
+  text: string;
+  start: number;
+  choices: string[];
+}
 
 export default class extends Controller<HTMLElement> {
   static targets = ["editor", "palette"]
+
+  declare registry: RegistryEntry[]
+  declare matches: RegistryEntry[]
+  declare selectedIndex: number
+  declare stops: SnippetStop[]
+  declare tableDimensions: TableDimensions | null
+  declare editorController: EditorHandle | null
+  declare editorReady: () => void
+  declare editorSelectionChange: () => void
+  declare editorModeChange: () => void
+  declare visualKeydown: (event: Event) => void
+  declare paletteTarget: HTMLElement
+  declare visualScroll: () => void
+  declare assistTriggerInserted: () => void
+  declare editorForm: HTMLFormElement | null
+  declare scrollBound: boolean
+  declare keydownBound: boolean
+  declare handleEditorKeydown: (event: Event) => void
+  declare ignoreNextInput: boolean
+  declare stopPruneScheduled: boolean
+  declare activeStop: SnippetStop | null
+  declare queryStart: number
+  declare query: string
+  declare queryPrefix: string
+  declare argumentQuery: DirectiveArgumentQuery | null
 
   connect() {
     this.registry = authoringRegistryFor(this.element)
@@ -137,7 +178,7 @@ export default class extends Controller<HTMLElement> {
   pruneStops() {
     if (!this.stops.length) return
     const editor = this.editorController
-    if (!assistsInMode(editor) || editor?.destroyed) return this.endStops()
+    if (!editor || !assistsInMode(editor) || editor.destroyed) return this.endStops()
     const active = this.activeStop
     if (!active) return this.endStops()
     const from = editor.selectionStart
@@ -195,7 +236,7 @@ export default class extends Controller<HTMLElement> {
 
   refresh() {
     const editor = this.editorController
-    if (!assistsInMode(editor)) return this.close()
+    if (!editor || !assistsInMode(editor)) return this.close()
     const directiveQuery = this.directiveQueryAtCaret()
     const query = directiveQuery || this.queryAtCaret()
     if (!query) return this.close()
@@ -458,7 +499,7 @@ export default class extends Controller<HTMLElement> {
 
   updateStopDecorations() {
     const editor = this.editorController
-    if (!editor || !editor.view || editor.destroyed || editor.view.destroyed) return
+    if (!editor || !editor.view || editor.destroyed) return
     const length = editor.view.state.doc.length
     const stops = this.stops.map((stop: any, index: number) => ({
       from: Math.max(0, Math.min(stop.start, length)),

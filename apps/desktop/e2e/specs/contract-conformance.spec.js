@@ -2,6 +2,7 @@ import { browser } from "@wdio/globals"
 import { readFile } from "node:fs/promises"
 import { runSuite } from "../../../../tests/host-conformance/suite.js"
 import { createTauriHost, tauriPolicy } from "../../frontend/src/tauri-host.js"
+import { createTauriCommandClient } from "../../frontend/src/tauri-command-client.js"
 
 // Contract conformance against the real desktop backend: every suite case
 // drives Tauri invoke inside the app webview. Dialog-mediated delete stays
@@ -42,7 +43,7 @@ const shim = {
 
 describe("host contract conformance (desktop invoke)", () => {
   it("passes the shared suite against the Tauri adapter", async () => {
-    const host = createTauriHost({ invoke, readExportFile })
+    const host = createTauriHost({ invoke: createTauriCommandClient(invoke), readExportFile })
     const prefix = `wdio-tauri-${Date.now().toString(36)}`
     const results = await runSuite(host, tauriPolicy, prefix, shim)
     const failed = results.filter(result => result.outcome === "fail")

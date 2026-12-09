@@ -1,6 +1,21 @@
 require "test_helper"
 
 class PresentationTest < ActiveSupport::TestCase
+  test "sample id assignment waits for the presentation save before writing its detail" do
+    presentation = Presentation.create!(title: "Sample metadata", source: "# Sample metadata", sample_id: "sample-before")
+    detail = presentation.presentation_detail
+
+    presentation.sample_id = "sample-after"
+
+    assert_equal "sample-before", detail.reload.sample_id
+    assert_equal "sample-after", presentation.sample_id
+
+    presentation.save!
+
+    assert_equal "sample-after", detail.reload.sample_id
+    assert_equal "sample-after", presentation.reload.sample_id
+  end
+
   test "stores raw source and derives ordered slides" do
     presentation = Presentation.create!(title: "Demo", source: "# One\n---\n# Two")
 

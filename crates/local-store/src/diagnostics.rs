@@ -92,6 +92,7 @@ impl DiagnosticEvent {
         result: EventResult,
         error_code: Option<&str>,
         profile: EventProfile,
+        version: &str,
     ) -> Self {
         let timestamp_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -105,7 +106,7 @@ impl DiagnosticEvent {
         };
         Self {
             timestamp_unix_ms,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: version.to_owned(),
             build_sha,
             profile,
             platform: std::env::consts::OS.to_owned(),
@@ -371,6 +372,7 @@ mod tests {
                 EventResult::Failure,
                 Some(&sentinel),
                 EventProfile::Stable,
+                env!("CARGO_PKG_VERSION"),
             );
             append_event(&log_dir, &event).unwrap();
         }
@@ -408,6 +410,7 @@ mod tests {
             EventResult::Success,
             None,
             EventProfile::Stable,
+            env!("CARGO_PKG_VERSION"),
         );
         let valid_line = serde_json::to_string(&valid).unwrap();
         let sentinels: serde_json::Value = serde_json::from_str(PRIVACY_SENTINELS).unwrap();
@@ -474,6 +477,7 @@ mod tests {
             EventResult::Success,
             None,
             EventProfile::Stable,
+            env!("CARGO_PKG_VERSION"),
         );
 
         for _ in 0..5 {
@@ -513,18 +517,21 @@ mod tests {
             EventResult::Success,
             None,
             EventProfile::Stable,
+            env!("CARGO_PKG_VERSION"),
         );
         let merge_conflict_event = DiagnosticEvent::new(
             EventCode::ExternalMerge,
             EventResult::Failure,
             Some("conflict"),
             EventProfile::Stable,
+            env!("CARGO_PKG_VERSION"),
         );
         let restore_event = DiagnosticEvent::new(
             EventCode::SnapshotRestore,
             EventResult::Success,
             None,
             EventProfile::Stable,
+            env!("CARGO_PKG_VERSION"),
         );
 
         append_event(&log_dir, &snapshot_event).unwrap();

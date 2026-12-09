@@ -1,5 +1,6 @@
 import { Controller } from "@hotwired/stimulus"
 import { downloadBlob, exportPptxModel } from "@elef/client"
+import { downloadRailsPptx } from "host/rails-pptx-export"
 
 // Rails host mount for the shared client PPTX export feature. The engine
 // (model to PptxGenJS blob) lives in @elef/client features/export; this
@@ -18,9 +19,13 @@ export default class extends Controller {
 
     try {
       this.setStatus("Preparing PowerPoint…")
-      const model = await this.fetchModel()
-      const blob = await exportPptxModel(model, { libraryUrl: this.libraryUrlValue })
-      downloadBlob(blob, model.filename)
+      await downloadRailsPptx({
+        url: this.urlValue,
+        currentDraft: this.currentDraftValue,
+        libraryUrl: this.libraryUrlValue,
+        exportPptxModel,
+        downloadBlob,
+      })
       this.setStatus("PowerPoint downloaded.")
     } catch (error) {
       console.error("PPTX export failed", error)
@@ -28,23 +33,6 @@ export default class extends Controller {
     } finally {
       button.disabled = false
     }
-  }
-
-  async fetchModel() {
-    const request = { headers: { Accept: "application/json" }, credentials: "same-origin" }
-    if (this.currentDraftValue) {
-      const form = document.querySelector('form[data-controller~="autosave"]')
-      if (!form) throw new Error("The current draft form is unavailable for export.")
-
-      request.method = "POST"
-      request.headers["X-CSRF-Token"] = document.querySelector('meta[name="csrf-token"]')?.content || ""
-      request.body = new FormData(form)
-      request.body.delete("_method")
-    }
-    const response = await fetch(this.urlValue, request)
-    const model = await response.json()
-    if (!response.ok) throw new Error(model.error || "The PowerPoint export could not be prepared.")
-    return model
   }
 
   setStatus(message) {

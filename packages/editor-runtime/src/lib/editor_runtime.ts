@@ -1,4 +1,10 @@
 import { application } from "../controllers/application.js"
+import { configureRuntimeFetch } from "./runtime_fetch.js"
+import {
+  configureRuntimeMediaPersistence,
+  type EnsureMediaPersisted,
+  type MediaUploadHeaders
+} from "./runtime_media_persistence.js"
 import { installEditorRuntimeErrorHook } from "./editor_runtime_errors.js"
 import appearanceController from "../controllers/appearance_controller.js"
 import artLayoutController from "../controllers/art_layout_controller.js"
@@ -25,7 +31,15 @@ let editorRuntimeRegistered = false
 // dynamic import would only defer registration past Stimulus's first
 // connect pass and race the host's lazy controller loader (console
 // autoload errors on every page). Callers may still await the call.
-export function registerEditorRuntime(): void {
+export function registerEditorRuntime(options: {
+  fetchImpl?: typeof fetch;
+  ensureMediaPersisted?: EnsureMediaPersisted;
+  mediaUploadHeaders?: MediaUploadHeaders;
+} = {}): void {
+  if (options.fetchImpl) configureRuntimeFetch(application, options.fetchImpl)
+  if (options.ensureMediaPersisted) {
+    configureRuntimeMediaPersistence(application, options.ensureMediaPersisted, options.mediaUploadHeaders)
+  }
   if (editorRuntimeRegistered) return
   editorRuntimeRegistered = true
   register("editor", editorController)
