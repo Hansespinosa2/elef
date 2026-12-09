@@ -515,7 +515,13 @@ export function createTauriHost({
 
   const mediaPort = {
     async listMedia(workId) {
-      const items = await call("list_media", { id: workId });
+      await waitForStableRoot();
+      const revision = rootRevision;
+      const expectedGeneration = await currentLibraryGeneration();
+      assertLibraryBinding(revision, expectedGeneration);
+      const items = await call("list_media", { id: workId, libraryGeneration: expectedGeneration });
+      await waitForStableRoot();
+      assertLibraryBinding(revision, expectedGeneration);
       return items.map((item) => ({
         id: String(item.digest),
         workId: String(workId),

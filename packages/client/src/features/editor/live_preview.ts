@@ -22,6 +22,13 @@ interface PythonFenceBounds {
 const pendingPythonFenceRuns = new WeakMap<EditorView, Map<number, PythonFenceBounds>>()
 let nextPythonFenceRunId = 1
 
+export function appendMediaAssetPath(assetBaseUrl: string, components: readonly string[]): string {
+  const suffixIndex = assetBaseUrl.search(/[?#]/)
+  const basePath = suffixIndex < 0 ? assetBaseUrl : assetBaseUrl.slice(0, suffixIndex)
+  const suffix = suffixIndex < 0 ? "" : assetBaseUrl.slice(suffixIndex)
+  return `${basePath.replace(/\/+$/, "")}/${components.map((component) => encodeURIComponent(component)).join("/")}${suffix}`
+}
+
 // KaTeX (262K vendored ESM) stays out of the open path: math widgets render a
 // TeX-source placeholder synchronously and swap in MathML once KaTeX
 // arrives (same placeholder/swap shape as mermaid widgets below).
@@ -133,10 +140,10 @@ class PreviewWidget extends WidgetType {
       const mediaForm = document.querySelector<HTMLElement>("form[data-media-upload-url-value]")
       const assetBaseUrl = mediaForm?.dataset.mediaAssetBaseUrlValue
       const uploadUrl = mediaForm?.dataset.mediaUploadUrlValue
-      if (assetDigest && assetBaseUrl) image.src = `${assetBaseUrl}/${assetDigest}`
-      else if (assetDigest && uploadUrl) image.src = `${uploadUrl}/${assetDigest}`
+      if (assetDigest && assetBaseUrl) image.src = appendMediaAssetPath(assetBaseUrl, [assetDigest])
+      else if (assetDigest && uploadUrl) image.src = appendMediaAssetPath(uploadUrl, [assetDigest])
       else if (assetBaseUrl && source.startsWith("images/")) {
-        image.src = `${assetBaseUrl}/path/${source.split("/").map(encodeURIComponent).join("/")}`
+        image.src = appendMediaAssetPath(assetBaseUrl, ["path", ...source.split("/")])
       } else image.src = source
       image.title = this.attributes.alt || ""
       return image

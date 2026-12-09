@@ -262,6 +262,26 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     assert_empty DocumentLink.where(source_work_id: work.id)
     assert_includes work.preview_warnings, AddLargeLibrarySearchMetadata::INCOMPLETE_LINK_INDEX_WARNING
   end
+
+  test "backfill stops staging links at the total per-Work disk budget" do
+    work = Document.create!(workspace: @workspace, title: "Legacy link volume", source: "small")
+    source = Array.new(80) { |index| "[[Linked target #{index}]]" }.join("\n")
+    Work.where(id: work.id).update_all(source: source)
+
+    stub_const(AddLargeLibrarySearchMetadata, :MAX_SEARCH_SOURCE_BYTES, 8) do
+      stub_const(AddLargeLibrarySearchMetadata, :OVERSIZED_METADATA_PREFIX_CHARS, 16) do
+        stub_const(AddLargeLibrarySearchMetadata, :MAX_DOCUMENT_LINK_STAGING_BYTES, 1) do
+          stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 16) do
+            assert @migration.send(:backfill_work_by_id, work.id)
+          end
+        end
+      end
+    end
+
+    work.reload
+    assert_empty DocumentLink.where(source_work_id: work.id), "an over-budget rebuild must not install a partial link index"
+    assert_includes work.preview_warnings, AddLargeLibrarySearchMetadata::INCOMPLETE_LINK_INDEX_WARNING
+  end
 end
 
 class AddLargeLibrarySearchMetadataUpTest < ActiveSupport::TestCase

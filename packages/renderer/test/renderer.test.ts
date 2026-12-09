@@ -84,6 +84,16 @@ test("document preview renders basic Markdown with safe content-addressed local 
   assert.match(preview.html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
 })
 
+test("renderer preserves generation query parameters when appending local media paths", () => {
+  const digest = "a".repeat(64)
+  const html = renderMarkdownBlock(`![Digest](elef-asset:${digest}) ![Path](images/diagram.png)`, {
+    mediaBaseUrl: "elefasset://localhost/document-1?library_generation=9"
+  })
+
+  assert.match(html, new RegExp(`src="elefasset://localhost/document-1/${digest}\\?library_generation=9"`))
+  assert.match(html, /src="elefasset:\/\/localhost\/document-1\/path\/images\/diagram\.png\?library_generation=9"/)
+})
+
 test("document preview joins blocks without inserting punctuation between them", () => {
   const html = renderPreviewCore({
     kind: "document",

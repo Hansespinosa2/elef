@@ -51,11 +51,11 @@ test("the export transport builds the shared model, renders it, and saves bytes 
     ...fakeSeams(seen)
   })
 
-  const saved = await transport.exportPresentationPptx("work-1", { title: "Talk", source: "# Talk" })
+  const saved = await transport.exportPresentationPptx("work-1", { title: "Talk", source: "# Talk", libraryGeneration: 3 })
 
   assert.equal(saved, true)
   assert.deepEqual(calls, [
-    ["list_media", { id: "work-1" }, undefined],
+    ["list_media", { id: "work-1", libraryGeneration: 3 }, undefined],
     ["save_pptx_bytes", new Uint8Array([1, 2, 3]), { headers: { "x-elef-filename": "Talk.pptx" } }]
   ])
   assert.deepEqual(seen.modelInput, {
@@ -63,13 +63,14 @@ test("the export transport builds the shared model, renders it, and saves bytes 
     title: "Talk",
     mediaMap: {
       [`elef-asset:${DIGEST}`]: {
-        src: `elefasset://localhost/work-1/${DIGEST}`,
+        src: `elefasset://localhost/work-1/${DIGEST}?library_generation=3`,
         contentType: "image/png"
       }
     }
   })
   assert.equal(seen.engineModel.filename, "Talk.pptx")
   assert.equal(seen.engineSeams.libraryUrl, "./assets/pptxgen.bundle.js")
+  assert.equal(seen.engineSeams.mediaBaseUrl, "elefasset://localhost/work-1?library_generation=3")
   assert.equal(typeof seen.engineSeams.prepareMedia, "function")
 })
 
@@ -81,7 +82,7 @@ test("the export transport honors a custom generator library URL", async () => {
     ...fakeSeams(seen)
   })
 
-  await transport.exportPresentationPptx("work-1", { title: "Talk", source: "# Talk" })
+  await transport.exportPresentationPptx("work-1", { title: "Talk", source: "# Talk", libraryGeneration: 3 })
 
   assert.equal(seen.engineSeams.libraryUrl, "https://example.com/pptx.js")
   assert.equal(typeof seen.engineSeams.prepareMedia, "function")
@@ -97,6 +98,7 @@ test("the export transport refuses to export without a work or source", async ()
 
   await assert.rejects(transport.exportPresentationPptx("", { title: "Talk", source: "# Talk" }), /Open a Work/)
   await assert.rejects(transport.exportPresentationPptx("work-1", { title: "Talk" }), /source is unavailable/)
+  await assert.rejects(transport.exportPresentationPptx("work-1", { title: "Talk", source: "# Talk" }), /Reopen this Work/)
 })
 
 test("both file library transports expose the PPTX export seam", async () => {
@@ -112,11 +114,11 @@ test("both file library transports expose the PPTX export seam", async () => {
     pptxSeams: fakeSeams(seen)
   })
 
-  const saved = await transport.exportPptx("work-9", { title: "Deck", source: "# Deck" })
+  const saved = await transport.exportPptx("work-9", { title: "Deck", source: "# Deck", libraryGeneration: 3 })
 
   assert.equal(saved, false)
   assert.deepEqual(calls, [
-    ["list_media", { id: "work-9" }, undefined],
+    ["list_media", { id: "work-9", libraryGeneration: 3 }, undefined],
     ["save_pptx_bytes", new Uint8Array([1, 2, 3]), { headers: { "x-elef-filename": "Talk.pptx" } }]
   ])
   assert.equal(typeof createFileLibraryTransport({ invoke: async () => ({}) }).exportPptx, "function")
@@ -181,15 +183,16 @@ test("desktop prepareMedia resolves local assets through IPC and passes data URI
       }
       throw new Error(`unexpected command ${command}`)
     },
-    workId: "work-1"
+    workId: "work-1",
+    libraryGeneration: 3
   })
 
   const assets = await prepareMedia(fakeStage([local, localHttp, duplicate, clip, inline]))
 
   assert.deepEqual(calls, [
-    ["read_pptx_asset", { id: "work-1", digest: DIGEST }],
-    ["read_pptx_asset", { id: "work-1", digest: DIGEST }],
-    ["read_pptx_asset", { id: "work-1", digest: "b".repeat(64) }]
+    ["read_pptx_asset", { id: "work-1", digest: DIGEST, libraryGeneration: 3 }],
+    ["read_pptx_asset", { id: "work-1", digest: DIGEST, libraryGeneration: 3 }],
+    ["read_pptx_asset", { id: "work-1", digest: "b".repeat(64), libraryGeneration: 3 }]
   ])
   assert.equal(assets.media.size, 5)
   assert.equal(assets.media.get(local).data, PIXEL_DATA_URI)
@@ -208,7 +211,8 @@ test("desktop prepareMedia fails loudly when an image cannot load", async () => 
   const broken = fakeMediaElement("IMG", PIXEL_DATA_URI, { failLoad: true })
   const prepareMedia = createDesktopPrepareMedia({
     invoke: async () => { throw new Error("unexpected command") },
-    workId: "work-1"
+    workId: "work-1",
+    libraryGeneration: 3
   })
 
   await assert.rejects(
@@ -227,7 +231,8 @@ test("desktop prepareMedia routes remote images through the policy command", asy
       if (command === "fetch_remote_image") return PIXEL_DATA_URI
       throw new Error(`unexpected command ${command}`)
     },
-    workId: "work-1"
+    workId: "work-1",
+    libraryGeneration: 3
   })
 
   const assets = await prepareMedia(fakeStage([https, protocolRelative]))
@@ -246,7 +251,8 @@ test("desktop prepareMedia rejects unresolvable media without invoking", async (
       invoked += 1
       throw new Error("invoke must not run")
     },
-    workId: "work-1"
+    workId: "work-1",
+    libraryGeneration: 3
   })
 
   await assert.rejects(
@@ -268,6 +274,7 @@ test("desktop prepareMedia enforces the per-export remote total with the server 
       throw new Error(`unexpected command ${command}`)
     },
     workId: "work-1",
+    libraryGeneration: 3,
     remoteImagesCap: 10
   })
 
@@ -303,12 +310,12 @@ test("the export transport builds the real shared model for a deck with local an
   })
   const source = `# Talk\n\n![Local](elef-asset:${DIGEST})\n\n![Remote](https://example.com/pic.png)\n`
 
-  const saved = await transport.exportPresentationPptx("work-1", { title: "Talk", source })
+  const saved = await transport.exportPresentationPptx("work-1", { title: "Talk", source, libraryGeneration: 3 })
 
   assert.equal(saved, true)
   assert.equal(seen.engineModel.filename, "Talk.pptx")
   const html = seen.engineModel.slides.flatMap((slide) => slide.blocks.map((block) => block.html)).join("\n")
-  assert.match(html, new RegExp(`elefasset://localhost/work-1/${DIGEST}`))
+  assert.match(html, new RegExp(`elefasset://localhost/work-1/${DIGEST}\\?library_generation=3`))
   assert.match(html, /https:\/\/example\.com\/pic\.png/)
   assert.deepEqual(seen.saved, {
     payload: new Uint8Array([9, 9, 9]),
@@ -334,7 +341,8 @@ test("the wired prepareMedia resolves real model markup through IPC only", async
   })
   await transport.exportPresentationPptx("work-1", {
     title: "Talk",
-    source: `# Talk\n\n![Local](elef-asset:${DIGEST})\n\n![Remote](https://example.com/pic.png)\n`
+    source: `# Talk\n\n![Local](elef-asset:${DIGEST})\n\n![Remote](https://example.com/pic.png)\n`,
+    libraryGeneration: 3
   })
 
   const html = seen.engineModel.slides.flatMap((slide) => slide.blocks.map((block) => block.html)).join("\n")
@@ -350,13 +358,14 @@ test("the wired prepareMedia resolves real model markup through IPC only", async
       calls.push([command, payload])
       return PIXEL_DATA_URI
     },
-    workId: "work-1"
+    workId: "work-1",
+    libraryGeneration: 3
   })
   const assets = await resolving(stage)
 
   assert.equal(assets.media.size, 2)
   assert.deepEqual(calls, [
-    ["read_pptx_asset", { id: "work-1", digest: DIGEST }],
+    ["read_pptx_asset", { id: "work-1", digest: DIGEST, libraryGeneration: 3 }],
     ["fetch_remote_image", { url: "https://example.com/pic.png" }]
   ])
   assert.equal(typeof seen.prepareMedia, "function")

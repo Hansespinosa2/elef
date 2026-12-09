@@ -4,7 +4,7 @@ use base64::Engine as _;
 use local_store::{AssetOwner, CoreError, MAX_ASSET_BYTES, StoredAsset, UploadedAsset};
 use tauri::http::{Request as ProtocolRequest, Response as ProtocolResponse, StatusCode, header};
 use tauri::ipc::{InvokeBody, Request as IpcRequest};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 
 use crate::error::CommandError;
 use crate::protocol_path::{decode_header_filename, decode_path_component};
@@ -35,88 +35,89 @@ pub(crate) fn asset_protocol_response(
         Ok(generation) => generation,
         Err(()) => return not_found(),
     };
-    let Ok((library, library_generation)) = state.current_library_versioned() else {
-        return not_found();
-    };
-    if requested_generation.is_some_and(|generation| generation != library_generation) {
-        return not_found();
-    }
-    let immutable = matches!(&asset_path.source, AssetProtocolSource::Digest(_));
-    let range = request
-        .headers()
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok());
-    let (bytes, content_type, status, content_range) = match (&asset_path.source, range) {
-        (AssetProtocolSource::Digest(digest), Some(range)) => {
-            let Ok(asset) = library.asset_metadata(&asset_path.id, digest) else {
-                return not_found();
+    state
+        .with_library_generation(requested_generation, |library| {
+            let immutable = matches!(&asset_path.source, AssetProtocolSource::Digest(_));
+            let range = request
+                .headers()
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok());
+            let (bytes, content_type, status, content_range) = match (&asset_path.source, range) {
+                (AssetProtocolSource::Digest(digest), Some(range)) => {
+                    let Ok(asset) = library.asset_metadata(&asset_path.id, digest) else {
+                        return Ok(not_found());
+                    };
+                    let Some((start, end)) = parse_byte_range(range, asset.size) else {
+                        return Ok(range_not_satisfiable(asset.size));
+                    };
+                    let Ok((bytes, content_type, total_size)) =
+                        library.read_asset_range(&asset_path.id, digest, start, end)
+                    else {
+                        return Ok(not_found());
+                    };
+                    (
+                        bytes,
+                        content_type,
+                        StatusCode::PARTIAL_CONTENT,
+                        Some(format!("bytes {start}-{end}/{total_size}")),
+                    )
+                }
+                (AssetProtocolSource::RelativePath(path), Some(range)) => {
+                    let Ok((total_size, _content_type)) =
+                        library.asset_path_metadata(&asset_path.id, path)
+                    else {
+                        return Ok(not_found());
+                    };
+                    let Some((start, end)) = parse_byte_range(range, total_size) else {
+                        return Ok(range_not_satisfiable(total_size));
+                    };
+                    let Ok((bytes, content_type, total_size)) =
+                        library.read_asset_path_range(&asset_path.id, path, start, end)
+                    else {
+                        return Ok(not_found());
+                    };
+                    (
+                        bytes,
+                        content_type,
+                        StatusCode::PARTIAL_CONTENT,
+                        Some(format!("bytes {start}-{end}/{total_size}")),
+                    )
+                }
+                (AssetProtocolSource::Digest(digest), None) => {
+                    let Ok((bytes, content_type)) = library.read_asset(&asset_path.id, digest)
+                    else {
+                        return Ok(not_found());
+                    };
+                    (bytes, content_type, StatusCode::OK, None)
+                }
+                (AssetProtocolSource::RelativePath(path), None) => {
+                    let Ok((bytes, content_type)) = library.read_asset_path(&asset_path.id, path)
+                    else {
+                        return Ok(not_found());
+                    };
+                    (bytes, content_type, StatusCode::OK, None)
+                }
             };
-            let Some((start, end)) = parse_byte_range(range, asset.size) else {
-                return range_not_satisfiable(asset.size);
-            };
-            let Ok((bytes, content_type, total_size)) =
-                library.read_asset_range(&asset_path.id, digest, start, end)
-            else {
-                return not_found();
-            };
-            (
-                bytes,
-                content_type,
-                StatusCode::PARTIAL_CONTENT,
-                Some(format!("bytes {start}-{end}/{total_size}")),
-            )
-        }
-        (AssetProtocolSource::RelativePath(path), Some(range)) => {
-            let Ok((total_size, _content_type)) = library.asset_path_metadata(&asset_path.id, path)
-            else {
-                return not_found();
-            };
-            let Some((start, end)) = parse_byte_range(range, total_size) else {
-                return range_not_satisfiable(total_size);
-            };
-            let Ok((bytes, content_type, total_size)) =
-                library.read_asset_path_range(&asset_path.id, path, start, end)
-            else {
-                return not_found();
-            };
-            (
-                bytes,
-                content_type,
-                StatusCode::PARTIAL_CONTENT,
-                Some(format!("bytes {start}-{end}/{total_size}")),
-            )
-        }
-        (AssetProtocolSource::Digest(digest), None) => {
-            let Ok((bytes, content_type)) = library.read_asset(&asset_path.id, digest) else {
-                return not_found();
-            };
-            (bytes, content_type, StatusCode::OK, None)
-        }
-        (AssetProtocolSource::RelativePath(path), None) => {
-            let Ok((bytes, content_type)) = library.read_asset_path(&asset_path.id, path) else {
-                return not_found();
-            };
-            (bytes, content_type, StatusCode::OK, None)
-        }
-    };
-    let mut builder = ProtocolResponse::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, bytes.len().to_string())
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(
-            header::CACHE_CONTROL,
-            if immutable {
-                "private, max-age=31536000, immutable"
-            } else {
-                "no-cache"
-            },
-        )
-        .header("x-content-type-options", "nosniff");
-    if let Some(content_range) = content_range {
-        builder = builder.header(header::CONTENT_RANGE, content_range);
-    }
-    builder.body(bytes).expect("static asset response is valid")
+            let mut builder = ProtocolResponse::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CACHE_CONTROL,
+                    if immutable {
+                        "private, max-age=31536000, immutable"
+                    } else {
+                        "no-cache"
+                    },
+                )
+                .header("x-content-type-options", "nosniff");
+            if let Some(content_range) = content_range {
+                builder = builder.header(header::CONTENT_RANGE, content_range);
+            }
+            Ok(builder.body(bytes).expect("static asset response is valid"))
+        })
+        .unwrap_or_else(|_| not_found())
 }
 
 fn range_not_satisfiable(total_size: u64) -> ProtocolResponse<Vec<u8>> {
@@ -206,10 +207,8 @@ fn parse_asset_protocol_path(path: &str) -> Option<AssetProtocolPath> {
     })
 }
 
-fn parse_asset_protocol_generation(query: Option<&str>) -> Result<Option<u64>, ()> {
-    let Some(query) = query else {
-        return Ok(None);
-    };
+fn parse_asset_protocol_generation(query: Option<&str>) -> Result<u64, ()> {
+    let query = query.ok_or(())?;
     let mut generation = None;
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
@@ -223,7 +222,7 @@ fn parse_asset_protocol_generation(query: Option<&str>) -> Result<Option<u64>, (
         }
         generation = Some(value.parse::<u64>().map_err(|_| ())?);
     }
-    Ok(generation)
+    generation.ok_or(())
 }
 
 #[tauri::command]
@@ -288,11 +287,16 @@ pub(crate) async fn upload_asset(
 
 #[tauri::command]
 pub(crate) async fn list_media(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     id: String,
+    library_generation: u64,
 ) -> Result<Vec<StoredAsset>, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || Ok(library.list_assets(&id)?)).await
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| Ok(library.list_assets(&id)?))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -337,12 +341,19 @@ pub(crate) async fn remove_media(
 // same message the server raises for an unresolvable Elef reference.
 #[tauri::command]
 pub(crate) async fn read_pptx_asset(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     id: String,
     digest: String,
+    library_generation: u64,
 ) -> Result<String, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || read_pptx_asset_inner(&library, &id, &digest)).await
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            read_pptx_asset_inner(library, &id, &digest)
+        })
+    })
+    .await
 }
 
 fn read_pptx_asset_inner(
@@ -444,16 +455,16 @@ mod tests {
     }
 
     #[test]
-    fn asset_protocol_library_generation_is_optional_but_validated_when_present() {
-        assert_eq!(parse_asset_protocol_generation(None), Ok(None));
-        assert_eq!(parse_asset_protocol_generation(Some("cache=1")), Ok(None));
+    fn asset_protocol_requires_a_valid_library_generation() {
+        assert_eq!(parse_asset_protocol_generation(None), Err(()));
+        assert_eq!(parse_asset_protocol_generation(Some("cache=1")), Err(()));
         assert_eq!(
             parse_asset_protocol_generation(Some("library_generation=12")),
-            Ok(Some(12))
+            Ok(12)
         );
         assert_eq!(
             parse_asset_protocol_generation(Some("library_generation=12&cache=1")),
-            Ok(Some(12))
+            Ok(12)
         );
         assert_eq!(
             parse_asset_protocol_generation(Some("library_generation=nope")),

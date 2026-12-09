@@ -15,6 +15,23 @@ export function createPreviewFetch({ renderer, getContext = () => ({}), fetchImp
     }
 
     try {
+      const requestUrl = new URL(url)
+      const requestPath = requestUrl.pathname.slice(1)
+      const generationValues = requestUrl.searchParams.getAll("library_generation")
+      const requestGeneration = generationValues.length === 1 ? Number(generationValues[0]) : NaN
+      let requestWorkId = ""
+      try {
+        requestWorkId = decodeURIComponent(requestPath)
+      } catch (_error) {
+        // Invalid path encoding is reported as a stale/invalid preview below.
+      }
+      if (
+        requestUrl.hostname !== "localhost" ||
+        !requestWorkId || requestWorkId.includes("/") ||
+        !Number.isSafeInteger(requestGeneration) || requestGeneration < 0
+      ) {
+        throw new Error("This preview request is no longer bound to an active Work.")
+      }
       trace({ stage: "request", url })
       const body = init.body
       if (!(body instanceof FormData)) throw Object.assign(new Error("Preview request was invalid."), { code: "invalid_input" })
@@ -23,6 +40,9 @@ export function createPreviewFetch({ renderer, getContext = () => ({}), fetchImp
       trace({ stage: "context-start", sourceLength: source.length })
       const context = await getContext(source)
       trace({ stage: "context-ready", documentCount: context.documentNodes?.length || 0 })
+      if (context.workId !== requestWorkId || context.libraryGeneration !== requestGeneration) {
+        throw new Error("This preview request is no longer bound to an active Work.")
+      }
       trace({ stage: "render-start" })
       const result = await renderer.render({
         source,

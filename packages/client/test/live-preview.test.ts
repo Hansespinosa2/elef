@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ChangeSet, EditorSelection, EditorState } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
-import { buildLivePreviewDecorations, findExecutablePythonFenceAt, livePreviewField, livePreviewMode, rebasePythonFenceRunBounds } from "../src/features/editor/live_preview.js";
+import { appendMediaAssetPath, buildLivePreviewDecorations, findExecutablePythonFenceAt, livePreviewField, livePreviewMode, rebasePythonFenceRunBounds } from "../src/features/editor/live_preview.js";
 import { elefMetadata } from "../src/features/editor/engine.js";
 
 interface FoundDecoration {
@@ -35,6 +35,13 @@ function decorationsOf(state: EditorState): FoundDecoration[] {
 function specsAt(found: FoundDecoration[], from: number, to: number): string[] {
   return found.filter((item) => item.from === from && item.to === to).map((item) => item.spec);
 }
+
+test("live preview asset paths preserve library-generation query parameters", () => {
+  assert.equal(
+    appendMediaAssetPath("elefasset://localhost/work-1?library_generation=8", ["path", "images", "diagram one.png"]),
+    "elefasset://localhost/work-1/path/images/diagram%20one.png?library_generation=8"
+  );
+});
 
 test("live preview hides emphasis delimiters until the caret enters", () => {
   const doc = "x\n\n**bold** and *soft*.\n";

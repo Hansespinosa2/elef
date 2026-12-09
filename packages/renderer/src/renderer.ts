@@ -1004,20 +1004,27 @@ function resolveAssetSource(source: string, env: RenderEnv): ResolvedAsset | nul
   if (digest) {
     const hash = digest[1]
     if (!hash) return null
-    return base ? { src: `${base}/${hash.toLowerCase()}` } : null
+    return base ? { src: appendMediaPath(base, [hash.toLowerCase()]) } : null
   }
   if (source.startsWith("images/")) {
     if (source.includes("\\") || /[\u0000-\u001f\u007f]/.test(source)) return null
     const components = source.split("/")
     if (components[0] !== "images" || components.length < 2 || components.some((component) => !component || component === "." || component === "..")) return null
     return base
-      ? { src: `${base}/path/${components.map(encodeURIComponent).join("/")}` }
+      ? { src: appendMediaPath(base, ["path", ...components]) }
       : env.allowRemoteMedia ? { src: source } : null
   }
   if (env.allowRemoteMedia && /^https?:\/\//i.test(source)) return { src: source }
   if (env.allowRemoteMedia && SAFE_LINK.test(source)) return { src: source }
   if (env.allowRemoteMedia && !base && SAFE_LINK.test(source) && !/^[a-z][a-z0-9+.-]*:/i.test(source)) return { src: source }
   return null
+}
+
+function appendMediaPath(base: string, components: readonly string[]): string {
+  const suffixIndex = base.search(/[?#]/)
+  const path = suffixIndex < 0 ? base : base.slice(0, suffixIndex)
+  const suffix = suffixIndex < 0 ? "" : base.slice(suffixIndex)
+  return `${path.replace(/\/+$/, "")}/${components.map(encodeURIComponent).join("/")}${suffix}`
 }
 
 function renderMath(expression: string, display: boolean, openDelimiter: string, closeDelimiter: string, chrome: RendererChrome = bareChrome, sourceExpression: string = expression): string {

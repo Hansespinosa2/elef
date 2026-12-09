@@ -104,6 +104,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       kind: activeWorkFolder?.source_file === "document.md" ? "document" : "presentation",
       title: document.querySelector<HTMLInputElement>("#desktop-editor-title")?.value.trim() || activeWorkFolder?.name || "Untitled",
       workId: activeWorkFolder?.id || "",
+      libraryGeneration: activeWorkFolder?.library_generation,
       mediaBaseUrl: activeWorkFolder ? mediaUrlsForWorkFolder(activeWorkFolder).assetBaseUrl : "",
       documentNodes: await previewDocumentNodes(source)
     })
@@ -1212,9 +1213,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     const status = shellElement<HTMLElement>("#export-pptx-status")
     try {
       status.textContent = "Preparing PowerPoint…"
+      const libraryGeneration = activeWorkFolder.library_generation
+      if (typeof libraryGeneration !== "number" || !Number.isSafeInteger(libraryGeneration) || libraryGeneration < 0) {
+        throw new Error("Reopen this Work before exporting it.")
+      }
       const saved = await fileLibrary.exportPptx(activeWorkFolder.id, {
         title: elements.titleInput.value.trim() || activeWorkFolder.name,
-        source: currentSource()
+        source: currentSource(),
+        libraryGeneration,
       })
       if (saved) {
         status.textContent = "PowerPoint exported."
@@ -1765,7 +1771,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         if (target.url.startsWith("#")) location.hash = target.url
         if (parseLibraryRoute(target.url)?.filter === "documents") void showDocumentGraph()
       },
-      resolveMediaBaseUrl: work => mediaUrlsForWorkFolder(work.id).assetBaseUrl,
+      resolveMediaBaseUrl: work => library
+        ? mediaUrlsForWorkFolder({ id: work.id, library_generation: library.library_generation }).assetBaseUrl
+        : "",
       presentWork: work => {
         void openWork(work.id).then(opened => {
           if (opened) void startPresentation()

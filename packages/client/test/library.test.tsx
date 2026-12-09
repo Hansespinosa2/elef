@@ -6,6 +6,7 @@ import { parseHTML } from "linkedom";
 import type { ElefHost, WorkId, WorkSummary } from "@elef/contracts";
 import { CREATE_WORK_EVENT } from "../src/features/library/LibraryApp.js";
 import { LibraryCard } from "../src/features/library/LibraryCard.js";
+import { sanitizePreview } from "../src/ui/sanitize.js";
 import type { ElefMountOptions } from "../src/index.js";
 import {
   click,
@@ -461,6 +462,20 @@ test("card previews render sanitized renderer output", async () => {
   } finally {
     shell.unmount();
   }
+});
+
+test("preview sanitizer accepts media only with the active library generation", () => {
+  const { document } = parseHTML('<html><body><div id="preview"></div></body></html>');
+  const preview = document.querySelector("#preview") as Element;
+  const base = "elefasset://localhost/work-1?library_generation=7";
+  sanitizePreview(preview, [
+    '<img src="elefasset://localhost/work-1/asset?library_generation=7">',
+    '<img src="elefasset://localhost/work-1/asset?library_generation=6">',
+    '<img src="elefasset://localhost/work-1/asset">',
+  ].join(""), { mediaBaseUrl: base });
+
+  assert.equal(preview.querySelectorAll("img[src]").length, 1);
+  assert.equal(preview.querySelector("img")?.getAttribute("src"), "elefasset://localhost/work-1/asset?library_generation=7");
 });
 
 test("card previews refresh wiki links when the library target set changes", async () => {

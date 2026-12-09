@@ -1,16 +1,16 @@
 const MAX_MEDIA_BYTES = 50 * 1024 * 1024
 
 export function mediaUrlsForWorkFolder(workFolder) {
-  const id = encodeURIComponent(typeof workFolder === "string" ? workFolder : workFolder?.id || "")
+  const id = encodeURIComponent(workFolder?.id || "")
   if (!id) throw new TypeError("A work folder id is required to build media URLs.")
-  const generation = typeof workFolder === "string" ? null : workFolder?.library_generation
-  const uploadGeneration = Number.isSafeInteger(generation) && generation >= 0
-    ? `?libraryGeneration=${generation}`
-    : ""
+  const generation = workFolder.library_generation
+  if (!Number.isSafeInteger(generation) || generation < 0) {
+    throw new TypeError("A library generation is required to build media URLs.")
+  }
   return {
-    previewUrl: `elef-preview://localhost/${id}`,
-    uploadUrl: `elef-upload://localhost/${id}${uploadGeneration}`,
-    assetBaseUrl: `elefasset://localhost/${id}`
+    previewUrl: `elef-preview://localhost/${id}?library_generation=${generation}`,
+    uploadUrl: `elef-upload://localhost/${id}?libraryGeneration=${generation}`,
+    assetBaseUrl: `elefasset://localhost/${id}?library_generation=${generation}`
   }
 }
 

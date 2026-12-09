@@ -85,7 +85,7 @@ export interface DesktopFileLibrary {
   chooseLibraryRoot(): Promise<FileLibraryStatus | null>;
   renameWorkFolder(id: string, name: string, libraryGeneration: number): Promise<WorkFolder>;
   exportElef(id: string): Promise<boolean>;
-  exportPptx(id: string, input: { title: string; source: string }): Promise<boolean>;
+  exportPptx(id: string, input: { title: string; source: string; libraryGeneration: number }): Promise<boolean>;
   printWork(request?: DesktopPrintRequest): Promise<boolean>;
   exportDiagnostics(): Promise<boolean>;
   importElef(): Promise<ImportedWork | null>;
@@ -211,7 +211,7 @@ export interface DesktopPlatform {
   createCloseFlow(options: DesktopCloseOptions): (event: { preventDefault(): void }) => unknown;
   createTransportAdapter(options: { onConflict(event: Parameters<WorkSession["handleConflict"]>[0]): void }): DesktopTransportAdapter;
   installFetchTransport(options: DesktopPreviewTransportOptions): DesktopFetchTransport;
-  mediaUrlsForWorkFolder(workFolder: Pick<WorkFolder, "id"> | string): {
+  mediaUrlsForWorkFolder(workFolder: Pick<WorkFolder, "id" | "library_generation">): {
     assetBaseUrl: string;
     previewUrl: string;
     uploadUrl: string;

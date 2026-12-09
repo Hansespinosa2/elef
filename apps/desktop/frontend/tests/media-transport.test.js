@@ -6,11 +6,12 @@ const workFolderId = "550e8400-e29b-41d4-a716-446655440000"
 
 test("desktop media URLs are owned by the native adapter and scoped to one work folder", () => {
   assert.deepEqual(mediaUrlsForWorkFolder({ id: workFolderId, library_generation: 3 }), {
-    previewUrl: `elef-preview://localhost/${workFolderId}`,
+    previewUrl: `elef-preview://localhost/${workFolderId}?library_generation=3`,
     uploadUrl: `elef-upload://localhost/${workFolderId}?libraryGeneration=3`,
-    assetBaseUrl: `elefasset://localhost/${workFolderId}`
+    assetBaseUrl: `elefasset://localhost/${workFolderId}?library_generation=3`
   })
   assert.throws(() => mediaUrlsForWorkFolder({ id: "" }), /work folder id is required/)
+  assert.throws(() => mediaUrlsForWorkFolder({ id: workFolderId }), /library generation is required/)
 })
 
 test("media fetch sends file bytes as a raw IPC body and preserves the Rails JSON result", async () => {

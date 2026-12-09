@@ -8,7 +8,8 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   SEARCH_VECTOR_FIELDS = SEARCH_FIELDS.map { |field| "#{field}_vector" }.freeze
   MAX_SEARCH_SOURCE_BYTES = 256 * 1024 * 1024
   OVERSIZED_METADATA_PREFIX_CHARS = 256 * 1024
-  INCOMPLETE_LINK_INDEX_WARNING = "Wiki links on a single line longer than 256 MiB could not be indexed. Split that line below 256 MiB to restore its links.".freeze
+  MAX_DOCUMENT_LINK_STAGING_BYTES = 128 * 1024 * 1024
+  INCOMPLETE_LINK_INDEX_WARNING = "Wiki link indexing was incomplete: a line exceeded 256 MiB or link staging exceeded 128 MiB. Split oversized lines or reduce the link count to restore complete backlinks.".freeze
   DOCUMENT_LINK_WRITE_BATCH_SIZE = 1_000
   DOCUMENT_LINK_WRITE_BATCH_BYTES = 4 * 1024 * 1024
 
@@ -578,36 +579,40 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   end
 
   def write_document_links_streaming(work_id, workspace_id, source: nil)
+    return write_document_links_from_source(work_id, workspace_id, source) unless source.nil?
+
     rows = []
     batch_bytes = 0
+    staging_limit_exceeded = false
     Tempfile.create("elef-document-links") do |staged_batches|
-      chunks = DocumentLinks::SourceChunks.new(work_id, source: source)
+      staged_batches.binmode
+      chunks = DocumentLinks::SourceChunks.new(work_id)
       complete = DocumentLinks::Parser.each_streaming_chunks(chunks) do |link|
-        target = DocumentLinks::Parser.target_token(link.title)
-        next if target.empty?
+        next if staging_limit_exceeded
 
-        row = {
-          source_work_id: work_id,
-          workspace_id: workspace_id,
-          target_token: target,
-          link_title: link.title,
-          start_offset: link.start,
-          end_offset: link.end,
-          target_token_digest: Digest::SHA256.hexdigest(target)
-        }
+        row = document_link_row(work_id, workspace_id, link)
+        next unless row
+
         rows << row
         batch_bytes += row[:target_token].bytesize + row[:link_title].bytesize + 96
         if rows.length >= DOCUMENT_LINK_WRITE_BATCH_SIZE || batch_bytes >= DOCUMENT_LINK_WRITE_BATCH_BYTES
-          Marshal.dump(rows, staged_batches)
+          staging_limit_exceeded = !stage_document_link_batch(rows, staged_batches)
           rows.clear
           batch_bytes = 0
         end
       end
-      Marshal.dump(rows, staged_batches) if rows.any?
+      if rows.any? && !staging_limit_exceeded
+        staging_limit_exceeded = !stage_document_link_batch(rows, staged_batches)
+      end
+
+      # Do not install a partial link index when its bounded staging budget is
+      # exceeded. The caller records the incomplete-index warning in the same
+      # transaction; the Markdown source remains authoritative.
+      return false if staging_limit_exceeded
 
       # SourceChunks uses PostgreSQL COPY OUT on its connection. Defer every
-      # insert until its enumerator has drained and COPY has closed, while the
-      # temporary file keeps link staging bounded for documents with many links.
+      # insert until its enumerator has drained and COPY has closed. The total
+      # staged file size is bounded by MAX_DOCUMENT_LINK_STAGING_BYTES.
       staged_batches.flush
       staged_batches.rewind
       until staged_batches.eof?
@@ -616,6 +621,50 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       end
       complete
     end
+  end
+
+  def write_document_links_from_source(work_id, workspace_id, source)
+    rows = []
+    batch_bytes = 0
+    chunks = DocumentLinks::SourceChunks.new(work_id, source: source)
+    complete = DocumentLinks::Parser.each_streaming_chunks(chunks) do |link|
+      row = document_link_row(work_id, workspace_id, link)
+      next unless row
+
+      rows << row
+      batch_bytes += row[:target_token].bytesize + row[:link_title].bytesize + 96
+      if rows.length >= DOCUMENT_LINK_WRITE_BATCH_SIZE || batch_bytes >= DOCUMENT_LINK_WRITE_BATCH_BYTES
+        DocumentLink.insert_all(rows)
+        rows.clear
+        batch_bytes = 0
+      end
+    end
+    DocumentLink.insert_all(rows) if rows.any?
+    complete
+  end
+
+  def document_link_row(work_id, workspace_id, link)
+    link_title = link.title.to_s
+    target = DocumentLinks::Parser.target_token(link_title)
+    return if target.empty?
+
+    {
+      source_work_id: work_id,
+      workspace_id: workspace_id,
+      target_token: target,
+      link_title: link_title,
+      start_offset: link.start,
+      end_offset: link.end,
+      target_token_digest: Digest::SHA256.hexdigest(target)
+    }
+  end
+
+  def stage_document_link_batch(rows, staged_batches)
+    serialized = Marshal.dump(rows)
+    return false if staged_batches.pos + serialized.bytesize > MAX_DOCUMENT_LINK_STAGING_BYTES
+
+    staged_batches.write(serialized)
+    true
   end
 
   def preview_omits_link_tokens?(preview)
