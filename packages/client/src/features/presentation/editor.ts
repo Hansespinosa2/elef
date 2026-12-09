@@ -28,9 +28,11 @@ import {
 } from "@elef/work-model/document-transforms"
 import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
 import {
+  disposeProjectionCaretRestoreFocusTracking,
   projectionCaretRestoreFocusMatches,
   routeProjectionKeymapKey,
   routeProjectionVimKey,
+  setPendingProjectionCaretRestore,
   type PendingProjectionCaretRestore
 } from "../../session/projection_keys.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
@@ -358,6 +360,7 @@ export class PresentationEditor {
   }
 
   destroy(): void {
+    setPendingProjectionCaretRestore(this, null)
     if (this.pendingProjectionFrame) this.cancelFrame(this.pendingProjectionFrame)
     this.flushPendingProjectionEdits()
     this.disposers.splice(0).forEach((dispose) => dispose())
@@ -387,7 +390,7 @@ export class PresentationEditor {
   applyMode(mode: string): void {
     const visual = mode !== "source"
     this.element.dataset.editorMode = visual ? "visual" : "source"
-    if (!visual) this.pendingCaretRestore = null
+    if (!visual) setPendingProjectionCaretRestore(this, null)
     this.source()?.classList.toggle("is-source-hidden", visual)
     this.syncProjectionEditability()
     this.refreshVimNormalCaret()
@@ -474,7 +477,7 @@ export class PresentationEditor {
       const forward = anchor <= head
       const newAnchor = safeRange.from + (forward ? result.from : result.to)
       const newHead = safeRange.from + (forward ? result.to : result.from)
-      this.pendingCaretRestore = { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null })
       editor.replaceRangeWithSelection(result.text, safeRange.from, safeRange.to,
         { from: newAnchor - safeRange.from, to: newHead - safeRange.from })
       ;(this.activeElement() as HTMLElement | null)?.blur()
@@ -484,7 +487,7 @@ export class PresentationEditor {
     if (ranged) {
       event.preventDefault?.()
       const safeEdit = preserveProjectionComments(editor.value, ranged)
-      this.pendingCaretRestore = { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null })
       editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       ;(this.activeElement() as HTMLElement | null)?.blur()
       return
@@ -742,7 +745,7 @@ export class PresentationEditor {
     const point = this.selectionPointForSourceOffset(sourceOffset, preferredBlockId)
     if (!point) return false
     if (point.element.contentEditable !== "true") {
-      if (this.isProjectionFresh() === false) this.pendingCaretRestore = { sourceOffset, preferredBlockId }
+      if (this.isProjectionFresh() === false) setPendingProjectionCaretRestore(this, { sourceOffset, preferredBlockId })
       return false
     }
     const region = this.allRegions().find((candidate) => candidate.block_id === point.blockId)
@@ -800,7 +803,7 @@ export class PresentationEditor {
       projectionTarget: this.canvas(),
       allRegions: () => this.allRegions(),
       shiftMapAfterEdit: (from, to, length, blockId) => this.shiftMapAfterEdit(from, to, length, blockId),
-      stageCaretRestore: (restore) => { this.pendingCaretRestore = restore }
+      stageCaretRestore: (restore) => { setPendingProjectionCaretRestore(this, restore) }
     }, edit, selection)
   }
 
@@ -989,8 +992,7 @@ export class PresentationEditor {
       : selection.focusNode?.parentElement
     const insideCanvas = Boolean(anchor && canvas.contains(anchor) || focus && canvas.contains(focus))
     if (!insideCanvas) return false
-    if (editor?.vimEnabled && !editor.insertMode && editor.selectionStart !== editor.selectionEnd) {
-      const range = editor.selectionRanges?.[0]
+    for (const range of editor?.selectionRanges ?? []) {
       const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
       const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
       if (engineAnchor && engineHead &&
@@ -1017,13 +1019,14 @@ export class PresentationEditor {
     if (!editor) return false
     const selection = this.getSelection()
     if (!selection) return false
-    if (editor.vimEnabled && !editor.insertMode) {
-      const range = editor.selectionRanges?.[0]
-      const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
-      const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
+    for (const range of editor.selectionRanges ?? []) {
+      const engineAnchor = this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = this.selectionPointForSourceOffset(range.head, null)
       if (engineAnchor && engineHead &&
         selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
         selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return true
+    }
+    if (editor.vimEnabled && !editor.insertMode) {
       const caret = this.captureCaret()
       return Boolean(selection.isCollapsed && editor.selectionStart === editor.selectionEnd &&
         caret && editor.selectionStart === caret.sourceOffset)
@@ -1117,7 +1120,7 @@ export class PresentationEditor {
     const before = source.slice(contentStart, contentEnd).replace(/[ \t]+$/, "")
     const updated = source.slice(0, contentStart) + before + "\n\n" + source.slice(contentEnd)
     if (updated === source) return
-    this.pendingCaretRestore = { sourceOffset: contentStart + before.length + 2, preferredBlockId: null }
+    setPendingProjectionCaretRestore(this, { sourceOffset: contentStart + before.length + 2, preferredBlockId: null })
     this.replaceSource(updated)
     // Preview installs hold while an editable has focus; yield it so the
     // new block installs and the pending restore lands the caret there.
@@ -1191,10 +1194,10 @@ export class PresentationEditor {
         directive.range.end = from + replacement.length
         directive.source_range.end = directive.range.end
         block.position = { horizontal, vertical, vertical_explicit: verticalExplicit }
-        this.pendingCaretRestore = {
+        setPendingProjectionCaretRestore(this, {
           sourceOffset: sourceOffset >= to ? sourceOffset + delta : sourceOffset,
           preferredBlockId: block.id
-        }
+        })
       } else {
         // Alignment removal strips the directive line. Position directives
         // apply to their single following block; the grammar has no
@@ -1244,10 +1247,10 @@ export class PresentationEditor {
       block.position_directive_id = directiveId
       block.position = { horizontal, vertical, vertical_explicit: verticalExplicit }
       const delta = replacement.length
-      this.pendingCaretRestore = {
+      setPendingProjectionCaretRestore(this, {
         sourceOffset: sourceOffset >= to ? sourceOffset + delta : sourceOffset,
         preferredBlockId: block.id
-      }
+      })
     } else {
       return
     }
@@ -1282,7 +1285,7 @@ export class PresentationEditor {
       } catch {
         // linkedom's HTMLSelectElement.value is getter-only; option.selected above handles it.
       }
-      this.pendingCaretRestore = undefined
+      setPendingProjectionCaretRestore(this, undefined)
       this.updatingSource = false
       this.operationPending = false
       this.setControlsDisabled(false)
@@ -1372,7 +1375,7 @@ export class PresentationEditor {
         const before = source.slice(0, insertion)
         caretOffset = insertion + (before.trim() === "" ? 0 : before.endsWith("\n") ? 1 : 2)
       }
-      this.pendingCaretRestore = { sourceOffset: caretOffset, preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: caretOffset, preferredBlockId: null })
       this.replaceSource(updated)
       return true
     }
@@ -1383,7 +1386,7 @@ export class PresentationEditor {
       if (updated === null || updated === source) return false
       // Post-delete the offset is a gap boundary; nearest-region
       // resolution lands the caret at the end of the previous block.
-      if (span) this.pendingCaretRestore = { sourceOffset: span.from, preferredBlockId: null }
+      if (span) setPendingProjectionCaretRestore(this, { sourceOffset: span.from, preferredBlockId: null })
       this.replaceSource(updated)
       return true
     }
@@ -1457,7 +1460,7 @@ export class PresentationEditor {
     // Numbered block ids are dense among non-empty blocks, so an adjacent
     // swap hands the moved block its neighbor's id; the pending restore
     // resolves the preserved relative caret against the fresh map.
-    this.pendingCaretRestore = { sourceOffset: 0, preferredBlockId: neighbor.id, relativeOffset: Math.max(0, relative) }
+    setPendingProjectionCaretRestore(this, { sourceOffset: 0, preferredBlockId: neighbor.id, relativeOffset: Math.max(0, relative) })
     this.replaceSource(updated)
     // Release the focus-held preview so the reorder installs (Enter splits
     // do the same); the staged restore returns focus to the moved block.
@@ -1716,12 +1719,16 @@ export class PresentationEditor {
     // than landing the caret at an unrelated offset.
     if (pending.relativeOffset !== undefined && preferredBlockId) {
       const region = this.regionForBlock(preferredBlockId)
-      if (!region) return
+      if (!region) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
       const length = region.content_range.end - region.content_range.start
       sourceOffset = region.content_range.start + Math.max(0, Math.min(pending.relativeOffset, length))
     }
     this.scheduleFrame(() => {
       if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
+      disposeProjectionCaretRestoreFocusTracking(pending)
       this.restoreCaret(sourceOffset, preferredBlockId)
       if (pending.anchorSourceOffset !== undefined) this.restoreSelection(pending.anchorSourceOffset, sourceOffset, preferredBlockId)
       this.restoreSelections()

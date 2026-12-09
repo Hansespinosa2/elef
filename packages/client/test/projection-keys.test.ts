@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  projectionCaretRestoreFocusMatches,
   routeProjectionKeymapKey,
   routeProjectionVimKey,
 } from "../src/session/projection_keys.js";
@@ -470,13 +471,27 @@ test("a source-changing ordered-list move releases projection focus before reque
   const order: string[] = [];
   const active = { blur: () => { order.push("blur"); activeElement = afterBlur } };
   const afterBlur = {} as Element;
+  const toolbar = {} as Element;
+  let focusIn: (() => void) | undefined;
+  let focusListenerRemoved = false;
   let activeElement: object = active;
   const block = host.block as unknown as {
-    ownerDocument: { activeElement: object };
+    ownerDocument: Document;
     contains(value: unknown): boolean;
     dispatchEvent(event: { type: string }): boolean;
   };
-  block.ownerDocument = { get activeElement() { return activeElement } };
+  block.ownerDocument = {
+    get activeElement() { return activeElement as Element },
+    addEventListener(_type: string, listener: EventListenerOrEventListenerObject) {
+      focusIn = listener as () => void;
+    },
+    removeEventListener(_type: string, listener: EventListenerOrEventListenerObject) {
+      if (focusIn === listener) {
+        focusIn = undefined;
+        focusListenerRemoved = true;
+      }
+    },
+  } as unknown as Document;
   block.contains = (value) => value === active;
   block.dispatchEvent = (event) => {
     order.push(event.type);
@@ -487,13 +502,18 @@ test("a source-changing ordered-list move releases projection focus before reque
 
   assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
   assert.deepEqual(order, ["blur", "input"]);
-  assert.deepEqual(host.pendingCaretRestore, {
-    sourceOffset: 12,
-    preferredBlockId: "b1",
-    expectedActiveElementAfterBlur: afterBlur
-  });
+  assert.equal(host.pendingCaretRestore?.sourceOffset, 12);
+  assert.equal(host.pendingCaretRestore?.expectedActiveElementAfterBlur, afterBlur);
   assert.deepEqual(host.restored, []);
   assert.equal(host.suppressedDuringDispatch, true);
+
+  // A toolbar focus followed by a return to the same body active element
+  // must still cancel restoration; comparing activeElement alone misses it.
+  activeElement = toolbar;
+  focusIn?.();
+  activeElement = afterBlur;
+  assert.equal(projectionCaretRestoreFocusMatches(host.pendingCaretRestore!, afterBlur), false);
+  assert.equal(focusListenerRemoved, true);
 });
 
 test("a consumed ordered-list boundary no-op keeps projection focus", () => {

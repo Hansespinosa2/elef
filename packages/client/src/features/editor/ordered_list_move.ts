@@ -50,7 +50,18 @@ function parsedTree(state: EditorState, position: number): MarkdownTree | null {
 
 function orderedListItemAt(state: EditorState, tree: MarkdownTree, position: number, side: -1 | 1): ItemLookup {
   const line = state.doc.lineAt(position)
-  if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) return { kind: "none" }
+  if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) {
+    // Whitespace-only lines still belong to fenced/indented code in a list.
+    // Consume the shortcut there so CodeMirror's raw line mover cannot pull
+    // the blank payload line across the code fence. Outside list code these
+    // remain ordinary blank separators and keep their native behavior.
+    for (let node: MarkdownNode | null = tree.resolve(line.from, side); node; node = node.parent) {
+      if (node.name === "FencedCode" || node.name === "CodeBlock") {
+        return { kind: "blocked", consume: insideOrderedList(node) }
+      }
+    }
+    return { kind: "none" }
+  }
   if (side > 0) {
     // Resolve the actual caret first. Only use the line prefix when the
     // caret is still in indentation or a quote/list marker; otherwise a

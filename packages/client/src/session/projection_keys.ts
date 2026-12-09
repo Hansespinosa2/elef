@@ -27,11 +27,51 @@ export interface PendingProjectionCaretRestore {
   expectedActiveElementAfterBlur?: Element | null
 }
 
+const invalidatedCaretRestores = new WeakSet<PendingProjectionCaretRestore>()
+const caretRestoreFocusCleanups = new WeakMap<PendingProjectionCaretRestore, () => void>()
+
+type ProjectionCaretRestoreOwner<T extends PendingProjectionCaretRestore> = {
+  pendingCaretRestore: T | null | undefined
+}
+
+export function disposeProjectionCaretRestoreFocusTracking(pending: PendingProjectionCaretRestore | null | undefined): void {
+  if (!pending) return
+  caretRestoreFocusCleanups.get(pending)?.()
+  caretRestoreFocusCleanups.delete(pending)
+}
+
+export function observeProjectionCaretRestoreFocus(
+  pending: PendingProjectionCaretRestore,
+  ownerDocument: Pick<Document, "addEventListener" | "removeEventListener"> | null | undefined
+): void {
+  if (!ownerDocument || typeof ownerDocument.addEventListener !== "function" ||
+      typeof ownerDocument.removeEventListener !== "function") return
+  const onFocusIn = () => {
+    invalidatedCaretRestores.add(pending)
+    disposeProjectionCaretRestoreFocusTracking(pending)
+  }
+  caretRestoreFocusCleanups.set(pending, () => ownerDocument.removeEventListener("focusin", onFocusIn, true))
+  ownerDocument.addEventListener("focusin", onFocusIn, true)
+}
+
+export function setPendingProjectionCaretRestore<T extends PendingProjectionCaretRestore>(
+  owner: ProjectionCaretRestoreOwner<T>,
+  pending: T | null | undefined
+): void {
+  if (owner.pendingCaretRestore !== pending) {
+    disposeProjectionCaretRestoreFocusTracking(owner.pendingCaretRestore)
+  }
+  owner.pendingCaretRestore = pending
+}
+
 export function projectionCaretRestoreFocusMatches(
   pending: PendingProjectionCaretRestore,
   activeElement: Element | null
 ): boolean {
-  return pending.expectedActiveElementAfterBlur === undefined || pending.expectedActiveElementAfterBlur === activeElement
+  const matches = !invalidatedCaretRestores.has(pending) &&
+    (pending.expectedActiveElementAfterBlur === undefined || pending.expectedActiveElementAfterBlur === activeElement)
+  if (!matches) disposeProjectionCaretRestoreFocusTracking(pending)
+  return matches
 }
 
 export interface ProjectionKeyEditor {
@@ -40,6 +80,7 @@ export interface ProjectionKeyEditor {
   readonly selectionEnd: number
   readonly selectionHead: number
   readonly selectionRangeCount: number
+  readonly selectionRanges?: Array<{ anchor: number; head: number }>
   readonly vimEnabled: boolean
   readonly insertMode: boolean
   readonly projectionPanelFocused?: boolean
@@ -146,7 +187,7 @@ function afterProjectionEngineKey(
     if (editor.selectionStart !== editor.selectionEnd) {
       pending.anchorSourceOffset = head === editor.selectionEnd ? editor.selectionStart : editor.selectionEnd
     }
-    host.pendingCaretRestore = pending
+    setPendingProjectionCaretRestore(host, pending)
     // The preview controller defers projection replacement while an
     // editable has focus. Save the mapped source caret first, then blur the
     // active editable so the input refresh can install the reordered list.
@@ -155,6 +196,10 @@ function afterProjectionEngineKey(
     if (active && blockElement.contains(active)) {
       active.blur?.()
       pending.expectedActiveElementAfterBlur = ownerDocument?.activeElement ?? null
+      // Start observing only after the intentional blur. Any later focusin
+      // records user navigation even if focus subsequently returns to the
+      // same body element, preventing a delayed restore from stealing it.
+      observeProjectionCaretRestoreFocus(pending, ownerDocument)
     }
   } else {
     if (!editor.projectionPanelFocused) host.restoreCaret(head, preferredBlockId)

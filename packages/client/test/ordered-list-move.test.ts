@@ -123,6 +123,14 @@ test("a closing code fence inside an ordered item consumes the move", () => {
   assert.equal(changed, false)
 })
 
+test("a whitespace-only line inside list-contained fenced code consumes the move", () => {
+  const doc = "1. Parent\n   ```\n   code\n   \t \n   more\n   ```\n2. Tail"
+  const state = editor(doc, doc.indexOf("   \t ") + 2)
+  let changed = true
+  assert.equal(runOrderedListMove({ state, dispatch(transaction) { changed = transaction.docChanged } }, 1), true)
+  assert.equal(changed, false)
+})
+
 test("moving an item carries its nested list and adjusts continuation indentation", () => {
   const doc = "9. First\n   1. Child\n\n10. Second\n    continued\n\n    More"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
@@ -257,8 +265,10 @@ test("a same-line nested unordered item cannot fall through to the default line 
 
 test("a caret before fenced-code indentation does not move its ordered parent", () => {
   const doc = "1. Parent\n   ```\n   code\n   ```\n2. Tail"
-  const move = moveOrderedListItems(editor(doc, doc.indexOf("   ```")), 1)
-  assert.ok(!move || !move.docChanged)
+  const state = editor(doc, doc.indexOf("   ```"))
+  let changed = true
+  assert.equal(runOrderedListMove({ state, dispatch(transaction) { changed = transaction.docChanged } }, 1), true)
+  assert.equal(changed, false)
 })
 
 test("a quote separator stays in place after moving the last item", () => {

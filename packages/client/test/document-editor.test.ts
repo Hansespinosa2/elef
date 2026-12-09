@@ -464,6 +464,53 @@ test("projection caret restore yields when focus moved after a list reorder", ()
   }
 });
 
+test("failed preview updates retain the complete ordered-list caret restore", () => {
+  const { editor } = mountDocument();
+  const pending = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    anchorSourceOffset: 4,
+  };
+  editor.pendingCaretRestore = pending;
+  editor.focusedProjectionBlock = () => null;
+  editor.syncProjectionEditability = () => {};
+  editor.restorePendingCaret = () => {};
+  editor.focusNewDocumentTitle = () => {};
+  const callbacks: FrameRequestCallback[] = [];
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    configurable: true,
+    value: (callback: FrameRequestCallback) => { callbacks.push(callback); return callbacks.length; },
+  });
+  const restored: unknown[][] = [];
+  editor.restoreCaret = (sourceOffset, preferredBlockId) => {
+    restored.push(["caret", sourceOffset, preferredBlockId]);
+    return true;
+  };
+  editor.restoreSelection = (anchor, head, preferredBlockId) => {
+    restored.push(["selection", anchor, head, preferredBlockId]);
+    return true;
+  };
+
+  try {
+    editor.previewUpdated({ editor_map: null });
+    assert.equal(editor.pendingCaretRestore, pending);
+    assert.equal(callbacks.length, 0);
+
+    editor.previewUpdated({ editor_map: {} });
+    assert.equal(editor.pendingCaretRestore, null);
+    assert.equal(callbacks.length, 1);
+    callbacks[0]?.(0);
+    assert.deepEqual(restored, [
+      ["caret", 12, "b1"],
+      ["selection", 4, 12, "b1"],
+    ]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "requestAnimationFrame", previous);
+    else delete (globalThis as Record<string, unknown>).requestAnimationFrame;
+  }
+});
+
 test("structural edits request an immediate preview refresh", () => {
   // Enter splits must not wait out the typing debounce (each following
   // keystroke resets it, pushing the consequence back indefinitely).
@@ -658,6 +705,44 @@ test("document accepts concealed-marker and source-aligned Vim caret mappings", 
     engine.selectionHead = 9;
     engine.selectionRanges = [{ anchor: 9, head: 9 }];
     editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 });
+    assert.equal(editor.projectionSelectionMatchesEngine(), true);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test("document recognizes a non-Vim engine selection painted on the projection", () => {
+  const { editor, projection } = mountDocument();
+  const block = projection.querySelector<HTMLElement>("[data-editor-block-id='b1']");
+  assert.ok(block);
+  const text = block.firstChild as unknown as Node;
+  editor.readyEditor = {
+    value: "1. Alpha\n2. Bravo",
+    selectionStart: 3,
+    selectionEnd: 5,
+    selectionHead: 5,
+    selectionRanges: [{ anchor: 3, head: 5 }],
+    vimEnabled: false,
+    insertMode: true,
+  } as unknown as NonNullable<typeof editor.editorController>;
+  editor.selectionPointForSourceOffset = (sourceOffset) => ({
+    element: block,
+    node: text,
+    offset: sourceOffset === 3 ? 0 : 2,
+    visibleOffset: sourceOffset - 3,
+    blockId: "b1",
+  });
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { getSelection: () => ({
+    isCollapsed: false,
+    anchorNode: text,
+    anchorOffset: 0,
+    focusNode: text,
+    focusOffset: 2,
+  }) } });
+  try {
+    assert.equal(editor.hasProjectionRangeSelection(), false);
     assert.equal(editor.projectionSelectionMatchesEngine(), true);
   } finally {
     if (previous) Object.defineProperty(globalThis, "window", previous);

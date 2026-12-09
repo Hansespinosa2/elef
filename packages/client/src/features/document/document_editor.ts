@@ -7,9 +7,11 @@
 import { blockOperationRange, directiveLineSpan, exciseRange, insertAlignDirective } from "@elef/work-model/document-transforms"
 import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
 import {
+  disposeProjectionCaretRestoreFocusTracking,
   projectionCaretRestoreFocusMatches,
   routeProjectionKeymapKey,
   routeProjectionVimKey,
+  setPendingProjectionCaretRestore,
   type PendingProjectionCaretRestore
 } from "../../session/projection_keys.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
@@ -359,6 +361,7 @@ export class DocumentEditor {
   }
 
   disconnect(): void {
+    setPendingProjectionCaretRestore(this, null)
     this.element.removeEventListener("elef:editor-ready", this.editorReady as EventListener)
     this.element.removeEventListener("elef:editor-mode-change", this.modeChangedHandler as EventListener)
     this.element.removeEventListener("elef:preview-updated", this.previewHandler as EventListener)
@@ -384,7 +387,7 @@ export class DocumentEditor {
         control.classList.remove("is-open")
       })
     }
-    if (!visual) this.pendingCaretRestore = null
+    if (!visual) setPendingProjectionCaretRestore(this, null)
     this.projectionTarget?.setAttribute("aria-label", visual ? "Visual editing surface" : "Rendered preview")
     this.syncProjectionEditability()
     this.refreshVimNormalCaret()
@@ -476,7 +479,7 @@ export class DocumentEditor {
       const forward = anchor <= head
       const newAnchor = safeRange.from + (forward ? result.from : result.to)
       const newHead = safeRange.from + (forward ? result.to : result.from)
-      this.pendingCaretRestore = { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null })
       editor.replaceRangeWithSelection(result.text, safeRange.from, safeRange.to,
         { from: newAnchor - safeRange.from, to: newHead - safeRange.from })
       ;(document.activeElement as HTMLElement | null)?.blur()
@@ -486,7 +489,7 @@ export class DocumentEditor {
     if (ranged) {
       event.preventDefault?.()
       const safeEdit = preserveProjectionComments(editor.value, ranged)
-      this.pendingCaretRestore = { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null })
       editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       ;(document.activeElement as HTMLElement | null)?.blur()
       return
@@ -970,7 +973,7 @@ export class DocumentEditor {
     const point = this.selectionPointForSourceOffset(sourceOffset, preferredBlockId)
     if (!point) return false
     if (point.element.contentEditable !== "true") {
-      if (this.element.previewController?.projectionFresh === false) this.pendingCaretRestore = { sourceOffset, preferredBlockId }
+      if (this.element.previewController?.projectionFresh === false) setPendingProjectionCaretRestore(this, { sourceOffset, preferredBlockId })
       return false
     }
     const region = this.allRegions().find((candidate) => candidate.block_id === point.blockId)
@@ -1199,8 +1202,7 @@ export class DocumentEditor {
       : selection.focusNode?.parentElement
     const insideProjection = Boolean(anchor && root.contains(anchor) || focus && root.contains(focus))
     if (!insideProjection) return false
-    if (editor?.vimEnabled && !editor.insertMode && editor.selectionStart !== editor.selectionEnd) {
-      const range = editor.selectionRanges?.[0]
+    for (const range of editor?.selectionRanges ?? []) {
       const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
       const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
       if (engineAnchor && engineHead &&
@@ -1215,13 +1217,14 @@ export class DocumentEditor {
     if (!editor) return false
     const selection = window.getSelection()
     if (!selection) return false
-    if (editor.vimEnabled && !editor.insertMode) {
-      const range = editor.selectionRanges?.[0]
-      const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
-      const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
+    for (const range of editor.selectionRanges ?? []) {
+      const engineAnchor = this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = this.selectionPointForSourceOffset(range.head, null)
       if (engineAnchor && engineHead &&
         selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
         selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return true
+    }
+    if (editor.vimEnabled && !editor.insertMode) {
       const caret = this.captureCaret()
       return Boolean(selection.isCollapsed && editor.selectionStart === editor.selectionEnd &&
         caret && editor.selectionStart === caret.sourceOffset)
@@ -1328,10 +1331,13 @@ export class DocumentEditor {
   restoreProjectionCaret(): void {
     const pending = this.pendingCaretRestore
     if (!pending || this.element.dataset.editorMode !== "visual") return
+    // Keep focus tracking alive in the scheduled frame after transferring
+    // this pending entry into its closure.
     this.pendingCaretRestore = null
     if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
     requestAnimationFrame(() => {
       if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
+      disposeProjectionCaretRestoreFocusTracking(pending)
       this.restoreCaret(pending.sourceOffset, pending.preferredBlockId)
       if (pending.anchorSourceOffset !== undefined) this.restoreSelection(pending.anchorSourceOffset, pending.sourceOffset, pending.preferredBlockId)
       this.restoreSelections()
@@ -1347,7 +1353,7 @@ export class DocumentEditor {
       projectionTarget: this.projectionTarget ?? null,
       allRegions: () => this.allRegions(),
       shiftMapAfterEdit: (from, to, length, blockId) => this.shiftMapAfterEdit(from, to, length, blockId),
-      stageCaretRestore: (restore) => { this.pendingCaretRestore = restore }
+      stageCaretRestore: (restore) => { setPendingProjectionCaretRestore(this, restore) }
     }, edit, selection)
   }
 
@@ -1547,7 +1553,7 @@ export class DocumentEditor {
       slide.directives = (slide.directives ?? []).filter((candidate) => !ranges.includes(candidate.range))
 
       if (updated === source) return
-      this.pendingCaretRestore = { sourceOffset, preferredBlockId: block.id }
+      setPendingProjectionCaretRestore(this, { sourceOffset, preferredBlockId: block.id })
       void this.editorController.commitSource(updated)
       return
     }
@@ -1579,10 +1585,10 @@ export class DocumentEditor {
     }
 
     const delta = replacement.length - (to - from)
-    this.pendingCaretRestore = {
+    setPendingProjectionCaretRestore(this, {
       sourceOffset: sourceOffset >= to ? sourceOffset + delta : sourceOffset,
       preferredBlockId: block.id
-    }
+    })
     this.shiftMapAfterEdit(from, to, replacement.length, directive ? null : block.id)
     if (!directive) {
       const region = this.regionForBlock(block.id)
@@ -1632,7 +1638,8 @@ export class DocumentEditor {
     ;(event.target as Element).closest?.(".document-block-position-control")?.classList.remove("is-open")
   }
 
-  previewUpdated(payload: { editor_map?: DocumentEditorMap } | null | undefined): void {
+  previewUpdated(payload: { editor_map?: DocumentEditorMap | null } | null | undefined): void {
+    const installedProjection = Boolean(payload?.editor_map)
     if (payload?.editor_map) this.map = payload.editor_map
     // The reinstall replaced the DOM under the cached key: reset it so the
     // next caret observation re-syncs against the fresh tree.
@@ -1640,7 +1647,10 @@ export class DocumentEditor {
     this.lastRevealSyncSpan = null
     this.syncProjectionEditability({ preserveActive: Boolean(this.focusedProjectionBlock()) })
     this.restorePendingCaret()
-    this.restoreProjectionCaret()
+    // Failed preview requests still emit preview-updated, but they leave the
+    // last-good projection and map untouched. Keep the complete list-move
+    // restore pending until a successful install provides fresh DOM mapping.
+    if (installedProjection) this.restoreProjectionCaret()
     this.focusNewDocumentTitle()
   }
 

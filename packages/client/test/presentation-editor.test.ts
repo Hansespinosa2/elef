@@ -507,6 +507,33 @@ test("presentation distinguishes its Vim range from a stale native projection ra
   mount.destroy();
 });
 
+test("presentation recognizes a non-Vim engine selection painted on the projection", () => {
+  const { mount, editor, block } = syncFixture({ collapsed: false });
+  editor.selectionStart = 9;
+  editor.selectionEnd = 11;
+  editor.selectionHead = 11;
+  editor.selectionRanges = [{ anchor: 9, head: 11 }];
+  const text = block.firstChild as unknown as Node;
+  mount.editor.selectionPointForSourceOffset = (sourceOffset) => ({
+    element: block as unknown as HTMLElement,
+    node: text,
+    offset: sourceOffset - 9,
+    visibleOffset: sourceOffset - 9,
+    blockId: "b1",
+  });
+  mount.editor.getSelection = () => ({
+    isCollapsed: false,
+    anchorNode: text,
+    anchorOffset: 0,
+    focusNode: text,
+    focusOffset: 2,
+  }) as unknown as Selection;
+
+  assert.equal(mount.editor.hasProjectionRangeSelection(), false);
+  assert.equal(mount.editor.projectionSelectionMatchesEngine(), true);
+  mount.destroy();
+});
+
 test("presentation accepts concealed-marker and source-aligned Vim caret mappings", () => {
   const { mount, editor, block } = syncFixture();
   editor.vimEnabled = true;

@@ -305,7 +305,7 @@ test("structural source operations commit through the bound session", async () =
   // A native cross-block selection is one precise ranged edit, rather
   // than a whole-buffer structural replacement. Admit that exact route
   // separately and retain the existing guard on every other direct call.
-  const crossBlockPatch = /const safeEdit = preserveProjectionComments\(editor\.value, ranged\)\n      this\.pendingCaretRestore = \{ sourceOffset: safeEdit\.from \+ \(safeEdit\.insertedLength \?\? ranged\.insert\.length\), preferredBlockId: null \}\n      editor\.replaceRange\(safeEdit\.insert, safeEdit\.from, safeEdit\.to\)/
+  const crossBlockPatch = /const safeEdit = preserveProjectionComments\(editor\.value, ranged\)\n      setPendingProjectionCaretRestore\(this, \{ sourceOffset: safeEdit\.from \+ \(safeEdit\.insertedLength \?\? ranged\.insert\.length\), preferredBlockId: null \}\)\n      editor\.replaceRange\(safeEdit\.insert, safeEdit\.from, safeEdit\.to\)/
   assert.equal(clientEditor.match(crossBlockPatch)?.length || 0, 1)
   assert.equal((clientEditor.replace(crossBlockPatch, "").match(/\.replaceRange\(/g) || []).length, 4)
   assert.match(visualEditor, /new DocumentEditor\(/)
