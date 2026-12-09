@@ -849,6 +849,37 @@ test("a native text range outside an ordered list still moves its presentation b
   mount.destroy();
 });
 
+test("a native range crossing an ordered list consumes Alt movement in either direction", () => {
+  const selections: Array<[number, number]> = [[0, 3], [3, 0]];
+  for (const [anchorOffset, focusOffset] of selections) {
+    const { mount, editor, block } = syncFixture({ collapsed: false });
+    const textNode = block.firstChild as unknown as Text;
+    mount.editor.getSelection = () => ({
+      isCollapsed: false,
+      anchorNode: textNode,
+      anchorOffset,
+      focusNode: textNode,
+      focusOffset,
+    }) as unknown as Selection;
+    mount.editor.deps.visibleOffsetAtPoint = (_block, _node, offset) => offset;
+    (editor as unknown as { hasOrderedListMoveContext: () => boolean; hasOrderedListMoveContextAt: (offset: number) => boolean })
+      .hasOrderedListMoveContext = () => false;
+    (editor as unknown as { hasOrderedListMoveContextAt: (offset: number) => boolean })
+      .hasOrderedListMoveContextAt = (offset) => offset === 9;
+    mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 + focusOffset });
+    mount.editor.locateBlock = () => ({ block: { id: "b1", range: { start: 0, end: 1 } }, slideIndex: 0 });
+    const moved: number[] = [];
+    mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+    const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+    mount.editor.blockKeydown(event);
+
+    assert.deepEqual(moved, []);
+    assert.equal(event.defaultPrevented, true);
+    mount.destroy();
+  }
+});
+
 test("presentation caret restore yields when focus moved after a list reorder", () => {
   const { form } = mountForm();
   const mount = mountEditor(form);

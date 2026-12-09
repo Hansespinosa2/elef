@@ -948,6 +948,32 @@ export class PresentationEditor {
     this.caretSyncEstablished = true
   }
 
+  private sourceOffsetForNativePoint(node: Node | null, offset: number): number | null {
+    if (!node) return null
+    const container = (node.nodeType === this.Node.ELEMENT_NODE ? node : node.parentElement) as Element | null
+    const block = container?.closest?.("[data-editor-block-id]") as HTMLElement | null | undefined
+    const canvas = this.canvas()
+    const region = this.regionForBlock(block?.dataset.editorBlockId)
+    const editor = this.editorController
+    if (!block || !canvas?.contains(block) || !region || !editor) return null
+
+    const source = editor.value.slice(region.content_range.start, region.content_range.end)
+    const activeMath = container?.closest?.(".editor-math-active")
+    if (activeMath) {
+      const match = mathMatchForSpan([block], source, activeMath)
+      if (match) {
+        const visibleOffset = this.deps.visibleOffsetAtPoint(activeMath, node, offset)
+        if (visibleOffset !== null) return region.content_range.start + match.start + visibleOffset
+      }
+    }
+    const visibleOffset = this.deps.visibleOffsetAtPoint(block, node, offset)
+    if (visibleOffset === null) return null
+    const tableRelative = tableRelativeForVisible(source, block, visibleOffset)
+    if (tableRelative !== null) return region.content_range.start + tableRelative
+    const aligned = alignVisibleOffset(source, visibleBlockText(block), visibleOffset)
+    return region.content_range.start + (aligned ?? this.deps.sourceOffsetForVisibleOffset(source, visibleOffset))
+  }
+
   hasProjectionRangeSelection(): boolean {
     const editor = this.editorController
     const selection = this.getSelection()
@@ -1356,11 +1382,25 @@ export class PresentationEditor {
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false
     this.syncEngineSelectionFromCaret()
     const caret = this.captureCaret()
-    const listContext = caret && this.editorController?.hasOrderedListMoveContextAt
-      ? this.editorController.hasOrderedListMoveContextAt(caret.sourceOffset)
-      : this.editorController?.hasOrderedListMoveContext?.() ?? false
+    const editor = this.editorController
+    const projectionRange = this.hasProjectionRangeSelection()
+    let listContext = false
+    if (projectionRange && editor?.hasOrderedListMoveContextAt) {
+      const selection = this.getSelection()
+      const positions = [
+        this.sourceOffsetForNativePoint(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0),
+        this.sourceOffsetForNativePoint(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
+      ].filter((position): position is number => position !== null)
+      listContext = positions.length
+        ? positions.some((position) => editor.hasOrderedListMoveContextAt?.(position) ?? false)
+        : Boolean(editor.hasOrderedListMoveContext?.())
+    } else if (caret && editor?.hasOrderedListMoveContextAt) {
+      listContext = Boolean(editor.hasOrderedListMoveContext?.()) || editor.hasOrderedListMoveContextAt(caret.sourceOffset)
+    } else {
+      listContext = Boolean(editor?.hasOrderedListMoveContext?.())
+    }
     if (listContext) {
-      if (this.hasProjectionRangeSelection()) {
+      if (projectionRange) {
         event.preventDefault()
         return true
       }
