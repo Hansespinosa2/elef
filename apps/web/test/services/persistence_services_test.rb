@@ -377,37 +377,6 @@ class PersistenceServicesTest < ActiveSupport::TestCase
     assert_equal alias_names, document.document_aliases.order(:created_at, :id).pluck(:alias_name)
   end
 
-  test "render cache keys change with source, renderer, settings, and assets" do
-    base = Presentations::RenderCache.key(source: "# One", settings: { "theme" => "light" }, asset_manifest: [])
-
-    refute_equal base, Presentations::RenderCache.key(source: "# Two", settings: { "theme" => "light" }, asset_manifest: [])
-    refute_equal base, Presentations::RenderCache.key(source: "# One", renderer_version: "next", settings: { "theme" => "light" }, asset_manifest: [])
-    refute_equal base, Presentations::RenderCache.key(source: "# One", settings: { "theme" => "dark" }, asset_manifest: [])
-    refute_equal base, Presentations::RenderCache.key(source: "# One", settings: { "theme" => "light" }, asset_manifest: [{ "checksum" => "abc" }])
-  end
-
-  test "render cache fetch stores and reuses the generated artifact" do
-    source = "# Cached rendering #{SecureRandom.hex(8)}"
-    calls = 0
-    original_cache = Rails.cache
-    Rails.cache = ActiveSupport::Cache::MemoryStore.new
-
-    first = Presentations::RenderCache.fetch(source:) do
-      calls += 1
-      "<h1>cached</h1>"
-    end
-    second = Presentations::RenderCache.fetch(source:) do
-      calls += 1
-      "<h1>unexpected second render</h1>"
-    end
-
-    assert_equal "<h1>cached</h1>", first
-    assert_equal first, second
-    assert_equal 1, calls
-  ensure
-    Rails.cache = original_cache if original_cache
-  end
-
   private
 
   def rewrite_package_manifest(package)

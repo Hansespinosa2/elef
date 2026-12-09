@@ -114,12 +114,15 @@ export function createTauriHost({
   updaterEnabled = true,
   searchHeadingWorker = null,
 }) {
-  const baseHashes = new Map();
+  const call = invoke
   // Boot snapshot reuse: the host already fetched get_library_status at
   // boot, so the client's first list serves it instead of paying two more
   // full-list IPCs racing boot. Single-use: any mutation drops it and the
   // next list re-fetches, so a served list is never older than its fetch.
   let bootStatus = initialStatus ?? null;
+  let libraryGeneration = Number.isSafeInteger(initialStatus?.library_generation) && initialStatus.library_generation >= 0
+    ? initialStatus.library_generation
+    : null;
   // Same-tick refresh note: refreshLibrary lists work folders through the raw
   // transport and hands the result over, so the client's reload in the same
   // refresh consumes it instead of listing a second time. Single-use.
@@ -200,18 +203,32 @@ export function createTauriHost({
         ? {}
         : { previewVersion: String(previewVersion) }),
       warnings: [...(workFolder.warnings ?? []), ...(workFolder.notices ?? [])].map(String),
+      ...(Number.isSafeInteger(workFolder.library_generation) && workFolder.library_generation >= 0
+        ? { library_generation: workFolder.library_generation }
+        : Number.isSafeInteger(libraryGeneration) && libraryGeneration >= 0
+          ? { library_generation: libraryGeneration }
+          : {}),
     };
   }
 
-  async function call(command, args, options) {
-    // The wdio wrapper cannot rethrow across the WebDriver boundary with its
-    // code intact, so it resolves command failures into an envelope the
-    // adapter turns back into a rejection. Native invoke already rejects.
-    const result = await invoke(command, args, options);
-    if (result && typeof result === "object" && "__elefInvokeError" in result) {
-      throw result.__elefInvokeError;
-    }
-    return result;
+  function libraryChangedError() {
+    return Object.assign(new Error("The selected library changed. Reopen this Work before continuing."), {
+      code: "library_changed",
+      retryable: true,
+    });
+  }
+
+  async function currentLibraryGeneration() {
+    await waitForStableRoot();
+    if (Number.isSafeInteger(libraryGeneration) && libraryGeneration >= 0) return libraryGeneration;
+    const revision = rootRevision;
+    const status = await call("get_library_status");
+    await waitForStableRoot();
+    if (revision !== rootRevision) return currentLibraryGeneration();
+    const generation = status?.library_generation;
+    if (!Number.isSafeInteger(generation) || generation < 0) throw libraryChangedError();
+    libraryGeneration = generation;
+    return generation;
   }
 
   // Folder-safe title from a Markdown heading: mirrors web
@@ -237,14 +254,28 @@ export function createTauriHost({
   // unrepresentable heading, an unchanged name, or a rejected rename all
   // keep the current title; the save itself always succeeds. Returns the
   // adopted name, or null when the title is unchanged.
-  async function syncTitleWithHeading(workFolderId, text) {
+  async function syncTitleWithHeading(workFolderId, text, expectedGeneration) {
     const name = folderNameForHeading(extractFirstMarkdownHeading(text));
     if (!name) return null;
+    const operationGeneration = Number.isSafeInteger(expectedGeneration)
+      ? expectedGeneration
+      : (summaries.get(String(workFolderId))?.library_generation ?? await currentLibraryGeneration());
+    await waitForStableRoot();
+    if (rootChangePending || operationGeneration !== libraryGeneration) return null;
     const current =
       summaries.get(String(workFolderId))?.title ?? (await snapshotOf(workFolderId)).title;
+    await waitForStableRoot();
+    if (rootChangePending || operationGeneration !== libraryGeneration) return null;
     if (current === name) return null;
     try {
-      remember(await call("rename_work_folder", { id: workFolderId, name }));
+      const renamed = await call("rename_work_folder", {
+        id: workFolderId,
+        name,
+        libraryGeneration: operationGeneration,
+      });
+      await waitForStableRoot();
+      if (rootChangePending || operationGeneration !== libraryGeneration) return null;
+      remember(renamed);
       return name;
     } catch {
       // A rejected rename (collision, locked folder) keeps the saved source
@@ -254,17 +285,23 @@ export function createTauriHost({
   }
 
   async function snapshotOf(workFolderId) {
+    await waitForStableRoot();
+    const revision = rootRevision;
+    const generation = libraryGeneration;
     const snapshot = await call("read_source_snapshot", { id: workFolderId });
+    await waitForStableRoot();
+    if (revision !== rootRevision || generation !== libraryGeneration) throw libraryChangedError();
     let work = summaries.get(String(workFolderId));
     if (!work) {
       const workFolders = await call("list_work_folders");
+      await waitForStableRoot();
+      if (revision !== rootRevision || generation !== libraryGeneration) throw libraryChangedError();
       work = workFolders.map(summary).find(entry => entry.id === String(workFolderId)) ?? null;
     }
     if (!work) {
       throw { code: "not_found", message: "The Work could not be found.", retryable: false };
     }
     summaries.set(work.id, work);
-    baseHashes.set(work.id, snapshot.content_hash);
     return {
       ...work,
       text: snapshot.source,
@@ -273,9 +310,14 @@ export function createTauriHost({
   }
 
   async function conflictSnapshotWithoutSource(workFolderId, failure) {
+    await waitForStableRoot();
+    const revision = rootRevision;
+    const generation = libraryGeneration;
     let work = summaries.get(String(workFolderId));
     if (!work) {
       const workFolders = await call("list_work_folders");
+      await waitForStableRoot();
+      if (revision !== rootRevision || generation !== libraryGeneration) throw libraryChangedError();
       work = workFolders.map(remember).find(entry => entry.id === String(workFolderId)) ?? null;
     }
     if (!work) {
@@ -303,6 +345,7 @@ export function createTauriHost({
     rootRevision += 1;
     cachedWorkspaces = null;
     dropListCaches();
+    summaries.clear();
   }
 
   async function waitForStableRoot() {
@@ -320,46 +363,76 @@ export function createTauriHost({
 
   const library = {
     async listWorkspaces() {
-      if (cachedWorkspaces) return cachedWorkspaces;
-      // Read the boot snapshot without consuming it: listWorks consumes it
-      // below, and the workspace cache means this path runs once per root.
-      const status = bootStatus ?? (await call("get_library_status"));
-      cachedWorkspaces = workspaceOf(status);
-      return cachedWorkspaces;
+      while (true) {
+        await waitForStableRoot();
+        if (cachedWorkspaces) return cachedWorkspaces;
+        const revision = rootRevision;
+        // Read the boot snapshot without consuming it: listWorks consumes it
+        // below, and the workspace cache means this path runs once per root.
+        const status = bootStatus ?? (await call("get_library_status"));
+        await waitForStableRoot();
+        if (revision !== rootRevision) continue;
+        if (!Number.isSafeInteger(libraryGeneration) && Number.isSafeInteger(status?.library_generation)) {
+          libraryGeneration = status.library_generation;
+        }
+        cachedWorkspaces = workspaceOf(status);
+        return cachedWorkspaces;
+      }
     },
     async listWorks() {
-      const noted = notedWorkFolders;
-      notedWorkFolders = null;
-      if (noted) {
+      while (true) {
+        await waitForStableRoot();
+        const revision = rootRevision;
+        const noted = notedWorkFolders;
+        notedWorkFolders = null;
+        if (noted) {
+          summaries.clear();
+          return noted.map(remember);
+        }
+        const status = bootStatus;
+        bootStatus = null;
+        if (status?.work_folders) {
+          if (!Number.isSafeInteger(libraryGeneration) && Number.isSafeInteger(status.library_generation)) {
+            libraryGeneration = status.library_generation;
+          }
+          summaries.clear();
+          return status.work_folders.map(remember);
+        }
+        const workFolders = await call("list_work_folders");
+        await waitForStableRoot();
+        if (revision !== rootRevision) continue;
         summaries.clear();
-        return noted.map(remember);
+        return workFolders.map(remember);
       }
-      const status = bootStatus;
-      bootStatus = null;
-      if (status?.work_folders) {
-        summaries.clear();
-        return status.work_folders.map(remember);
-      }
-      const workFolders = await call("list_work_folders");
-      summaries.clear();
-      return workFolders.map(remember);
     },
     async createWork(input) {
       dropListCaches();
       const workFolder = await call("create_work_folder", { name: input.title, kind: input.kind });
-      baseHashes.set(workFolder.id, workFolder.content_hash);
       if (input.text !== undefined && input.text !== null) {
         await worksPort.saveWork(workFolder.id, input.text, {
           revision: String(workFolder.content_hash),
         });
       }
       const opened = await call("open_work_folder", { id: workFolder.id });
-      baseHashes.set(opened.id, opened.content_hash);
       return remember(opened);
     },
     async renameWork(workId, title) {
+      if (rootChangePending) throw libraryChangedError();
+      const revision = rootRevision;
+      const expectedGeneration = summaries.get(String(workId))?.library_generation ?? await currentLibraryGeneration();
+      if (rootChangePending || revision !== rootRevision || expectedGeneration !== libraryGeneration) {
+        throw libraryChangedError();
+      }
       dropListCaches();
-      const workFolder = await call("rename_work_folder", { id: workId, name: title });
+      const workFolder = await call("rename_work_folder", {
+        id: workId,
+        name: title,
+        libraryGeneration: expectedGeneration,
+      });
+      await waitForStableRoot();
+      if (rootChangePending || revision !== rootRevision || expectedGeneration !== libraryGeneration) {
+        throw libraryChangedError();
+      }
       return remember(workFolder);
     },
     async deleteWork(workId) {
@@ -371,7 +444,6 @@ export function createTauriHost({
       if (result && result.deleted === false) {
         throw { code: "cancelled", message: "The deletion was cancelled.", retryable: false };
       }
-      baseHashes.delete(workId);
       summaries.delete(String(workId));
     },
   };
@@ -385,6 +457,12 @@ export function createTauriHost({
       return { text: String(preview.source ?? "") };
     },
     async saveWork(workId, text, baseline) {
+      if (rootChangePending) throw libraryChangedError();
+      const revision = rootRevision;
+      const expectedGeneration = summaries.get(String(workId))?.library_generation ?? await currentLibraryGeneration();
+      if (rootChangePending || revision !== rootRevision || expectedGeneration !== libraryGeneration) {
+        throw libraryChangedError();
+      }
       // A save bumps the work mtime, so the next list must re-fetch rather
       // than serve the noted work folders, or card keys would not turn over and
       // previews would stay stale after the save that changed them.
@@ -394,9 +472,9 @@ export function createTauriHost({
           id: workId,
           source: text,
           baseHash: baseline.revision,
+          libraryGeneration: expectedGeneration,
         });
-        baseHashes.set(workId, result.content_hash);
-        await syncTitleWithHeading(workId, text);
+        await syncTitleWithHeading(workId, text, expectedGeneration);
         return { kind: "saved", baseline: { revision: String(result.content_hash) } };
       } catch (error) {
         const failure = commandError(error);
@@ -422,9 +500,16 @@ export function createTauriHost({
       }));
     },
     async addMedia(workId, input) {
+      if (rootChangePending) throw libraryChangedError();
+      const revision = rootRevision;
+      const expectedGeneration = await currentLibraryGeneration();
+      if (rootChangePending || revision !== rootRevision || expectedGeneration !== libraryGeneration) {
+        throw libraryChangedError();
+      }
       const uploaded = await call("upload_asset", input.bytes, {
         headers: {
           "x-elef-work-id": workId,
+          "x-elef-library-generation": String(expectedGeneration),
           "x-elef-filename": encodeURIComponent(input.name),
           "x-elef-declared-media-type": input.mimeType,
           "x-elef-fit": "contain",
@@ -585,12 +670,12 @@ export function createTauriHost({
   };
 
   const transferPort = {
-    async exportElef(workIds) {
-      if (workIds.length !== 1) throw new Error("tauri export handles one Work per call");
+    async exportElef(workId) {
+      if (Array.isArray(workId)) throw new Error("exportElef accepts one Work per call");
       if (typeof readExportFile !== "function") {
         throw new Error("tauri export bytes require the e2e harness export file");
       }
-      await call("export_elef", { id: workIds[0] });
+      await call("export_elef", { id: workId });
       return readExportFile();
     },
     async importElef(bytes) {
@@ -646,7 +731,11 @@ export function createTauriHost({
       }
       invalidateRootCaches();
     },
-    noteRootChanged() {
+    noteRootChanged(nextLibraryGeneration) {
+      if (!Number.isSafeInteger(nextLibraryGeneration) || nextLibraryGeneration < 0) {
+        throw new TypeError("A valid library generation is required after changing the library root.");
+      }
+      libraryGeneration = nextLibraryGeneration;
       finishRootChange();
     },
     noteRootChangeCancelled() {

@@ -260,6 +260,7 @@ ALL_CEILING_S = 2700.0
 
 QUICK_COMMANDS_1 = (
     "npm run build:packages",
+    "npm run build --prefix apps/cli",
     "ruby apps/web/test/scripts/check_pr_description_test.rb",
     "bash apps/web/test/scripts/personal_instance_test.sh",
     "bash apps/web/test/scripts/development_instance_test.sh",
@@ -273,6 +274,9 @@ QUICK_COMMANDS_1 = (
     "./node_modules/.bin/tsc --noEmit -p packages/work-model/tsconfig.json",
     "./node_modules/.bin/tsc --noEmit -p packages/renderer/tsconfig.json",
     "./node_modules/.bin/tsc --noEmit -p packages/editor-runtime/tsconfig.json",
+    "npm run typecheck --prefix apps/desktop/frontend",
+    "./node_modules/.bin/tsc --noEmit -p apps/cli/tsconfig.json",
+    "npm test --prefix packages/editor-runtime",
     "npm test --prefix packages/client",
     f"npm test --prefix {DESKTOP_PATH_PREFIX}frontend",
     f"npm run test:unit --prefix {D_E2E}",
@@ -284,6 +288,7 @@ QUICK_COMMANDS_1 = (
     "python3 tooling/ci_affected.py --self-test",
     "python3 tooling/ci_report.py --self-test",
     "cargo test --manifest-path Cargo.toml -p local-store --locked",
+    "npm test --prefix apps/cli",
 )
 
 

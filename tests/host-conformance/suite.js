@@ -149,10 +149,12 @@ export const CASES = [
       });
       const session = await host.createWorkSession(created.id);
       a.equal(session.workId, created.id, "session targets the work");
+      a.equal(session.hasPendingEditorEdits, false, "session starts without pending editor writes");
+      await session.waitForPendingEdits();
       const seen = [];
       const offStatus = session.onStatus((status) => seen.push(status.kind));
       const offExternal = session.onExternalChange(() => {});
-      session.applyLocalChange({
+      await session.applyLocalChange({
         from: session.getText().length,
         to: session.getText().length,
         insert: "More.\n",
@@ -275,7 +277,7 @@ export const CASES = [
         kind: "document",
         text: `# ${title}\n\nTransfer me.\n`,
       });
-      const archive = await host.transfer.exportElef([created.id]);
+      const archive = await host.transfer.exportElef(created.id);
       a.ok(archive instanceof Uint8Array && archive.length > 0, "export returns bytes");
       await host.library.deleteWork(created.id);
       const imported = await host.transfer.importElef(archive, spaces[0].id);

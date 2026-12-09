@@ -1,10 +1,7 @@
-// F10 pin: the server<->client editor-markup vocabulary for the document
-// visual editor. The Rails projection (Source::BlockRenderer) writes
-// data-editor-*/data-visual-editor-* attributes and visual-editor# Stimulus
-// actions; the shared client (document_editor.ts) selects the attributes
-// and implements the actions. Renaming either side without the other
-// silently breaks visual editing, so this test pins the exact shared set.
-// If it fails, update both sides together, then this pin.
+// Pin the document visual-editor markup contract at its current ownership
+// boundary: editor-runtime emits the interactive projection, the shared
+// client selects its attributes and implements its actions, and Rails' source
+// renderer remains read-only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -13,12 +10,14 @@ import path from "node:path";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const SERVER = "apps/web/app/lib/source/block_renderer.rb";
+const RUNTIME = "packages/editor-runtime/src/preview_chrome.ts";
 const CLIENT = "packages/client/src/features/document/document_editor.ts";
 
 const server = readFileSync(path.join(ROOT, SERVER), "utf8");
+const runtime = readFileSync(path.join(ROOT, RUNTIME), "utf8");
 const client = readFileSync(path.join(ROOT, CLIENT), "utf8");
 
-// Every visual-editor# action the server projection can emit.
+// Every visual-editor# action the interactive projection can emit.
 const PINNED_ACTIONS = [
   "alignmentChanged",
   "blockBlur",
@@ -28,12 +27,12 @@ const PINNED_ACTIONS = [
   "projectionInput",
 ];
 
-// Attribute names written by the server projection and selected by the client.
+// Attribute names written by the runtime projection and selected by the client.
 const PINNED_ATTRIBUTES = ["data-editor-block-id", "data-visual-editor-block-id"];
 
-function serverActions() {
+function projectionActions(source) {
   const found = new Set();
-  for (const match of server.matchAll(/visual-editor#([A-Za-z]+)/g)) {
+  for (const match of source.matchAll(/visual-editor#([A-Za-z]+)/g)) {
     found.add(match[1]);
   }
   return [...found].sort();
@@ -43,8 +42,15 @@ function clientDefinesMethod(action) {
   return new RegExp(`^\\s*${action}\\s*\\(`, "m").test(client);
 }
 
-test("server emits exactly the pinned visual-editor actions", () => {
-  assert.deepEqual(serverActions(), PINNED_ACTIONS);
+test("Rails source renderer remains read-only", () => {
+  assert.deepEqual(projectionActions(server), []);
+  for (const attribute of PINNED_ATTRIBUTES) {
+    assert.equal(server.includes(attribute), false, `${SERVER} must not emit ${attribute}`);
+  }
+});
+
+test("editor runtime emits exactly the pinned visual-editor actions", () => {
+  assert.deepEqual(projectionActions(runtime), PINNED_ACTIONS);
 });
 
 test("client implements every pinned visual-editor action", () => {
@@ -57,11 +63,11 @@ test("client implements every pinned visual-editor action", () => {
   }
 });
 
-test("pinned attributes are written server-side and selected client-side", () => {
+test("editor runtime writes the pinned attributes selected by the client", () => {
   for (const attribute of PINNED_ATTRIBUTES) {
     assert.ok(
-      server.includes(attribute),
-      `${SERVER} must write ${attribute}`,
+      runtime.includes(attribute),
+      `${RUNTIME} must write ${attribute}`,
     );
     assert.ok(
       client.includes(`[${attribute}]`),

@@ -89,6 +89,18 @@ class HostApiControllerTest < ActionDispatch::IntegrationTest
     assert_equal document.lock_version.to_s, summary.fetch("preview_version")
   end
 
+  test "rejects unknown work kinds on create and filtered index requests" do
+    assert_no_difference("Work.count") do
+      post "/api/host/works", params: { title: "Unknown", kind: "unknown" }, as: :json
+    end
+    assert_response :unprocessable_content
+    assert_equal "Choose a valid work kind.", response.parsed_body["error"]
+
+    get "/api/host/works", params: { kind: "unknown" }, as: :json
+    assert_response :unprocessable_content
+    assert_equal "Choose a valid work kind.", response.parsed_body["error"]
+  end
+
   test "destroy answers recomputed card notes for orphaned forks" do
     parent = Presentation.create!(title: "Note parent", source: "# Parent\n")
     child = parent.fork_as("inspiration")

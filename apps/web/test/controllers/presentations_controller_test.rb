@@ -661,7 +661,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#client-shell-mount", 1
 
     Presentations::SampleData::SAMPLES.each do |sample|
-      assert_equal sample[:source], Presentation.find_by!(sample_id: sample[:id]).reload.source
+      assert_equal sample[:source], Presentation.with_sample_id(sample[:id]).first!.reload.source
     end
 
     assert_no_difference("Presentation.count") do
@@ -861,7 +861,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
 
   test "renders representative sample content in the saved preview" do
     Presentations::SampleData.load!
-    sample = Presentation.find_by!(sample_id: "code-and-math")
+    sample = Presentation.with_sample_id("code-and-math").first!
 
     get presentation_path(sample)
 
@@ -872,14 +872,14 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select "pre code", text: /puts/
     assert_select ".slide", 10
 
-    tables_and_media = Presentation.find_by!(sample_id: "tables-and-media")
+    tables_and_media = Presentation.with_sample_id("tables-and-media").first!
     get presentation_path(tables_and_media)
 
     assert_select "table"
     assert_select 'img[alt="Elef authoring workflow"][src="https://example.com/elef-workflow.png"]'
     assert_select 'a[href="https://example.com/elef"]'
 
-    layouts_and_themes = Presentation.find_by!(sample_id: "layouts-and-themes")
+    layouts_and_themes = Presentation.with_sample_id("layouts-and-themes").first!
     get presentation_path(layouts_and_themes)
 
     assert_select ".slides-theme-dark"
@@ -888,7 +888,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".slide-two-column .slide-regions", 2
     assert_select ".slide-three-column .slide-regions", 5
 
-    edge_cases = Presentation.find_by!(sample_id: "slide-edge-cases")
+    edge_cases = Presentation.with_sample_id("slide-edge-cases").first!
     get presentation_path(edge_cases)
 
     assert_select ".slide", 10

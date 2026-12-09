@@ -1,6 +1,43 @@
 require "test_helper"
 
 class PresentationTest < ActiveSupport::TestCase
+  test "sample id assignment waits for the presentation save before writing its detail" do
+    presentation = Presentation.create!(title: "Sample metadata", source: "# Sample metadata", sample_id: "sample-before")
+    detail = presentation.presentation_detail
+
+    presentation.sample_id = "sample-after"
+
+    assert_equal "sample-before", detail.reload.sample_id
+    assert_equal "sample-after", presentation.sample_id
+
+    presentation.save!
+
+    assert_equal "sample-after", detail.reload.sample_id
+    assert_equal "sample-after", presentation.reload.sample_id
+  end
+
+  test "parent reads reuse the eagerly loaded lineage parent" do
+    parent = Presentation.create!(title: "Lineage parent", source: "# Parent")
+    child = Presentation.new(title: "Lineage child", source: "# Child")
+    child.parent = parent
+    child.fork_type = "continuation"
+    child.save!
+
+    loaded_child = Presentation.includes(lineage_edge: :parent_presentation).find(child.id)
+    statements = []
+    subscriber = lambda do |_name, _start, _finish, _id, payload|
+      statements << payload[:sql] if payload[:sql].to_s.match?(/\ASELECT\b/i) && !payload[:cached]
+    end
+
+    ActiveRecord::Base.uncached do
+      ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
+        assert_equal parent.id, loaded_child.parent_id
+      end
+    end
+
+    assert_empty statements
+  end
+
   test "stores raw source and derives ordered slides" do
     presentation = Presentation.create!(title: "Demo", source: "# One\n---\n# Two")
 
@@ -710,6 +747,19 @@ class PresentationTest < ActiveSupport::TestCase
     assert_operator cached.bytesize, :<, Work::MAX_LINEAGE_PREVIEW_BYTES
     assert_nil preview.fetch("slide")
     assert_includes presentation.source, "large slide text"
+  end
+
+  test "source edits refresh the materialized lineage preview" do
+    presentation = Presentation.create!(title: "Preview refresh", source: "# Before\n\nOld body")
+    original_preview = presentation.reload.lineage_preview_html
+    assert_includes original_preview, "Old body"
+
+    presentation.update!(source: "# After\n\nNew body")
+    refreshed_preview = presentation.reload.lineage_preview_html
+
+    refute_equal original_preview, refreshed_preview
+    assert_includes refreshed_preview, "New body"
+    refute_includes refreshed_preview, "Old body"
   end
 
   test "renderer failure caches empty style overrides instead of retrying V8 on reads" do

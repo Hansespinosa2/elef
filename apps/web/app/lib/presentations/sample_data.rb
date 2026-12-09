@@ -52,7 +52,7 @@ module Presentations
     def load!
       Presentation.transaction do
         SAMPLES.map do |sample|
-          presentation = Presentation.joins(:presentation_detail).find_by(presentation_details: { sample_id: sample[:id] }) ||
+          presentation = Presentation.with_sample_id(sample[:id]).first ||
             find_legacy_owned(sample[:id]) || Presentation.new
           presentation.assign_attributes(
             sample_id: sample[:id],

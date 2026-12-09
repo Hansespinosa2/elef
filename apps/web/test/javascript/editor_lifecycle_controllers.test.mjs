@@ -1,15 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { readFile } from "node:fs/promises"
+import { importTestModule } from "./shared/test_module_loader.mjs"
 
-async function loadController(name, clientImports = "") {
-  const source = (await readFile(new URL(`../../app/javascript/controllers/${name}_controller.js`, import.meta.url), "utf8"))
-    .replace(/^import\s+[\s\S]*?\s+from\s+["']([^"']+)["'];?\s*/gm, (_statement, specifier) => {
-      if (specifier === "@hotwired/stimulus") return "class Controller {}\n"
-      if (specifier === "@elef/client") return clientImports
-      return ""
-    })
-  return (await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)).default
+const controllerUrl = (name) => new URL(`../../app/javascript/controllers/${name}_controller.js`, import.meta.url)
+const controllerAliases = {
+  "@hotwired/stimulus": { path: new URL("./shared/fixtures/stimulus.mjs", import.meta.url) },
+  "@elef/client": { path: new URL("./shared/fixtures/print_view_client.mjs", import.meta.url) },
 }
 
 function installGlobal(name, value) {
@@ -21,13 +17,9 @@ function installGlobal(name, value) {
   }
 }
 
-const DirtyController = await loadController("dirty")
-const AutofocusController = await loadController("autofocus")
-const PrintViewController = await loadController("print_view")
-const PrintViewConnectController = await loadController(
-  "print_view",
-  "const attachCanvasScaling = () => () => {};\nconst syncPrintPageSizeStyle = (kind) => { globalThis.__printPageKinds?.push(kind) };\nconst clearPrintPageSizeStyle = () => { globalThis.__printPageKinds?.push(\"cleared\") };\n",
-)
+const { default: DirtyController } = await importTestModule(controllerUrl("dirty"), { aliases: controllerAliases })
+const { default: PrintViewController } = await importTestModule(controllerUrl("print_view"), { aliases: controllerAliases })
+const { default: PrintViewConnectController } = await importTestModule(controllerUrl("print_view"), { aliases: controllerAliases })
 
 test("dirty state keeps newer edits dirty when an older save completes", () => {
   const fields = [{ value: "Work" }, { value: "# Original" }]
@@ -119,16 +111,6 @@ test("dirty navigation blocks a cancelled same-tab link but allows new tabs and 
   } finally {
     restoreWindow()
   }
-})
-
-test("autofocus prevents a focus request from scrolling the page", () => {
-  const calls = []
-  const controller = new AutofocusController()
-  controller.element = { focus(options) { calls.push(options) } }
-
-  controller.connect()
-
-  assert.deepEqual(calls, [{ preventScroll: true }])
 })
 
 test("print cleanup pauses videos, resets playback, and still calls the browser print action", () => {

@@ -59,7 +59,7 @@ export interface SearchPort {
 
 export interface TransferPort {
   importElef(bytes: Uint8Array, workspaceId: WorkspaceId): Promise<WorkSummary[]>;
-  exportElef(workIds: WorkId[]): Promise<Uint8Array>;
+  exportElef(workId: WorkId): Promise<Uint8Array>;
 }
 
 export type { WorkSession, WorkSnapshot, WorkSummary };

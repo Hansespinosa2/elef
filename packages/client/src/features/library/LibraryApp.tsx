@@ -52,7 +52,7 @@ function localTarget(value: string, label: string): string {
   return value;
 }
 
-export function LibraryApp({ host, initialFilter, options, registerControl }: LibraryAppProps): JSX.Element {
+export function LibraryApp({ host, initialFilter, options: mountOptions, registerControl }: LibraryAppProps): JSX.Element {
   const [works, setWorks] = useState<readonly WorkSummary[]>([]);
   const [filter, setFilter] = useState<LibraryFilter>(initialFilter);
   const [query, setQuery] = useState("");
@@ -70,6 +70,28 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
   const [keyboardPreviewId, setKeyboardPreviewId] = useState<string | null>(null);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [vimNavEnabled, setVimNavEnabled] = useState(readLibraryVimNav);
+  const clearPreview = useCallback(() => {
+    setHoveredWorkId(null);
+    setKeyboardPreviewId(null);
+  }, []);
+  const options = useMemo((): ElefMountOptions => {
+    const { navigate, presentWork } = mountOptions;
+    return {
+      ...mountOptions,
+      ...(navigate === undefined ? {} : {
+        navigate(target) {
+          if ("workId" in target) clearPreview();
+          navigate(target);
+        },
+      }),
+      ...(presentWork === undefined ? {} : {
+        presentWork(work) {
+          clearPreview();
+          presentWork(work);
+        },
+      }),
+    };
+  }, [mountOptions, clearPreview]);
   // Wherever ⌘K was pressed: restoring it on close returns the caret to the
   // editor when editing, the search box when browsing.
   const invokeRef = useRef<HTMLElement | null>(null);
@@ -309,10 +331,10 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
     [shown, selectedWorkId],
   );
 
-  const keyboardStateRef = useRef({ paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled });
+  const keyboardStateRef = useRef({ paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled, clearPreview });
   useLayoutEffect(() => {
-    keyboardStateRef.current = { paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled };
-  }, [paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled]);
+    keyboardStateRef.current = { paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled, clearPreview };
+  }, [paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled, clearPreview]);
 
   useEffect(() => {
     const doc = rootRef.current?.ownerDocument;
@@ -338,19 +360,14 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
       const tag = target?.tagName?.toUpperCase() ?? "";
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable === true;
       const meta = event.metaKey || event.ctrlKey;
-      const inEditorSidebar =
-        root?.closest("#editor-library-drawer") !== null ||
-        ownerDoc.body?.dataset?.desktopView === "editor";
+      const inEditorSidebar = current.options.isEditorSidebarVisible?.() ?? false;
 
       if (!inEditorSidebar && meta && (event.key === "\\" || event.key.toLowerCase() === "b") && !event.shiftKey && !event.altKey) {
         event.preventDefault();
         setRailCollapsed((prev) => !prev);
         return;
       }
-      if (event.key === "Escape") {
-        setKeyboardPreviewId(null);
-        setHoveredWorkId(null);
-      }
+      if (event.key === "Escape") current.clearPreview();
       if (event.key === "Escape" && inInput && (target as { id?: string } | null)?.id === "library-search") {
         if (current.query !== "") {
           setQuery("");
@@ -628,7 +645,7 @@ export function LibraryApp({ host, initialFilter, options, registerControl }: Li
           </section>
         </aside>
 
-        {popoverWork !== null && !railCollapsed ? (
+        {popoverWork !== null ? (
           <div className="library-hover-popover" role="region" aria-label="First-page preview">
             <div className="library-hover-popover-head">
               <div>

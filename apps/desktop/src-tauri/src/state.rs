@@ -49,16 +49,28 @@ pub(crate) fn store_pending_import(
     staged: bool,
     library_root: PathBuf,
     existing_name: Option<String>,
-) {
-    *state
+) -> Result<(), CommandError> {
+    let mut slot = state
         .pending_import
         .lock()
-        .expect("pending import lock poisoned") = Some(PendingImport {
+        .expect("pending import lock poisoned");
+    if slot.is_some() {
+        if staged {
+            let _ = fs::remove_file(path);
+        }
+        return Err(CommandError::new(
+            "import_pending",
+            "Finish or cancel the import that is already waiting for a choice.",
+            false,
+        ));
+    }
+    *slot = Some(PendingImport {
         path,
         staged,
         library_root,
         existing_name,
     });
+    Ok(())
 }
 
 pub(crate) fn take_pending_import(state: &DesktopState) -> Option<PendingImport> {
@@ -182,11 +194,21 @@ impl DesktopState {
         Ok((library, generation))
     }
 
-    pub(crate) fn library_for_generation(
+    /// Run an operation against the selected library while preventing a root
+    /// switch from committing between the generation check and the operation.
+    pub(crate) fn with_library_generation<T>(
         &self,
         expected_generation: u64,
-    ) -> Result<Arc<Library>, CommandError> {
-        let (library, current_generation) = self.current_library_versioned()?;
+        operation: impl FnOnce(&Library) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        let _binding = self
+            .library_binding
+            .read()
+            .expect("library binding lock poisoned");
+        let library = self.current_library()?;
+        let current_generation = self
+            .library_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         if current_generation != expected_generation {
             return Err(CommandError::new(
                 "library_changed",
@@ -194,7 +216,7 @@ impl DesktopState {
                 true,
             ));
         }
-        Ok(library)
+        operation(&library)
     }
 }
 
@@ -290,21 +312,66 @@ mod tests {
             .load(std::sync::atomic::Ordering::Acquire);
         state.use_library(second.path().to_path_buf()).unwrap();
 
-        let error = match state.library_for_generation(first_generation) {
-            Ok(_) => panic!("a stale library generation must be rejected"),
-            Err(error) => error,
-        };
+        let error = state
+            .with_library_generation(first_generation, |_| Ok(()))
+            .expect_err("a stale library generation must be rejected");
 
         assert_eq!(error.code, "library_changed");
+        let current_generation = state
+            .library_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         assert_eq!(
             state
-                .library_for_generation(
-                    state
-                        .library_generation
-                        .load(std::sync::atomic::Ordering::Acquire)
-                )
-                .unwrap()
-                .root(),
+                .with_library_generation(current_generation, |library| {
+                    Ok(library.root().to_path_buf())
+                })
+                .unwrap(),
+            fs::canonicalize(second.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn generation_bound_operation_holds_the_library_binding_until_it_finishes() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let state = Arc::new(DesktopState::default());
+        state.use_library(first.path().to_path_buf()).unwrap();
+        let generation = state
+            .library_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let operation_state = Arc::clone(&state);
+        let operation = thread::spawn(move || {
+            operation_state
+                .with_library_generation(generation, |library| {
+                    entered_tx.send(library.root().to_path_buf()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            entered_rx.recv().unwrap(),
+            fs::canonicalize(first.path()).unwrap()
+        );
+
+        let (switched_tx, switched_rx) = mpsc::channel();
+        let switching_state = Arc::clone(&state);
+        let second_path = second.path().to_path_buf();
+        let switch = thread::spawn(move || {
+            switching_state.use_library(second_path).unwrap();
+            switched_tx.send(()).unwrap();
+        });
+        assert!(switched_rx.recv_timeout(Duration::from_millis(25)).is_err());
+
+        release_tx.send(()).unwrap();
+        operation.join().unwrap();
+        switched_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        switch.join().unwrap();
+        assert_eq!(
+            state.current_library().unwrap().root(),
             fs::canonicalize(second.path()).unwrap()
         );
     }

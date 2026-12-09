@@ -443,6 +443,23 @@ test("presentation caret in an editable block drives the engine selection", () =
   mount.destroy();
 });
 
+test("presentation caret capture uses the live block without scanning the canvas", () => {
+  const { mount, block } = syncFixture();
+  const canvas = mount.editor.canvas();
+  assert.ok(canvas);
+  const querySelectorAll = canvas.querySelectorAll.bind(canvas);
+  let blockScans = 0;
+  canvas.querySelectorAll = ((selector: string) => {
+    if (selector === "[data-editor-block-id]") blockScans += 1;
+    return querySelectorAll(selector);
+  }) as typeof canvas.querySelectorAll;
+
+  assert.deepEqual(mount.editor.captureCaret(), { blockId: "b1", sourceOffset: 11 });
+  assert.equal(blockScans, 0);
+  assert.ok(block.isConnected);
+  mount.destroy();
+});
+
 test("presentation readonly blocks never move the engine selection", () => {
   const { mount, editor } = syncFixture({ editable: false });
 

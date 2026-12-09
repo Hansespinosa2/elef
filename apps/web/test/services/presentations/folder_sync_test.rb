@@ -27,6 +27,28 @@ class FolderSyncTest < ActiveSupport::TestCase
     refute File.exist?(storage_dir)
   end
 
+  test "a delayed sync uses the latest committed presentation source" do
+    presentation = Presentation.create!(title: "Folder Sync Snapshot", source: "# Original")
+    stale_snapshot = Presentation.find(presentation.id)
+    current_snapshot = Presentation.find(presentation.id)
+    current_snapshot.update!(source: "# Current")
+
+    assert_equal "# Original", stale_snapshot.source
+    assert_equal presentation.storage_dir, Presentations::FolderSync.sync!(stale_snapshot)
+    assert_equal "# Current", File.read(presentation.storage_dir.join("source.md"))
+  end
+
+  test "a delayed sync cannot recreate the folder after presentation deletion" do
+    presentation = Presentation.create!(title: "Deleted Folder Sync", source: "# Deleted")
+    stale_snapshot = Presentation.find(presentation.id)
+    storage_dir = presentation.storage_dir
+
+    presentation.destroy!
+
+    assert_nil Presentations::FolderSync.sync!(stale_snapshot)
+    refute File.exist?(storage_dir)
+  end
+
   test "does not rewrite an attached asset when its on-disk size is unchanged" do
     presentation = Presentation.create!(title: "Unchanged asset", source: "# Asset")
     bytes = "unchanged bytes".b

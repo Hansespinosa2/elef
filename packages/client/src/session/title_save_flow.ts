@@ -3,11 +3,11 @@ export interface TitleSaveWork {
   name: string
 }
 
-export interface TitleSaveFlowOptions {
-  getWork(): TitleSaveWork | null | undefined
+export interface TitleSaveFlowOptions<T extends TitleSaveWork = TitleSaveWork> {
+  getWork(): T | null | undefined
   getTitle(): unknown
-  renameWork(work: TitleSaveWork, title: string): Promise<unknown>
-  onRenamed?: (renamed: unknown, title: string) => void
+  renameWork(work: T, title: string): Promise<T>
+  onRenamed?: (renamed: T, title: string) => void
   onState?: (state: string, details: { dirty: boolean; blocked: boolean }) => void
   onError?: (error: unknown) => void
   delay?: number
@@ -15,7 +15,7 @@ export interface TitleSaveFlowOptions {
   clearTimer?: typeof clearTimeout
 }
 
-export function createTitleSaveFlow({
+export function createTitleSaveFlow<T extends TitleSaveWork = TitleSaveWork>({
   getWork,
   getTitle,
   renameWork,
@@ -25,7 +25,7 @@ export function createTitleSaveFlow({
   delay = 650,
   setTimer = setTimeout,
   clearTimer: clearTimerOption = clearTimeout
-}: TitleSaveFlowOptions) {
+}: TitleSaveFlowOptions<T>) {
   // Nullable handles clear as undefined: every host clearTimeout (and the
   // unit-test fakes) treats both as a no-op, exactly like before.
   const clearTimer = (timer: ReturnType<typeof setTimeout> | null): void => {

@@ -267,12 +267,19 @@ pub(crate) async fn read_source_snapshot(
 
 #[tauri::command]
 pub(crate) async fn rename_work_folder(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     id: String,
     name: String,
+    library_generation: u64,
 ) -> Result<WorkFolderSummary, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || Ok(library.rename_work_folder(&id, &name)?)).await
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            Ok(library.rename_work_folder(&id, &name)?)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -344,17 +351,19 @@ pub(crate) async fn confirm_discard_unsaved_changes(app: AppHandle) -> Result<bo
 #[tauri::command]
 pub(crate) async fn save_source(
     app: AppHandle,
-    state: State<'_, DesktopState>,
     id: String,
     source: String,
     base_hash: String,
     library_generation: u64,
 ) -> Result<SaveResult, CommandError> {
-    let library = state.library_for_generation(library_generation)?;
+    let blocking_app = app.clone();
     let result = crate::error::run_blocking(move || {
-        library
-            .save_source(&id, &source, &base_hash)
-            .map_err(CommandError::from)
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            library
+                .save_source(&id, &source, &base_hash)
+                .map_err(CommandError::from)
+        })
     })
     .await;
     record_command_result(&app, EventCode::Save, &result);

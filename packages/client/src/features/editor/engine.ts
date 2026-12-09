@@ -27,6 +27,7 @@ import {
   writeMetadataVisible,
   writeValue
 } from "@elef/client/vim-preferences"
+import type { LineNumberMode } from "@elef/client/vim-preferences"
 
 interface EditorSession {
   disposed?: boolean;
@@ -36,6 +37,23 @@ interface EditorSession {
 interface MediaInsertRange {
   from: number;
   to: number;
+}
+
+export interface ProjectionControllerHandle {
+  flushPendingProjectionEdits?(): void;
+  captureCaret?(): { blockId: string; sourceOffset: number } | null;
+  restoreCaret(sourceOffset: number, preferredBlockId?: string | null): boolean;
+  restoreSelection?(anchor: number, head: number, preferredBlockId: string | null): boolean;
+  restoreSelections?(): void;
+  applyVisualAssistInsert?(edit: {
+    from: number;
+    to: number;
+    insert: string;
+    caret: number;
+    selectionBefore?: number;
+    replaced?: string;
+  }): boolean;
+  syncActiveMathAfterCaretMove?(): void;
 }
 
 interface PendingMediaRange extends MediaInsertRange {
@@ -119,12 +137,83 @@ const theme = EditorView.theme({
 export const EDITOR_TARGETS = ["surface", "input", "mode", "command", "vimToggle", "escapeKey", "editingMode", "visualButton", "sourceButton", "lineNumbers", "modeAwareCursor", "metadataToggle"] as const
 
 export class EditorEngine {
-  // The legacy authoring seam uses dynamically named target/event fields.
-  // Keep that seam during the ownership move; no host framework owns state.
-  [key: string]: any;
   declare view: EditorView;
   declare surfaceTarget: HTMLElement;
   declare inputTarget: HTMLTextAreaElement;
+  declare modeTarget: HTMLElement;
+  declare commandTarget: HTMLElement;
+  declare vimToggleTarget: HTMLInputElement;
+  declare escapeKeyTarget: HTMLInputElement;
+  declare editingModeTarget: HTMLElement;
+  declare visualButtonTarget: HTMLButtonElement;
+  declare sourceButtonTarget: HTMLButtonElement;
+  declare lineNumbersTarget: HTMLSelectElement;
+  declare modeAwareCursorTarget: HTMLInputElement;
+  declare metadataToggleTarget: HTMLButtonElement;
+  declare hasSurfaceTarget: boolean;
+  declare hasInputTarget: boolean;
+  declare hasModeTarget: boolean;
+  declare hasCommandTarget: boolean;
+  declare hasVimToggleTarget: boolean;
+  declare hasEscapeKeyTarget: boolean;
+  declare hasEditingModeTarget: boolean;
+  declare hasVisualButtonTarget: boolean;
+  declare hasSourceButtonTarget: boolean;
+  declare hasLineNumbersTarget: boolean;
+  declare hasModeAwareCursorTarget: boolean;
+  declare hasMetadataToggleTarget: boolean;
+  declare editorController: EditorEngine | null;
+  declare editorReady: boolean;
+  declare destroyed: boolean;
+  declare pendingMediaRanges: Map<number, PendingMediaRange>;
+  declare nextMediaRangeId: number;
+  declare vimEnabled: boolean;
+  declare escapeKey: string;
+  declare lineNumberMode: LineNumberMode;
+  declare modeAwareCursor: boolean;
+  declare metadataVisible: boolean | undefined;
+  declare initialSource: string;
+  declare lineSeparator: string;
+  declare panelCompartment: Compartment;
+  declare visualPanels: HTMLDivElement;
+  declare vimCompartment: Compartment;
+  declare lineNumbersCompartment: Compartment;
+  declare updateVisualSurfaceGeometry: () => void;
+  declare resizeObserver: ResizeObserver | null;
+  declare toolbar: HTMLElement | null;
+  declare handleExternalInput: () => void;
+  declare handleExternalChange: () => void;
+  declare handleProxyClick: () => void;
+  declare handleSurfaceClick: (event: MouseEvent) => void;
+  declare documentExtensions: Extension[];
+  declare handleFocusIn: () => void;
+  declare changedSinceFocusOut: boolean;
+  declare handleFocusOut: () => void;
+  declare handleVimKeydown: () => void;
+  declare handleEscapeTabFocus: (event: KeyboardEvent) => void;
+  declare handleProxyKeydown: (event: KeyboardEvent) => void;
+  declare form: HTMLFormElement | null;
+  declare handleSubmit: () => void;
+  declare handleFormData: (event: FormDataEvent) => void;
+  declare frontmatterAutoRevealed: boolean;
+  declare editingMode: string;
+  declare projectionNavigationOccurred: boolean;
+  declare pendingProjectionInteraction: {
+    source: string;
+    anchorNode: Node | null | undefined;
+    anchorOffset: number | undefined;
+    focusNode: Node | null | undefined;
+    focusOffset: number | undefined;
+  } | null;
+  declare handleProjectionNavigation: (event: Event) => void;
+  declare suppressSourceEditScroll: boolean;
+  declare livePreviewError: string | null;
+  declare session: EditorSession | null;
+  declare frontmatterRange: { from: number; to: number } | null;
+  declare vim: ReturnType<typeof getCM> | null;
+  declare handleVimModeChange: () => void;
+  declare handleVimCommandDone: () => void;
+  declare syncingInput: boolean;
 
   constructor(readonly element: HTMLElement) {
     for (const name of EDITOR_TARGETS) {
@@ -401,7 +490,7 @@ export class EditorEngine {
     this.view?.dispatch({ effects: livePreviewMode.of(this.editingMode === "visual") })
     this.element.dataset.editorEditingMode = this.editingMode
     this.form?.setAttribute("data-editor-mode", this.editingMode)
-    const modeInput = this.form?.querySelector('[name="editor_mode"]')
+    const modeInput = this.form?.querySelector<HTMLInputElement>('[name="editor_mode"]')
     if (modeInput) modeInput.value = this.editingMode
     if (this.hasEditingModeTarget) this.editingModeTarget.textContent = this.editingMode === "visual" ? "Visual" : "Source"
     if (this.hasVisualButtonTarget) this.visualButtonTarget.setAttribute("aria-pressed", String(this.editingMode === "visual"))
@@ -437,7 +526,7 @@ export class EditorEngine {
     }
   }
 
-  projectionController(): any {
+  projectionController(): ProjectionControllerHandle | null {
     return this.form?.presentationEditorController || this.form?.visualEditorController || null
   }
 
@@ -1054,11 +1143,12 @@ export class EditorEngine {
   }
 
   frontmatterIsFolded(): boolean {
-    if (!this.frontmatterRange) return false
+    const frontmatterRange = this.frontmatterRange
+    if (!frontmatterRange) return false
 
     let folded = false
-    foldedRanges(this.view.state).between(this.frontmatterRange.from, this.frontmatterRange.to, (from, to) => {
-      if (from === this.frontmatterRange.from && to === this.frontmatterRange.to) folded = true
+    foldedRanges(this.view.state).between(frontmatterRange.from, frontmatterRange.to, (from, to) => {
+      if (from === frontmatterRange.from && to === frontmatterRange.to) folded = true
     })
     return folded
   }

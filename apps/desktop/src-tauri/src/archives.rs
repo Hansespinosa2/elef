@@ -53,6 +53,26 @@ impl PendingImportRestore {
         self.pending.take();
     }
 
+    fn restore_to_slot(&mut self, state: &DesktopState) -> Result<(), CommandError> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        let mut slot = state
+            .pending_import
+            .lock()
+            .expect("pending import lock poisoned");
+        if slot.is_some() {
+            self.pending = Some(pending);
+            return Err(CommandError::new(
+                "import_pending",
+                "Finish or cancel the import that is already waiting for a choice.",
+                false,
+            ));
+        }
+        *slot = Some(pending);
+        Ok(())
+    }
+
     fn update_existing_name(&mut self, existing_name: String) {
         self.pending
             .as_mut()
@@ -64,10 +84,20 @@ impl PendingImportRestore {
 impl Drop for PendingImportRestore {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
-            *self
+            let mut slot = self
                 .pending_slot
                 .lock()
-                .expect("pending import lock poisoned") = Some(pending);
+                .expect("pending import lock poisoned");
+            if slot.is_none() {
+                *slot = Some(pending);
+            } else if slot
+                .as_ref()
+                .is_some_and(|existing| existing.path == pending.path)
+            {
+                // Another owner already restored this same staged archive.
+            } else {
+                discard_pending_import(&pending);
+            }
         }
     }
 }
@@ -230,19 +260,19 @@ pub(crate) async fn import_elef(
     let result = crate::error::run_blocking(move || {
         let _guard = guard;
         let state = blocking_app.state::<DesktopState>();
-        let outcome = with_active_library(&state, |library| {
-            Ok(import_archive_work(library, archive_path, false))
-        })?;
-        if let Some(pending) = outcome.pending {
-            store_pending_import(
-                &state,
-                pending.path,
-                pending.staged,
-                pending.library_root,
-                pending.existing_name,
-            );
-        }
-        Ok(outcome.result)
+        with_active_library(&state, |library| {
+            let outcome = import_archive_work(library, archive_path, false);
+            if let Some(pending) = outcome.pending {
+                store_pending_import(
+                    &state,
+                    pending.path,
+                    pending.staged,
+                    pending.library_root,
+                    pending.existing_name,
+                )?;
+            }
+            Ok(outcome.result)
+        })
     })
     .await?;
     record_command_result(&app, EventCode::Import, &result);
@@ -277,26 +307,26 @@ pub(crate) async fn import_opened_elef(
     let result = crate::error::run_blocking(move || {
         let _guard = guard;
         let state = blocking_app.state::<DesktopState>();
-        let outcome = with_next_opened_file(&state, |library, archive_path| {
-            Ok(import_archive_work(library, archive_path, false))
-        })?;
-        Ok(outcome.map(|outcome| {
-            if let Some(pending) = outcome.pending {
-                store_pending_import(
-                    &state,
-                    pending.path,
-                    pending.staged,
-                    pending.library_root,
-                    pending.existing_name,
-                );
-            }
-            outcome.result
-        }))
+        Ok(
+            match with_next_opened_file(&state, |library, archive_path| {
+                let outcome = import_archive_work(library, archive_path, false);
+                if let Some(pending) = outcome.pending {
+                    store_pending_import(
+                        &state,
+                        pending.path,
+                        pending.staged,
+                        pending.library_root,
+                        pending.existing_name,
+                    )?;
+                }
+                Ok(outcome.result)
+            })? {
+                Some(result) => result,
+                None => Ok(None),
+            },
+        )
     })
     .await?;
-    let Some(result) = result else {
-        return Ok(None);
-    };
     record_command_result(&app, EventCode::Import, &result);
     result
 }
@@ -371,32 +401,32 @@ fn complete_pending_import(
 fn complete_pending_import_for_active_library(
     state: &DesktopState,
     library: &Library,
-    pending: &PendingImport,
     choice: ImportResolution,
+    pending_restore: &mut PendingImportRestore,
 ) -> Result<Option<ImportResult>, CommandError> {
     let _binding = state
         .library_binding
         .read()
         .expect("library binding lock poisoned");
     let active_library = state.current_library()?;
-    if active_library.root() != pending.library_root
+    if active_library.root() != pending_restore.pending().library_root
         || active_library.root() != library.root()
         || !std::ptr::eq(Arc::as_ref(&active_library), library)
     {
-        store_pending_import(
-            state,
-            pending.path.clone(),
-            pending.staged,
-            pending.library_root.clone(),
-            pending.existing_name.clone(),
-        );
+        pending_restore.restore_to_slot(state)?;
         return Err(CommandError::new(
             "conflict",
             "The selected library changed while this import was pending.",
             false,
         ));
     }
-    complete_pending_import(library, pending, choice)
+    let result = complete_pending_import(library, pending_restore.pending(), choice);
+    if result.is_ok() {
+        pending_restore.disarm();
+    } else {
+        pending_restore.restore_to_slot(state)?;
+    }
+    result
 }
 
 fn with_active_library<T>(
@@ -569,10 +599,12 @@ async fn resolve_import_conflict_inner(
     crate::error::run_blocking(move || {
         let _guard = guard;
         let state = app.state::<DesktopState>();
-        let result = complete_pending_import_for_active_library(&state, &library, &pending, choice);
-        if result.is_ok() {
-            pending_restore.disarm();
-        }
+        let result = complete_pending_import_for_active_library(
+            &state,
+            &library,
+            choice,
+            &mut pending_restore,
+        );
         Ok(result)
     })
     .await?
@@ -682,19 +714,19 @@ pub(crate) async fn import_elef_bytes(
     let result = crate::error::run_blocking(move || {
         let _guard = guard;
         let state = blocking_app.state::<DesktopState>();
-        let outcome = with_active_library_generation(&state, library_generation, |library| {
-            import_elef_staged_work(library, staged)
-        })?;
-        if let Some(pending) = outcome.pending {
-            store_pending_import(
-                &state,
-                pending.path,
-                pending.staged,
-                pending.library_root,
-                pending.existing_name,
-            );
-        }
-        Ok(outcome.result)
+        with_active_library_generation(&state, library_generation, |library| {
+            let outcome = import_elef_staged_work(library, staged)?;
+            if let Some(pending) = outcome.pending {
+                store_pending_import(
+                    &state,
+                    pending.path,
+                    pending.staged,
+                    pending.library_root,
+                    pending.existing_name,
+                )?;
+            }
+            Ok(outcome.result)
+        })
     })
     .await?;
     record_command_result(&app, EventCode::Import, &result);
@@ -713,17 +745,19 @@ fn import_elef_bytes_impl(
     state: &DesktopState,
     bytes: &[u8],
 ) -> Result<Option<ImportResult>, CommandError> {
-    let outcome = with_active_library(state, |library| import_elef_bytes_work(library, bytes))?;
-    if let Some(pending) = outcome.pending {
-        store_pending_import(
-            state,
-            pending.path,
-            pending.staged,
-            pending.library_root,
-            pending.existing_name,
-        );
-    }
-    outcome.result
+    with_active_library(state, |library| {
+        let outcome = import_elef_bytes_work(library, bytes)?;
+        if let Some(pending) = outcome.pending {
+            store_pending_import(
+                state,
+                pending.path,
+                pending.staged,
+                pending.library_root,
+                pending.existing_name,
+            )?;
+        }
+        outcome.result
+    })
 }
 
 #[cfg(test)]
@@ -975,6 +1009,64 @@ mod tests {
     }
 
     #[test]
+    fn pending_import_registration_finishes_before_a_library_switch() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let first_root = temp.path().join("first-library");
+        let second_root = temp.path().join("second-library");
+        fs::create_dir(&first_root).unwrap();
+        fs::create_dir(&second_root).unwrap();
+        let first_root = fs::canonicalize(first_root).unwrap();
+        let second_root = fs::canonicalize(second_root).unwrap();
+        let state = Arc::new(DesktopState::default());
+        state.use_library(first_root.clone()).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let importing_state = Arc::clone(&state);
+        let pending_path = first_root.join("conflicting.elef");
+        let pending_path_for_import = pending_path.clone();
+        let import = std::thread::spawn(move || {
+            with_active_library(&importing_state, |library| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                store_pending_import(
+                    &importing_state,
+                    pending_path_for_import,
+                    false,
+                    library.root().to_path_buf(),
+                    Some("Existing Work".into()),
+                )
+            })
+            .unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let (switched_tx, switched_rx) = mpsc::channel();
+        let switching_state = Arc::clone(&state);
+        let second_root_for_switch = second_root.clone();
+        let switch = std::thread::spawn(move || {
+            switching_state.use_library(second_root_for_switch).unwrap();
+            switched_tx.send(()).unwrap();
+        });
+        assert!(switched_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(state.pending_import.lock().unwrap().is_none());
+
+        release_tx.send(()).unwrap();
+        import.join().unwrap();
+        switched_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        switch.join().unwrap();
+
+        let pending =
+            take_pending_import(&state).expect("import registers before root replacement");
+        assert_eq!(pending.path, pending_path);
+        assert_eq!(pending.library_root, first_root);
+        assert_eq!(state.current_library().unwrap().root(), second_root);
+    }
+
+    #[test]
     fn staged_bytes_import_survives_conflict_until_keep_both_resolution() {
         use std::io::Cursor;
         let temp = tempfile::TempDir::new().unwrap();
@@ -1049,11 +1141,12 @@ mod tests {
         assert_eq!(error.code, "conflict");
         let pending =
             take_pending_import(&state).expect("mismatched pending import remains available");
+        let mut pending_restore = PendingImportRestore::new(&state, pending);
         let error = complete_pending_import_for_active_library(
             &state,
             &first_library,
-            &pending,
             ImportResolution::KeepBoth,
+            &mut pending_restore,
         )
         .unwrap_err();
         assert_eq!(error.code, "conflict");
@@ -1099,11 +1192,12 @@ fn pending_import_reselection_of_the_same_root_does_not_use_a_retired_handle() {
         first_library.as_ref()
     ));
 
+    let mut pending_restore = PendingImportRestore::new(&state, pending);
     let error = complete_pending_import_for_active_library(
         &state,
         &first_library,
-        &pending,
         ImportResolution::KeepBoth,
+        &mut pending_restore,
     )
     .unwrap_err();
 

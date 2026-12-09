@@ -1,8 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { readFile } from "node:fs/promises"
-const eventSource = await readFile(new URL("../../app/javascript/bug_report_events.js", import.meta.url), "utf8")
-const eventModule = await import(`data:text/javascript;base64,${Buffer.from(eventSource).toString("base64")}`)
+const eventModule = await import(new URL("../../app/javascript/bug_report_events.js", import.meta.url))
 const {
   BugReportEventRecorder,
   describeTarget,

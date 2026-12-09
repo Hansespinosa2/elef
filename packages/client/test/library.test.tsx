@@ -889,7 +889,7 @@ test("card preview never falls back to fetching the full work", async () => {
   }
 });
 
-test("arc hover popover opens on keyboard navigation and toggles the rail with Cmd+B", async () => {
+test("the keyboard preview closes on navigation and Cmd+B toggles the rail", async () => {
   const host = typedHost();
   await seed(host);
   const seen: unknown[] = [];
@@ -934,7 +934,6 @@ test("arc hover popover opens on keyboard navigation and toggles the rail with C
     await press("Enter");
     assert.equal(seen.length, 1);
     assert.equal((seen[0] as { kind?: string }).kind, "presentation");
-    await press("Escape");
     assert.equal(element.querySelector(".library-hover-popover"), null);
     await press("b", true);
     assert.equal(

@@ -18,7 +18,7 @@ test("the file library transport keeps native command names and payloads at the 
   await transport.listWorkFolders()
   await transport.chooseLibraryRoot()
   await transport.createWorkFolder("Notes", "document")
-  await transport.renameWorkFolder("work-id", "Renamed")
+  await transport.renameWorkFolder("work-id", "Renamed", 4)
   await transport.deleteWorkFolder("work-id")
   await transport.readSourcePreview("work-id")
   await transport.readDocumentGraph()
@@ -34,13 +34,14 @@ test("the file library transport keeps native command names and payloads at the 
   await transport.confirmAppReady()
   await transport.exportDiagnostics()
   await transport.printWork()
+  await transport.printWork({ kind: "document", mode: "pdf", filename: "Notes.pdf" })
 
   assert.deepEqual(calls, [
     ["get_library_status", undefined],
     ["list_work_folders", undefined],
     ["choose_library_root", undefined],
     ["create_work_folder", { name: "Notes", kind: "document" }],
-    ["rename_work_folder", { id: "work-id", name: "Renamed" }],
+    ["rename_work_folder", { id: "work-id", name: "Renamed", libraryGeneration: 4 }],
     ["delete_work_folder", { id: "work-id" }],
     ["read_work_folder_preview", { id: "work-id" }],
     ["document_graph", undefined],
@@ -55,7 +56,8 @@ test("the file library transport keeps native command names and payloads at the 
     ["pending_open_elef_count", undefined],
     ["confirm_app_ready", undefined],
     ["export_diagnostics", undefined],
-    ["print_work", undefined]
+    ["print_work", undefined],
+    ["print_work", { kind: "document", mode: "pdf", filename: "Notes.pdf" }]
   ])
 })
 

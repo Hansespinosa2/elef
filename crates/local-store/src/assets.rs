@@ -2,8 +2,7 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Component;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
@@ -146,6 +145,29 @@ pub(crate) fn check_asset_quota_with_limit(
     Ok(())
 }
 
+fn resolve_images_directory(
+    work_folder: &Path,
+    create: bool,
+) -> Result<Option<PathBuf>, CoreError> {
+    let images = work_folder.join("images");
+    match fs::symlink_metadata(&images) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(CoreError::PathRejected);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+            fs::create_dir(&images)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CoreError::Io(error)),
+    }
+    let canonical_images = fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
+    if canonical_images.parent() != Some(work_folder) {
+        return Err(CoreError::PathRejected);
+    }
+    Ok(Some(canonical_images))
+}
+
 pub(crate) fn detect_asset_type(bytes: &[u8]) -> Result<(&'static str, &'static str), CoreError> {
     let starts_with = |signature: &[u8]| bytes.starts_with(signature);
     if starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -246,19 +268,8 @@ impl Library {
             return Err(CoreError::InvalidInput);
         }
 
-        let images = record.path.join("images");
-        match fs::symlink_metadata(&images) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Err(CoreError::PathRejected);
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&images)?,
-            Err(error) => return Err(CoreError::Io(error)),
-        }
-        let canonical_images = fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
-        if canonical_images.parent() != Some(record.path.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
+        let canonical_images =
+            resolve_images_directory(&record.path, true)?.ok_or(CoreError::PathRejected)?;
         remove_stale_asset_temps(&canonical_images)?;
 
         let digest = sha256(bytes);
@@ -322,21 +333,9 @@ impl Library {
         }
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let images = record.path.join("images");
-        let metadata = fs::symlink_metadata(&images).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                CoreError::NotFound
-            } else {
-                CoreError::Io(error)
-            }
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(CoreError::PathRejected);
-        }
-        let canonical_images = fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
-        if canonical_images.parent() != Some(record.path.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
+        let Some(canonical_images) = resolve_images_directory(&record.path, false)? else {
+            return Err(CoreError::NotFound);
+        };
 
         for (extension, content_type) in ASSET_TYPES {
             let path = canonical_images.join(format!("{digest}.{extension}"));
@@ -487,21 +486,9 @@ impl Library {
 
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let images = record.path.join("images");
-        let images_metadata = fs::symlink_metadata(&images).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                CoreError::NotFound
-            } else {
-                CoreError::Io(error)
-            }
-        })?;
-        if images_metadata.file_type().is_symlink() || !images_metadata.is_dir() {
-            return Err(CoreError::PathRejected);
-        }
-        let canonical_images = fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
-        if canonical_images.parent() != Some(record.path.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
+        let Some(canonical_images) = resolve_images_directory(&record.path, false)? else {
+            return Err(CoreError::NotFound);
+        };
 
         let mut path = canonical_images.clone();
         for (index, component) in components.iter().skip(1).enumerate() {
@@ -588,21 +575,9 @@ impl Library {
     pub fn list_assets(&self, id: &str) -> Result<Vec<StoredAsset>, CoreError> {
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let images = record.path.join("images");
-        let metadata = match fs::symlink_metadata(&images) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(CoreError::Io(error)),
+        let Some(canonical_images) = resolve_images_directory(&record.path, false)? else {
+            return Ok(Vec::new());
         };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(CoreError::PathRejected);
-        }
-        let canonical_images = fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
-        if canonical_images.parent() != Some(record.path.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
 
         let mut assets = Vec::new();
         for entry in fs::read_dir(&canonical_images)? {
@@ -915,21 +890,9 @@ impl Library {
         let _guard = lock.lock().expect("work folder write lock poisoned");
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let images = record.path.join("images");
-        let metadata = fs::symlink_metadata(&images).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                CoreError::NotFound
-            } else {
-                CoreError::Io(error)
-            }
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(CoreError::PathRejected);
-        }
-        let canonical_images = fs::canonicalize(&images).map_err(|_| CoreError::PathRejected)?;
-        if canonical_images.parent() != Some(record.path.as_path()) {
-            return Err(CoreError::PathRejected);
-        }
+        let Some(canonical_images) = resolve_images_directory(&record.path, false)? else {
+            return Err(CoreError::NotFound);
+        };
 
         for (extension, _) in ASSET_TYPES {
             let path = canonical_images.join(format!("{digest}.{extension}"));

@@ -29,10 +29,21 @@ import {
   type SaveSourceResult,
 } from "./save_flow.js"
 import { assertEditorAdapter, type EditorAdapterSetMeta } from "./editor_adapter.js"
+import type {
+  ElefError,
+  ElefErrorCategory,
+  FlushResult,
+  SessionStatus as ContractSessionStatus,
+  WorkId,
+  WorkKind,
+  WorkSession as ContractWorkSession,
+  WorkspaceId,
+  WorkSnapshot
+} from "@elef/contracts"
 
 let sessionEpoch = 0
 
-const ERROR_CATEGORIES: Record<string, string> = {
+const ERROR_CATEGORIES: Record<string, ElefErrorCategory> = {
   conflict: "conflict",
   not_found: "not_found",
   invalid_input: "invalid_input",
@@ -47,28 +58,9 @@ const ERROR_CATEGORIES: Record<string, string> = {
   cancelled: "cancelled"
 }
 
-export interface SessionElefError {
-  category: string
-  message: string
-  retryable: boolean
-}
-
-export type SessionStatus =
-  | { kind: "clean" }
-  | { kind: "dirty" }
-  | { kind: "saving" }
-  | { kind: "error"; error: SessionElefError }
-
-export interface SessionSnapshotNotification {
-  id: string
-  workspaceId: string
-  title: string
-  kind: string
-  text: string
-  sourceFile?: string | undefined
-  baseline: { revision: string }
-  removed?: boolean
-}
+export type SessionElefError = ElefError
+export type SessionStatus = ContractSessionStatus
+export type SessionSnapshotNotification = WorkSnapshot
 
 export interface SessionFileEvent {
   kind: string
@@ -107,11 +99,7 @@ export interface WorkSessionPolicy {
   clearTimer?: typeof clearTimeout
 }
 
-export type SessionFlushResult =
-  | { kind: "clean"; baseline: { revision: string } }
-  | { kind: "saved"; baseline: { revision: string } }
-  | { kind: "conflict"; current: SessionSnapshotNotification }
-  | { kind: "failed"; error: SessionElefError }
+export type SessionFlushResult = FlushResult
 
 function toElefError(error: unknown): SessionElefError {
   if (!error || typeof error !== "object") {
@@ -192,28 +180,48 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   let snapshotTimer: ReturnType<typeof setTimeout> | null = null
   let snapshotBusy = false
   let lastSnapshotErrorKey: unknown = null
+  type FlushOperation = {
+    promise: Promise<SessionFlushResult>
+    revision: number
+    snapshot: string | null
+    forced: boolean
+  }
+  let flushInFlight: FlushOperation | null = null
+  let editorEditInFlight: Promise<void> | null = null
   const externalHandlers = new Set<(snapshot: SessionSnapshotNotification) => void>()
   const statusHandlers = new Set<(status: SessionStatus) => void>()
 
   function currentSnapshot(): SessionSnapshotNotification {
     return {
-      id: workId,
-      workspaceId,
+      id: workId as WorkId,
+      workspaceId: workspaceId as WorkspaceId,
       title,
-      kind,
+      kind: kind as WorkKind,
       text: getText(),
-      sourceFile: work.source_file,
+      ...(work.source_file !== undefined ? { sourceFile: work.source_file } : {}),
       baseline: { revision: baseline }
     }
   }
 
   function reportError(error: unknown): void {
+    if (disposed) return
     lastError = toElefError(error)
-    onError(error)
+    try {
+      onError(error)
+    } catch {
+      // Error reporting belongs to a host subscriber and cannot break saving.
+    }
   }
 
   function notifyExternal(snapshot: SessionSnapshotNotification): void {
-    for (const handler of [...externalHandlers]) handler(snapshot)
+    if (disposed) return
+    for (const handler of [...externalHandlers]) {
+      try {
+        handler(snapshot)
+      } catch {
+        // One consumer must not prevent other subscribers from seeing changes.
+      }
+    }
   }
 
   function mapStatus(state?: string): SessionStatus {
@@ -235,7 +243,13 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
   function notifyStatus(state: string): void {
     if (disposed) return
     const status = mapStatus(state)
-    for (const handler of [...statusHandlers]) handler(status)
+    for (const handler of [...statusHandlers]) {
+      try {
+        handler(status)
+      } catch {
+        // A subscriber must not interrupt save-flow state transitions.
+      }
+    }
   }
 
   const flow = createSaveFlow({
@@ -272,9 +286,21 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     materializeEdits,
     onState: (state, details) => {
       notifyStatus(state)
-      if (typeof onState === "function") onState(state, details)
+      if (typeof onState === "function") {
+        try {
+          onState(state, details)
+        } catch (error) {
+          reportError(error)
+        }
+      }
     },
-    onConflict,
+    onConflict: (conflict) => {
+      try {
+        onConflict(conflict)
+      } catch (error) {
+        reportError(error)
+      }
+    },
     onError: reportError,
     setTimer,
     clearTimer: clearTimerOption
@@ -320,12 +346,12 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
 
   async function handleChangedSnapshot(snapshot: ExternalSnapshot): Promise<void> {
     notifyExternal({
-      id: workId,
-      workspaceId,
+      id: workId as WorkId,
+      workspaceId: workspaceId as WorkspaceId,
       title,
-      kind,
+      kind: kind as WorkKind,
       text: snapshot.source,
-      sourceFile: snapshot.source_file,
+      ...(snapshot.source_file !== undefined ? { sourceFile: snapshot.source_file } : {}),
       baseline: { revision: snapshot.content_hash }
     })
     await flow.resolveExternalChange(workId, snapshot)
@@ -401,44 +427,117 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
 
   function onExternalChange(handler: (snapshot: SessionSnapshotNotification) => void): () => void {
     if (typeof handler !== "function") throw new TypeError("onExternalChange requires a handler.")
+    if (disposed) return () => {}
     externalHandlers.add(handler)
     return () => { externalHandlers.delete(handler) }
   }
 
   function onStatus(handler: (status: SessionStatus) => void): () => void {
     if (typeof handler !== "function") throw new TypeError("onStatus requires a handler.")
+    if (disposed) return () => {}
     statusHandlers.add(handler)
-    handler(mapStatus())
+    try {
+      handler(mapStatus())
+    } catch {
+      // Keep registration consistent with later status notifications.
+    }
     return () => { statusHandlers.delete(handler) }
   }
 
-  async function replaceText(text: string): Promise<void> {
-    if (typeof text !== "string") throw new TypeError("replaceText requires a string.")
+  function queueEditorEdit(operation: () => Promise<void>): Promise<void> {
+    const previous = editorEditInFlight
+    const pending = (previous ? previous.catch(() => {}) : Promise.resolve()).then(operation)
+    editorEditInFlight = pending
+    void pending.then(
+      () => {
+        if (editorEditInFlight === pending) editorEditInFlight = null
+      },
+      () => {
+        if (editorEditInFlight === pending) editorEditInFlight = null
+      }
+    )
+    // Keep an unawaited adapter failure observable to an awaiting caller
+    // without surfacing it as an unhandled rejection when a host ignores the
+    // returned promise.
+    void pending.catch(() => {})
+    return pending
+  }
+
+  function waitForPendingEdits(): Promise<void> {
+    const pending = editorEditInFlight
+    if (!pending) return Promise.resolve()
+    return pending.then(
+      () => editorEditInFlight && editorEditInFlight !== pending ? waitForPendingEdits() : undefined,
+      (error: unknown) => editorEditInFlight && editorEditInFlight !== pending
+        ? waitForPendingEdits()
+        : Promise.reject(error)
+    )
+  }
+
+  async function applyEditorReplacement(text: string, expectedSource: string): Promise<void> {
     if (disposed) throw new Error("Session is disposed.")
     if (typeof setText !== "function") throw new Error("Session policy does not support replaceText.")
-    materializeEdits()
-    const applied = await setText(text, { id: workId, expectedSource: getText() })
+    const applied = await setText(text, { id: workId, expectedSource })
+    if (disposed) throw new Error("Session is disposed.")
     if (applied === false) throw new Error("Text replacement was not applied.")
     flow.noteChange()
   }
 
-  function applyLocalChange(change: { from?: unknown; to?: unknown; insert?: unknown } | null | undefined): Promise<void> {
-    const current = getText()
-    const from = change?.from
-    const to = change?.to
-    const insert = change?.insert
-    if (typeof from !== "number" || !Number.isInteger(from) || typeof to !== "number" || !Number.isInteger(to) || typeof insert !== "string") {
-      throw new TypeError("applyLocalChange requires { from, to, insert }.")
+  function replaceText(text: string): Promise<void> {
+    if (typeof text !== "string") return Promise.reject(new TypeError("replaceText requires a string."))
+    try {
+      materializeEdits()
+      const expectedSource = getText()
+      return queueEditorEdit(() => applyEditorReplacement(text, expectedSource))
+    } catch (error) {
+      return Promise.reject(error)
     }
-    if (from < 0 || to < from || to > current.length) {
-      throw new RangeError("applyLocalChange range is outside the current text.")
-    }
-    return replaceText(current.slice(0, from) + insert + current.slice(to))
   }
 
-  async function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
+  function applyLocalChange(change: { from?: unknown; to?: unknown; insert?: unknown } | null | undefined): Promise<void> {
+    let requested: { from?: unknown; to?: unknown; insert?: unknown } | null | undefined
+    try {
+      requested = change == null ? change : {
+        from: change.from,
+        to: change.to,
+        insert: change.insert
+      }
+    } catch (error) {
+      return Promise.reject(error)
+    }
+    const from = requested?.from
+    const to = requested?.to
+    const insert = requested?.insert
+    if (typeof from !== "number" || !Number.isInteger(from) || typeof to !== "number" || !Number.isInteger(to) || typeof insert !== "string") {
+      return Promise.reject(new TypeError("applyLocalChange requires { from, to, insert }."))
+    }
+    try {
+      materializeEdits()
+      const current = getText()
+      if (from < 0 || to < from || to > current.length) {
+        return Promise.reject(new RangeError("applyLocalChange range is outside the current text."))
+      }
+      const expectedSource = current
+      const replacement = current.slice(0, from) + insert + current.slice(to)
+      return queueEditorEdit(() => applyEditorReplacement(replacement, expectedSource))
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  async function runFlush(options?: { force?: boolean }): Promise<SessionFlushResult> {
+    if (disposed) {
+      return { kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } }
+    }
     const before = baseline
-    const ok = await flow.flush(options || {})
+    let ok: boolean
+    try {
+      ok = await flow.flush(options || {})
+    } catch (error) {
+      const failure = toElefError(error)
+      if (!disposed) notifyStatus("Save failed")
+      return { kind: "failed", error: failure }
+    }
     if (disposed) {
       return { kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } }
     }
@@ -447,13 +546,13 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
       return {
         kind: "conflict",
         current: {
-          id: workId,
-          workspaceId,
+          id: workId as WorkId,
+          workspaceId: workspaceId as WorkspaceId,
           title,
-          kind,
+          kind: kind as WorkKind,
           text: conflict.diskSource,
           ...(conflict.diskSourceAvailable ? {} : { textAvailable: false }),
-          sourceFile: conflict.diskSourceFile,
+          ...(conflict.diskSourceFile !== undefined ? { sourceFile: conflict.diskSourceFile } : {}),
           baseline: { revision: conflict.diskHash }
         }
       }
@@ -465,6 +564,89 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
       }
     }
     return { kind: baseline === before ? "clean" : "saved", baseline: { revision: baseline } }
+  }
+
+  function currentFlushSnapshot(): string | null {
+    try {
+      return typeof getSnapshot === "function" ? getSnapshot() : getText()
+    } catch {
+      // Let runFlush() preserve the typed failure path for a bad editor
+      // adapter instead of throwing synchronously from flush().
+      return null
+    }
+  }
+
+  function trackFlushOperation(operation: FlushOperation): void {
+    flushInFlight = operation
+    void operation.promise.then(
+      () => {
+        if (flushInFlight === operation) flushInFlight = null
+      },
+      () => {
+        if (flushInFlight === operation) flushInFlight = null
+      }
+    )
+  }
+
+  function queueFlushAfter(
+    previous: FlushOperation,
+    revision: number,
+    snapshot: string | null,
+    forced: boolean
+  ): Promise<SessionFlushResult> {
+    const options = forced ? { force: true } : undefined
+    const promise = previous.promise.then(
+      () => runFlush(options),
+      () => runFlush(options)
+    )
+    trackFlushOperation({ promise, revision, snapshot, forced })
+    return promise
+  }
+
+  function flushAfterEditorEdits(force: boolean): Promise<SessionFlushResult> {
+    const pending = editorEditInFlight
+    if (!pending) return flushReady(force)
+    return pending.then(
+      () => flush(force ? { force: true } : undefined),
+      (error: unknown) => {
+        if (editorEditInFlight && editorEditInFlight !== pending) return flushAfterEditorEdits(force)
+        if (disposed) {
+          return { kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } }
+        }
+        return { kind: "failed", error: toElefError(error) }
+      }
+    )
+  }
+
+  function flushReady(force: boolean): Promise<SessionFlushResult> {
+    const requestedRevision = flow.revision
+    const requestedSnapshot = currentFlushSnapshot()
+    if (flushInFlight) {
+      const current = flushInFlight
+      const sameSnapshot = requestedRevision === current.revision && requestedSnapshot !== null && requestedSnapshot === current.snapshot
+      const sameUnknownSnapshot = requestedSnapshot === null && current.snapshot === null && requestedRevision === current.revision
+      if ((sameSnapshot || sameUnknownSnapshot) && (!force || current.forced)) return current.promise
+      return queueFlushAfter(current, requestedRevision, requestedSnapshot, force)
+    }
+    let resolveActive!: (result: SessionFlushResult) => void
+    let rejectActive!: (error: unknown) => void
+    const promise = new Promise<SessionFlushResult>((resolve, reject) => {
+      resolveActive = resolve
+      rejectActive = reject
+    })
+    const active = { promise, revision: requestedRevision, snapshot: requestedSnapshot, forced: force }
+    trackFlushOperation(active)
+    void runFlush(force ? { force: true } : undefined).then(resolveActive, rejectActive)
+    return promise
+  }
+
+  function flush(options?: { force?: boolean }): Promise<SessionFlushResult> {
+    const force = options?.force === true
+    if (disposed) {
+      return Promise.resolve({ kind: "failed", error: { category: "cancelled", message: "Session is disposed.", retryable: false } })
+    }
+    if (editorEditInFlight) return flushAfterEditorEdits(force)
+    return flushReady(force)
   }
 
   function dispose(): void {
@@ -479,16 +661,18 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     flow.deactivate()
   }
 
-  return {
-    get workId() { return workId },
-    get kind() { return kind },
+  const session = {
+    get workId() { return workId as WorkId },
+    get kind() { return kind as WorkKind },
     get epoch() { return epoch },
     get disposed() { return disposed },
-    get dirty() { return flow.dirty },
+    get hasPendingEditorEdits() { return editorEditInFlight !== null },
+    get dirty() { return flow.dirty || editorEditInFlight !== null },
     get conflict() { return flow.conflict },
     getText: () => getText(),
     applyLocalChange,
     replaceText,
+    waitForPendingEdits,
     onExternalChange,
     onStatus,
     flush,
@@ -514,6 +698,9 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
     // waiting out the five-minute cadence in real time.
     runSnapshotCadence
   }
+  const contractSession: ContractWorkSession = session
+  void contractSession
+  return session
 }
 
-export type WorkSession = ReturnType<typeof createWorkSession>
+export type WorkSession = ReturnType<typeof createWorkSession> & ContractWorkSession

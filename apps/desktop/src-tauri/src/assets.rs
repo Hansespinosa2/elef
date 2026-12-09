@@ -7,6 +7,7 @@ use tauri::ipc::{InvokeBody, Request as IpcRequest};
 use tauri::{AppHandle, Manager, State};
 
 use crate::error::CommandError;
+use crate::protocol_path::{decode_header_filename, decode_path_component};
 use crate::state::DesktopState;
 
 pub(crate) fn asset_protocol_response(
@@ -163,7 +164,7 @@ enum AssetProtocolSource {
 
 fn parse_asset_protocol_path(path: &str) -> Option<AssetProtocolPath> {
     let mut parts = path.strip_prefix('/')?.split('/');
-    let id = decode_asset_path_component(parts.next()?)?;
+    let id = decode_path_component(parts.next()?)?;
     if id.is_empty() || matches!(id.as_str(), "." | "..") {
         return None;
     }
@@ -172,7 +173,7 @@ fn parse_asset_protocol_path(path: &str) -> Option<AssetProtocolPath> {
         let mut relative_path = PathBuf::new();
         let mut count = 0usize;
         for raw_component in parts {
-            let component = decode_asset_path_component(raw_component)?;
+            let component = decode_path_component(raw_component)?;
             if component.is_empty() || matches!(component.as_str(), "." | "..") {
                 return None;
             }
@@ -198,68 +199,10 @@ fn parse_asset_protocol_path(path: &str) -> Option<AssetProtocolPath> {
     })
 }
 
-fn decode_asset_path_component(component: &str) -> Option<String> {
-    let input = component.as_bytes();
-    let mut decoded = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] == b'%' {
-            let high = *input.get(index + 1)?;
-            let low = *input.get(index + 2)?;
-            decoded.push((hex_nibble(high)? << 4) | hex_nibble(low)?);
-            index += 3;
-        } else {
-            decoded.push(input[index]);
-            index += 1;
-        }
-    }
-    if decoded
-        .iter()
-        .any(|byte| *byte == b'/' || *byte == b'\\' || byte.is_ascii_control())
-    {
-        return None;
-    }
-    String::from_utf8(decoded).ok()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_utf8_percent(component: &str) -> Option<String> {
-    let input = component.as_bytes();
-    let mut decoded = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] == b'%' {
-            let high = *input.get(index + 1)?;
-            let low = *input.get(index + 2)?;
-            decoded.push((hex_nibble(high)? << 4) | hex_nibble(low)?);
-            index += 3;
-        } else {
-            decoded.push(input[index]);
-            index += 1;
-        }
-    }
-    if decoded.iter().any(u8::is_ascii_control) {
-        return None;
-    }
-    String::from_utf8(decoded).ok()
-}
-
-fn decode_header_filename(raw: &str) -> String {
-    decode_utf8_percent(raw).unwrap_or_else(|| raw.to_owned())
-}
-
 #[tauri::command]
 pub(crate) async fn upload_asset(
+    app: AppHandle,
     request: IpcRequest<'_>,
-    state: State<'_, DesktopState>,
 ) -> Result<UploadedAsset, CommandError> {
     let header_value = |name: &str| {
         request
@@ -301,14 +244,17 @@ pub(crate) async fn upload_asset(
     if bytes.len() > MAX_ASSET_BYTES {
         return Err(CommandError::from(CoreError::TooLarge));
     }
-    let library = state.library_for_generation(library_generation)?;
     let id = id.to_owned();
     let filename = filename.to_owned();
     let media_type = media_type.to_owned();
     let fit = fit.to_owned();
     let bytes = bytes.to_vec();
+    let blocking_app = app.clone();
     crate::error::run_blocking(move || {
-        Ok(library.upload_asset(&id, &filename, &media_type, &bytes, &fit)?)
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            Ok(library.upload_asset(&id, &filename, &media_type, &bytes, &fit)?)
+        })
     })
     .await
 }

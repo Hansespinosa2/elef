@@ -9,6 +9,15 @@ import { bindEditorAction } from "../lib/editor_actions.js"
 export default class extends Controller {
   static targets = ["grid", "count", "warnings"]
 
+  declare overview: SlideOverview
+  declare gridTarget: HTMLElement
+  declare hasGridTarget: boolean
+  declare countTarget: HTMLElement
+  declare hasCountTarget: boolean
+  declare warningsTarget: HTMLElement
+  declare hasWarningsTarget: boolean
+  declare unbindEditorActions: (() => void) | undefined
+
   connect() {
     this.overview = new SlideOverview({
       element: this.element,

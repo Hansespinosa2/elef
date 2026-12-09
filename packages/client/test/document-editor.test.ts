@@ -617,6 +617,25 @@ test("document restoreSelections tolerates a missing projection or editor", () =
   assert.doesNotThrow(() => elementless.restoreSelections());
 });
 
+test("document assist insert shifts and stages its caret without a browser selection", () => {
+  const { editor } = mountDocument();
+  editor.map = {
+    source_length: 10,
+    editable_regions: [{ id: "r1", block_id: "b1", kind: "paragraph", editable: true, content_range: { start: 0, end: 4 } }],
+  };
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  delete (globalThis as Record<string, unknown>).window;
+  try {
+    assert.equal(editor.applyVisualAssistInsert({ from: 2, to: 3, insert: "xy", caret: 4 }), false);
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+  }
+
+  assert.equal(editor.map.source_length, 11);
+  assert.deepEqual(editor.map.editable_regions?.[0]?.content_range, { start: 0, end: 5 });
+  assert.deepEqual(editor.pendingCaretRestore, { sourceOffset: 4, preferredBlockId: "b1" });
+});
+
 test("intra-block caret steps skip repeated reveal syncs (measured)", () => {
   // Holding a navigation key fires rememberProjectionCaret per step. Each
   // math/inline sync scans the whole projection (the stubs below run one

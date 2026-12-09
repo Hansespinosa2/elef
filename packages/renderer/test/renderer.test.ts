@@ -697,3 +697,28 @@ test("standalone comments leave list and reveal adjacency intact", () => {
   assert.doesNotMatch(renderMarkdownBlock("> $$\n\n<!-- hidden -->\n\n> $$"), /hidden/)
   assert.doesNotMatch(renderMarkdownBlock("paragraph\n$$\n<!-- math -->\n$$"), /&lt;!-- math --&gt;/)
 })
+
+test("inline rules advance parser position in silent link/image label mode", () => {
+  const bracketAlt = "![Arch \\[v0\\]](images/a.png)"
+  const escapedDollarAlt = "![Price \\$5](images/b.png)"
+  const inlineMathAlt = "![Plot $x^2$](images/c.png)"
+  const wikiLinkAlt = "![See [[Doc]]](images/d.png)"
+
+  for (const [snippet, expectedRef] of [
+    [bracketAlt, "images/a.png"],
+    [escapedDollarAlt, "images/b.png"],
+    [inlineMathAlt, "images/c.png"],
+    [wikiLinkAlt, "images/d.png"],
+  ] as const) {
+    assert.deepEqual(collectMediaReferences(snippet), [expectedRef])
+    const preview = renderPreviewCore({
+      source: snippet,
+      mediaMap: { [expectedRef]: { src: `/${expectedRef}`, contentType: "image/png" } },
+    })
+    assert.match(preview.html, /<img\b/)
+  }
+
+  const linkWithWiki = "[Open [[Doc]]](https://example.com)"
+  const linkPreview = renderPreviewCore({ source: linkWithWiki })
+  assert.match(linkPreview.html, /href="https:\/\/example\.com"/)
+})

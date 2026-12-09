@@ -74,8 +74,11 @@ async function useSession(session: WorkSession, snapshot: WorkSnapshot): Promise
   const sessionKind: WorkKind = session.kind;
   void id;
   void sessionKind;
-  session.applyLocalChange({ from: 0, to: 1, insert: "x" });
-  session.replaceText(snapshot.text);
+  await session.applyLocalChange({ from: 0, to: 1, insert: "x" });
+  await session.replaceText(snapshot.text);
+  const pendingEdits: boolean = session.hasPendingEditorEdits;
+  await session.waitForPendingEdits();
+  void pendingEdits;
   const offExternal = session.onExternalChange((next) => {
     const text: string = next.text;
     void text;
@@ -88,7 +91,7 @@ async function useSession(session: WorkSession, snapshot: WorkSnapshot): Promise
   });
   const result = await session.flush();
   if (result.kind === "conflict") {
-    session.replaceText(result.current.text);
+    await session.replaceText(result.current.text);
   }
   offExternal();
   offStatus();
@@ -105,7 +108,7 @@ async function useHost(host: ElefHost): Promise<void> {
   if (hits.requestId !== requestId) {
     throw new Error("request id echo required");
   }
-  const bytes = await host.transfer.exportElef([workId]);
+  const bytes = await host.transfer.exportElef(workId);
   void bytes;
 }
 void useHost;

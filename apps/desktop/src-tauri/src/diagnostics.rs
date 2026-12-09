@@ -16,7 +16,8 @@ pub(crate) fn record_diagnostic(
     let Ok(data_dir) = app.path().app_data_dir() else {
         return;
     };
-    let event = DiagnosticEvent::new(event_code, result, error_code, event_profile());
+    let version = app.package_info().version.to_string();
+    let event = DiagnosticEvent::new(event_code, result, error_code, event_profile(), &version);
     let _ = local_store::diagnostics::append_event(&data_dir.join("logs"), &event);
 }
 
@@ -138,6 +139,7 @@ async fn export_diagnostics_fixture_inner(app: &AppHandle) -> Result<bool, Comma
         .app_data_dir()
         .map_err(|_| CommandError::new("io_error", "Diagnostics are unavailable.", true))?
         .join("logs");
+    let version = app.package_info().version.to_string();
     let hostile_failure: Result<(), CommandError> = Err(CommandError::with_details(
         "ELF_PRIVACY_EXCEPTION_94A72C",
         "ELF_PRIVACY_SOURCE_7F1E9B",
@@ -176,6 +178,7 @@ async fn export_diagnostics_fixture_inner(app: &AppHandle) -> Result<bool, Comma
                 EventResult::Failure,
                 Some(sentinel),
                 profile,
+                &version,
             );
             local_store::diagnostics::append_event(&log_dir, &event)?;
         }

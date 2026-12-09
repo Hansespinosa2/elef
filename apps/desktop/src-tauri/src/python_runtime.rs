@@ -18,6 +18,8 @@ use local_store::sha256_hex;
 use tauri::http::{Request as ProtocolRequest, Response as ProtocolResponse, StatusCode, header};
 use tauri::{AppHandle, Manager};
 
+use crate::protocol_path::decode_path_component;
+
 pub(crate) const PYTHON_RUNTIME_VERSION: &str = "0.27.3-elef1";
 pub(crate) const PYTHON_RUNTIME_CDN_BASE: &str = "https://cdn.jsdelivr.net/pyodide/v0.27.3/full/";
 const MAX_RUNTIME_ARTIFACT_BYTES: usize = 35 * 1024 * 1024;
@@ -122,39 +124,6 @@ pub(crate) fn parse_python_protocol_path(path: &str) -> Option<&'static PinnedRu
         return None;
     }
     lookup_pinned_artifact(&decoded)
-}
-
-fn decode_path_component(component: &str) -> Option<String> {
-    let input = component.as_bytes();
-    let mut decoded = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] == b'%' {
-            let high = *input.get(index + 1)?;
-            let low = *input.get(index + 2)?;
-            decoded.push((hex_nibble(high)? << 4) | hex_nibble(low)?);
-            index += 3;
-        } else {
-            decoded.push(input[index]);
-            index += 1;
-        }
-    }
-    if decoded
-        .iter()
-        .any(|byte| *byte == b'/' || *byte == b'\\' || byte.is_ascii_control())
-    {
-        return None;
-    }
-    String::from_utf8(decoded).ok()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(crate) fn verify_artifact_bytes(

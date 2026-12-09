@@ -266,20 +266,10 @@ export async function createRailsHost({ baseUrl, fetchImpl = fetch, csrfToken: p
   };
 
   const transferPort = {
-    async exportElef(workIds) {
-      const chunks = [];
-      for (const workId of workIds) {
-        const snapshot = await worksPort.getWork(workId);
-        chunks.push(await requestBytes(`/${segment(snapshot.kind)}/${encodeURIComponent(workId)}/export`));
-      }
-      const total = chunks.reduce((sum, part) => sum + part.length, 0);
-      const bytes = new Uint8Array(total);
-      let offset = 0;
-      for (const part of chunks) {
-        bytes.set(part, offset);
-        offset += part.length;
-      }
-      return bytes;
+    async exportElef(workId) {
+      if (Array.isArray(workId)) throw new Error("exportElef accepts one Work per call");
+      const snapshot = await worksPort.getWork(workId);
+      return requestBytes(`/${segment(snapshot.kind)}/${encodeURIComponent(workId)}/export`);
     },
     async importElef(bytes, workspaceId) {
       const form = new FormData();

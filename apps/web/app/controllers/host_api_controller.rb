@@ -10,12 +10,21 @@ class HostApiController < ApplicationController
   def index
     works = Work.select(:id, :workspace_id, :title, :kind, :updated_at, :lock_version, :preview_warnings)
       .where(workspace: host_workspace)
-    works = works.where(kind: params[:kind]) if params[:kind].present?
+    if params[:kind].present?
+      return invalid_work_kind unless Work::WORK_TYPES.include?(params[:kind])
+
+      works = works.where(kind: params[:kind])
+    end
     render json: works.recent_first.map { |work| work_summary(work) }
   end
 
   def create
-    klass = params.require(:kind) == "presentation" ? Presentation : Document
+    kind = params.require(:kind)
+    klass = case kind
+    when "document" then Document
+    when "presentation" then Presentation
+    else return invalid_work_kind
+    end
     title = params.require(:title).to_s
     work = klass.new(workspace: host_workspace, title: title)
     # New Works start with visible source metadata showing the workspace
@@ -24,7 +33,7 @@ class HostApiController < ApplicationController
     if work.save
       render json: work_snapshot(work), status: :created
     else
-      render json: { error: work.errors.full_messages.to_sentence }, status: :unprocessable_entity
+      render json: { error: work.errors.full_messages.to_sentence }, status: :unprocessable_content
     end
   end
 
@@ -52,7 +61,7 @@ class HostApiController < ApplicationController
     elsif result.conflict?
       render json: { current: work_snapshot(result.work) }, status: :conflict
     else
-      render json: { error: result.errors.to_sentence }, status: :unprocessable_entity
+      render json: { error: result.errors.to_sentence }, status: :unprocessable_content
     end
   end
 
@@ -67,7 +76,7 @@ class HostApiController < ApplicationController
     if saved
       render json: work_summary(@work)
     else
-      render json: { error: @work.errors.full_messages.to_sentence }, status: :unprocessable_entity
+      render json: { error: @work.errors.full_messages.to_sentence }, status: :unprocessable_content
     end
   end
 
@@ -106,7 +115,7 @@ class HostApiController < ApplicationController
     )
     render json: product_settings
   rescue ActiveRecord::RecordInvalid
-    render json: { error: "Choose a valid workspace appearance." }, status: :unprocessable_entity
+    render json: { error: "Choose a valid workspace appearance." }, status: :unprocessable_content
   end
 
   def imports_create
@@ -116,10 +125,14 @@ class HostApiController < ApplicationController
   rescue WorkPackage::ImportConflict => error
     render json: { error: error.message }, status: :conflict
   rescue WorkPackage::InvalidPackage
-    render json: { error: "This work package is invalid or exceeds import limits." }, status: :unprocessable_entity
+    render json: { error: "This work package is invalid or exceeds import limits." }, status: :unprocessable_content
   end
 
   private
+
+  def invalid_work_kind
+    render json: { error: "Choose a valid work kind." }, status: :unprocessable_content
+  end
 
   def host_workspace
     identifier = params[:workspace_id].to_s

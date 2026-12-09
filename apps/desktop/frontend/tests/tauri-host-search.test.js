@@ -344,7 +344,7 @@ test("search waits out a pending native root switch before returning hits", asyn
     epoch: 0,
     hits: [{ work_folder: folder({ id: "stale-work", name: "Stale result" }), excerpt: "stale" }],
   })
-  host.noteRootChanged()
+  host.noteRootChanged(8)
   const currentResult = await pendingSearch
   assert.equal(calls, 2)
   assert.deepEqual(currentResult.hits.map((hit) => hit.work.id), ["current-work"])
