@@ -12,6 +12,9 @@ export function createTauriAuthoringTransport({ invoke, builtInEntries = [], mer
   return {
     async readRegistries() {
       const result = await invoke("read_authoring_registries")
+      const libraryGeneration = Number.isSafeInteger(result?.library_generation) && result.library_generation >= 0
+        ? result.library_generation
+        : null
       const merged = mergeEntries(
         builtInEntries,
         result?.snippets || [],
@@ -20,10 +23,11 @@ export function createTauriAuthoringTransport({ invoke, builtInEntries = [], mer
       return {
         snippets: merged.filter(entry => typeof entry.body === "string" && typeof entry.trigger === "string"),
         math_shortcuts: merged.filter(entry => typeof entry.expansion === "string" && Array.isArray(entry.aliases)),
-        hashes: result?.hashes || { snippets: null, math_shortcuts: null }
+        hashes: result?.hashes || { snippets: null, math_shortcuts: null },
+        libraryGeneration
       }
     },
-    async writeRegistry({ registry, entries, baseHash }) {
+    async writeRegistry({ registry, entries, baseHash, libraryGeneration }) {
       if (registry !== "snippets" && registry !== "math_shortcuts") {
         throw Object.assign(new Error("Choose a supported authoring registry."), { code: "invalid_input" })
       }
@@ -32,12 +36,16 @@ export function createTauriAuthoringTransport({ invoke, builtInEntries = [], mer
       if (typeof baseHash !== "string" || !/^[0-9a-f]{64}$/i.test(baseHash)) {
         throw Object.assign(new Error("Authoring settings changed outside Elef. Close and reopen settings to load the latest entries before saving."), { code: "conflict" })
       }
+      if (!Number.isSafeInteger(libraryGeneration) || libraryGeneration < 0) {
+        throw Object.assign(new Error("Reopen settings after selecting a library before saving."), { code: "library_changed" })
+      }
       // Tauri maps camelCase argument keys onto the Rust snake_case
       // params; sending base_hash would leave baseHash missing.
       const result = await invoke("write_authoring_registry", {
         registry,
         entries: [...entries],
-        baseHash
+        baseHash,
+        libraryGeneration
       })
       return { contentHash: result?.content_hash ?? null }
     }

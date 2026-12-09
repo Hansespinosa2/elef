@@ -5,6 +5,7 @@ class WorkSearch
   MAX_QUERY_CLAUSES = 16
   MAX_SEARCH_SOURCE_BYTES = 256 * 1024 * 1024
   SQLITE_SOURCE_CHUNK_BYTES = 8 * 1024 * 1024
+  OVERFLOW_EXCERPT_LOOKAHEAD_BYTES = 8 * 1024
   PostgreSQLSearchCopyComplete = Class.new(StandardError)
   PostgreSQLSearchChunkCacheIncomplete = Class.new(StandardError)
   WORK_TYPES = {
@@ -14,6 +15,85 @@ class WorkSearch
     "presentations" => "presentation"
   }.freeze
   FIELD_WEIGHTS = { "search_title" => 120, "search_aliases" => 100, "search_headings" => 75, "search_content" => 40 }.freeze
+
+  class BoundedSourceExcerpt
+    attr_reader :text
+
+    def initialize(start_character:, removed_ranges:, limit: 180)
+      @source_character = start_character.to_i
+      @removed_ranges = Array(removed_ranges)
+      @range_index = 0
+      @limit = limit
+      @text = +""
+      @character_count = 0
+      @pending_space = false
+      @has_more = false
+      @pending_utf8 = +"".b
+    end
+
+    def append(chunk)
+      input = @pending_utf8 + chunk.to_s.b
+      complete_bytes = complete_utf8_prefix(input)
+      complete = input.byteslice(0, complete_bytes).to_s.force_encoding(Encoding::UTF_8)
+      complete.each_char do |character|
+        source_character = @source_character
+        @source_character += 1
+        while (range = @removed_ranges[@range_index]) && range[1] <= source_character
+          @range_index += 1
+        end
+        range = @removed_ranges[@range_index]
+        next if range && range[0] <= source_character && source_character < range[1]
+
+        if WorkSearchText.whitespace?(character)
+          @pending_space = !@text.empty?
+          next
+        end
+
+        if @pending_space
+          if @character_count >= @limit
+            @has_more = true
+            return
+          end
+          @text << " "
+          @character_count += 1
+        end
+        @pending_space = false
+        if @character_count >= @limit
+          @has_more = true
+          return
+        end
+        @text << character
+        @character_count += 1
+      end
+      @pending_utf8 = input.byteslice(complete_bytes..).to_s.b
+    end
+
+    def has_more?
+      @has_more
+    end
+
+    private
+
+    def complete_utf8_prefix(value)
+      offset = 0
+      while offset < value.bytesize
+        first = value.getbyte(offset)
+        width = if first < 0x80
+          1
+        elsif (first & 0xe0) == 0xc0
+          2
+        elsif (first & 0xf0) == 0xe0
+          3
+        else
+          4
+        end
+        break if value.bytesize - offset < width
+
+        offset += width
+      end
+      offset
+    end
+  end
 
   def self.call(query, workspace: Workspace.default, limit: DEFAULT_LIMIT, type: nil)
     new(query, workspace: workspace, limit: limit, type: type).call
@@ -185,8 +265,8 @@ class WorkSearch
     end
     scope = scope.select(
       :id, :title, :kind, :updated_at, :search_title_display, :search_aliases_raw, :search_sort_title,
-      :lock_version, :search_alias_version, :search_overflow_mask, :search_title,
-      :search_source_removed_ranges, :search_comment_projection_complete
+      :lock_version, :search_alias_version, :search_overflow_mask, :search_title, :search_source_bytes, :search_headings_bytes,
+      :search_source_removed_ranges, :search_comment_projection_complete,
     ).select(
       Arel.sql("CASE WHEN (search_overflow_mask & 2) = 0 THEN search_aliases ELSE '' END AS search_aliases"),
       Arel.sql("CASE WHEN (search_overflow_mask & 4) = 0 THEN search_headings ELSE '' END AS search_headings"),
@@ -262,6 +342,8 @@ class WorkSearch
             column,
             offsets&.first,
             offsets&.at(2),
+            offsets&.at(4),
+            (column == "source" ? work[:search_source_bytes] : work[:search_headings_bytes]).to_i,
             expected_lock_version: work[:lock_version],
             removed_ranges: (column == "source" ? source_removed_ranges : [])
           )
@@ -545,9 +627,16 @@ class WorkSearch
     work_id,
     column,
     expected_lock_version,
-    chunk_bytes: SQLITE_SOURCE_CHUNK_BYTES
+    chunk_bytes: SQLITE_SOURCE_CHUNK_BYTES,
+    start_byte: 0
   )
-    sql = sqlite_search_source_chunks_sql(work_id, column, expected_lock_version, chunk_bytes: chunk_bytes)
+    sql = sqlite_search_source_chunks_sql(
+      work_id,
+      column,
+      expected_lock_version,
+      chunk_bytes: chunk_bytes,
+      start_byte: start_byte
+    )
     result = Work.connection.raw_connection.prepare(sql).execute
     result.each do |row|
       chunk = row.is_a?(Hash) ? row.fetch("piece") : row.first
@@ -561,7 +650,8 @@ class WorkSearch
     work_id,
     column,
     expected_lock_version,
-    chunk_bytes: SQLITE_SOURCE_CHUNK_BYTES
+    chunk_bytes: SQLITE_SOURCE_CHUNK_BYTES,
+    start_byte: 0
   )
     connection = Work.connection
     table = connection.quote_table_name(Work.table_name)
@@ -570,6 +660,8 @@ class WorkSearch
     version_column = connection.quote_column_name("lock_version")
     source_chunk_bytes = chunk_bytes
     raise ArgumentError, "SQLite source chunk size must be positive" unless source_chunk_bytes.positive?
+    source_start_byte = Integer(start_byte)
+    raise ArgumentError, "SQLite source start byte must be nonnegative" if source_start_byte.negative?
     # Keep SQLite's one-row source lookup inline while the recursive CTE yields
     # 8 MiB BLOB pieces. MATERIALIZED would copy every overflow candidate to
     # temporary storage before Ruby can stop after an early match.
@@ -580,9 +672,9 @@ class WorkSearch
         WHERE #{id_column} = #{connection.quote(work_id)}
           AND #{version_column} = #{connection.quote(expected_lock_version)}
       ), chunks(start, piece) AS (
-        SELECT 0, substr(CAST(value AS BLOB), 1, #{source_chunk_bytes})
+        SELECT #{source_start_byte}, substr(CAST(value AS BLOB), #{source_start_byte + 1}, #{source_chunk_bytes})
         FROM source_value
-        WHERE length(CAST(value AS BLOB)) > 0
+        WHERE length(CAST(value AS BLOB)) > #{source_start_byte}
         UNION ALL
         SELECT chunks.start + #{source_chunk_bytes},
           substr(CAST(source_value.value AS BLOB), chunks.start + #{source_chunk_bytes + 1}, #{source_chunk_bytes})
@@ -593,34 +685,57 @@ class WorkSearch
     SQL
   end
 
-  def context_for_overflow_column(work_id, column, start_byte, start_character, expected_lock_version:, removed_ranges: [])
+  def context_for_overflow_column(work_id, column, start_byte, start_character, end_byte, total_bytes, expected_lock_version:, removed_ranges: [])
+    return "" unless start_byte && start_character && end_byte && end_byte >= start_byte
+
+    excerpt_end_byte = [end_byte + OVERFLOW_EXCERPT_LOOKAHEAD_BYTES, total_bytes].min
     if postgresql?
       chunk_context = context_for_postgresql_overflow_chunk(
         work_id,
         column,
         start_byte,
         start_character,
+        excerpt_end_byte,
         removed_ranges,
-        expected_lock_version: expected_lock_version
+        expected_lock_version: expected_lock_version,
+        total_bytes: total_bytes
       )
       return chunk_context if chunk_context
+
+      excerpt = BoundedSourceExcerpt.new(start_character: start_character, removed_ranges: removed_ranges)
+      each_postgresql_source_excerpt_chunk(
+        work_id,
+        column,
+        start_byte,
+        excerpt_end_byte,
+        expected_lock_version: expected_lock_version
+      ) do |chunk|
+        excerpt.append(chunk)
+        raise PostgreSQLSearchCopyComplete if excerpt.has_more?
+      end
+      return format_overflow_excerpt(excerpt, start_byte, excerpt_end_byte, total_bytes)
     end
-    return "" unless start_character
 
-    quoted_column = Work.connection.quote_column_name(column)
-    scope = Work.unscoped.where(id: work_id, lock_version: expected_lock_version)
-    source = scope.pick(Arel.sql("substr(#{quoted_column}, #{start_character + 1}, 2048)"))
-    return "" unless source
+    excerpt = BoundedSourceExcerpt.new(start_character: start_character, removed_ranges: removed_ranges)
+    cursor_byte = start_byte
+    each_sqlite_search_source_chunk(
+      work_id,
+      column,
+      expected_lock_version,
+      chunk_bytes: 64 * 1024,
+      start_byte: start_byte
+    ) do |chunk|
+      remaining_match_bytes = excerpt_end_byte - cursor_byte
+      break if remaining_match_bytes <= 0
 
-    source = remove_source_ranges_from_excerpt(source, start_character, removed_ranges)
-    snippet, has_more = collapse_context(source, 0, 180)
-    total_characters = scope.pick(Arel.sql("#{postgresql? ? 'char_length' : 'length'}(#{quoted_column})")).to_i
-    prefix = start_character.positive? ? "…" : ""
-    suffix = has_more || start_character + source.length < total_characters ? "…" : ""
-    "#{prefix}#{snippet}#{suffix}"
+      excerpt.append(chunk.byteslice(0, [remaining_match_bytes, chunk.bytesize].min))
+      cursor_byte += chunk.bytesize
+      break if excerpt.has_more? || cursor_byte >= excerpt_end_byte
+    end
+    format_overflow_excerpt(excerpt, start_byte, excerpt_end_byte, total_bytes)
   end
 
-  def context_for_postgresql_overflow_chunk(work_id, column, start_byte, start_character, removed_ranges, expected_lock_version:)
+  def context_for_postgresql_overflow_chunk(work_id, column, start_byte, start_character, end_byte, removed_ranges, expected_lock_version:, total_bytes:)
     return unless start_byte
 
     field = postgresql_overflow_chunk_field(column)
@@ -637,30 +752,92 @@ class WorkSearch
     chunk_index, chunk_start_byte, chunk_bytes = starting_chunk
     return if start_byte - chunk_start_byte >= chunk_bytes
 
-    chunks = scope.where("chunk_index >= ?", chunk_index)
-      .order(:chunk_index)
-      .limit(2)
-      .pluck(:start_byte, :chunk_text, :is_last)
-    return if chunks.empty?
-    return unless chunks.first.first == chunk_start_byte
-
+    excerpt = BoundedSourceExcerpt.new(start_character: start_character, removed_ranges: removed_ranges)
     expected_byte = chunk_start_byte
-    chunks.each do |row_start_byte, chunk_text, _is_last|
-      return unless row_start_byte == expected_byte
+    expected_index = chunk_index
+    cursor_byte = start_byte
+    loop do
+      chunks = scope.where("chunk_index >= ?", expected_index)
+        .order(:chunk_index)
+        .limit(8)
+        .pluck(:chunk_index, :start_byte, :chunk_text)
+      return unless chunks.any?
 
-      expected_byte += chunk_text.bytesize
+      chunks.each do |row_index, row_start_byte, chunk_text|
+        return unless row_index == expected_index && row_start_byte == expected_byte
+
+        segment_start = [cursor_byte - row_start_byte, 0].max
+        bytes_until_match_end = end_byte - [cursor_byte, row_start_byte].max
+        if bytes_until_match_end.positive? && segment_start < chunk_text.bytesize
+          segment = chunk_text.byteslice(segment_start, [bytes_until_match_end, chunk_text.bytesize - segment_start].min)
+          excerpt.append(segment)
+          cursor_byte += segment.bytesize
+        end
+        expected_byte = row_start_byte + chunk_text.bytesize
+        expected_index += 1
+        return format_overflow_excerpt(
+          excerpt,
+          start_byte,
+          end_byte,
+          total_bytes
+        ) if excerpt.has_more? || cursor_byte >= end_byte
+      end
     end
+  end
 
-    source = chunks.map { |_row_start, chunk_text, _is_last| chunk_text }.join
-    source = source.byteslice(start_byte - chunk_start_byte..).to_s.force_encoding(Encoding::UTF_8)
-    return unless source.valid_encoding?
+  def each_postgresql_source_excerpt_chunk(work_id, column, start_byte, end_byte, expected_lock_version:)
+    connection = Work.connection
+    raw_connection = connection.raw_connection
+    decoder = PostgresqlBinaryCopySingleColumn.new
+    copy_sql = postgresql_source_excerpt_copy_sql(work_id, column, start_byte, end_byte, expected_lock_version)
+    connection.transaction(requires_new: true) do
+      raw_connection.copy_data(copy_sql) do
+        while (chunk = raw_connection.get_copy_data)
+          decoder.feed(chunk) { |bytes| yield bytes }
+        end
+      end
+      decoder.finish
+    end
+  rescue PostgreSQLSearchCopyComplete
+    # ruby-pg cancels COPY OUT and drains the connection before re-raising.
+  end
 
-    source = remove_source_ranges_from_excerpt(source, start_character, removed_ranges)
-    snippet, has_more = collapse_context(source, 0, 180)
-    source_complete = chunks.any? { |_row_start, _text, is_last| is_last }
+  def postgresql_source_excerpt_copy_sql(work_id, column, start_byte, end_byte, expected_lock_version)
+    connection = Work.connection
+    table = connection.quote_table_name(Work.table_name)
+    column_name = connection.quote_column_name(column)
+    id_column = connection.quote_column_name(Work.primary_key)
+    version_column = connection.quote_column_name("lock_version")
+    chunk_bytes = WorkSearchOverflowChunk::CHUNK_BYTES
+    <<~SQL.squish
+      COPY (
+        WITH RECURSIVE source_value(value) AS MATERIALIZED (
+          SELECT convert_to(#{column_name}, 'UTF8') FROM #{table}
+          WHERE #{id_column} = #{connection.quote(work_id)}
+            AND #{version_column} = #{connection.quote(expected_lock_version)}
+        ), chunks(start, piece) AS (
+          SELECT #{start_byte}, substring(
+            source_value.value FROM #{start_byte + 1} FOR LEAST(#{chunk_bytes}, #{end_byte - start_byte})
+          )
+          FROM source_value
+          WHERE #{start_byte} < #{end_byte}
+          UNION ALL
+          SELECT chunks.start + #{chunk_bytes},
+            substring(
+              source_value.value FROM chunks.start + #{chunk_bytes + 1} FOR LEAST(#{chunk_bytes}, #{end_byte} - chunks.start - #{chunk_bytes})
+            )
+          FROM chunks CROSS JOIN source_value
+          WHERE chunks.start + #{chunk_bytes} < #{end_byte}
+        )
+        SELECT piece FROM chunks
+      ) TO STDOUT WITH (FORMAT binary)
+    SQL
+  end
+
+  def format_overflow_excerpt(excerpt, start_byte, end_byte, total_bytes)
     prefix = start_byte.positive? ? "…" : ""
-    suffix = has_more || !source_complete ? "…" : ""
-    "#{prefix}#{snippet}#{suffix}"
+    suffix = excerpt.has_more? || end_byte < total_bytes ? "…" : ""
+    "#{prefix}#{excerpt.text}#{suffix}"
   end
 
   def context_for_overflow_text(text, start_byte)

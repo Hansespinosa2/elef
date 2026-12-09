@@ -702,6 +702,7 @@ class Work < ApplicationRecord
     if source_metadata_changed
       self.search_headings, headings_overflow = WorkSearchText.normalize_with_limit(raw_headings)
       self.search_headings_raw = raw_headings
+      self.search_headings_bytes = raw_headings.to_s.bytesize if has_attribute?(:search_headings_bytes)
       self.search_heading_offsets = headings_overflow ? "[]" : WorkSearchText.source_offsets(raw_headings)
       removed_ranges = Array(@materialized_search_comment_ranges)
       projection_complete = @materialized_search_comment_projection_complete != false

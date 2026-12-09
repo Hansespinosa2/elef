@@ -155,6 +155,10 @@ module WorkSearchText
       end
 
       if @pending_sigma_offset && CASE_IGNORABLE_PATTERN.match?(character)
+        if @pending_space
+          emit(" ", source_offset, source_character_offset)
+          @pending_space = false
+        end
         emit(character, source_offset, source_character_offset)
         return
       end
@@ -189,6 +193,10 @@ module WorkSearchText
       case_ignorable = CASE_IGNORABLE_PATTERN.match?(character)
       cased = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
       if @pending_sigma_offset && case_ignorable
+        if @pending_space
+          emit(" ", source_byte_offset, source_character_offset)
+          @pending_space = false
+        end
         emit(character, source_byte_offset, source_character_offset)
         return
       end
@@ -222,8 +230,8 @@ module WorkSearchText
       @scan_states = [final_sigma, medial_sigma]
       ring_index = base.normalized_offset % @ring.length
       @ring[ring_index] = [source_byte_offset, source_character_offset]
-      emit_to_state(final_sigma, "ς")
-      emit_to_state(medial_sigma, "σ")
+      emit_to_state(final_sigma, "ς", @source_offset, source_character_offset + 1)
+      emit_to_state(medial_sigma, "σ", @source_offset, source_character_offset + 1)
     end
 
     def copy_scan_state(scan_state)
@@ -237,12 +245,14 @@ module WorkSearchText
     def emit(character, source_byte_offset, source_character_offset)
       normalized_offset = @scan_states.fetch(0).normalized_offset
       @ring[normalized_offset % @ring.length] = [source_byte_offset, source_character_offset]
+      source_end_byte = @source_offset
+      source_end_character = source_character_offset + 1
       @scan_states.each do |scan_state|
-        emit_to_state(scan_state, character)
+        emit_to_state(scan_state, character, source_end_byte, source_end_character)
       end
     end
 
-    def emit_to_state(scan_state, character)
+    def emit_to_state(scan_state, character, source_end_byte, source_end_character)
       while scan_state.state.positive? && !@nodes[scan_state.state].edges.key?(character)
         scan_state.state = @nodes[scan_state.state].failure
       end
@@ -255,7 +265,7 @@ module WorkSearchText
         match = @ring[first % @ring.length]
         context_offset = @ring[context % @ring.length]
         scan_state.offsets = scan_state.offsets.merge(
-          target => [match[0], context_offset[0], match[1], context_offset[1]]
+          target => [match[0], context_offset[0], match[1], context_offset[1], source_end_byte, source_end_character]
         ).freeze
       end
       scan_state.normalized_offset += 1

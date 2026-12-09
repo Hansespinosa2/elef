@@ -26,6 +26,7 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
 
     assert_equal 1, work.derived_metadata_version
     assert_includes work.search_headings_raw, "# Searchable heading"
+    assert_equal work.search_headings_raw.bytesize, work.search_headings_bytes
     assert_includes work.search_aliases_raw, "Previous title"
     assert_includes work.search_aliases, WorkSearchText.normalize("Current title")
     assert_equal 1, DocumentLink.where(source_work_id: work.id).count
@@ -84,6 +85,20 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
 
     source = Array.new(1_100) { |index| "[[Target #{index}]]" }.join("\n")
     work = Document.create!(workspace: @workspace, title: "Large link stream", source: source)
+    DocumentLink.where(source_work_id: work.id).delete_all
+
+    complete = nil
+    stub_const(DocumentLinks::SourceChunks, :CHUNK_BYTES, 64) do
+      complete = @migration.send(:write_document_links_streaming, work.id, work.workspace_id)
+    end
+
+    assert complete
+    assert_equal 1_100, DocumentLink.where(source_work_id: work.id).count
+  end
+
+  test "large streamed link sets are staged in bounded batches before insertion" do
+    source = Array.new(1_100) { |index| "[[Staged target #{index}]]" }.join("\n")
+    work = Document.create!(workspace: @workspace, title: "Staged link stream", source: source)
     DocumentLink.where(source_work_id: work.id).delete_all
 
     complete = nil

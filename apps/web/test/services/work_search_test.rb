@@ -298,6 +298,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_operator oversized_source.bytesize, :>, Source::JavascriptRenderer::MAX_RENDER_BYTES
     Work.where(id: heading_work.id).update_all(
       search_headings_raw: raw_headings,
+      search_headings_bytes: raw_headings.bytesize,
       search_headings: WorkSearchText.normalize(raw_headings),
       search_heading_offsets: WorkSearchText.source_offsets(raw_headings)
     )
@@ -591,6 +592,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     Work.where(id: document.id).update_all(
       source: source,
       search_content: normalized,
+      search_source_bytes: source.bytesize,
       search_overflow_mask: 8,
       search_offsets: "[]"
     )
@@ -616,6 +618,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     Work.where(id: document.id).update_all(
       source: source,
       search_content: "",
+      search_source_bytes: source.bytesize,
       search_overflow_mask: 8
     )
     search = WorkSearch.new("LateNeedle", workspace: @workspace, limit: 12, type: nil)
@@ -703,6 +706,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     Work.where(id: document.id).update_all(
       source: source,
       search_content: "",
+      search_source_bytes: source.bytesize,
       search_overflow_mask: 8
     )
     replace_postgresql_overflow_chunks(document, source: source, mask: 8)
@@ -822,6 +826,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     Work.where(id: document.id).update_all(
       source: source,
       search_content: "",
+      search_source_bytes: source.bytesize,
       search_overflow_mask: 8
     )
     replace_postgresql_overflow_chunks(document, source: source, mask: 8)
@@ -832,12 +837,32 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_includes result[:context], "tail"
   end
 
+  test "overflow excerpts preserve a full source phrase across a multi-megabyte whitespace gap" do
+    document = Document.create!(workspace: @workspace, title: "Large phrase context", source: "# Initial")
+    source = "LEFT" + (" " * (2 * 1024 * 1024 + 64)) + "RIGHT"
+    Work.where(id: document.id).update_all(
+      source: source,
+      search_content: "",
+      search_source_bytes: source.bytesize,
+      search_source_removed_ranges: "[]",
+      search_comment_projection_complete: true,
+      search_overflow_mask: 8
+    )
+    replace_postgresql_overflow_chunks(document, source: source, mask: 8)
+
+    result = WorkSearch.call('"LEFT RIGHT"', workspace: @workspace).sole
+
+    assert_equal "content", result[:matched_in]
+    assert_equal "LEFT RIGHT", result[:context]
+  end
+
   test "overflow excerpts keep the earliest clause match when later clauses span another window" do
     document = Document.create!(workspace: @workspace, title: "First match context", source: "# Initial")
     source = "firstneedle" + ("x" * 1_100_000) + "firstneedle" + ("y" * 100_000) + "secondneedle"
     Work.where(id: document.id).update_all(
       source: source,
       search_content: "",
+      search_source_bytes: source.bytesize,
       search_overflow_mask: 8
     )
     replace_postgresql_overflow_chunks(document, source: source, mask: 8)
@@ -856,6 +881,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     Work.where(id: document.id).update_all(
       source: source,
       search_content: "",
+      search_source_bytes: source.bytesize,
       search_overflow_mask: 8
     )
     replace_postgresql_overflow_chunks(document, source: source, mask: 8)
@@ -920,6 +946,16 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal match_character, offsets.at(2)
     assert_equal source[0...context_character].bytesize, offsets.second
     assert_equal context_character, offsets.at(3)
+  end
+
+  test "overflow scanner preserves pending whitespace before case-ignorable punctuation" do
+    source = "AΣ\uFEFF'B"
+    normalized = WorkSearchText.normalize(source)
+    offsets = WorkSearchText.find_normalized_offsets_for_clauses(source, [normalized]).fetch(normalized)
+
+    assert_equal "aσ 'b", normalized
+    assert_equal 0, offsets.first
+    assert_equal source.bytesize, offsets.at(4)
   end
 
   test "alias refresh records overflow and searches the authoritative alias text" do

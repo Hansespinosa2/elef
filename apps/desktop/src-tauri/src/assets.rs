@@ -31,9 +31,16 @@ pub(crate) fn asset_protocol_response(
         return not_found();
     };
     let state = app.state::<DesktopState>();
-    let Ok(library) = state.current_library() else {
+    let requested_generation = match parse_asset_protocol_generation(request.uri().query()) {
+        Ok(generation) => generation,
+        Err(()) => return not_found(),
+    };
+    let Ok((library, library_generation)) = state.current_library_versioned() else {
         return not_found();
     };
+    if requested_generation.is_some_and(|generation| generation != library_generation) {
+        return not_found();
+    }
     let immutable = matches!(&asset_path.source, AssetProtocolSource::Digest(_));
     let range = request
         .headers()
@@ -199,6 +206,26 @@ fn parse_asset_protocol_path(path: &str) -> Option<AssetProtocolPath> {
     })
 }
 
+fn parse_asset_protocol_generation(query: Option<&str>) -> Result<Option<u64>, ()> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut generation = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "library_generation" {
+            continue;
+        }
+        if generation.is_some() {
+            return Err(());
+        }
+        generation = Some(value.parse::<u64>().map_err(|_| ())?);
+    }
+    Ok(generation)
+}
+
 #[tauri::command]
 pub(crate) async fn upload_asset(
     app: AppHandle,
@@ -270,21 +297,35 @@ pub(crate) async fn list_media(
 
 #[tauri::command]
 pub(crate) async fn find_asset_owner(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     digest: String,
+    library_generation: u64,
 ) -> Result<AssetOwner, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || Ok(library.find_asset_owner(&digest)?)).await
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            Ok(library.find_asset_owner(&digest)?)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn remove_media(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     id: String,
     digest: String,
+    library_generation: u64,
 ) -> Result<bool, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || Ok(library.remove_asset(&id, &digest)?)).await
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            Ok(library.remove_asset(&id, &digest)?)
+        })
+    })
+    .await
 }
 
 // Reads one content-addressed asset as a data URI for PPTX export. The
@@ -399,6 +440,28 @@ mod tests {
                     "images/nested/diagram one.png"
                 ))
             })
+        );
+    }
+
+    #[test]
+    fn asset_protocol_library_generation_is_optional_but_validated_when_present() {
+        assert_eq!(parse_asset_protocol_generation(None), Ok(None));
+        assert_eq!(parse_asset_protocol_generation(Some("cache=1")), Ok(None));
+        assert_eq!(
+            parse_asset_protocol_generation(Some("library_generation=12")),
+            Ok(Some(12))
+        );
+        assert_eq!(
+            parse_asset_protocol_generation(Some("library_generation=12&cache=1")),
+            Ok(Some(12))
+        );
+        assert_eq!(
+            parse_asset_protocol_generation(Some("library_generation=nope")),
+            Err(())
+        );
+        assert_eq!(
+            parse_asset_protocol_generation(Some("library_generation=1&library_generation=2")),
+            Err(())
         );
     }
 

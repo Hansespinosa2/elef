@@ -18,6 +18,13 @@ pub(crate) struct LibraryStatus {
     config_notice: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct VersionedAuthoringRegistries {
+    #[serde(flatten)]
+    registries: AuthoringRegistries,
+    library_generation: u64,
+}
+
 pub(crate) fn library_status(
     library: &Library,
     root: &Path,
@@ -132,44 +139,71 @@ pub(crate) async fn get_library_status(
 }
 #[tauri::command]
 pub(crate) async fn read_library_config(
+    app: AppHandle,
     state: State<'_, DesktopState>,
+    library_generation: Option<u64>,
 ) -> Result<LibraryConfig, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || Ok(library.read_config()?)).await
+    let (_, current_generation) = state.current_library_versioned()?;
+    let expected_generation = library_generation.unwrap_or(current_generation);
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(expected_generation, |library| Ok(library.read_config()?))
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn write_library_config(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     config: LibraryConfig,
+    library_generation: u64,
 ) -> Result<(), CommandError> {
-    let library = state.current_library()?;
+    let blocking_app = app.clone();
     crate::error::run_blocking(move || {
-        library.write_config(&config)?;
-        Ok(())
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            library.write_config(&config)?;
+            Ok(())
+        })
     })
     .await
 }
 
 #[tauri::command]
 pub(crate) async fn read_authoring_registries(
+    app: AppHandle,
     state: State<'_, DesktopState>,
-) -> Result<AuthoringRegistries, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || Ok(library.read_authoring_registries()?)).await
+) -> Result<VersionedAuthoringRegistries, CommandError> {
+    let (_, library_generation) = state.current_library_versioned()?;
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            Ok(VersionedAuthoringRegistries {
+                registries: library.read_authoring_registries()?,
+                library_generation,
+            })
+        })
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn write_authoring_registry(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     registry: String,
     entries: Vec<serde_json::Value>,
     base_hash: String,
+    library_generation: u64,
 ) -> Result<AuthoringRegistryWriteResult, CommandError> {
-    let library = state.current_library()?;
+    let blocking_app = app.clone();
     crate::error::run_blocking(move || {
-        let content_hash = library.write_authoring_registry(&registry, &entries, &base_hash)?;
-        Ok(AuthoringRegistryWriteResult { content_hash })
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            let content_hash = library.write_authoring_registry(&registry, &entries, &base_hash)?;
+            Ok(AuthoringRegistryWriteResult { content_hash })
+        })
     })
     .await
 }

@@ -1,4 +1,5 @@
 require "digest"
+require "tempfile"
 
 class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   disable_ddl_transaction!
@@ -8,6 +9,8 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   MAX_SEARCH_SOURCE_BYTES = 256 * 1024 * 1024
   OVERSIZED_METADATA_PREFIX_CHARS = 256 * 1024
   INCOMPLETE_LINK_INDEX_WARNING = "Wiki links on a single line longer than 256 MiB could not be indexed. Split that line below 256 MiB to restore its links.".freeze
+  DOCUMENT_LINK_WRITE_BATCH_SIZE = 1_000
+  DOCUMENT_LINK_WRITE_BATCH_BYTES = 4 * 1024 * 1024
 
   def self.rebuild_derived_metadata!
     new.send(:backfill_derived_metadata)
@@ -21,6 +24,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     add_column_if_missing :works, :search_aliases_raw, :text, null: false, default: "[]"
     add_column_if_missing :works, :search_headings, :text, null: false, default: ""
     add_column_if_missing :works, :search_headings_raw, :text, null: false, default: ""
+    add_column_if_missing :works, :search_headings_bytes, :bigint, null: false, default: 0
     add_column_if_missing :works, :search_heading_offsets, :text, null: false, default: "[]"
     add_column_if_missing :works, :search_content, :text, null: false, default: ""
     add_column_if_missing :works, :search_source_bytes, :bigint, null: false, default: 0
@@ -71,7 +75,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       remove_column :works, field if postgresql? && column_exists?(:works, field)
     end
     %i[
-      search_title search_title_display search_sort_title search_aliases search_aliases_raw search_headings search_headings_raw search_heading_offsets search_content
+      search_title search_title_display search_sort_title search_aliases search_aliases_raw search_headings search_headings_raw search_headings_bytes search_heading_offsets search_content
       search_source_bytes
       search_source_removed_ranges search_comment_projection_complete
       search_offsets search_overflow_mask search_short_gram_overflow_mask search_alias_version
@@ -413,6 +417,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       search_aliases_raw: JSON.generate(stored_aliases),
       search_headings: search_headings,
       search_headings_raw: raw_headings,
+      search_headings_bytes: raw_headings.to_s.bytesize,
       search_heading_offsets: headings_overflow ? "[]" : WorkSearchText.source_offsets(raw_headings),
       search_content: search_content,
       search_source_bytes: work.source.to_s.bytesize,
@@ -574,27 +579,43 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
 
   def write_document_links_streaming(work_id, workspace_id, source: nil)
     rows = []
-    chunks = DocumentLinks::SourceChunks.new(work_id, source: source)
-    complete = DocumentLinks::Parser.each_streaming_chunks(chunks) do |link|
-      target = DocumentLinks::Parser.target_token(link.title)
-      next if target.empty?
+    batch_bytes = 0
+    Tempfile.create("elef-document-links") do |staged_batches|
+      chunks = DocumentLinks::SourceChunks.new(work_id, source: source)
+      complete = DocumentLinks::Parser.each_streaming_chunks(chunks) do |link|
+        target = DocumentLinks::Parser.target_token(link.title)
+        next if target.empty?
 
-      rows << {
-        source_work_id: work_id,
-        workspace_id: workspace_id,
-        target_token: target,
-        link_title: link.title,
-        start_offset: link.start,
-        end_offset: link.end,
-        target_token_digest: Digest::SHA256.hexdigest(target)
-      }
-      if rows.length >= 1_000
-        DocumentLink.insert_all(rows)
-        rows.clear
+        row = {
+          source_work_id: work_id,
+          workspace_id: workspace_id,
+          target_token: target,
+          link_title: link.title,
+          start_offset: link.start,
+          end_offset: link.end,
+          target_token_digest: Digest::SHA256.hexdigest(target)
+        }
+        rows << row
+        batch_bytes += row[:target_token].bytesize + row[:link_title].bytesize + 96
+        if rows.length >= DOCUMENT_LINK_WRITE_BATCH_SIZE || batch_bytes >= DOCUMENT_LINK_WRITE_BATCH_BYTES
+          Marshal.dump(rows, staged_batches)
+          rows.clear
+          batch_bytes = 0
+        end
       end
+      Marshal.dump(rows, staged_batches) if rows.any?
+
+      # SourceChunks uses PostgreSQL COPY OUT on its connection. Defer every
+      # insert until its enumerator has drained and COPY has closed, while the
+      # temporary file keeps link staging bounded for documents with many links.
+      staged_batches.flush
+      staged_batches.rewind
+      until staged_batches.eof?
+        batch = Marshal.load(staged_batches)
+        DocumentLink.insert_all(batch)
+      end
+      complete
     end
-    DocumentLink.insert_all(rows) if rows.any?
-    complete
   end
 
   def preview_omits_link_tokens?(preview)

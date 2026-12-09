@@ -198,12 +198,22 @@ pub(crate) async fn stream_search_source(
 
 #[tauri::command]
 pub(crate) async fn create_work_folder(
-    state: State<'_, DesktopState>,
+    app: AppHandle,
     name: String,
     kind: String,
-) -> Result<OpenWorkFolder, CommandError> {
-    let library = state.current_library()?;
-    crate::error::run_blocking(move || Ok(library.create_work_folder(&name, &kind)?)).await
+    library_generation: u64,
+) -> Result<VersionedOpenWorkFolder, CommandError> {
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            Ok(VersionedOpenWorkFolder {
+                work_folder: library.create_work_folder(&name, &kind)?,
+                library_generation,
+            })
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -211,30 +221,21 @@ pub(crate) async fn open_work_folder(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
+    library_generation: Option<u64>,
 ) -> Result<VersionedOpenWorkFolder, CommandError> {
-    let (library, library_generation) = state.current_library_versioned()?;
-    let work_folder = crate::error::run_blocking(move || {
-        library.open_work_folder(&id).map_err(CommandError::from)
+    let (_, current_generation) = state.current_library_versioned()?;
+    let expected_generation = library_generation.unwrap_or(current_generation);
+    let blocking_app = app.clone();
+    let result = crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(expected_generation, |library| {
+            Ok(VersionedOpenWorkFolder {
+                work_folder: library.open_work_folder(&id)?,
+                library_generation: expected_generation,
+            })
+        })
     })
     .await;
-    let result = match work_folder {
-        Ok(work_folder) => {
-            let (_, current_generation) = state.current_library_versioned()?;
-            if current_generation != library_generation {
-                Err(CommandError::new(
-                    "library_changed",
-                    "The selected library changed while opening this Work.",
-                    true,
-                ))
-            } else {
-                Ok(VersionedOpenWorkFolder {
-                    work_folder,
-                    library_generation,
-                })
-            }
-        }
-        Err(error) => Err(error),
-    };
     record_command_result(&app, EventCode::Open, &result);
     result
 }

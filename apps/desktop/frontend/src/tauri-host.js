@@ -139,6 +139,7 @@ export function createTauriHost({
   // open_work_folder, which repairs manifestless identities and would invalidate
   // the listed id the caller is holding.
   const summaries = new Map();
+  let settingsBinding = null;
   const searchHeadingClient = searchHeadingWorker ?? createSearchHeadingWorkerClient();
 
   async function streamSearchWorkSource(work, sendChunk, libraryGeneration) {
@@ -216,6 +217,12 @@ export function createTauriHost({
       code: "library_changed",
       retryable: true,
     });
+  }
+
+  function assertLibraryBinding(revision, generation) {
+    if (rootChangePending || revision !== rootRevision || generation !== libraryGeneration) {
+      throw libraryChangedError();
+    }
   }
 
   async function currentLibraryGeneration() {
@@ -406,14 +413,31 @@ export function createTauriHost({
       }
     },
     async createWork(input) {
+      await waitForStableRoot();
+      const revision = rootRevision;
+      const expectedGeneration = await currentLibraryGeneration();
+      assertLibraryBinding(revision, expectedGeneration);
       dropListCaches();
-      const workFolder = await call("create_work_folder", { name: input.title, kind: input.kind });
+      const workFolder = await call("create_work_folder", {
+        name: input.title,
+        kind: input.kind,
+        libraryGeneration: expectedGeneration,
+      });
+      await waitForStableRoot();
+      assertLibraryBinding(revision, expectedGeneration);
+      remember(workFolder);
       if (input.text !== undefined && input.text !== null) {
         await worksPort.saveWork(workFolder.id, input.text, {
           revision: String(workFolder.content_hash),
         });
       }
-      const opened = await call("open_work_folder", { id: workFolder.id });
+      assertLibraryBinding(revision, expectedGeneration);
+      const opened = await call("open_work_folder", {
+        id: workFolder.id,
+        libraryGeneration: expectedGeneration,
+      });
+      await waitForStableRoot();
+      assertLibraryBinding(revision, expectedGeneration);
       return remember(opened);
     },
     async renameWork(workId, title) {
@@ -523,23 +547,42 @@ export function createTauriHost({
       };
     },
     async removeMedia(mediaId) {
-      const owner = await findOwningWork(mediaId);
-      await call("remove_media", { id: owner.workId, digest: mediaId });
+      await waitForStableRoot();
+      const revision = rootRevision;
+      const expectedGeneration = await currentLibraryGeneration();
+      assertLibraryBinding(revision, expectedGeneration);
+      const owner = await findOwningWork(mediaId, expectedGeneration);
+      await waitForStableRoot();
+      assertLibraryBinding(revision, expectedGeneration);
+      await call("remove_media", {
+        id: owner.workId,
+        digest: mediaId,
+        libraryGeneration: expectedGeneration,
+      });
     },
     async resolveMedia(mediaId) {
-      const owner = await findOwningWork(mediaId);
+      await waitForStableRoot();
+      const revision = rootRevision;
+      const expectedGeneration = await currentLibraryGeneration();
+      assertLibraryBinding(revision, expectedGeneration);
+      const owner = await findOwningWork(mediaId, expectedGeneration);
+      await waitForStableRoot();
+      assertLibraryBinding(revision, expectedGeneration);
       return {
         id: String(mediaId),
         workId: owner.workId,
         name: `${mediaId}.asset`,
         mimeType: owner.contentType,
-        url: `elefasset://localhost/${encodeURIComponent(owner.workId)}/${encodeURIComponent(mediaId)}`,
+        url: `elefasset://localhost/${encodeURIComponent(owner.workId)}/${encodeURIComponent(mediaId)}?library_generation=${expectedGeneration}`,
       };
     },
   };
 
-  async function findOwningWork(mediaId) {
-    const owner = await call("find_asset_owner", { digest: String(mediaId) });
+  async function findOwningWork(mediaId, expectedGeneration) {
+    const owner = await call("find_asset_owner", {
+      digest: String(mediaId),
+      libraryGeneration: expectedGeneration,
+    });
     return {
       workId: String(owner.work_id),
       contentType: String(owner.asset.content_type),
@@ -548,13 +591,28 @@ export function createTauriHost({
 
   const settingsPort = {
     async getSettings() {
-      return invoke("read_library_config");
+      await waitForStableRoot();
+      const revision = rootRevision;
+      const generation = await currentLibraryGeneration();
+      assertLibraryBinding(revision, generation);
+      const config = await call("read_library_config", { libraryGeneration: generation });
+      await waitForStableRoot();
+      assertLibraryBinding(revision, generation);
+      settingsBinding = { revision, generation };
+      return config;
     },
     async updateSettings(patch) {
-      const current = await call("read_library_config");
+      if (!settingsBinding) await this.getSettings();
+      const { revision, generation } = settingsBinding;
+      assertLibraryBinding(revision, generation);
+      const current = await call("read_library_config", { libraryGeneration: generation });
+      await waitForStableRoot();
+      assertLibraryBinding(revision, generation);
       const merged = { ...current, ...patch };
-      await call("write_library_config", { config: merged });
-      return invoke("read_library_config");
+      await call("write_library_config", { config: merged, libraryGeneration: generation });
+      await waitForStableRoot();
+      assertLibraryBinding(revision, generation);
+      return call("read_library_config", { libraryGeneration: generation });
     },
   };
 

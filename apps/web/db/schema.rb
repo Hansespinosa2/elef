@@ -217,6 +217,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
     t.text "search_aliases_raw", default: "[]", null: false
     t.text "search_headings", default: "", null: false
     t.text "search_headings_raw", default: "", null: false
+    t.bigint "search_headings_bytes", default: 0, null: false
     t.text "search_heading_offsets", default: "[]", null: false
     t.text "search_content", default: "", null: false
     t.bigint "search_source_bytes", default: 0, null: false
