@@ -52,7 +52,9 @@ const RUNTIME_BUNDLE = (
     stdin: {
       contents: `
         export { registerEditorRuntime } from "@elef/editor-runtime"
-        export { executeDesktopPrint, flushDesktopPreviewForPrint, installPreviewHtml, renderEditorView } from "@elef/editor-runtime/test-internals"
+        export { executeDesktopPrint, flushDesktopPreviewForPrint } from "../../frontend/src/file-library/print.ts"
+        export { renderEditorView } from "@elef/editor-runtime"
+        export { installPreviewHtml } from "@elef/editor-runtime/test-internals"
         export { ALL_PRINT_MARKERS, mountPresentation, pausePrintVideos, printMarkerClasses, syncPrintPageSizeStyle } from "@elef/client"
       `,
       resolveDir: SPEC_DIR,
@@ -480,7 +482,7 @@ for (const kind of ["presentation", "document"]) {
     ).not.toHaveLength(0)
   })
 
-  for (const editorMode of kind === "document" ? ["source", "visual"] : ["visual"]) {
+  for (const editorMode of ["source", "visual"]) {
     test(`desktop ${kind} (${editorMode} mode) PDF with render-time markers carries the Work only at web geometry`, async ({ page }) => {
       await mountDesktopShellAndPaginate(page, {
         kind,
@@ -488,6 +490,20 @@ for (const kind of ["presentation", "document"]) {
         markers: ["printing-work", kindMarker],
         editorMode,
       })
+      if (kind === "presentation") {
+        await page.emulateMedia({ media: "print" })
+        const styles = await page.evaluate(() => {
+          const slides = document.querySelector("#desktop-preview .slides")
+          const slide = document.querySelector("#desktop-preview .slide")
+          return {
+            slidesDisplay: slides ? getComputedStyle(slides).display : null,
+            slideDisplay: slide ? getComputedStyle(slide).display : null,
+          }
+        })
+        await page.emulateMedia({ media: null })
+        expect(styles.slidesDisplay).toBe("block")
+        expect(styles.slideDisplay).toBe("flex")
+      }
       const marked = await pdfTextAndBoxes(page)
       const markedFlat = marked.text.replace(/\s+/g, " ")
       for (const work of workStrings) expect(markedFlat).toContain(work)

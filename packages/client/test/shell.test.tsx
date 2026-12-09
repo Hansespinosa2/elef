@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { act } from "react";
 import { click, mountInto, typedHost, ws } from "./helpers.js";
 
 test("fake host mounts the client shell with no Rails/Tauri process", async () => {
@@ -57,6 +58,37 @@ test("opening a work calls the host navigate seam with the work id", async () =>
     const link = element.querySelector(".library-card-title a");
     await click(link);
     assert.deepEqual(seen, [{ workId: created.id, kind: "document" }]);
+  } finally {
+    shell.unmount();
+  }
+});
+
+test("library rail shortcut delegates to the host while its editor sidebar is visible", async () => {
+  let editorSidebarVisible = false;
+  const { document, element, shell } = await mountInto(typedHost(), {
+    isEditorSidebarVisible: () => editorSidebarVisible,
+  });
+  const rail = element.querySelector(".library-arc-shell");
+  assert.ok(rail);
+  async function pressCtrlB(): Promise<void> {
+    await act(async () => {
+      const event = document.createEvent("Event");
+      event.initEvent("keydown", true, true);
+      Object.assign(event, { key: "b", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+      document.dispatchEvent(event);
+    });
+  }
+  try {
+    await pressCtrlB();
+    assert.ok(rail.classList.contains("is-rail-collapsed"), "the library owns the chord in its main view");
+
+    editorSidebarVisible = true;
+    await pressCtrlB();
+    assert.ok(rail.classList.contains("is-rail-collapsed"), "the host keeps the chord for its editor sidebar");
+
+    editorSidebarVisible = false;
+    await pressCtrlB();
+    assert.ok(!rail.classList.contains("is-rail-collapsed"), "the library resumes ownership after the sidebar closes");
   } finally {
     shell.unmount();
   }

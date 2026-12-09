@@ -756,7 +756,7 @@ li.editor-reveal-marker { list-style: none; }
     color: var(--oradia-ink);
   }
   body[data-desktop-view="editor"][data-desktop-sidebar="open"] .visual-editor-form[data-editor-mode="source"] .editor-toolbar {
-    left: calc(50% + 10.5rem);
+    left: calc(50% + var(--desktop-library-rail-width) / 2);
   }
 }
 

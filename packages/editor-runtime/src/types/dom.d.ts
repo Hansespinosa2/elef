@@ -1,11 +1,15 @@
 import type { Application } from "@hotwired/stimulus";
 
 declare global {
+  interface DocumentPagesControllerHandle {
+    flushForPrint?(): void;
+    freezeForPrint?(options?: { armInteractionRecovery?: boolean }): void;
+    unfreezeForPrint?(options?: { replayPending?: boolean }): void;
+    armPrintInteractionRecovery?(): void;
+  }
+
   interface Element {
-    previewController?: any;
-    documentPagesController?: any;
-    visualEditorController?: any;
-    presentationEditorController?: any;
+    documentPagesController?: DocumentPagesControllerHandle | null | undefined;
   }
 
   interface Window {
@@ -20,7 +24,7 @@ declare global {
   var __elefE2EControllerErrors: Array<Record<string, string>> | undefined;
   var __elefPreviewTrace: unknown[] | undefined;
   var __elefPresentationTestHooks: unknown;
-  var __elefPrintResult: { native: boolean; kind?: string } | undefined;
+  var __elefPrintResult: { native: boolean; kind?: string; mode?: string } | undefined;
 }
 
 export {};

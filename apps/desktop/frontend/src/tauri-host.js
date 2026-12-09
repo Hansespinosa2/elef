@@ -75,7 +75,7 @@ function commandError(error) {
 }
 
 export function createTauriHost({ invoke, readExportFile, initialStatus, updaterEnabled = true }) {
-  const baseHashes = new Map();
+  const call = invoke
   // Boot snapshot reuse: the host already fetched get_library_status at
   // boot, so the client's first list serves it instead of paying two more
   // full-list IPCs racing boot. Single-use: any mutation drops it and the
@@ -117,17 +117,6 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
           : new Date(Number(modifiedMs)).toISOString(),
       warnings: [...(workFolder.warnings ?? []), ...(workFolder.notices ?? [])].map(String),
     };
-  }
-
-  async function call(command, args, options) {
-    // The wdio wrapper cannot rethrow across the WebDriver boundary with its
-    // code intact, so it resolves command failures into an envelope the
-    // adapter turns back into a rejection. Native invoke already rejects.
-    const result = await invoke(command, args, options);
-    if (result && typeof result === "object" && "__elefInvokeError" in result) {
-      throw result.__elefInvokeError;
-    }
-    return result;
   }
 
   // Folder-safe title from a Markdown heading: mirrors web
@@ -180,7 +169,6 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
       throw { code: "not_found", message: "The Work could not be found.", retryable: false };
     }
     summaries.set(work.id, work);
-    baseHashes.set(work.id, snapshot.content_hash);
     return {
       ...work,
       text: snapshot.source,
@@ -226,14 +214,12 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
     async createWork(input) {
       dropListCaches();
       const workFolder = await call("create_work_folder", { name: input.title, kind: input.kind });
-      baseHashes.set(workFolder.id, workFolder.content_hash);
       if (input.text !== undefined && input.text !== null) {
         await worksPort.saveWork(workFolder.id, input.text, {
           revision: String(workFolder.content_hash),
         });
       }
       const opened = await call("open_work_folder", { id: workFolder.id });
-      baseHashes.set(opened.id, opened.content_hash);
       return remember(opened);
     },
     async renameWork(workId, title) {
@@ -250,7 +236,6 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
       if (result && result.deleted === false) {
         throw { code: "cancelled", message: "The deletion was cancelled.", retryable: false };
       }
-      baseHashes.delete(workId);
       summaries.delete(String(workId));
     },
   };
@@ -270,7 +255,6 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
           source: text,
           baseHash: baseline.revision,
         });
-        baseHashes.set(workId, result.content_hash);
         await syncTitleWithHeading(workId, text);
         return { kind: "saved", baseline: { revision: String(result.content_hash) } };
       } catch (error) {
@@ -533,12 +517,12 @@ export function createTauriHost({ invoke, readExportFile, initialStatus, updater
   };
 
   const transferPort = {
-    async exportElef(workIds) {
-      if (workIds.length !== 1) throw new Error("tauri export handles one Work per call");
+    async exportElef(workId) {
+      if (Array.isArray(workId)) throw new Error("exportElef accepts one Work per call");
       if (typeof readExportFile !== "function") {
         throw new Error("tauri export bytes require the e2e harness export file");
       }
-      await call("export_elef", { id: workIds[0] });
+      await call("export_elef", { id: workId });
       return readExportFile();
     },
     async importElef(bytes) {

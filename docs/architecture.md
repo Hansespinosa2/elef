@@ -60,24 +60,29 @@ Rails responses use a nonce-based Content Security Policy. Propshaft exposes bui
 | apps/web/app/views, apps/web/app/javascript, apps/web/app/assets | Web-only pages and shells, thin web host adapters (`controllers/`, `host/`), shared styles, and desktop host template |
 | apps/web/app/lib/source, packages/work-model, packages/renderer | Rails renderer bridge, shared Work semantics, and shared Markdown-to-HTML projection |
 | packages/client | Host-neutral interactive UI (React): the sole owner of library, settings, source/visual editor, slide overview, presentation, graph, and export UI, mounted by both hosts via `mountElef` with a host adapter |
-| packages/editor-runtime | Shared Stimulus editor shell (controllers, editor `lib`, desktop bootstrap), consumed through its narrowed boot API (`registerEditorRuntime`, `mountEditorHosts`, `startFileLibraryApplication`, mount tokens); strict TypeScript |
+| packages/editor-runtime | Shared Stimulus editor shell (controllers and editor `lib`), consumed through its narrowed boot API (`registerEditorRuntime`, `mountEditorHosts`, editor host seams, mount tokens); strict TypeScript |
 | apps/web/config/routes.rb, apps/web/config/importmap.rb, apps/web/db/ | Web routes, frontend pins, and Rails database schema/migrations |
 | crates/local-store | Tauri-independent work folder discovery, manifests, safe writes, media, and .elef archives |
 | apps/desktop/src-tauri | Tauri commands, capability boundary, native menu/window integration, and application lifecycle |
-| apps/desktop/frontend/src | Tauri bootstrap and native adapters for file-library commands, editor transport, media, lifecycle, and updates |
+| apps/desktop/frontend/src | Desktop file-library application plus Tauri bootstrap and native adapters for file-library commands, editor transport, media, lifecycle, and updates |
+| apps/cli, bin/elef | Pure-Node CLI host (`check`, `render`, `init`, `add-asset`, `syntax`) consuming `@elef/work-model`, `@elef/renderer`, and Rails-owned stylesheets without browser or database dependencies |
 | apps/web/test/e2e/scenarios | Shared user flows run by the Playwright web runner and WebdriverIO Tauri runner |
 | apps/web/test/ | Rails model, service, request, JavaScript, architecture, and browser system tests |
 | .github/workflows | CI, desktop release packaging, and deployment automation |
 
-apps/desktop/frontend/build.mjs resolves `@elef/editor-runtime` (and the `@elef/client` bundle) as workspace packages, packages apps/web/app/views/desktop_host.html and Rails-owned styles, and copies the renderer bundle built by packages/renderer/build.mjs. Tauri's configured dev and build hooks use that same frontend build. No Rails server is started by the desktop shell. The desktop builds two profiles from those sources: repository-Dev resolves the full workspace dists, while Stable resolves the Stable dist variants (which omit the excluded slices) plus profile-selected `#desktop/*` modules; `npm run check:desktop-profiles` proves the split. Those dists are build outputs, never committed — every lane and checkout builds them first (see [Environment](development.md#environment)).
+`apps/desktop/frontend/build.mjs` resolves `@elef/editor-runtime` (and the `@elef/client` bundle) as workspace packages, packages `apps/web/app/views/desktop_host.html` and Rails-owned styles, and copies `packages/editor-runtime/dist/composed_renderer.js`, which composes the bare renderer built by `packages/renderer/build.mjs` with shared Work semantics. Tauri's configured dev and build hooks use that same frontend build. No Rails server is started by the desktop shell. The current repository-Dev and Stable outputs are a temporary feature gate, not a general profile API; their existing build selection keeps the deferred slices out of Stable while those features remain unshipped. Rust declares its production commands once in `apps/desktop/src-tauri/build.rs` and appends only the commands required by the current desktop-dev, WebDriver, and target-OS gates. When a gated command graduates, move it into the core list and remove its gate. `apps/desktop/scripts/check_architecture.py` checks the core command list, all runtime handler cells, and capabilities. Package `dist` files are build outputs, never committed — every lane and checkout builds them first (see [Environment](development.md#environment)).
 
-The shared application calls named library services. Tauri command names and raw IPC stay inside `apps/desktop/frontend/src` adapters; Rails-owned frontend code does not invoke Tauri commands.
+The shared application calls named library services. The desktop entry creates one Tauri command client and injects it into library, editor, media, authoring, export, diagnostic, and update adapters; Tauri command names and IPC stay inside `apps/desktop/frontend/src`. The editor transport adapter alone owns source `base_hash` state. Rails-owned frontend code does not invoke Tauri commands.
 
-The desktop media adapter also owns its preview, upload, and work-asset URL schemes and installs the webview fetch bridge. Shared frontend modules receive those URLs as opaque values; Rails-owned JavaScript does not name desktop protocols or replace `fetch`.
+The desktop media adapter owns its preview, upload, and work-asset URL schemes and injects a fetch callback into the shared editor runtime. Rails injects its `ensureMediaPersisted` callback and upload-header provider from `apps/web/app/javascript/host/rails-media-persistence.js`; that adapter owns form submission, CSRF, and new-work URL updates. The shared editor runtime receives the upload headers through its host seam and never reads Rails form or CSRF DOM. The webview's global `fetch` is never replaced, shared frontend modules receive desktop URLs as opaque values, and Rails-owned JavaScript does not name desktop protocols.
 
 apps/web/app/views/desktop_host.html is a static desktop host shell consumed by the build, not a Rails response. Shared editor, library, and graph behavior lives in `packages/client`; shared styles live in Rails-owned `apps/web/app/assets`.
 
-Both hosts mount the same `packages/client` bundle for library, settings, and editor UI: Rails through a Stimulus controller with the HTTP host adapter, desktop through `packages/editor-runtime/src/lib/file_library_application.ts` with the Tauri host adapter. Host differences (routes vs in-app views, native dialogs, server templates) ride the documented mount seams; the client carries no host knowledge (boundary R9).
+Both hosts mount the same `packages/client` bundle for library, settings, and editor UI: Rails through a Stimulus controller with the HTTP host adapter, desktop through `apps/desktop/frontend/src/file-library/application.ts` with the Tauri host adapter. The editor shell and editor host seams stay in `packages/editor-runtime`; desktop file-library orchestration and print delivery stay in the desktop frontend. Host differences (routes vs in-app views, native dialogs, server templates) ride the documented mount seams. When the library is shown beside an editor, the host supplies live sidebar visibility so the client can delegate Cmd/Ctrl+B to the host without inspecting host DOM or identity (boundary R9).
+
+Desktop DOM access is limited to host shell mounting and feature flags, print delivery, and detached export preparation. `LibraryApp` receives sidebar state through its mount props and does not inspect the desktop document; the desktop ownership checker lists each permitted host DOM module explicitly.
+
+Rails document and presentation partials render read-only views. The interactive editor projection is installed by `packages/editor-runtime`; Rails does not keep a second server-rendered editable projection.
 
 ## Packages
 
@@ -112,7 +117,7 @@ These hold everywhere and are machine-checked (`tooling/check_boundaries.py`, `a
 - no package reaches into another package's internals (public entry points only);
 - Work syntax semantics are interpreted exactly once, in `work-model` (rule R8); `work-model` uses pure `@lezer/markdown` for comment/structure scanning while `renderer` owns `markdown-it` and supplies tokens to Work-model Art and structure analysis; math delimiters and opaque-span scanning live in `src/math_source.ts`, shared by the reader and editing projections;
 - `editor-runtime` is a narrowed boot API: other packages never import it, and no host importer names a subpath beyond its exports (rule R12);
-- TypeScript lives in packages only: host JavaScript stays thin glue, typed at the seams through contracts ports and package APIs. Host code that grows real logic moves to its owning package instead of being converted in place;
+- TypeScript lives in shared packages and the desktop application seam (ADR-011); Rails-host code remains JavaScript. Host JavaScript stays thin glue, typed at the seams through contract ports and package APIs. Host code that grows real logic moves to its owning package instead of being converted in place;
 - source writes are atomic with fingerprint checks; see the [desktop data format](desktop/data-format.md) and [ADR-008](desktop/adr/008-safe-writes-and-conflict-detection.md).
 
 ## State ownership
@@ -124,17 +129,121 @@ Each mutable state has exactly one owner; anything else reads it through that ow
 | Work semantics and structure | `packages/work-model` |
 | Projection and derived HTML | `packages/renderer` |
 | Cursor, selection, undo | the editor (client feature slice) |
+| Shared projection caret, reveal, selection, and map shifting | `ProjectionEditorCore` (`packages/client/src/session`) |
 | Navigation and current work | `packages/client` application shell |
 | Save lifecycle and conflict flow | `WorkSession` (`packages/client/src/session`) |
 | Web persistence, auth, sessions | Rails + PostgreSQL (`apps/web`) |
 | Local persistence, history, archives | `crates/local-store` + filesystem |
 | Native lifecycle, updater, windows | desktop host (`apps/desktop`) |
 
+`@elef/contracts` owns the host-neutral `WorkSession` lifecycle and its
+`WorkSnapshot` notifications. File-backed hosts may set `sourceFile`; a
+`removed` notification means the backing source disappeared while the current
+editor text remains available for recovery. Session implementations serialize
+flush writes, coalesce requests covered by the same text snapshot, and report
+typed failures while isolating disposed subscribers. Local edit methods return
+promises so editor adapters can apply changes asynchronously; callers await an
+edit before using its resulting text. `hasPendingEditorEdits` and
+`waitForPendingEdits()` expose the editor-adapter barrier to hosts; a flush
+also waits for edits already in flight before selecting its snapshot. A flush
+result describes the snapshot handled by its persistence attempt; newer edits
+can leave the session dirty.
+Web recovery drafts are browser-local and owned by the Rails autosave host.
+Same-key writes, deletes, and final restore checks use the browser Web Locks
+API when available. Without it, localStorage uses per-context ticket slots
+that expire with their leases; if localStorage is unavailable or cannot claim
+a slot, an IndexedDB lock is checked in the same transaction as each mutation.
+IndexedDB-locked mutations stay in IndexedDB. Mutations fail closed if no safe
+storage path can be established. Operations reserve a per-key sequence before waiting for the
+draft mutation lock. A Rails-owned SharedWorker is the preferred source. When
+it is unavailable, the host uses a localStorage sequence under cross-context
+coordination or an IndexedDB sequence when that database is already open. If
+none of those sources can order the request at that point, its order is marked
+incomparable; successful-submit cleanup treats it as pre-submit. The SharedWorker
+stores a monotonically increasing worker epoch in IndexedDB and reserves each
+per-key sequence from the same durable IndexedDB counter used by host fallback,
+so a timeout or restart can update a live draft without comparing clocks across
+browsing contexts. The worker's reservation timestamp travels with its response;
+the host never refreshes an old reservation when a delayed reply arrives. If a
+legacy localStorage order is still attached to a draft, the host continues that
+counter until the draft moves on; otherwise SharedWorker and IndexedDB fallback
+share the durable sequence.
+Generationless localStorage orders from older drafts advance from their retained
+per-key counter during migration. SharedWorker generation mismatches remain
+incomparable for deletion fences, so a restarted worker cannot cross a prior
+submit or deletion tombstone. Operation ordering never compares clocks from
+separate browsing contexts. A post-submit write with no comparable sequence can
+therefore be discarded in this uncommon fallback case; a later edit with a
+comparable sequence after the submit fence is retained.
+Content-free deletion tombstones preserve the durable per-key storage
+high-water mark across deletion and recreation. Request times are compared
+separately from that storage version, so synthetic version
+increments do not make a later request look stale. New-work drafts use a
+per-tab session token, with a `window.name` fallback that keeps the key
+tab-scoped across reloads when session storage is blocked. Drafts under the
+older shared new-work key are offered for explicit recovery into the current
+tab and are never restored automatically. An explicit recovery attempt blocks
+form input and submission while it is in progress; failure restores input. A
+failed or skipped copy leaves the shared source available, while expired
+records are retired by version-checked TTL cleanup. The legacy source is
+retired only after application under the tab-draft lock; an interrupted or
+skipped restore leaves the source available. Disconnect cleanup returns while
+pending recovery work settles, and IndexedDB closure is deferred until that
+work finishes. Captured recovery writes finish across reconnects; restoration
+waits for pending same-key work and revalidates the stored record under the
+cross-context lock after editor readiness, using a form snapshot captured
+before it waits for pending work.
+Successful form cleanup reserves an operation fence at submit time. Comparable
+operation sequences decide whether a write began before or after that fence.
+When a new-work fence is older than seven days, cleanup falls back to the
+captured request cutoff and separate per-backend stored-version boundaries;
+ambiguous same-time drafts are preserved. Legacy records without an order also
+use those captured cutoffs. A tombstone in one backend does not
+hide a surviving draft in the other. Ordinary draft deletion also reserves its
+operation order before the mutation lock, so delayed earlier work stays fenced.
+Expired lock slots are removed after their lease. Tab-scoped new-work
+tombstones and their per-backend sequence counters expire after seven idle
+days under the per-key lock. Reservations carry their own
+update time, and pruning also takes the per-key reservation lock before
+removing localStorage counters. This preserves an order already reserved by a
+writer waiting for the mutation lock. A new-work operation whose reserved
+order is more than seven days old is rejected before commit, so a suspended
+tab cannot write after its sequence metadata is pruned. An expired tombstone
+stays with any recently reserved counter until that counter has been idle for
+seven days.
+IndexedDB counters and their tombstones are checked and removed in the same
+transaction. Legacy counters without update times receive one full recovery
+lifetime before they can be removed. A newer tombstone or live record in either
+backend keeps the local ordering metadata. Older tombstones without
+`deletedAt` use their stored update version for that age check. Pruning is
+retried when either store cannot be checked safely.
+Persisted-work tombstones and their sequence counters remain as durable
+deletion fences.
+Before a destructive final flush, hosts block new editor edits, await edits
+already started, flush, and keep input blocked through disposal; a clean status
+alone does not mean the editor is quiescent. A queued flush for a newer edit
+generation re-reads the host snapshot after a conflict and writes only when the
+stored baseline is compatible.
+Status: `packages/client/test/work-session.test.ts` and
+`packages/client/test/port-session.test.ts` cover editor-write settling and
+queued-conflict retries; Rails submit/disconnect ordering is covered by
+`apps/web/test/javascript/autosave_controller.test.mjs`; desktop close and
+active-work deletion guards are covered by
+`apps/desktop/frontend/tests/close-flow.test.js` and
+`apps/desktop/frontend/tests/delete-active-work.test.ts`.
+The editor runtime's `PrintFreezeListeners` owns browser print and interaction
+recovery listeners; preview and pagination controllers retain their separate
+post-unfreeze refresh policies.
+
+Stimulus targets and values are declared on their owning controllers. DOM
+bridges between the editor engine, visual editors, preview, and pagination use
+explicit capability handles in the client and editor-runtime type declarations.
+
 ## Change routing
 
 Ask "which row owns the state or behavior?" and put the change there; add a host adapter only when a concrete platform capability differs.
 
-- **New Work syntax** (a directive, position rule, or boundary): `packages/work-model` (semantics + tests), `packages/renderer` (projection), both hosts inherit; never in a host or a host adapter.
+- **New Work syntax** (a directive, position rule, or boundary): `packages/work-model` (semantics + tests), `packages/renderer` (projection), interactive hosts and `apps/cli` inherit through public package exports; never in a host or a host adapter.
 - **New editor behavior** (a command, palette, or shortcut): `packages/client` feature slice behind the editor seam; the web Stimulus adapter and the Tauri adapter only mount it.
 - **New native capability** (a dialog, menu, or filesystem picker): `apps/desktop/frontend/src` adapter + Tauri command, capability-declared; the client receives values, never Tauri APIs.
 - **Web-only page or admin surface**: `apps/web/app/` (controller + view); shared styling only from `apps/web/app/assets`.
@@ -142,6 +251,7 @@ Ask "which row owns the state or behavior?" and put the change there; add a host
 ## Important contracts
 
 - Work folder layout, source selection, manifests, library settings, and archive contents: [desktop data format](desktop/data-format.md).
+- Transfer and archive cardinality: [desktop data format](desktop/data-format.md#elef-archive).
 - Persisted-format version rules and archive layout: [desktop data format](desktop/data-format.md); work manifest schema with frozen fixtures: [spec/](../spec/work-manifest.schema.json).
 - Desktop request-to-command mapping and host adapters: [transport adapter](../apps/desktop/frontend/src/transport-adapter.js) (boundary rules in its header comment).
 - Tauri capabilities, content security policy, path handling, and untrusted content: [desktop data format](desktop/data-format.md#trust-boundary).

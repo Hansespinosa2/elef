@@ -1,4 +1,5 @@
 export {
+  bareChrome,
   commentSplicedPythonFenceOffsets,
   collectMediaReferences,
   collectProjectedMediaReferences,

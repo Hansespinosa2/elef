@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use local_store::CoreError;
@@ -6,6 +6,7 @@ use local_store::diagnostics::EventCode;
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
 
+use crate::atomic_export::write_atomically;
 use crate::diagnostics::record_bool_command_result;
 use crate::error::CommandError;
 
@@ -116,43 +117,15 @@ fn save_pptx_bytes_to_path(bytes: &[u8], mut destination: PathBuf) -> Result<(),
             ));
         }
     }
-    let parent = destination.parent().ok_or_else(|| {
-        CommandError::new("path_rejected", "Choose a valid export folder.", false)
-    })?;
-    let parent = fs::canonicalize(parent)
-        .map_err(|_| CommandError::new("path_rejected", "Choose a valid export folder.", false))?;
-    let file_name = destination.file_name().ok_or_else(|| {
-        CommandError::new("path_rejected", "Choose a valid export file name.", false)
-    })?;
-    let destination = parent.join(file_name);
-    if let Ok(metadata) = fs::symlink_metadata(&destination)
-        && (metadata.file_type().is_symlink() || !metadata.is_file())
-    {
-        return Err(CommandError::new(
-            "path_rejected",
-            "The selected export destination is not a regular file.",
-            false,
-        ));
-    }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".elef-pptx-export-")
-        .suffix(".tmp")
-        .tempfile_in(&parent)
-        .map_err(CoreError::Io)?;
-    std::io::Write::write_all(&mut temporary, bytes).map_err(CoreError::Io)?;
-    temporary.as_file().sync_all().map_err(CoreError::Io)?;
-    temporary
-        .persist(&destination)
-        .map_err(|error| CoreError::Io(error.error))?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(CoreError::Io)?;
-    Ok(())
+    write_atomically(&destination, ".elef-pptx-export-", |temporary| {
+        temporary.write_all(bytes).map_err(CoreError::Io)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn suggested_names_stay_bare_pptx_files() {

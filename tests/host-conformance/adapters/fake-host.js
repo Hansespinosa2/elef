@@ -112,6 +112,7 @@ export function createFakeHost() {
       workId,
       kind: work.kind,
       disposed: false,
+      hasPendingEditorEdits: false,
       text: work.text,
       revision: work.revision,
       status: { kind: "clean" },
@@ -120,14 +121,15 @@ export function createFakeHost() {
       getText() {
         return this.text;
       },
-      applyLocalChange(change) {
+      async applyLocalChange(change) {
         this.text = this.text.slice(0, change.from) + change.insert + this.text.slice(change.to);
         this.setStatus({ kind: "dirty" });
       },
-      replaceText(text) {
+      async replaceText(text) {
         this.text = text;
         this.setStatus({ kind: "dirty" });
       },
+      async waitForPendingEdits() {},
       onExternalChange(handler) {
         this.externalHandlers.add(handler);
         return () => this.externalHandlers.delete(handler);
@@ -242,12 +244,9 @@ export function createFakeHost() {
   };
 
   const transferPort = {
-    async exportElef(workIds) {
-      const payload = workIds.map((workId) => {
-        const work = works.get(workId) ?? notFound("work");
-        return snapshot(work);
-      });
-      return new TextEncoder().encode(JSON.stringify({ fakeElef: 1, works: payload }));
+    async exportElef(workId) {
+      const work = works.get(workId) ?? notFound("work");
+      return new TextEncoder().encode(JSON.stringify({ fakeElef: 1, works: [snapshot(work)] }));
     },
     async importElef(bytes, workspaceId) {
       const payload = JSON.parse(new TextDecoder().decode(bytes));

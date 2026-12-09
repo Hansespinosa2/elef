@@ -48,6 +48,18 @@ class HostApiControllerTest < ActionDispatch::IntegrationTest
     assert_equal "---\ntheme: match\n---\n# Seeded\n", response.parsed_body["text"]
   end
 
+  test "rejects unknown work kinds on create and filtered index requests" do
+    assert_no_difference("Work.count") do
+      post "/api/host/works", params: { title: "Unknown", kind: "unknown" }, as: :json
+    end
+    assert_response :unprocessable_content
+    assert_equal "Choose a valid work kind.", response.parsed_body["error"]
+
+    get "/api/host/works", params: { kind: "unknown" }, as: :json
+    assert_response :unprocessable_content
+    assert_equal "Choose a valid work kind.", response.parsed_body["error"]
+  end
+
   test "destroy answers recomputed card notes for orphaned forks" do
     parent = Presentation.create!(title: "Note parent", source: "# Parent\n")
     child = parent.fork_as("inspiration")
@@ -151,7 +163,7 @@ class HostApiControllerTest < ActionDispatch::IntegrationTest
   test "invalid work packages return an unprocessable response" do
     post "/api/host/imports", params: { package: "not a ZIP archive" }, as: :json
 
-    assert_response :unprocessable_entity
+    assert_response :unprocessable_content
     assert_equal "This work package is invalid or exceeds import limits.", response.parsed_body["error"]
   end
 end

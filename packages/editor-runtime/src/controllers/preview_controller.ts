@@ -4,6 +4,32 @@ import { buildPreviewRequestBody } from "../lib/preview_request_body.js"
 import { scrollPreviewToSourceOffset } from "../lib/preview_autoscroll.js"
 import { markStage } from "../lib/stage_marks.js"
 import { attachCanvasScaling } from "@elef/client"
+import { PrintFreezeListeners, type PrintFreezeOptions } from "../lib/print_freeze.js"
+import { runtimeFetch } from "../lib/runtime_fetch.js"
+import type { EditorMap } from "@elef/work-model"
+
+interface PreviewPayload {
+  html?: string | null;
+  warnings?: unknown;
+  editor_map?: EditorMap | null;
+}
+
+interface ReadyPreviewPayload extends PreviewPayload {
+  html: string;
+}
+
+interface PendingProjection {
+  payload: ReadyPreviewPayload;
+  response: Response;
+  source: string;
+}
+
+interface PendingPreviewScroll {
+  left: number;
+  top: number;
+  restore: boolean;
+  autoscrollOffset: number | null;
+}
 
 const ART_WARNING_MESSAGES: Record<string, string> = Object.freeze({
   ART_NO_FIT: "Art does not fit the fixed slide. All authored content remains available.",
@@ -15,21 +41,57 @@ export default class extends Controller<HTMLElement> {
   static targets = ["container", "warnings", "status", "retry"]
   static values = { url: String, delay: { type: Number, default: 300 }, timeout: { type: Number, default: 8000 } }
 
+  declare active: boolean
+  declare requestFields: Array<(HTMLElement & { name: string; disabled: boolean; value: string }) | null>
+  declare timer: ReturnType<typeof setTimeout> | null
+  declare requestId: number
+  declare queuedRequestId: number | null
+  declare pendingProjection: PendingProjection | null
+  declare projectionFresh: boolean
+  declare serverWarnings: unknown[]
+  declare warningsTarget: HTMLElement
+  declare localWarnings: string[]
+  declare artWarnings: Map<Element, string>
+  declare artWarningObserver: MutationObserver | null
+  declare containerTarget: HTMLElement
+  declare focusoutHandler: EventListener
+  declare localPreviewError: EventListener
+  declare localPreviewRecovered: EventListener
+  declare artDiagnostic: EventListener
+  declare sourceEditHandler: EventListener
+  declare modeChangeScrollHandler: EventListener
+  declare previewUserScrollHandler: () => void
+  declare hasContainerTarget: boolean
+  declare canvasDetachers: Array<() => void>
+  declare cancelPendingPreviewScroll: (() => void) | null
+  declare delayValue: number
+  declare requestController: AbortController | null
+  declare urlValue: string
+  declare timeoutValue: number
+  declare hasRetryTarget: boolean
+  declare retryTarget: HTMLElement
+  declare hasStatusTarget: boolean
+  declare statusTarget: HTMLElement
+  declare pendingPreviewScroll: PendingPreviewScroll | null
+
   frozenForPrint = false
   pendingRefreshWhileFrozen = false
   pendingSourceEditScroll: { offset: number; source: string; cancelled: boolean } | null = null
-  private printUnfreezeCleanup: (() => void) | null = null
-  private printInteractionRecoveryCleanup: (() => void) | null = null
+  private readonly printFreezeListeners = new PrintFreezeListeners(
+    () => this.unfreezeForPrint(),
+    () => this.active,
+    () => this.frozenForPrint
+  )
 
   connect() {
     this.element.previewController = this
     this.frozenForPrint = false
     this.pendingRefreshWhileFrozen = false
     this.requestFields = [
-      this.element.querySelector(".editor-input-proxy"),
-      this.element.querySelector(".editor-title-input"),
-      this.element.querySelector("[data-appearance-target='theme']"),
-      this.element.querySelector("[data-appearance-target='typography']")
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>(".editor-input-proxy"),
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>(".editor-title-input"),
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>("[data-appearance-target='theme']"),
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>("[data-appearance-target='typography']")
     ]
     this.timer = null
     this.requestId = 0
@@ -112,7 +174,7 @@ export default class extends Controller<HTMLElement> {
     this.active = false
     this.unfreezeForPrint()
     this.cancelPendingPreviewScroll?.()
-    clearTimeout(this.timer)
+    if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
     this.abortActiveRequest()
     this.clearSlideScaling()
@@ -135,35 +197,16 @@ export default class extends Controller<HTMLElement> {
     if (this.element.previewController === this) delete this.element.previewController
   }
 
-  freezeForPrint(options: { armInteractionRecovery?: boolean } = {}): void {
+  freezeForPrint(options: PrintFreezeOptions = {}): void {
     this.unfreezeForPrint()
     if (!this.active) return
     this.frozenForPrint = true
     this.pendingRefreshWhileFrozen = false
-    if (typeof window === "undefined") return
-    const unfreeze = () => this.unfreezeForPrint()
-    window.addEventListener("afterprint", unfreeze, { once: true })
-    this.printUnfreezeCleanup = () => {
-      window.removeEventListener("afterprint", unfreeze)
-    }
-    if (options.armInteractionRecovery !== false) {
-      this.armPrintInteractionRecovery()
-    }
+    this.printFreezeListeners.arm(options)
   }
 
   armPrintInteractionRecovery(): void {
-    if (!this.active || !this.frozenForPrint || typeof window === "undefined") return
-    this.printInteractionRecoveryCleanup?.()
-    const unfreeze = () => this.unfreezeForPrint()
-    const interactionEvents = ["pointerdown", "keydown", "input", "focusin"] as const
-    interactionEvents.forEach((eventName) => {
-      window.addEventListener(eventName, unfreeze, { capture: true, once: true, passive: true })
-    })
-    this.printInteractionRecoveryCleanup = () => {
-      interactionEvents.forEach((eventName) => {
-        window.removeEventListener(eventName, unfreeze, { capture: true })
-      })
-    }
+    this.printFreezeListeners.armInteractionRecovery()
   }
 
   unfreezeForPrint(options: { replayPending?: boolean } = {}): void {
@@ -171,10 +214,7 @@ export default class extends Controller<HTMLElement> {
     const needsRefresh = this.pendingRefreshWhileFrozen
     this.frozenForPrint = false
     this.pendingRefreshWhileFrozen = false
-    this.printInteractionRecoveryCleanup?.()
-    this.printInteractionRecoveryCleanup = null
-    this.printUnfreezeCleanup?.()
-    this.printUnfreezeCleanup = null
+    this.printFreezeListeners.dispose()
     if (!wasFrozen || !this.active || options.replayPending === false) return
     if (needsRefresh) {
       this.schedule()
@@ -189,7 +229,7 @@ export default class extends Controller<HTMLElement> {
       this.projectionFresh = false
       return
     }
-    clearTimeout(this.timer)
+    if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
     this.pendingProjection = null
     const revision = ++this.requestId
@@ -217,7 +257,7 @@ export default class extends Controller<HTMLElement> {
       this.projectionFresh = false
       return
     }
-    clearTimeout(this.timer)
+    if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
     this.pendingProjection = null
     const revision = ++this.requestId
@@ -244,14 +284,14 @@ export default class extends Controller<HTMLElement> {
     let timedOut = false
     let timeout: ReturnType<typeof setTimeout> | undefined
     const body = buildPreviewRequestBody(this.requestFields)
-    body.set("revision", requestId)
+    body.set("revision", String(requestId))
     body.set("projection", "editor")
     const sourceFieldName = [...body.keys()].find((name) => name.endsWith("[source]"))
     const requestedSource = sourceFieldName ? body.get(sourceFieldName)?.toString() ?? "" : ""
 
     try {
       markStage("preview-fetch-start")
-      const request = fetch(this.urlValue, {
+      const request = runtimeFetch(this.application, this.urlValue, {
         method: "POST",
         headers: {
           Accept: "application/json",
@@ -259,7 +299,7 @@ export default class extends Controller<HTMLElement> {
         },
         signal: requestController.signal,
         body
-      }).then(async (response) => ({ response, payload: await response.json() }))
+      }).then(async (response) => ({ response, payload: await response.json() as PreviewPayload }))
       const timeoutFailure = new Promise<never>((_, reject) => {
         timeout = setTimeout(() => {
           timedOut = true
@@ -274,7 +314,7 @@ export default class extends Controller<HTMLElement> {
       if (!this.active || requestId !== this.requestId) return false
 
       this.renderWarnings(payload.warnings || [])
-      if (!response.ok || payload.html === null || payload.html === undefined) {
+      if (!response.ok || typeof payload.html !== "string") {
         // A source map only describes a projection when that projection was
         // installed. Keep the previous map paired with the last-good HTML.
         const unavailablePayload = { ...payload, editor_map: null }
@@ -292,15 +332,17 @@ export default class extends Controller<HTMLElement> {
         return
       }
 
+      const readyPayload: ReadyPreviewPayload = { ...payload, html: payload.html }
+
       if (this.isEditingProjection()) {
-        this.pendingProjection = { payload, response, source: requestedSource }
+        this.pendingProjection = { payload: readyPayload, response, source: requestedSource }
         this.hideRetry()
         this.setStatus("Preview ready — finish editing to update the visual structure.")
         return
       }
 
-      this.installProjection(payload, response, requestedSource)
-      return response.ok && payload.html !== null && payload.html !== undefined
+      this.installProjection(readyPayload, response, requestedSource)
+      return true
     } catch (error) {
       const failureName = error instanceof Error ? error.name : ""
       if (failureName === "AbortError" && !timedOut) return
@@ -404,7 +446,7 @@ export default class extends Controller<HTMLElement> {
 
     const hadPendingTimer = Boolean(this.timer)
     if (this.timer) {
-      clearTimeout(this.timer)
+      if (this.timer !== null) clearTimeout(this.timer)
       this.timer = null
     }
 
@@ -434,7 +476,7 @@ export default class extends Controller<HTMLElement> {
     return Boolean(this.containerTarget.childElementCount)
   }
 
-  installProjection(payload: any, response: any, source: any) {
+  installProjection(payload: ReadyPreviewPayload, response: Response, source: string) {
     if (this.frozenForPrint) {
       if (!this.sameSource(this.currentSource(), source)) {
         this.pendingRefreshWhileFrozen = true
@@ -580,10 +622,11 @@ export default class extends Controller<HTMLElement> {
     this.serverWarnings = Array.isArray(warnings) ? warnings : []
     const visibleWarnings = [...this.localWarnings, ...this.artWarnings.values(), ...this.serverWarnings]
     const list = this.warningsTarget.querySelector("ul")
+    if (!list) return
     list.replaceChildren()
-    visibleWarnings.forEach((warning: any) => {
+    visibleWarnings.forEach((warning: unknown) => {
       const item = document.createElement("li")
-      item.textContent = warning
+      item.textContent = String(warning)
       list.append(item)
     })
     this.warningsTarget.hidden = visibleWarnings.length === 0
