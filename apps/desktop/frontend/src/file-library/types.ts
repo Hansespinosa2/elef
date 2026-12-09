@@ -1,6 +1,7 @@
 import type {
   AuthoringRegistries,
   AuthoringRegistryTransport,
+  DesktopPrintRequest,
   ElefHost,
   GraphController,
   GraphData,
@@ -81,7 +82,7 @@ export interface DesktopFileLibrary {
   renameWorkFolder(id: string, name: string): Promise<WorkFolder>;
   exportElef(id: string): Promise<boolean>;
   exportPptx(id: string, input: { title: string; source: string }): Promise<boolean>;
-  printWork(): Promise<boolean>;
+  printWork(request?: DesktopPrintRequest): Promise<boolean>;
   exportDiagnostics(): Promise<boolean>;
   importElef(): Promise<ImportedWork | null>;
   importOpenedElef(): Promise<ImportedWork | null>;

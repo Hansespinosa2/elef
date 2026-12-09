@@ -141,26 +141,32 @@ Capability keys come from the `HostCapabilities` interface
   file-library transport, delivered through the native save dialog titled
   "Save PowerPoint"); the PDF option (both kinds) and File → Print…
   call `printCurrentWork`, which delivers through the native `print_work`
-  command (`apps/desktop/src-tauri/src/printing.rs`
-  → `WebviewWindow::print()` → the platform print dialog with its PDF
-  destination). Script `window.print()` is only the fallback: it is a
-  silent no-op in the desktop webviews on macOS and Linux, so it never
-  reached the platform pipeline there. Before printing, `printCurrentWork`
-  prepares through the shared print contract (`packages/client/src/features/
-  export/print.ts`): videos pause (as the web print-view controller does)
-  and a kind marker (`printing-document` / `printing-presentation`) selects
-  the matching web print geometry, so the PDF carries the Work preview only —
-  shell, Export menu, notices, and editor affordances stay out — with fixed
-  13.333 × 7.5 in presentation pages and fixed A4 document pages. The native
-  dialog fires no `afterprint` event, and the platform dialog (with its PDF
-  destination) outlives the resolve of the native print command, so the
-  markers intentionally stay once set: clearing them when the command
-  resolves renders the unmarked live editor shell into the PDF. Each
-  preparation clears every marker (`ALL_PRINT_MARKERS`) first, then adds
-  the current kind pair; markers are print-media-only, so keeping them is
-  screen-safe. The WebDriver harness resolves the command without
-  opening the dialog. The menu closes on activation, outside pointerdown
-  or click, and Escape.
+  command (`apps/desktop/src-tauri/src/printing.rs` and, on macOS,
+  `printing_macos.rs`). On macOS, `Export → PDF` opens the native save dialog
+  ("Save PDF") and writes directly through `WKWebView::printOperationWithPrintInfo:`
+  with a zero-margin `NSPrintInfo` (A4 portrait for documents, 13.333 × 7.5 in
+  landscape for presentations, backgrounds enabled), while `File → Print…` opens
+  the platform print dialog with the same configured `NSPrintInfo`; on other
+  platforms, `print_work` falls back to `WebviewWindow::print()`. Script
+  `window.print()` is only the fallback: it is a silent no-op in the desktop
+  webviews on macOS and Linux, so it never reached the platform pipeline there.
+  Before printing, `printCurrentWork` prepares through the shared print contract
+  (`packages/client/src/features/export/print.ts`): videos pause (as the web
+  print-view controller does) and a kind marker (`printing-document` /
+  `printing-presentation`) selects the matching web print geometry, so the PDF
+  carries the Work preview only — shell, Export menu, notices, and editor
+  affordances stay out — with fixed 13.333 × 7.5 in presentation pages and
+  fixed A4 document pages. The native dialog fires no `afterprint` event, and
+  the platform dialog (with its PDF destination) outlives the resolve of the
+  native print command, so the markers intentionally stay once set: clearing
+  them when the command resolves renders the unmarked live editor shell into
+  the PDF. Each preparation clears every marker (`ALL_PRINT_MARKERS`) first,
+  then adds the current kind pair; markers are print-media-only, so keeping
+  them is screen-safe. Under the WebDriver harness on macOS, `Export → PDF`
+  renders real WKWebView PDF bytes to `ELEF_E2E_PDF_EXPORT_PATH` (matching
+  `ELEF_E2E_PPTX_EXPORT_PATH`), while the dialog mode resolves without opening
+  a native sheet. The menu closes on activation, outside pointerdown or click,
+  and Escape.
 - Media resolution differs by necessity, bytes match by policy: the webview
   cannot fetch media (desktop CSP restricts `connect-src` to IPC), so the
   desktop `prepareMedia` seam resolves local `elefasset://` bytes through

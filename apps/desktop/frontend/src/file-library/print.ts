@@ -1,4 +1,13 @@
-import { ALL_PRINT_MARKERS, clearPrintPageSizeStyle, pausePrintVideos, printMarkerClasses, printWorkKindForSourceFile, syncPrintPageSizeStyle } from "@elef/client"
+import {
+  ALL_PRINT_MARKERS,
+  clearPrintPageSizeStyle,
+  pausePrintVideos,
+  printMarkerClasses,
+  printWorkKindForSourceFile,
+  suggestedPdfFilename,
+  syncPrintPageSizeStyle,
+} from "@elef/client"
+import type { DesktopPrintRequest, PrintDeliveryMode } from "@elef/client"
 import type { DesktopPreviewControllerHandle } from "./types.js"
 
 export const PRINT_RESOURCE_TIMEOUT_MS = 3000
@@ -199,13 +208,15 @@ export async function flushDesktopPreviewForPrint(
 
 export interface DesktopPrintOptions {
   sourceFile: string | undefined | null;
+  mode?: PrintDeliveryMode;
+  filename?: string;
   getPreview: () => HTMLElement | null;
   getPreviewController: () => DesktopPreviewControllerHandle | null | undefined;
   isStillActive: (preview?: HTMLElement | null, reader?: HTMLElement | null) => boolean;
   exitPresentation: () => Promise<void>;
   hasUnsavedChanges: () => boolean;
   flushSave: () => Promise<boolean>;
-  nativePrintWork: (() => Promise<boolean>) | null | undefined;
+  nativePrintWork: ((request: DesktopPrintRequest) => Promise<unknown> | unknown) | null | undefined;
   showNotice: (message: string, kind?: string) => void;
   settledTimeoutMs?: number;
 }
@@ -288,6 +299,7 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     // is safe; each preparation clears every marker first, then adds the
     // current kind pair, so switching work kinds leaves no stale marker.
     const printKind = printWorkKindForSourceFile(options.sourceFile)
+    const printMode: PrintDeliveryMode = options.mode === "dialog" ? "dialog" : "pdf"
     const printMarkers = printMarkerClasses(printKind)
     pausePrintVideos(preview)
     syncPrintPageSizeStyle(printKind)
@@ -320,9 +332,18 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     const nativePrintWork = typeof options.nativePrintWork === "function" ? options.nativePrintWork : null
     const printViaNative = nativePrintWork !== null
     if (nativePrintWork) {
-      await nativePrintWork()
-      documentPagesController?.armPrintInteractionRecovery?.()
-      frozenPreviewController?.armPrintInteractionRecovery?.()
+      const completed = await nativePrintWork({
+        kind: printKind,
+        mode: printMode,
+        filename: options.filename ?? suggestedPdfFilename(undefined, printKind),
+      })
+      if (completed === false) {
+        frozenPreviewController?.unfreezeForPrint?.()
+        documentPagesController?.unfreezeForPrint?.()
+      } else {
+        documentPagesController?.armPrintInteractionRecovery?.()
+        frozenPreviewController?.armPrintInteractionRecovery?.()
+      }
     } else {
       window.print()
       frozenPreviewController?.unfreezeForPrint?.()
@@ -332,7 +353,7 @@ export async function executeDesktopPrint(options: DesktopPrintOptions): Promise
     // it asserts this flag (native seam reached) instead of dialog pixels,
     // plus the marker set below (the render-time print state).
     if (typeof __ELEF_E2E__ !== "undefined" && __ELEF_E2E__) {
-      globalThis.__elefPrintResult = { native: printViaNative, kind: printKind }
+      globalThis.__elefPrintResult = { native: printViaNative, kind: printKind, mode: printMode }
     }
     return true
   } catch (error) {

@@ -4,7 +4,7 @@ import { createWorkOpenFlow, prepareWorkOpen } from "./work_open_flow.js"
 import { measurePaintedAction } from "./performance_measurement.js"
 import { createRequestGuard } from "./request_identity.js"
 import { createInertBlocker } from "../input_blocker.js"
-import { createWorkSession, createTitleSaveFlow, setupAppToolbar, CREATE_WORK_EVENT, chordDisplay, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, shortcutById } from "@elef/client"
+import { createWorkSession, createTitleSaveFlow, setupAppToolbar, CREATE_WORK_EVENT, chordDisplay, exportMenuOptionsFor, mountElef, mountExportMenu, mountNewWorkMenu, mountPresentation, parseLibraryRoute, printWorkKindForSourceFile, shortcutById, suggestedPdfFilename } from "@elef/client"
 import type {
   ElefShell,
   ExportMenuHandle,
@@ -14,6 +14,7 @@ import type {
   GraphNodeData,
   LibraryPaletteCommand,
   NoticeTone,
+  PrintDeliveryMode,
   SessionSnapshotNotification,
   SessionStatus,
   VimEditorBridge,
@@ -1265,7 +1266,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
 
   let isPrintingWork = false
 
-  async function printCurrentWork(): Promise<void> {
+  async function printCurrentWork(mode: PrintDeliveryMode = "pdf"): Promise<void> {
     if (isPrintingWork) return
     const targetWork = activeWorkFolder
     if (!targetWork || elements.workView.hidden) {
@@ -1282,15 +1283,18 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     }
     isPrintingWork = true
     try {
+      const printKind = printWorkKindForSourceFile(targetWork.source_file)
       await executeDesktopPrint({
         sourceFile: targetWork.source_file,
+        mode,
+        filename: suggestedPdfFilename(targetWork.name, printKind),
         getPreview: () => document.querySelector("#desktop-preview") as HTMLElement | null,
         getPreviewController: () => elements.editorForm.previewController,
         isStillActive: stillActiveWork,
         exitPresentation,
         hasUnsavedChanges,
         flushSave,
-        nativePrintWork: typeof fileLibrary.printWork === "function" ? () => fileLibrary.printWork() : null,
+        nativePrintWork: typeof fileLibrary.printWork === "function" ? (request) => fileLibrary.printWork(request) : null,
         showNotice,
       })
     } catch (error) {
@@ -1441,7 +1445,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         kind,
         editions: [{
           edition: "draft",
-          onPdf: () => printCurrentWork(),
+          onPdf: () => printCurrentWork("pdf"),
           onExportPptx: () => exportPptxCurrentWork(),
           pdfOptionId: "print-work",
           pptxOptionId: "export-pptx",
@@ -1507,7 +1511,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       return elements.aboutDialog.showModal()
     }
     if (action === "start-presentation") return startPresentation()
-    if (action === "print") return printCurrentWork()
+    if (action === "print") return printCurrentWork("dialog")
   }
 
   shellElement<HTMLElement>("#choose-library").addEventListener("click", () => void chooseLibrary())

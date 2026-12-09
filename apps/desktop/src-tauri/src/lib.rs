@@ -3,11 +3,13 @@ mod assets;
 mod atomic_export;
 mod diagnostics;
 mod dialogs;
-mod error;
+pub mod error;
 mod exports;
 mod library;
 mod menus;
-mod printing;
+pub mod printing;
+#[cfg(target_os = "macos")]
+pub mod printing_macos;
 mod protocol_path;
 mod python_runtime;
 mod remote_images;
