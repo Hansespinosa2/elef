@@ -2,11 +2,12 @@
 use local_store::DocumentGraphDocument;
 use local_store::diagnostics::{EventCode, EventResult};
 use local_store::{
-    FileEvent, MergeOutcome, OpenWorkFolder, RestoreOutcome, SaveResult, SnapshotInfo,
+    FileEvent, Library, MergeOutcome, OpenWorkFolder, RestoreOutcome, SaveResult, SnapshotInfo,
     SourceSnapshot, WorkFolderPreview, WorkFolderSummary,
 };
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State, ipc::Channel};
 use tauri_plugin_dialog::MessageDialogKind;
 
 use crate::diagnostics::{record_command_result, record_diagnostic};
@@ -43,6 +44,20 @@ pub(crate) enum SearchLibraryCommandResponse {
     LibraryChanged {
         library_generation: u64,
     },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchSourceStreamEvent {
+    chunk: String,
+    done: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct VersionedOpenWorkFolder {
+    #[serde(flatten)]
+    work_folder: OpenWorkFolder,
+    library_generation: u64,
 }
 
 impl SearchLibraryCommandResponse {
@@ -123,6 +138,65 @@ pub(crate) async fn search_library(
 }
 
 #[tauri::command]
+pub(crate) async fn stream_search_source(
+    state: State<'_, DesktopState>,
+    work_id: String,
+    fingerprint: String,
+    library_generation: u64,
+    on_chunk: Channel<SearchSourceStreamEvent>,
+) -> Result<(), CommandError> {
+    let (library, current_generation) = state.current_library_versioned()?;
+    if current_generation != library_generation {
+        return Err(CommandError::new(
+            "library_changed",
+            "The selected library changed during search.",
+            true,
+        ));
+    }
+    crate::error::run_blocking(move || {
+        let unchanged = library
+            .stream_search_source(&work_id, &fingerprint, |chunk| {
+                on_chunk
+                    .send(SearchSourceStreamEvent {
+                        chunk: chunk.to_owned(),
+                        done: false,
+                    })
+                    .map_err(|error| {
+                        local_store::CoreError::Io(std::io::Error::other(error.to_string()))
+                    })
+            })
+            .map_err(CommandError::from)?;
+        if !unchanged {
+            return Err(CommandError::new(
+                "library_changed",
+                "The Work changed during search.",
+                true,
+            ));
+        }
+        on_chunk
+            .send(SearchSourceStreamEvent {
+                chunk: String::new(),
+                done: true,
+            })
+            .map_err(|error| {
+                CommandError::from(local_store::CoreError::Io(std::io::Error::other(
+                    error.to_string(),
+                )))
+            })
+    })
+    .await?;
+    let (_, current_generation) = state.current_library_versioned()?;
+    if current_generation != library_generation {
+        return Err(CommandError::new(
+            "library_changed",
+            "The selected library changed during search.",
+            true,
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub(crate) async fn create_work_folder(
     state: State<'_, DesktopState>,
     name: String,
@@ -137,12 +211,30 @@ pub(crate) async fn open_work_folder(
     app: AppHandle,
     state: State<'_, DesktopState>,
     id: String,
-) -> Result<OpenWorkFolder, CommandError> {
-    let library = state.current_library()?;
-    let result = crate::error::run_blocking(move || {
+) -> Result<VersionedOpenWorkFolder, CommandError> {
+    let (library, library_generation) = state.current_library_versioned()?;
+    let work_folder = crate::error::run_blocking(move || {
         library.open_work_folder(&id).map_err(CommandError::from)
     })
     .await;
+    let result = match work_folder {
+        Ok(work_folder) => {
+            let (_, current_generation) = state.current_library_versioned()?;
+            if current_generation != library_generation {
+                Err(CommandError::new(
+                    "library_changed",
+                    "The selected library changed while opening this Work.",
+                    true,
+                ))
+            } else {
+                Ok(VersionedOpenWorkFolder {
+                    work_folder,
+                    library_generation,
+                })
+            }
+        }
+        Err(error) => Err(error),
+    };
     record_command_result(&app, EventCode::Open, &result);
     result
 }
@@ -189,7 +281,7 @@ pub(crate) async fn delete_work_folder(
     state: State<'_, DesktopState>,
     id: String,
 ) -> Result<DeleteResult, CommandError> {
-    let library = state.current_library()?;
+    let (library, library_generation) = state.current_library_versioned()?;
     let summary_library = library.clone();
     let summary_id = id.clone();
     let work_folder_name = crate::error::run_blocking(move || {
@@ -206,11 +298,37 @@ pub(crate) async fn delete_work_folder(
     if !confirmed {
         return Ok(DeleteResult { deleted: false });
     }
+    let blocking_app = app.clone();
     crate::error::run_blocking(move || {
-        library.delete_work_folder(&id)?;
-        Ok(DeleteResult { deleted: true })
+        let state = blocking_app.state::<DesktopState>();
+        delete_work_folder_from_snapshot(&state, &library, library_generation, &id)
     })
     .await
+}
+
+fn delete_work_folder_from_snapshot(
+    state: &DesktopState,
+    expected_library: &Arc<Library>,
+    expected_generation: u64,
+    id: &str,
+) -> Result<DeleteResult, CommandError> {
+    let _binding = state
+        .library_binding
+        .read()
+        .expect("library binding lock poisoned");
+    let active_library = state.current_library()?;
+    let active_generation = state
+        .library_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    if active_generation != expected_generation || !Arc::ptr_eq(&active_library, expected_library) {
+        return Err(CommandError::new(
+            "conflict",
+            "The selected library changed while deletion was waiting for confirmation.",
+            false,
+        ));
+    }
+    active_library.delete_work_folder(id)?;
+    Ok(DeleteResult { deleted: true })
 }
 
 #[tauri::command]
@@ -230,8 +348,9 @@ pub(crate) async fn save_source(
     id: String,
     source: String,
     base_hash: String,
+    library_generation: u64,
 ) -> Result<SaveResult, CommandError> {
-    let library = state.current_library()?;
+    let library = state.library_for_generation(library_generation)?;
     let result = crate::error::run_blocking(move || {
         library
             .save_source(&id, &source, &base_hash)
@@ -336,8 +455,10 @@ pub(crate) async fn merge_external_change(
 
 #[cfg(test)]
 mod tests {
-    use super::SearchLibraryCommandResponse;
+    use super::{SearchLibraryCommandResponse, delete_work_folder_from_snapshot};
+    use crate::state::DesktopState;
     use local_store::SearchLibraryResult;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn search_response_serializes_the_library_generation() {
@@ -363,5 +484,33 @@ mod tests {
 
         assert_eq!(value["status"], "library_changed");
         assert_eq!(value["libraryGeneration"], 10);
+    }
+
+    #[test]
+    fn deletion_revalidates_the_library_after_confirmation() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let first_root = temp.path().join("first-library");
+        let second_root = temp.path().join("second-library");
+        std::fs::create_dir(&first_root).unwrap();
+        std::fs::create_dir(&second_root).unwrap();
+        let state = DesktopState::default();
+        state.use_library(first_root).unwrap();
+        let original_library = state.current_library().unwrap();
+        let work = original_library
+            .create_work_folder("Work", "document")
+            .unwrap();
+        let original_generation = state.library_generation.load(Ordering::Acquire);
+
+        state.use_library(second_root).unwrap();
+        let error = delete_work_folder_from_snapshot(
+            &state,
+            &original_library,
+            original_generation,
+            &work.id,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, "conflict");
+        assert!(original_library.work_folder_summary(&work.id).is_ok());
     }
 }

@@ -34,6 +34,44 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     assert_equal "Related document", link.target_token
   end
 
+  test "backfill search projection excludes comment text and projects excerpts" do
+    work = Document.create!(
+      workspace: @workspace,
+      title: "Comment projection",
+      source: "# Visible heading\n\nVisible<!-- private needle -->Tail\n# <!-- hidden heading needle -->Public heading"
+    )
+
+    @migration.send(:backfill_derived_metadata_for, work)
+    work.reload
+
+    assert work.search_comment_projection_complete
+    assert_not_includes work.search_content, "private"
+    assert_not_includes work.search_headings_raw, "hidden heading needle"
+    assert_operator JSON.parse(work.search_source_removed_ranges).length, :>, 0
+    assert_empty WorkSearch.call("private needle", workspace: @workspace)
+    assert_empty WorkSearch.call("hidden heading needle", workspace: @workspace)
+
+    result = WorkSearch.call("visibletail", workspace: @workspace).sole
+    assert_includes result[:context].downcase, "visibletail"
+    assert_not_includes result[:context], "private"
+  end
+
+  test "backfill marks comment projection incomplete when source exceeds renderer bounds" do
+    work = Document.create!(workspace: @workspace, title: "Oversized comments", source: "small")
+    source = "# Public heading\n#{'x' * 40}<!-- hidden oversized needle -->"
+    Work.where(id: work.id).update_all(source: source)
+
+    stub_const(Source::JavascriptRenderer, :MAX_RENDER_BYTES, 32) do
+      @migration.send(:backfill_derived_metadata_for, work.reload)
+    end
+
+    work.reload
+    assert_not work.search_comment_projection_complete
+    assert_equal "", work.search_content
+    assert_equal "", work.search_headings_raw
+    assert_empty WorkSearch.call("hidden oversized needle", workspace: @workspace)
+  end
+
   test "document links restrict direct workspace deletion" do
     key = ActiveRecord::Base.connection.foreign_keys(:document_links)
       .find { |foreign_key| foreign_key.to_table == "workspaces" }
@@ -80,6 +118,24 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     @migration.send(:backfill_derived_metadata_for, work)
 
     assert_equal lock_version, work.reload.lock_version
+  end
+
+  test "PostgreSQL overflow postings use comment-projected content" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    work = Document.create!(
+      workspace: @workspace,
+      title: "Projected overflow content",
+      source: "ab<!-- removed -->cd"
+    )
+
+    stub_const(WorkSearchText, :MAX_NORMALIZED_SEARCH_BYTES, 2) do
+      @migration.send(:backfill_derived_metadata_for, work)
+      result = WorkSearch.call("abcd", workspace: @workspace).sole
+
+      assert_equal work.id, result[:id]
+      assert_equal "content", result[:matched_in]
+    end
   end
 
   test "derived metadata write fails closed if the source changed after it was read" do
@@ -247,7 +303,7 @@ class AddLargeLibrarySearchMetadataUpTest < ActiveSupport::TestCase
     current_source = "# Current\n\nRacedNeedle [[Fresh target]]"
     original_writer = migration.method(:write_derived_metadata)
     attempts = 0
-    migration.define_singleton_method(:write_derived_metadata) do |candidate, *arguments|
+    migration.define_singleton_method(:write_derived_metadata) do |candidate, *arguments, **keywords|
       if candidate.id == work.id
         attempts += 1
         if attempts == 1
@@ -257,7 +313,7 @@ class AddLargeLibrarySearchMetadataUpTest < ActiveSupport::TestCase
           )
         end
       end
-      original_writer.call(candidate, *arguments)
+      original_writer.call(candidate, *arguments, **keywords)
     end
 
     migration.up

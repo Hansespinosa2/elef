@@ -23,6 +23,30 @@ assert_active_line "$SCRIPT" "bin/rails db:migrate"
 assert_active_line "$SCRIPT" "wrong Rails environment"
 assert_active_line "$ROOT/apps/web/bin/dev" "bundle exec foreman"
 
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$DOCKER_ARGS_FILE"
+DOCKER
+chmod +x "$tmp/bin/docker"
+touch "$tmp/env"
+DOCKER_ARGS_FILE="$tmp/args" ELEF_DEVELOPMENT_ENV_FILE="$tmp/missing.env" \
+  "$SCRIPT" help >/dev/null
+DOCKER_ARGS_FILE="$tmp/args" ELEF_DEVELOPMENT_ENV_FILE="$tmp/env" \
+  PATH="$tmp/bin:$PATH" "$SCRIPT" logs
+docker_args=()
+while IFS= read -r docker_arg; do
+  docker_args+=("$docker_arg")
+done < "$tmp/args"
+docker_arg_count="${#docker_args[@]}"
+[[ "${docker_args[$((docker_arg_count - 2))]}" == "logs" && "${docker_args[$((docker_arg_count - 1))]}" == "--follow" ]]
+if grep -Fxq '' "$tmp/args"; then
+  echo "development instance logs passed an empty Docker argument" >&2
+  exit 1
+fi
+
 assert_active_line_rejects_comments
 
 echo "development instance checks passed"

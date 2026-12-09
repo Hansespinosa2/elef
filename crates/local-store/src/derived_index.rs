@@ -214,10 +214,19 @@ struct CachedValue<T> {
 
 #[derive(Clone)]
 pub(crate) struct SearchFields {
+    /// Comment-projected Markdown retained only for bounded, in-memory
+    /// excerpts. `source_bytes` validates against the authoritative file even
+    /// when the projection removes bytes.
     pub(crate) source: Arc<str>,
+    pub(crate) source_bytes: u64,
     pub(crate) normalized_source: Arc<str>,
     pub(crate) source_overflow: bool,
     pub(crate) source_offsets: Arc<Vec<(u64, u64)>>,
+    /// Removed ranges in original UTF-8 byte offsets, for bounded disk reads.
+    pub(crate) source_removed_ranges: Arc<Vec<(u64, u64)>>,
+    /// False for an unavailable or malformed worker projection. Such a value
+    /// is safe to use as title-only output but must not poison the path cache.
+    pub(crate) source_projection_complete: bool,
     pub(crate) aliases: Arc<str>,
     pub(crate) normalized_aliases: Arc<str>,
     pub(crate) aliases_overflow: bool,
@@ -236,6 +245,7 @@ impl SearchFields {
             .len()
             .saturating_add(self.normalized_source.len())
             .saturating_add(self.source_offsets.len().saturating_mul(16))
+            .saturating_add(self.source_removed_ranges.len().saturating_mul(16))
             .saturating_add(self.aliases.len())
             .saturating_add(self.normalized_aliases.len())
             .saturating_add(self.headings.len())
@@ -252,15 +262,42 @@ pub(crate) fn build_search_fields(
     heading_checkpoints: &[crate::types::SearchHeadingOffsetCheckpoint],
     aliases: &[String],
 ) -> SearchFields {
+    build_search_fields_with_projection(
+        source,
+        heading_text,
+        heading_checkpoints,
+        aliases,
+        &[],
+        true,
+    )
+}
+
+pub(crate) fn build_search_fields_with_projection(
+    source: String,
+    heading_text: &str,
+    heading_checkpoints: &[crate::types::SearchHeadingOffsetCheckpoint],
+    aliases: &[String],
+    removed_ranges: &[crate::types::SearchSourceRange],
+    projection_complete: bool,
+) -> SearchFields {
+    let source_bytes = source.len() as u64;
+    if !projection_complete {
+        return empty_search_fields(source_bytes);
+    }
+    let Some(source_removed_ranges) = codepoint_ranges_to_bytes(&source, removed_ranges) else {
+        return empty_search_fields(source_bytes);
+    };
+    let projected_source = remove_source_ranges(&source, &source_removed_ranges);
     let headings = heading_text.to_owned();
     let aliases = aliases.join(" ");
     let (normalized_source, source_overflow) =
-        normalize_search_text_bounded(&source, MAX_NORMALIZED_SEARCH_BYTES);
+        normalize_search_text_bounded(&projected_source, MAX_NORMALIZED_SEARCH_BYTES);
     let source_offsets = if source_overflow {
         vec![(0, 0)]
     } else {
-        build_search_source_offsets(&source)
+        build_search_source_offsets_with_ranges(&source, &source_removed_ranges)
     };
+    drop(source);
     let (normalized_aliases, aliases_overflow) =
         normalize_search_text_bounded(&aliases, MAX_NORMALIZED_SEARCH_BYTES);
     let (normalized_headings, headings_overflow) =
@@ -268,13 +305,16 @@ pub(crate) fn build_search_fields(
     let heading_text_offsets = if headings_overflow {
         vec![(0, 0)]
     } else {
-        build_heading_text_offsets(source.len() as u64, &headings, heading_checkpoints)
+        build_heading_text_offsets(source_bytes, &headings, heading_checkpoints)
     };
     SearchFields {
-        source: Arc::from(source),
+        source: Arc::from(projected_source),
+        source_bytes,
         normalized_source: Arc::from(normalized_source),
         source_overflow,
         source_offsets: Arc::new(source_offsets),
+        source_removed_ranges: Arc::new(source_removed_ranges),
+        source_projection_complete: true,
         aliases: Arc::from(aliases),
         normalized_aliases: Arc::from(normalized_aliases),
         aliases_overflow,
@@ -283,6 +323,94 @@ pub(crate) fn build_search_fields(
         headings_overflow,
         heading_text_offsets: Arc::new(heading_text_offsets),
     }
+}
+
+fn empty_search_fields(source_bytes: u64) -> SearchFields {
+    SearchFields {
+        source: Arc::from(""),
+        source_bytes,
+        normalized_source: Arc::from(""),
+        source_overflow: false,
+        source_offsets: Arc::new(vec![(0, 0)]),
+        source_removed_ranges: Arc::new(Vec::new()),
+        source_projection_complete: false,
+        aliases: Arc::from(""),
+        normalized_aliases: Arc::from(""),
+        aliases_overflow: false,
+        headings: Arc::from(""),
+        normalized_headings: Arc::from(""),
+        headings_overflow: false,
+        heading_text_offsets: Arc::new(vec![(0, 0)]),
+    }
+}
+
+fn codepoint_ranges_to_bytes(
+    source: &str,
+    ranges: &[crate::types::SearchSourceRange],
+) -> Option<Vec<(u64, u64)>> {
+    let mut previous_end = 0_u64;
+    for range in ranges {
+        if range.from >= range.to || range.from < previous_end {
+            return None;
+        }
+        previous_end = range.to;
+    }
+    let mut byte_ranges = Vec::with_capacity(ranges.len());
+    let mut range_index = 0usize;
+    let mut from_byte = None;
+    let mut codepoint_offset = 0_u64;
+    for (byte_offset, _) in source.char_indices() {
+        while let Some(range) = ranges.get(range_index) {
+            if codepoint_offset == range.from {
+                from_byte = Some(byte_offset as u64);
+            }
+            if codepoint_offset == range.to {
+                byte_ranges.push((from_byte.take()?, byte_offset as u64));
+                range_index += 1;
+                continue;
+            }
+            break;
+        }
+        codepoint_offset += 1;
+    }
+    while let Some(range) = ranges.get(range_index) {
+        if codepoint_offset == range.from {
+            from_byte = Some(source.len() as u64);
+        }
+        if codepoint_offset != range.to {
+            return None;
+        }
+        byte_ranges.push((from_byte.take()?, source.len() as u64));
+        range_index += 1;
+    }
+    (range_index == ranges.len()).then_some(byte_ranges)
+}
+
+fn remove_source_ranges(source: &str, ranges: &[(u64, u64)]) -> String {
+    if ranges.is_empty() {
+        return source.to_owned();
+    }
+    let mut projected = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (from, to) in ranges {
+        let Ok(from) = usize::try_from(*from) else {
+            continue;
+        };
+        let Ok(to) = usize::try_from(*to) else {
+            continue;
+        };
+        if from < cursor
+            || to > source.len()
+            || !source.is_char_boundary(from)
+            || !source.is_char_boundary(to)
+        {
+            continue;
+        }
+        projected.push_str(&source[cursor..from]);
+        cursor = to;
+    }
+    projected.push_str(&source[cursor..]);
+    projected
 }
 
 fn build_heading_text_offsets(
@@ -385,18 +513,34 @@ fn consume_normalized_search_character(character: char, count: &mut u64, pending
 /// Sparse checkpoints from normalized codepoint positions to source bytes.
 /// They are derived from Markdown and persisted only in the disposable SQLite
 /// search index so result excerpts can read a small range from disk.
-fn build_search_source_offsets(source: &str) -> Vec<(u64, u64)> {
+fn build_search_source_offsets_with_ranges(
+    source: &str,
+    removed_ranges: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
     use unicode_normalization::UnicodeNormalization as _;
 
     let mut offsets = vec![(0, 0)];
     let mut normalized_count = 0_u64;
     let mut pending_space = false;
     let mut next_checkpoint = SEARCH_SOURCE_OFFSET_STRIDE_BYTES;
+    let mut range_index = 0usize;
     for (byte_offset, character) in source.char_indices() {
         let byte_offset = byte_offset as u64;
         while byte_offset >= next_checkpoint {
             offsets.push((normalized_count, byte_offset));
             next_checkpoint = next_checkpoint.saturating_add(SEARCH_SOURCE_OFFSET_STRIDE_BYTES);
+        }
+        while removed_ranges
+            .get(range_index)
+            .is_some_and(|(_, to)| *to <= byte_offset)
+        {
+            range_index += 1;
+        }
+        if removed_ranges
+            .get(range_index)
+            .is_some_and(|(from, to)| *from <= byte_offset && byte_offset < *to)
+        {
+            continue;
         }
         for compatible in std::iter::once(character).nfkd() {
             if unicode_normalization::char::is_combining_mark(compatible) {
@@ -1391,6 +1535,44 @@ mod tests {
     }
 
     #[test]
+    fn search_projection_removes_comments_and_incomplete_projection_is_title_only() {
+        let source = "before😀<!-- hidden-search-needle -->after";
+        let start = source.find("<!--").unwrap();
+        let end = source.find("-->").unwrap() + 3;
+        let from = source[..start].chars().count() as u64;
+        let to = source[..end].chars().count() as u64;
+        let fields = build_search_fields_with_projection(
+            source.to_owned(),
+            "# visible heading",
+            &[],
+            &["visible alias".to_owned()],
+            &[crate::types::SearchSourceRange { from, to }],
+            true,
+        );
+
+        assert_eq!(fields.source.as_ref(), "before😀after");
+        assert!(!fields.normalized_source.contains("hidden-search-needle"));
+        assert_eq!(
+            fields.source_removed_ranges.as_ref(),
+            &[(start as u64, end as u64)]
+        );
+        assert_eq!(fields.source_bytes, source.len() as u64);
+
+        let incomplete = build_search_fields_with_projection(
+            source.to_owned(),
+            "# hidden heading",
+            &[],
+            &["hidden alias".to_owned()],
+            &[],
+            false,
+        );
+        assert!(incomplete.source.is_empty());
+        assert!(incomplete.normalized_source.is_empty());
+        assert!(incomplete.headings.is_empty());
+        assert!(incomplete.aliases.is_empty());
+    }
+
+    #[test]
     fn multi_clause_overflow_scan_streams_each_source_window_once() {
         let clauses = (0..16)
             .map(|index| format!("suffixneedle{index:02}"))
@@ -1693,9 +1875,12 @@ mod tests {
             key.clone(),
             SearchFields {
                 source: Arc::from("source"),
+                source_bytes: 6,
                 normalized_source: Arc::from("source"),
                 source_overflow: false,
                 source_offsets: Arc::new(vec![(0, 0)]),
+                source_removed_ranges: Arc::new(Vec::new()),
+                source_projection_complete: true,
                 aliases: Arc::from(""),
                 normalized_aliases: Arc::from(""),
                 aliases_overflow: false,

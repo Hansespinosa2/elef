@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { analyzeArtList, resolveArtBindings } from "../src/index.js"
+import { analyzeArtList, resolveArtBindings } from "./support/markdown.js"
 
 interface BindingCase {
   id: string

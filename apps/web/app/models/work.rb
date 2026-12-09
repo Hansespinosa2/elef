@@ -28,6 +28,7 @@ class Work < ApplicationRecord
   before_validation :derive_title, if: -> { title.blank? }
   before_validation :ensure_workspace
   before_validation :ensure_created_at
+  before_save :record_document_alias, if: :persisted_document_title_changed?
   before_save :materialize_preview_metadata, if: :preview_source_changed?
   before_save :materialize_search_fields, if: :search_source_changed?
   after_create :ensure_kind_details
@@ -35,7 +36,6 @@ class Work < ApplicationRecord
   after_create :persist_pending_lineage
   after_create :record_document_alias
   after_create :materialize_lineage_card_media_path
-  after_update :record_document_alias, if: :saved_change_to_title?
   after_save :refresh_search_vectors, if: :search_index_changed?
   after_save :sync_search_short_grams, if: -> {
     search_index_changed? || saved_change_to_source? || saved_change_to_search_aliases_raw?
@@ -255,10 +255,28 @@ class Work < ApplicationRecord
       portable_aliases = Source::Document.portable_document_link_metadata(expected_source)[:aliases]
       aliases = (portable_aliases + document_aliases.order(:created_at, :id).pluck(:alias_name))
         .map(&:to_s).map(&:strip).reject(&:blank?).uniq
+      visible_values = project_search_markdown_values([expected_title] + aliases)
+      visible_title = visible_values.shift.to_s
+      aliases = visible_values.map(&:strip).reject(&:blank?).uniq
       raw_aliases = JSON.generate(aliases)
-      normalized, aliases_overflow = WorkSearchText.normalize_with_limit(([expected_title] + aliases).join(" "))
+      normalized, aliases_overflow = WorkSearchText.normalize_with_limit(([visible_title] + aliases).join(" "))
       expected_overflow_mask = self[:search_overflow_mask].to_i
       overflow_mask = (expected_overflow_mask & ~2) | (aliases_overflow ? 2 : 0)
+      if expected_aliases_raw == raw_aliases && self[:search_aliases].to_s == normalized &&
+          expected_overflow_mask == overflow_mask
+        unchanged = Work.where(
+          id: id,
+          source: expected_source,
+          title: expected_title,
+          search_aliases_raw: expected_aliases_raw,
+          search_aliases: normalized,
+          search_overflow_mask: expected_overflow_mask,
+          search_alias_version: expected_search_alias_version,
+          lock_version: expected_lock_version
+        ).exists?
+        return true if unchanged
+      end
+
       updated = Work.transaction do
         count = Work.where(
           id: id,
@@ -562,6 +580,10 @@ class Work < ApplicationRecord
     new_record? || will_save_change_to_source? || will_save_change_to_title? || will_save_change_to_kind?
   end
 
+  def persisted_document_title_changed?
+    persisted? && document? && will_save_change_to_title?
+  end
+
   def preview_source_changed?
     new_record? || will_save_change_to_source? || will_save_change_to_kind?
   end
@@ -613,13 +635,13 @@ class Work < ApplicationRecord
   def full_search_overflow_field(field)
     case field
     when "search_title"
-      title.to_s
+      @materialized_search_title || project_search_markdown_values([title]).first.to_s
     when "search_aliases"
-      document? ? ([title] + Array(JSON.parse(self[:search_aliases_raw].presence || "[]"))).join(" ") : ""
+      document? ? ([@materialized_search_title || project_search_markdown_values([title]).first.to_s] + Array(JSON.parse(self[:search_aliases_raw].presence || "[]"))).join(" ") : ""
     when "search_headings"
       self[:search_headings_raw].to_s
     when "search_content"
-      source.to_s
+      @materialized_search_content || source.to_s
     end
   end
 
@@ -629,7 +651,7 @@ class Work < ApplicationRecord
         work_id: id,
         lock_version: lock_version,
         overflow_mask: self[:search_overflow_mask],
-        source: source,
+        source: @materialized_search_content || source,
         headings: self[:search_headings_raw]
       )
     else
@@ -650,6 +672,7 @@ class Work < ApplicationRecord
 
   def materialize_search_fields
     lock_current_search_alias_snapshot if persisted? && has_attribute?(:search_alias_version)
+    previous_search_aliases_raw = self[:search_aliases_raw]
 
     source_metadata_changed = new_record? || will_save_change_to_source? || will_save_change_to_kind?
     raw_headings = if source_metadata_changed
@@ -664,24 +687,42 @@ class Work < ApplicationRecord
 
       (Array(@materialized_search_aliases) + document_aliases.order(:created_at, :id).pluck(:alias_name)).map(&:to_s).map(&:strip).reject(&:blank?).uniq
     else
-      JSON.parse(self[:search_aliases_raw].presence || "[]")
+      aliases = JSON.parse(self[:search_aliases_raw].presence || "[]")
+      if document? && will_save_change_to_title?
+        aliases = (aliases + document_aliases.order(:created_at, :id).pluck(:alias_name))
+          .map(&:to_s).map(&:strip).reject(&:blank?).uniq
+      end
+      aliases
     end
-    self.search_title, title_overflow = WorkSearchText.normalize_with_limit(title)
-    self.search_sort_title = WorkSearchText.lowercase_unicode(title.to_s)
+    visible_values = project_search_markdown_values([title] + (document? ? raw_aliases : []))
+    @materialized_search_title = visible_values.shift.to_s
+    raw_aliases = visible_values.map(&:strip).reject(&:blank?).uniq if document?
+    self.search_title, title_overflow = WorkSearchText.normalize_with_limit(@materialized_search_title)
+    self.search_title_display = @materialized_search_title if has_attribute?(:search_title_display)
+    self.search_sort_title = WorkSearchText.lowercase_unicode(@materialized_search_title)
     if source_metadata_changed
       self.search_headings, headings_overflow = WorkSearchText.normalize_with_limit(raw_headings)
       self.search_headings_raw = raw_headings
       self.search_heading_offsets = headings_overflow ? "[]" : WorkSearchText.source_offsets(raw_headings)
-      self.search_content, content_overflow = WorkSearchText.normalize_with_limit(source)
-      self.search_offsets = content_overflow ? "[]" : WorkSearchText.source_offsets(source)
+      removed_ranges = Array(@materialized_search_comment_ranges)
+      projection_complete = @materialized_search_comment_projection_complete != false
+      @materialized_search_content = projection_complete ? source_without_removed_ranges(source.to_s, removed_ranges) : ""
+      self.search_content, content_overflow = WorkSearchText.normalize_with_limit(@materialized_search_content)
+      self.search_offsets = content_overflow ? "[]" :
+        (projection_complete ? WorkSearchText.source_offsets_with_removed_ranges(@materialized_search_content, removed_ranges) : "[]")
       self.search_source_bytes = source.to_s.bytesize if has_attribute?(:search_source_bytes)
+      self.search_source_removed_ranges = JSON.generate(projection_complete ? removed_ranges : []) if has_attribute?(:search_source_removed_ranges)
+      self.search_comment_projection_complete = projection_complete if has_attribute?(:search_comment_projection_complete)
     else
       current_overflow = self[:search_overflow_mask].to_i
       headings_overflow = (current_overflow & 4).positive?
       content_overflow = (current_overflow & 8).positive?
     end
     self.search_aliases_raw = JSON.generate(document? ? raw_aliases : [])
-    aliases = document? ? ([title] + raw_aliases).join(" ") : ""
+    if persisted? && previous_search_aliases_raw.to_s != self[:search_aliases_raw].to_s
+      self.search_alias_version = self[:search_alias_version].to_i + 1
+    end
+    aliases = document? ? ([@materialized_search_title] + raw_aliases).join(" ") : ""
     self.search_aliases, aliases_overflow = WorkSearchText.normalize_with_limit(aliases)
     self.search_overflow_mask = (title_overflow ? 1 : 0) | (aliases_overflow ? 2 : 0) |
       (headings_overflow ? 4 : 0) | (content_overflow ? 8 : 0)
@@ -701,12 +742,21 @@ class Work < ApplicationRecord
       media_base_url: WorkAssets.asset_base_path(self)
     )
     @materialized_search_source = source.to_s
+    @materialized_search_comment_projection_complete = if source_within_renderer_limit
+      metadata[:searchCommentProjectionComplete] != false
+    else
+      !source.to_s.include?("<!--")
+    end
     @materialized_search_headings = search_headings_for_materialization(
       source.to_s,
       source_within_renderer_limit,
       metadata.fetch(:searchHeadings)
     )
-    @materialized_search_aliases = if source_within_renderer_limit
+    @materialized_search_headings = "" unless @materialized_search_comment_projection_complete
+    @materialized_search_comment_ranges = @materialized_search_comment_projection_complete ? Array(metadata[:searchSourceRemovedRanges]) : []
+    @materialized_search_aliases = if !@materialized_search_comment_projection_complete
+      []
+    elsif source_within_renderer_limit
       Array(metadata.fetch(:searchAliases))
     else
       Source::Document.portable_document_link_metadata(source.to_s)[:aliases]
@@ -731,8 +781,11 @@ class Work < ApplicationRecord
     # neither reuse stale links nor retry a failing renderer for every view.
     Rails.logger.warn("Could not refresh derived metadata for Work #{id || 'new'}: #{error.class}: #{error.message}")
     @materialized_search_source = source.to_s
+    @materialized_search_comment_projection_complete = !source.to_s.include?("<!--")
     @materialized_search_headings = begin
-      if source_within_renderer_limit
+      if !@materialized_search_comment_projection_complete
+        ""
+      elsif source_within_renderer_limit
         Source::JavascriptRenderer.search_headings(source.to_s, mode: kind.to_s)
       else
         WorkSearchText.search_headings(source.to_s)
@@ -741,10 +794,11 @@ class Work < ApplicationRecord
       ""
     end
     @materialized_search_aliases = begin
-      Source::Document.portable_document_link_metadata(source.to_s)[:aliases]
+      @materialized_search_comment_projection_complete ? Source::Document.portable_document_link_metadata(source.to_s)[:aliases] : []
     rescue StandardError
       []
     end
+    @materialized_search_comment_ranges = []
     link_tokens = fallback_document_link_tokens
     clear_materialized_preview_metadata
     self.document_link_tokens = JSON.generate(link_tokens)
@@ -758,6 +812,33 @@ class Work < ApplicationRecord
     return renderer_headings.to_s if source_within_renderer_limit
 
     WorkSearchText.search_headings(source)
+  end
+
+  def project_search_markdown_values(values)
+    Source::JavascriptRenderer.omit_markdown_comments_many(Array(values).map(&:to_s))
+  rescue StandardError => error
+    Rails.logger.warn("Could not project Markdown search metadata for Work #{id || 'new'}: #{error.class}: #{error.message}")
+    Array(values).map do |value|
+      text = value.to_s
+      text.include?("<!--") ? "" : text
+    end
+  end
+
+  def source_without_removed_ranges(value, ranges)
+    return value if ranges.empty?
+
+    parts = []
+    cursor = 0
+    ranges.each do |range|
+      from = (range[:from] || range["from"]).to_i
+      to = (range[:to] || range["to"]).to_i
+      next if from < cursor || to <= from
+
+      parts << value[cursor...from].to_s
+      cursor = [to, value.length].min
+    end
+    parts << value[cursor..].to_s
+    parts.join
   end
 
   def refresh_search_vectors(fields = search_changed_fields)

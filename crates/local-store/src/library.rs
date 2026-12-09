@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use crate::asset_hash_index::AssetHashIndex;
 use crate::consts::{MAX_ASSET_BYTES, MAX_SEARCH_SOURCE_BYTES};
-use crate::derived_index::{DerivedIndex, FileMetadataKey, SearchFields, build_search_fields};
+use crate::derived_index::{DerivedIndex, FileMetadataKey, SearchFields};
 use crate::io::{file_name, system_time_ms};
 use crate::io::{read_regular_file_limited, sha256};
 use crate::search_index::SearchIndex;
-use crate::types::{CoreError, WorkFolderRecord, WorkFolderSummary};
+use crate::types::{CoreError, SearchWorkMetadata, WorkFolderRecord, WorkFolderSummary};
 use crate::watch::WatchState;
 use crate::work_folders::{name_warnings, normalized_name};
 
@@ -165,36 +165,24 @@ impl Library {
         )))
     }
 
-    pub(crate) fn cached_search_fields_for_fingerprint(
+    pub(crate) fn cached_search_fields_for_metadata(
         &self,
         path: &Path,
-        heading_text: &str,
-        heading_checkpoints: &[crate::types::SearchHeadingOffsetCheckpoint],
-        aliases: &[String],
-        expected_fingerprint: &str,
+        metadata: &SearchWorkMetadata,
     ) -> Result<Option<(SearchFields, FileMetadataKey)>, CoreError> {
-        self.calculate_search_fields(
-            path,
-            heading_text,
-            heading_checkpoints,
-            aliases,
-            Some(expected_fingerprint),
-        )
+        self.calculate_search_fields(path, metadata)
     }
 
     fn calculate_search_fields(
         &self,
         path: &Path,
-        heading_text: &str,
-        heading_checkpoints: &[crate::types::SearchHeadingOffsetCheckpoint],
-        aliases: &[String],
-        expected_fingerprint: Option<&str>,
+        metadata: &SearchWorkMetadata,
     ) -> Result<Option<(SearchFields, FileMetadataKey)>, CoreError> {
         for _ in 0..2 {
             let key = FileMetadataKey::read(path)?;
-            if expected_fingerprint.is_some_and(|expected| {
-                serde_json::to_string(&key).is_ok_and(|fingerprint| fingerprint != expected)
-            }) {
+            if serde_json::to_string(&key)
+                .is_ok_and(|fingerprint| fingerprint != metadata.fingerprint)
+            {
                 return Ok(None);
             }
             if let Some(fields) = self.derived_index.cached_search_fields(&key) {
@@ -202,7 +190,14 @@ impl Library {
             }
             let bytes = read_regular_file_limited(path, MAX_SEARCH_SOURCE_BYTES)?;
             let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;
-            let fields = build_search_fields(source, heading_text, heading_checkpoints, aliases);
+            let fields = crate::derived_index::build_search_fields_with_projection(
+                source,
+                &metadata.heading_text,
+                &metadata.heading_checkpoints,
+                &metadata.aliases,
+                &metadata.source_removed_ranges,
+                metadata.comment_projection_complete,
+            );
             #[cfg(test)]
             if let Some(hook) = self
                 .search_fields_after_read_hook
@@ -213,13 +208,14 @@ impl Library {
                 hook();
             }
             let current_key = FileMetadataKey::read(path)?;
-            let fingerprint_matches = expected_fingerprint.is_none_or(|expected| {
-                serde_json::to_string(&current_key).is_ok_and(|fingerprint| fingerprint == expected)
-            });
-            if key == current_key && fields.source.len() as u64 == key.size && fingerprint_matches {
+            let fingerprint_matches = serde_json::to_string(&current_key)
+                .is_ok_and(|fingerprint| fingerprint == metadata.fingerprint);
+            if key == current_key && fields.source_bytes == key.size && fingerprint_matches {
                 let result = fields.clone();
-                self.derived_index
-                    .cache_search_fields(key.clone(), fields.clone());
+                if fields.source_projection_complete {
+                    self.derived_index
+                        .cache_search_fields(key.clone(), fields.clone());
+                }
                 return Ok(Some((result, current_key)));
             }
             if !fingerprint_matches {
@@ -460,6 +456,61 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_comment_projection_does_not_poison_the_search_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let path = root.path().join("document.md");
+        let source = "Visible<!-- private -->Tail";
+        std::fs::write(&path, source).unwrap();
+        let key = FileMetadataKey::read(&path).unwrap();
+        let fingerprint = serde_json::to_string(&key).unwrap();
+
+        let incomplete = library
+            .cached_search_fields_for_metadata(
+                &path,
+                &SearchWorkMetadata {
+                    work_id: "test-work".into(),
+                    fingerprint: fingerprint.clone(),
+                    heading_text: "# Visible heading".into(),
+                    heading_checkpoints: Vec::new(),
+                    source_removed_ranges: Vec::new(),
+                    comment_projection_complete: false,
+                    aliases: Vec::new(),
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(incomplete.source.is_empty());
+
+        let start = source.find("<!--").unwrap();
+        let end = source.find("-->").unwrap() + 3;
+        let ranges = [crate::types::SearchSourceRange {
+            from: source[..start].chars().count() as u64,
+            to: source[..end].chars().count() as u64,
+        }];
+        let complete = library
+            .cached_search_fields_for_metadata(
+                &path,
+                &SearchWorkMetadata {
+                    work_id: "test-work".into(),
+                    fingerprint,
+                    heading_text: "# Visible heading".into(),
+                    heading_checkpoints: Vec::new(),
+                    source_removed_ranges: ranges.to_vec(),
+                    comment_projection_complete: true,
+                    aliases: Vec::new(),
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .0;
+
+        assert_eq!(complete.source.as_ref(), "VisibleTail");
+        assert!(complete.source_projection_complete);
+    }
 
     #[test]
     fn per_work_locks_keep_active_ids_and_bound_idle_ids() {

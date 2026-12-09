@@ -15,7 +15,7 @@ import { createDesktopUpdateRuntime } from "#desktop/update-runtime"
 import { presentationEditorRuntime, registerEditorRuntime } from "#desktop/editor-runtime"
 import { documentGraphRuntime } from "#desktop/document-graph-runtime"
 import { desktopFeatureFlags, desktopFeatures, desktopProfile } from "./desktop-profile.js"
-import { createTauriHost } from "./tauri-host.js"
+import { createTauriHost, installDesktopZoom } from "./tauri-host.js"
 import { createTauriAuthoringTransport } from "./tauri-authoring-transport.js"
 import builtInRegistry from "../../../../apps/web/app/javascript/data/default_authoring_registry.json"
 import { mergeAuthoringRegistryEntries, startFileLibraryApplication } from "@elef/editor-runtime"
@@ -29,7 +29,7 @@ const diagnosticFailures = createDiagnosticFailures(invoke)
 const nativeFetch = globalThis.fetch.bind(globalThis)
 globalThis.__ELEF_PYTHON_RUNTIME_BASE__ = "elefpython://localhost/"
 installDesktopDropGuard()
-
+void installDesktopZoom(window)
 startFileLibraryApplication({
   fileLibrary,
   profile: desktopProfile,

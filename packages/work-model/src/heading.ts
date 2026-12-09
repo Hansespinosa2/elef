@@ -1,3 +1,6 @@
+import { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
+import { initialFrontMatter } from "./style_vocab.js"
+
 // First-h1 extraction shared by every host. This lives outside the document
 // link/graph slices on purpose: the desktop Stable profile excludes those
 // modules from its bundle (OQ-A4), but host code such as the Tauri title
@@ -12,19 +15,16 @@ interface CodeFence {
 
 export function extractFirstMarkdownHeading(source: string = ""): string | null {
   if (typeof source !== "string") return null
-  const lines = source.split(/\r\n?|\n/)
-  let firstBodyLine = 0
-
-  if (lines[0]?.replace(/^\uFEFF/, "").trimEnd() === "---") {
-    const closingLine = lines.findIndex((line, index) => index > 0 && line.trimEnd() === "---")
-    if (closingLine > 0 && lines.slice(1, closingLine).some(line => /^[A-Za-z_][\w-]*\s*:/.test(line))) {
-      firstBodyLine = closingLine + 1
-    }
-  }
+  const frontMatter = initialFrontMatter(source)
+  const projection = frontMatter ? projectMarkdownComments(source) : null
+  const visibleSource = projection?.text ?? omitMarkdownComments(source)
+  const bodyStart = frontMatter && projection ? projection.projectedOffset(frontMatter.bodyStart) : 0
+  const lines = visibleSource.slice(bodyStart).split(/\r\n?|\n/)
 
   let fence: CodeFence | null = null
-  for (const line of lines.slice(firstBodyLine)) {
-    const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/)
+  for (const line of lines) {
+    let marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (marker?.[1]?.startsWith("`") && (marker[2] ?? "").includes("`")) marker = null
     if (marker) {
       const run = marker[1] ?? ""
       const rest = marker[2] ?? ""
@@ -34,19 +34,22 @@ export function extractFirstMarkdownHeading(source: string = ""): string | null 
     }
     if (fence) continue
 
-    const heading = line.match(/^\s{0,3}#(?!#)\s+(.+?)\s*#*\s*$/)
-    if (heading) return (heading[1] ?? "").trim()
+    const heading = line.match(/^\s{0,3}#(?!#)(?:[ \t]+(.*?))?[ \t]*$/)
+    const title = heading?.[1]?.replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trim()
+    if (title) return title
   }
   return null
 }
 
 export function extractMarkdownSearchHeadings(source: string, _mode: "document" | "presentation"): string {
-  return compactSearchHeadingProjection(source, null)
+  return extractMarkdownSearchProjection(source, _mode).headingText
 }
 
 export interface CompactSearchHeadingProjection {
   headingText: string;
   headingCheckpoints: SearchHeadingOffsetCheckpoint[];
+  sourceRemovedRanges: Array<{ from: number; to: number }>;
+  commentProjectionComplete: boolean;
 }
 
 export interface SearchHeadingOffsetCheckpoint {
@@ -63,14 +66,29 @@ export function extractMarkdownSearchProjection(
   source: string,
   _mode: "document" | "presentation"
 ): CompactSearchHeadingProjection {
+  const projection = searchCommentProjection(source)
+  if (!projection.complete) {
+    return {
+      headingText: "",
+      headingCheckpoints: [],
+      sourceRemovedRanges: [],
+      commentProjectionComplete: false
+    }
+  }
   const headingCheckpoints: SearchHeadingOffsetCheckpoint[] = []
-  const headingText = compactSearchHeadingProjection(source, headingCheckpoints)
-  return { headingText, headingCheckpoints }
+  const headingText = compactSearchHeadingProjection(source, headingCheckpoints, projection.ranges)
+  return {
+    headingText,
+    headingCheckpoints,
+    sourceRemovedRanges: projection.removedRanges,
+    commentProjectionComplete: true
+  }
 }
 
 function compactSearchHeadingProjection(
   source: string,
-  headingCheckpoints: SearchHeadingOffsetCheckpoint[] | null
+  headingCheckpoints: SearchHeadingOffsetCheckpoint[] | null,
+  commentRanges: readonly { readonly from: number; readonly to: number }[] = []
 ): string {
   if (typeof source !== "string") return ""
   const chunks: string[] = []
@@ -106,7 +124,7 @@ function compactSearchHeadingProjection(
     }
     chunk += addition
     hasHeading = true
-  })
+  }, commentRanges)
   if (chunk) chunks.push(chunk)
   return chunks.join("")
 }
@@ -130,7 +148,8 @@ export function searchHeadingLinesFromSource(
   _structure: EditorStructure
 ): SearchHeadingLine[] {
   if (typeof source !== "string") return []
-  return markdownSearchHeadingLines(source)
+  const projection = searchCommentProjection(source)
+  return projection.complete ? markdownSearchHeadingLines(source, projection.ranges) : []
 }
 
 export function extractMarkdownSearchHeadingLines(
@@ -138,7 +157,8 @@ export function extractMarkdownSearchHeadingLines(
   _mode: "document" | "presentation"
 ): SearchHeadingLine[] {
   if (typeof source !== "string") return []
-  return markdownSearchHeadingLines(source)
+  const projection = searchCommentProjection(source)
+  return projection.complete ? markdownSearchHeadingLines(source, projection.ranges) : []
 }
 
 /**
@@ -146,18 +166,22 @@ export function extractMarkdownSearchHeadingLines(
  * rule (`\s{0,3}` before ATX markers) while excluding fenced code and YAML
  * front matter. Offsets point to the original UTF-8 bytes for desktop slices.
  */
-function markdownSearchHeadingLines(source: string): SearchHeadingLine[] {
+function markdownSearchHeadingLines(
+  source: string,
+  commentRanges: readonly { readonly from: number; readonly to: number }[] = []
+): SearchHeadingLine[] {
   const headings: SearchHeadingLine[] = []
   forEachMarkdownSearchHeading(source, (markdown, sourceStartByte) => {
     headings.push({ markdown, sourceStartByte })
-  })
+  }, commentRanges)
   return headings
 }
 
 /** Visit heading lines without retaining one object per heading. */
 function forEachMarkdownSearchHeading(
   source: string,
-  visit: (markdown: string, sourceStartByte: number) => void
+  visit: (markdown: string, sourceStartByte: number) => void,
+  commentRanges: readonly { readonly from: number; readonly to: number }[] = []
 ): void {
   const firstBodyLine = frontMatterBodyLine(source)
   let lineNumber = 0
@@ -167,7 +191,7 @@ function forEachMarkdownSearchHeading(
 
   while (utf16Offset <= source.length) {
     const { end: lineEnd, length: newlineLength } = lineEnding(source, utf16Offset)
-    const line = source.slice(utf16Offset, lineEnd)
+    const line = markdownSearchLineWithoutComments(source, utf16Offset, lineEnd, commentRanges)
 
     if (lineNumber >= firstBodyLine) {
       const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/)
@@ -186,6 +210,105 @@ function forEachMarkdownSearchHeading(
     lineNumber += 1
     if (!newlineLength) break
   }
+}
+
+const MAX_SEARCH_COMMENT_PROJECTION_BYTES = 50 * 1024 * 1024
+const MAX_SEARCH_COMMENT_RANGES = 100_000
+
+function searchCommentProjection(source: string): {
+  complete: boolean;
+  ranges: Array<{ from: number; to: number }>;
+  removedRanges: Array<{ from: number; to: number }>;
+} {
+  if (!source.includes("<!--")) return { complete: true, ranges: [], removedRanges: [] }
+  let markerCount = 0
+  for (let marker = source.indexOf("<!--"); marker >= 0; marker = source.indexOf("<!--", marker + 4)) {
+    markerCount += 1
+    if (markerCount > MAX_SEARCH_COMMENT_RANGES) {
+      return { complete: false, ranges: [], removedRanges: [] }
+    }
+  }
+  let bytes = 0
+  for (const character of source) {
+    const codePoint = character.codePointAt(0) ?? 0
+    bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4
+    if (bytes > MAX_SEARCH_COMMENT_PROJECTION_BYTES) {
+      return { complete: false, ranges: [], removedRanges: [] }
+    }
+  }
+  try {
+    const projection = projectMarkdownComments(source)
+    if (
+      projection.sourceCommentRanges.length > MAX_SEARCH_COMMENT_RANGES ||
+      projection.removedRanges.length > MAX_SEARCH_COMMENT_RANGES
+    ) {
+      return { complete: false, ranges: [], removedRanges: [] }
+    }
+    return {
+      complete: true,
+      ranges: projection.sourceCommentRanges,
+      removedRanges: sourceCharacterRanges(source, projection.removedRanges)
+    }
+  } catch (_error) {
+    return { complete: false, ranges: [], removedRanges: [] }
+  }
+}
+
+function sourceCharacterRanges(
+  source: string,
+  ranges: readonly { readonly from: number; readonly to: number }[]
+): Array<{ from: number; to: number }> {
+  let sourceOffset = 0
+  let characterOffset = 0
+  const mapped: Array<{ from: number; to: number }> = []
+  const advance = (target: number): void => {
+    while (sourceOffset < target) {
+      const codePoint = source.codePointAt(sourceOffset)
+      sourceOffset += codePoint !== undefined && codePoint > 0xffff ? 2 : 1
+      characterOffset += 1
+    }
+  }
+  for (const range of ranges) {
+    advance(range.from)
+    const from = characterOffset
+    advance(range.to)
+    mapped.push({ from, to: characterOffset })
+  }
+  return mapped
+}
+
+function markdownSearchLineWithoutComments(
+  source: string,
+  from: number,
+  to: number,
+  ranges: readonly { readonly from: number; readonly to: number }[]
+): string {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (ranges[middle]!.to <= from) left = middle + 1
+    else right = middle
+  }
+  let rangeIndex = left
+  const line = source.slice(from, to)
+  if (rangeIndex >= ranges.length || ranges[rangeIndex]!.from >= to) return line
+  let cursor = from
+  const parts: string[] = []
+  while (rangeIndex < ranges.length) {
+    const range = ranges[rangeIndex]!
+    if (range.from >= to) break
+    const hiddenFrom = Math.max(cursor, range.from)
+    const hiddenTo = Math.min(to, range.to)
+    if (hiddenFrom > cursor) parts.push(source.slice(cursor, hiddenFrom))
+    if (hiddenTo > hiddenFrom) {
+      parts.push(source.slice(hiddenFrom, hiddenTo).replace(/[^\r\n]/g, " "))
+      cursor = hiddenTo
+    }
+    rangeIndex += 1
+  }
+  if (cursor < to) parts.push(source.slice(cursor, to))
+  return parts.length === 0 ? line : parts.join("")
 }
 
 function frontMatterBodyLine(source: string): number {

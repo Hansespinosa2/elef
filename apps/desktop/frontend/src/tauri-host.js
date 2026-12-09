@@ -7,7 +7,61 @@
 // file; import takes archive bytes through import_elef_bytes.
 import { createPortSession } from "@elef/client/port-session";
 import { extractFirstMarkdownHeading } from "@elef/work-model";
+import { Channel } from "@tauri-apps/api/core";
 import { createSearchHeadingWorkerClient } from "./search-heading-worker-client.js";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+
+const DEFAULT_ZOOM = 100;
+const MIN_ZOOM = 50;
+const MAX_ZOOM = 200;
+const ZOOM_STEP = 10;
+
+export function installDesktopZoom(target, {
+  webview = getCurrentWebview(),
+  isMac = target.navigator.userAgent.includes("Macintosh"),
+} = {}) {
+  let zoom;
+  let pending = Promise.resolve();
+
+  function changeZoom(action) {
+    pending = pending.then(async () => {
+      const current = zoom ?? DEFAULT_ZOOM;
+      let next;
+      switch (action) {
+        case "zoom-in": next = Math.min(current + ZOOM_STEP, MAX_ZOOM); break;
+        case "zoom-out": next = Math.max(current - ZOOM_STEP, MIN_ZOOM); break;
+        case "reset-zoom": next = DEFAULT_ZOOM; break;
+        default: return;
+      }
+      if (next === zoom) return;
+      await webview.setZoom(next / DEFAULT_ZOOM);
+      zoom = next;
+    }).catch(error => console.error("Could not change desktop zoom", error));
+    return pending;
+  }
+
+  void changeZoom("reset-zoom");
+  target.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.isComposing || event.altKey) return;
+    const primaryModifier = isMac ? event.metaKey : event.ctrlKey;
+    const otherModifier = isMac ? event.ctrlKey : event.metaKey;
+    if (!primaryModifier || otherModifier) return;
+    let action;
+    switch (event.key) {
+      case "+":
+      case "=": action = "zoom-in"; break;
+      case "-": action = "zoom-out"; break;
+      case "0": action = "reset-zoom"; break;
+      default: return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void changeZoom(action);
+  }, { capture: true });
+
+  return webview.listen("desktop-zoom", event => changeZoom(event.payload))
+    .catch(error => console.error("Could not listen for desktop zoom menu actions", error));
+}
 
 export const tauriPolicy = {
   deleteProgrammatic: false,
@@ -84,6 +138,42 @@ export function createTauriHost({
   const summaries = new Map();
   const searchHeadingClient = searchHeadingWorker ?? createSearchHeadingWorkerClient();
 
+  async function streamSearchWorkSource(work, sendChunk, libraryGeneration) {
+    if (!Number.isSafeInteger(libraryGeneration)) {
+      throw Object.assign(new Error("The search library generation is unavailable."), { code: "library_changed" });
+    }
+    const channel = new Channel();
+    let receivedDone = false;
+    let resolveDone;
+    let rejectDone;
+    const done = new Promise((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
+    });
+    channel.onmessage = (event) => {
+      try {
+        if (event?.done === true) {
+          receivedDone = true;
+          resolveDone();
+          return;
+        }
+        sendChunk(String(event?.chunk ?? ""));
+      } catch (error) {
+        rejectDone(error);
+      }
+    };
+    await Promise.all([
+      invoke("stream_search_source", {
+        workId: String(work.workId),
+        fingerprint: String(work.fingerprint),
+        libraryGeneration,
+        onChunk: channel,
+      }),
+      done,
+    ]);
+    if (!receivedDone) throw new Error("The source stream ended without a completion marker.");
+  }
+
   function remember(workFolder) {
     const work = summary(workFolder);
     summaries.set(work.id, work);
@@ -94,7 +184,7 @@ export function createTauriHost({
     // WorkFolderSummary carries kind; OpenWorkFolder (create/open) does not, so derive it
     // from the kind-specific source file for those shapes.
     const kind =
-      workFolder.kind ?? (workFolder.source_file === "presentation.md" ? "presentation" : "document");
+      workFolder.kind ?? (workFolder.source_file === "document.md" ? "document" : "presentation");
     const modifiedMs = workFolder.modified_ms ?? workFolder.fingerprint?.modified_ms;
     const previewVersion = workFolder.preview_version ?? workFolder.previewVersion;
     return {
@@ -332,12 +422,10 @@ export function createTauriHost({
       }));
     },
     async addMedia(workId, input) {
-      // Plain array: WebDriver JSON-serializes execute args, so the in-page
-      // invoke wrapper rehydrates bytes into a Uint8Array for the raw body.
-      const uploaded = await call("upload_asset", Array.from(input.bytes), {
+      const uploaded = await call("upload_asset", input.bytes, {
         headers: {
           "x-elef-work-id": workId,
-          "x-elef-filename": input.name,
+          "x-elef-filename": encodeURIComponent(input.name),
           "x-elef-declared-media-type": input.mimeType,
           "x-elef-fit": "contain",
         },
@@ -415,22 +503,49 @@ export function createTauriHost({
           if (works.length === 0) {
             throw { code: "invalid_response", message: "Search metadata request was empty.", retryable: false };
           }
-          const parsed = await searchHeadingClient.extract(works.map((work) => ({
-            source: String(work.source ?? ""),
-            mode: work.kind === "presentation" ? "presentation" : "document",
-          })));
+          let parsed;
+          try {
+            if (works.some((work) => work.sourceStreamRequired === true)) {
+              parsed = await searchHeadingClient.extractStreaming(
+                works.map((work) => ({
+                  workId: String(work.workId),
+                  fingerprint: String(work.fingerprint),
+                  source: String(work.source ?? ""),
+                  sourceStreamRequired: work.sourceStreamRequired === true,
+                  kind: work.kind === "presentation" ? "presentation" : "document",
+                })),
+                (work, sendChunk) => streamSearchWorkSource(work, sendChunk, searchGeneration),
+              );
+            } else {
+              parsed = await searchHeadingClient.extract(works.map((work) => ({
+                source: String(work.source ?? ""),
+                mode: work.kind === "presentation" ? "presentation" : "document",
+              })));
+            }
+          } catch (error) {
+            if (rootChangePending || rootRevision !== searchRootRevision || error?.code === "library_changed") {
+              restart = true;
+              break;
+            }
+            throw error;
+          }
           if (rootChangePending || rootRevision !== searchRootRevision) {
             restart = true;
             break;
           }
           metadata = works.map((work, index) => {
             const derived = parsed[index] ?? { headingText: "", headingCheckpoints: [], aliases: [] };
+            const commentProjectionComplete = derived.commentProjectionComplete === true;
             return {
               workId: String(work.workId),
               fingerprint: String(work.fingerprint),
               headingText: String(derived.headingText ?? ""),
               headingCheckpoints: Array.isArray(derived.headingCheckpoints) ? derived.headingCheckpoints : [],
-              aliases: derived.aliases ?? [],
+              aliases: commentProjectionComplete && Array.isArray(derived.aliases) ? derived.aliases : [],
+              sourceRemovedRanges: commentProjectionComplete && Array.isArray(derived.sourceRemovedRanges)
+                ? derived.sourceRemovedRanges
+                : [],
+              commentProjectionComplete,
             };
           });
           if (Number.isSafeInteger(response.nextCursor) && response.nextCursor >= 0) {
@@ -481,13 +596,9 @@ export function createTauriHost({
     async importElef(bytes) {
       dropListCaches();
       try {
-        const result = await call("import_elef_bytes", new Uint8Array(bytes));
+        const rawBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        const result = await call("import_elef_bytes", rawBytes);
         if (!result) throw new Error("import produced no Work");
-        if (result.name_collision) {
-          const resolved = await call("resolve_import_conflict", { resolution: "keep_both" });
-          if (!resolved) throw new Error("import conflict could not be resolved");
-          return [summary(resolved.work_folder)];
-        }
         return [summary(result.work_folder)];
       } catch (error) {
         if (error?.code !== "import_conflict") throw error;

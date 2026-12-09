@@ -1,19 +1,19 @@
-import { RangeSet, StateEffect, StateField } from "@codemirror/state"
-import type { ChangeDesc, EditorState, Extension, Range } from "@codemirror/state"
-import { syntaxTree } from "@codemirror/language"
+import { EditorSelection, EditorState, RangeSet, StateEffect, StateField } from "@codemirror/state"
+import type { ChangeDesc, Extension, Range } from "@codemirror/state"
+import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language"
 import { Decoration, EditorView, ViewPlugin, WidgetType } from "@codemirror/view"
 import type { ViewUpdate } from "@codemirror/view"
 import type { DecorationSet } from "@codemirror/view"
 import { MERMAID_ERROR_CLASS, renderMermaidSvg } from "./mermaid_runtime.js"
-import { mountPythonExecutionResult, normalizePythonCode, runPythonCode } from "./python_runtime.js"
-import { parsePythonFenceInfo } from "@elef/work-model/document-map"
+import { mountPythonExecutionResult, mountPythonRunButton, normalizePythonCode, runPythonCode } from "./python_runtime.js"
+import { parsePythonFenceInfo, projectMarkdownComments } from "@elef/work-model/document-map"
+import { commentSplicedPythonFenceOffsets } from "@elef/renderer"
 
 export const livePreviewMode = StateEffect.define<boolean>()
 export const pythonFenceRunEffect = StateEffect.define<number>()
 const livePreviewError = StateEffect.define<string | null>()
 const livePreviewLayoutEffect = StateEffect.define<DecorationSet>()
 const LIVE_PREVIEW_REPLACEMENT = "elefLivePreviewReplacement"
-
 interface PythonFenceBounds {
   from: number
   to: number
@@ -189,9 +189,7 @@ class PreviewWidget extends WidgetType {
       const output = document.createElement("div")
       output.className = "elef-python-output"
       block.appendChild(output)
-      runPythonCode(source, block).then((result) => {
-        if (block.isConnected) mountPythonExecutionResult(block, result)
-      })
+      mountPythonRunButton(block, source)
       return block
     }
 
@@ -229,11 +227,6 @@ class PreviewWidget extends WidgetType {
       runBtn.addEventListener("click", triggerRun)
       toolbar.append(runBtn, hint)
       panel.append(toolbar, output)
-      if (this.attributes.autorun === "true") {
-        runPythonCode(this.codeProvider?.() ?? this.value, panel).then((result) => {
-          if (panel.isConnected) mountPythonExecutionResult(panel, result)
-        })
-      }
       return panel
     }
 
@@ -262,16 +255,40 @@ const replaceDecoration = (widget: WidgetType | null = null) => Decoration.repla
   inclusive: false
 })
 const markDecoration = (className: string) => Decoration.mark({ class: className })
-const lineDecoration = (className: string) => Decoration.line({ class: className })
+const lineDecorations = new WeakSet<object>()
+const lineDecoration = (className: string) => {
+  const decoration = Decoration.line({ class: className })
+  lineDecorations.add(decoration)
+  return decoration
+}
 
 function activeRange(state: EditorState, from: number, to: number): boolean {
-  return state.selection.ranges.some((range) => {
+  const projected = projectedSourceSelections.get(state)
+  if (projected) {
+    if (!projected.selections.length) return false
+    if (!projected.selections.some(selection => selection.projectedFrom <= to && selection.projectedTo >= from)) return false
+    const originalRanges = projected.projection.originalRanges(from, to)
+    const originalStart = originalRanges[0]?.from
+    const originalEnd = originalRanges.at(-1)?.to
+    if (originalStart === undefined || originalEnd === undefined) return false
+    const absoluteStart = projected.baseOffset + originalStart
+    const absoluteEnd = projected.baseOffset + originalEnd
+    return projected.selections.some(selection => selection.from > absoluteStart && selection.from < absoluteEnd)
+  }
+  const directlyActive = state.selection.ranges.some((range) => {
     const cursor = range.from === range.to
       ? range.from >= from && range.from <= to
       : range.from < to && range.to > from
     return cursor
   })
+  return directlyActive
 }
+
+const projectedSourceSelections = new WeakMap<object, {
+  baseOffset: number
+  projection: ReturnType<typeof projectMarkdownComments>
+  selections: Array<{ from: number; to: number; projectedFrom: number; projectedTo: number }>
+}>()
 
 function safeUrl(url: string): boolean {
   return /^(?:https?:|mailto:|tel:|#|\/|\.\.?\/|[^:]*$)/i.test(url)
@@ -512,6 +529,7 @@ function registerPendingPythonFenceRun(view: EditorView, bounds: PythonFenceBoun
 type FenceMarkerMatch = RegExpMatchArray
 
 const MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS = 64 * 1024
+const MAX_LIVE_PREVIEW_COMMENT_PROJECTION_CHARS = 64 * 1024
 const MAX_LIVE_PREVIEW_LINE_SCAN_CHARS = 32 * 1024
 
 function previewLineText(state: EditorState, from: number, to: number): string {
@@ -519,7 +537,40 @@ function previewLineText(state: EditorState, from: number, to: number): string {
 }
 
 function matchFenceMarker(line: string): FenceMarkerMatch | null {
-  return line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+  const match = line.match(/^(\s{0,3})(`{3,}|~{3,})(.*)$/)
+  if (match?.[2]?.startsWith("`") && (match[3] ?? "").includes("`")) return null
+  return match
+}
+
+function hasUnclosedFenceBefore(state: EditorState, lineNumber: number): boolean {
+  if (lineNumber <= 1) return false
+  let expected: { character: string; length: number } | null = null
+  const firstLine = Math.max(1, lineNumber - 2048)
+  let prefixStartLine = firstLine
+  let prefixEnd = state.doc.line(lineNumber - 1).to
+  while (prefixStartLine < lineNumber - 1 && prefixEnd - state.doc.line(prefixStartLine).from > 64 * 1024) {
+    prefixStartLine += 1
+  }
+  const prefixStart = state.doc.line(prefixStartLine).from
+  const prefix = projectMarkdownComments(state.doc.sliceString(prefixStart, prefixEnd)).text
+  const lines = prefix.split(/\r\n|\r|\n/)
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const marker = matchFenceMarker(lines[index] ?? "")
+    if (!marker) continue
+    const character = marker[2]?.[0] ?? ""
+    const length = (marker[2] ?? "").length
+    const rest = marker[3] ?? ""
+    if (expected) {
+      if (character === expected.character && length >= expected.length) expected = null
+    } else if (rest.trim() === "") {
+      expected = { character, length }
+    } else {
+      return true
+    }
+  }
+  // If the bounded context omitted older lines, an unresolved fence is treated
+  // as an outer fence so an inner Python block cannot become executable.
+  return expected !== null || prefixStartLine > firstLine
 }
 
 function isClosingFenceLine(
@@ -553,6 +604,7 @@ export function findExecutablePythonFenceAt(
   const openLine = state.doc.lineAt(fence.from)
   const closeLine = state.doc.lineAt(Math.max(fence.from, fence.to - 1))
   if (closeLine.number <= openLine.number || pos < openLine.from || pos > closeLine.to) return null
+  if (hasUnclosedFenceBefore(state, openLine.number)) return null
   const opener = matchFenceMarker(previewLineText(state, openLine.from, openLine.to))
   const closerText = previewLineText(state, closeLine.from, closeLine.to)
   const closer = closerText.length === closeLine.length ? matchFenceMarker(closerText) : null
@@ -634,6 +686,7 @@ function addSyntaxTreeHints(
         if (node.name === "Blockquote") {
           decorations.push(lineDecoration("cm-live-quote").range(node.from))
         } else if (node.name === "ElefMetadata") {
+          if (projectedSourceSelections.has(state)) return
           if (!invisibleDirectiveLine(previewLineText(state, node.from, node.to))) {
             addMark(
               decorations,
@@ -644,16 +697,13 @@ function addSyntaxTreeHints(
             )
             return
           }
-          // Invisible directives occupy no reader output, so inactive lines
-          // collapse entirely (including their line break); entering the line
-          // reveals the source in place.
-          let to = node.to
-          const breakAfter = state.doc.sliceString(to, to + 1)
-          if (breakAfter.startsWith("\n")) to += 1
-          if (activeRange(state, node.from, to)) {
+          // Hide directive text while retaining its line break. Replacing
+          // line breaks from a view plugin destabilizes CodeMirror's block
+          // layout when the source editor is mounted beside a projection.
+          if (activeRange(state, node.from, node.to)) {
             addMark(decorations, state, node.from, node.to, "cm-live-active-syntax")
           } else {
-            decorations.push(Decoration.replace({ [LIVE_PREVIEW_REPLACEMENT]: true }).range(node.from, to))
+            decorations.push(replaceDecoration().range(node.from, node.to))
           }
         }
       }
@@ -805,7 +855,8 @@ function addVisibleBlockMarkup(
   state: EditorState,
   ranges: readonly { readonly from: number; readonly to: number }[],
   fences: readonly VisibleFence[],
-  fenceCache?: LivePreviewFenceCache
+  fenceCache?: LivePreviewFenceCache,
+  staticPythonFenceStarts: ReadonlySet<number> = new Set()
 ): void {
   let fenceIndex = 0
   for (const range of ranges) {
@@ -818,7 +869,8 @@ function addVisibleBlockMarkup(
         const indent = match[1] ?? ""
         const marker = match[2] ?? ""
         const info = match[3] ?? ""
-        if (fence.language === "mermaid" || fence.pythonExecutable) {
+        const staticPython = fence.pythonExecutable && staticPythonFenceStarts.has(fence.opener.from + indent.length)
+        if (fence.language === "mermaid" || (fence.pythonExecutable && !staticPython)) {
           // A special fence is projected as one block below. Its source is
           // read only when that fence intersects the visible ranges.
         } else if (line.from === fence.opener.from) {
@@ -887,6 +939,25 @@ function addVisibleBlockMarkup(
           decorations.push(lineDecoration("cm-live-quote").range(lineStart))
         }
 
+        const directive = projectedSourceSelections.has(state) && text.match(/^ {0,3}:::[^\r\n]*$/)
+        if (directive) {
+          if (invisibleDirectiveLine(text)) {
+            if (activeRange(state, lineStart, lineEnd)) {
+              addMark(decorations, state, lineStart, lineEnd, "cm-live-active-syntax")
+            } else {
+              decorations.push(replaceDecoration().range(lineStart, lineEnd))
+            }
+          } else {
+            addMark(
+              decorations,
+              state,
+              lineStart,
+              lineEnd,
+              activeRange(state, lineStart, lineEnd) ? "cm-live-active-syntax" : "cm-live-syntax-marker"
+            )
+          }
+        }
+
         if (line.length <= MAX_LIVE_PREVIEW_LINE_SCAN_CHARS && /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(text)) {
           addHidden(decorations, state, lineStart, lineEnd, new PreviewWidget("rule", ""), [lineStart, lineEnd])
         }
@@ -900,7 +971,7 @@ function addVisibleBlockMarkup(
     const { codeProvider, identity } = fenceWidgetContent(state, fence.from, fence.to, fenceCache)
     if (fence.language === "mermaid" && fence.closer) {
       addMermaidFence(decorations, state, fence.from, fence.to, codeProvider, identity)
-    } else if (fence.pythonExecutable && fence.closer) {
+    } else if (fence.pythonExecutable && fence.closer && !staticPythonFenceStarts.has(fence.opener.from + (fence.opener.match[1] ?? "").length)) {
       addPythonFence(
         decorations,
         state,
@@ -1013,6 +1084,181 @@ function addVisibleMathMarkup(
   }
 }
 
+function concealProjectedComments(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  baseOffset: number,
+  ranges: readonly { readonly from: number; readonly to: number }[]
+): void {
+  for (const range of ranges) {
+    const from = baseOffset + range.from
+    const to = baseOffset + range.to
+    if (activeRange(state, from, to)) {
+      decorations.push(markDecoration("cm-live-active-syntax").range(from, to))
+    } else {
+      decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
+      let line = state.doc.lineAt(from)
+      while (line.from < to) {
+        const segmentFrom = Math.max(from, line.from)
+        const segmentTo = Math.min(to, line.to)
+        if (segmentFrom < segmentTo) decorations.push(replaceDecoration().range(segmentFrom, segmentTo))
+        if (line.to >= to || line.number >= state.doc.lines) break
+        line = state.doc.line(line.number + 1)
+      }
+    }
+  }
+}
+
+function concealSyntaxTreeComments(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  range: { readonly from: number; readonly to: number }
+): void {
+  const comments: Array<{ from: number; to: number }> = []
+  syntaxTree(state).iterate({
+    from: range.from,
+    to: range.to,
+    enter(node) {
+      if (node.name !== "Comment") return
+      comments.push({ from: node.from - range.from, to: node.to - range.from })
+      return false
+    }
+  })
+  concealProjectedComments(decorations, state, range.from, comments)
+}
+
+function addVisibleRangeDecorations(
+  decorations: Range<Decoration>[],
+  state: EditorState,
+  range: { readonly from: number; readonly to: number },
+  fenceCache?: LivePreviewFenceCache
+): void {
+  if (range.to - range.from > MAX_LIVE_PREVIEW_COMMENT_PROJECTION_CHARS) {
+    // CodeMirror exposes a whole logical line as visible even when the line is
+    // enormous. Use its already-built comment nodes to hide comments without
+    // slicing and rescanning the full line on every cursor or viewport update.
+    concealSyntaxTreeComments(decorations, state, range)
+    const visible = [range]
+    const fences = visibleFences(state, visible)
+    addVisibleBlockMarkup(decorations, state, visible, fences, fenceCache)
+    const mathWidgetRanges = new Set<string>()
+    addVisibleMathMarkup(decorations, state, visible, mathWidgetRanges)
+    addVisibleInlineMarkup(decorations, state, visible, fences, mathWidgetRanges)
+    addSyntaxTreeHints(decorations, state, visible)
+    return
+  }
+
+  const source = state.doc.sliceString(range.from, range.to)
+  if (!source.includes("<!--")) {
+    const visible = [range]
+    const fences = visibleFences(state, visible)
+    addVisibleBlockMarkup(decorations, state, visible, fences, fenceCache)
+    const mathWidgetRanges = new Set<string>()
+    addVisibleMathMarkup(decorations, state, visible, mathWidgetRanges)
+    addVisibleInlineMarkup(decorations, state, visible, fences, mathWidgetRanges)
+    addSyntaxTreeHints(decorations, state, visible)
+    return
+  }
+
+  const projection = projectMarkdownComments(source)
+  if (projection.text === source && projection.removedRanges.length === 0) {
+    const visible = [range]
+    const fences = visibleFences(state, visible)
+    addVisibleBlockMarkup(decorations, state, visible, fences, fenceCache)
+    const mathWidgetRanges = new Set<string>()
+    addVisibleMathMarkup(decorations, state, visible, mathWidgetRanges)
+    addVisibleInlineMarkup(decorations, state, visible, fences, mathWidgetRanges)
+    addSyntaxTreeHints(decorations, state, visible)
+    return
+  }
+
+  const currentLanguage = state.facet(language)
+  const selections = state.selection.ranges.map((selection) => {
+    const start = Math.max(range.from, Math.min(range.to, selection.from)) - range.from
+    const end = Math.max(range.from, Math.min(range.to, selection.to)) - range.from
+    const projectedFrom = projection.projectedOffset(start)
+    const projectedTo = projection.projectedOffset(end)
+    const collapsedByComment = projectedFrom === projectedTo && (
+      selection.from === selection.to
+        ? projection.isRemovedOffset(start)
+        : projection.removedRanges.some(removed => start < removed.to && end > removed.from)
+    )
+    return { from: selection.from, to: selection.to, projectedFrom, projectedTo, collapsedByComment }
+  })
+  const projectedSelections = selections.filter(selection => !selection.collapsedByComment)
+    .map(selection => EditorSelection.range(selection.projectedFrom, selection.projectedTo))
+  const projectedState = EditorState.create({
+    doc: projection.text,
+    selection: projectedSelections.length ? EditorSelection.create(projectedSelections) : EditorSelection.cursor(0),
+    extensions: currentLanguage ? [currentLanguage.extension] : []
+  })
+  projectedSourceSelections.set(projectedState, {
+    baseOffset: range.from,
+    projection,
+    selections: selections.filter(selection => selection.collapsedByComment)
+      .map(({ from, to, projectedFrom, projectedTo }) => ({ from, to, projectedFrom, projectedTo }))
+  })
+  ensureSyntaxTree(projectedState, projectedState.doc.length, 100)
+  const projectedRanges = [{ from: 0, to: projectedState.doc.length }]
+  const projectedDecorations: Range<Decoration>[] = []
+  const mathWidgetRanges = new Set<string>()
+  const fences = visibleFences(projectedState, projectedRanges)
+  const staticPythonFenceStarts = new Set(commentSplicedPythonFenceOffsets(source, projection)
+    .map(offset => projection.projectedOffset(offset)))
+  addVisibleBlockMarkup(projectedDecorations, projectedState, projectedRanges, fences, undefined, staticPythonFenceStarts)
+  addVisibleMathMarkup(projectedDecorations, projectedState, projectedRanges, mathWidgetRanges)
+  addVisibleInlineMarkup(projectedDecorations, projectedState, projectedRanges, fences, mathWidgetRanges)
+  addSyntaxTreeHints(projectedDecorations, projectedState, projectedRanges)
+
+  const widgetReplacementRanges: Array<{ from: number; to: number }> = []
+  for (const decoration of projectedDecorations) {
+    if (decoration.from === decoration.to) {
+      const local = projection.originalOffset(decoration.from, "start")
+      const absolute = range.from + local
+      const position = lineDecorations.has(decoration.value)
+        ? state.doc.lineAt(absolute).from
+        : absolute
+      decorations.push(decoration.value.range(position))
+      continue
+    }
+
+    const originalRanges = projection.originalRanges(decoration.from, decoration.to)
+    if (decoration.value.spec.widget && originalRanges.length !== 1) {
+      const widget = decoration.value.spec.widget
+      if (widget instanceof PreviewWidget && widget.kind === "syntax") {
+        for (const original of originalRanges) {
+          const from = range.from + original.from
+          const to = range.from + original.to
+          decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
+          decorations.push(replaceDecoration().range(from, to))
+        }
+      } else if (originalRanges.length > 0) {
+        const from = range.from + originalRanges[0]!.from
+        const to = range.from + originalRanges.at(-1)!.to
+        decorations.push(decoration.value.range(from, to))
+        widgetReplacementRanges.push({ from, to })
+      }
+      continue
+    }
+    for (const original of originalRanges) {
+      decorations.push(decoration.value.range(range.from + original.from, range.from + original.to))
+    }
+  }
+
+  widgetReplacementRanges.sort((left, right) => left.from - right.from)
+  let replacementIndex = 0
+  for (const removed of projection.removedRanges) {
+    const from = range.from + removed.from
+    const to = range.from + removed.to
+    while (widgetReplacementRanges[replacementIndex] && widgetReplacementRanges[replacementIndex]!.to <= from) {
+      replacementIndex += 1
+    }
+    const replacement = widgetReplacementRanges[replacementIndex]
+    if (replacement && replacement.from <= from && to <= replacement.to) continue
+    concealProjectedComments(decorations, state, range.from, [removed])
+  }
+}
+
 function buildDecorations(
   state: EditorState,
   enabled: boolean,
@@ -1040,13 +1286,8 @@ function buildDecorations(
   try {
     const ranges = normalizedVisibleRanges(state, visibleRanges)
     if (ranges.length === 0) return { decorations: Decoration.none, atomic: Decoration.none, error: null }
-    const fences = visibleFences(state, ranges)
     const decorations: Range<Decoration>[] = []
-  const mathWidgetRanges = new Set<string>()
-    addVisibleBlockMarkup(decorations, state, ranges, fences, fenceCache)
-    addVisibleMathMarkup(decorations, state, ranges, mathWidgetRanges)
-    addVisibleInlineMarkup(decorations, state, ranges, fences, mathWidgetRanges)
-    addSyntaxTreeHints(decorations, state, ranges)
+    for (const range of ranges) addVisibleRangeDecorations(decorations, state, range, fenceCache)
     const set = Decoration.set(decorations, true)
     const atomic = Decoration.set(decorations.filter((range) => range.value.spec.widget && range.from < range.to), true)
     return { decorations: set, atomic, error: null }

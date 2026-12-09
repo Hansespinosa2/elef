@@ -65,7 +65,7 @@ class WorkSearch
     selected = ranked_rows
 
     works = Work.select(
-      :id, :title, :kind, :updated_at, :search_aliases_raw, :search_sort_title,
+      :id, :title, :kind, :updated_at, :search_title, :search_title_display, :search_aliases_raw, :search_sort_title,
       :lock_version, :search_alias_version
     )
       .where(id: selected.map { |row| row.fetch("id") })
@@ -113,6 +113,7 @@ class WorkSearch
         result[:_expected_search_alias_version]
       ]
     end
+    sanitize_search_result_text!(results)
     results.sort! { |left, right| ranked_result_order(left, right) }
     results.first(@limit).each do |result|
       result.delete(:_expected_lock_version)
@@ -123,6 +124,32 @@ class WorkSearch
   end
 
   private
+
+  def sanitize_search_result_text!(results)
+    results.each do |result|
+      context = result[:context].to_s
+      result[:context] = "" if context.include?("<!--") || context.include?("-->")
+    end
+
+    title_indexes = results.each_index.select do |index|
+      title = results[index][:title].to_s
+      title.include?("<!--") || title.include?("-->")
+    end
+    return if title_indexes.empty?
+
+    titles = title_indexes.map { |index| results[index][:title].to_s }
+    visible_titles = Source::JavascriptRenderer.omit_markdown_comments_many(titles)
+    title_indexes.each_with_index do |result_index, title_index|
+      result = results[result_index]
+      visible_title = visible_titles[title_index].to_s.strip
+      result[:title] = visible_title.presence || (result[:type] == "document" ? "Untitled document" : "Untitled presentation")
+    end
+  rescue StandardError
+    title_indexes&.each do |result_index|
+      result = results[result_index]
+      result[:title] = result[:type] == "document" ? "Untitled document" : "Untitled presentation"
+    end
+  end
 
   def query_clauses
     characters = @query.each_char.to_a
@@ -157,8 +184,9 @@ class WorkSearch
       scope = constrain_overflow_clause_candidates(scope, clause)
     end
     scope = scope.select(
-      :id, :title, :kind, :updated_at, :search_aliases_raw, :search_sort_title,
-      :lock_version, :search_alias_version, :search_overflow_mask, :search_title
+      :id, :title, :kind, :updated_at, :search_title_display, :search_aliases_raw, :search_sort_title,
+      :lock_version, :search_alias_version, :search_overflow_mask, :search_title,
+      :search_source_removed_ranges, :search_comment_projection_complete
     ).select(
       Arel.sql("CASE WHEN (search_overflow_mask & 2) = 0 THEN search_aliases ELSE '' END AS search_aliases"),
       Arel.sql("CASE WHEN (search_overflow_mask & 4) = 0 THEN search_headings ELSE '' END AS search_headings"),
@@ -168,12 +196,12 @@ class WorkSearch
     scope.find_each(batch_size: 50) do |work|
       aliases = if work.document?
         raw_aliases = JSON.parse(work[:search_aliases_raw].presence || "[]")
-        ([work.title] + Array(raw_aliases)).join(" ")
+        Array(raw_aliases).join(" ")
       else
         ""
       end
       raw_fields = {
-        "search_title" => work.title.to_s,
+        "search_title" => work[:search_title_display].to_s,
         "search_aliases" => aliases
       }
       indexed_fields = {
@@ -182,11 +210,14 @@ class WorkSearch
         "search_headings" => work[:search_headings].to_s,
         "search_content" => work[:search_content].to_s
       }
+      source_removed_ranges = parse_source_removed_ranges(work[:search_source_removed_ranges])
+      comment_projection_complete = work[:search_comment_projection_complete] == true && source_removed_ranges
       overflow_matches = Hash.new { |hash, clause| hash[clause] = {} }
       matches = Array.new(clauses.length)
       FIELD_WEIGHTS.each_key do |field|
         pending_indexes = matches.each_index.select { |index| matches[index].nil? }
         break if pending_indexes.empty?
+        next if !comment_projection_complete && %w[search_content search_headings].include?(field)
 
         if overflow_field?(work.search_overflow_mask, field)
           pending_clauses = pending_indexes.map { |index| clauses[index] }
@@ -196,7 +227,8 @@ class WorkSearch
               work.id,
               column,
               pending_clauses,
-              expected_lock_version: work[:lock_version]
+              expected_lock_version: work[:lock_version],
+              removed_ranges: (field == "search_content" ? source_removed_ranges : [])
             )
           else
             WorkSearchText.find_normalized_offsets_for_clauses(raw_fields.fetch(field), pending_clauses)
@@ -230,7 +262,8 @@ class WorkSearch
             column,
             offsets&.first,
             offsets&.at(2),
-            expected_lock_version: work[:lock_version]
+            expected_lock_version: work[:lock_version],
+            removed_ranges: (column == "source" ? source_removed_ranges : [])
           )
         else
           context = context_for_overflow_text(raw_fields.fetch(field), offsets&.at(1))
@@ -293,11 +326,11 @@ class WorkSearch
     (mask.to_i & (1 << bit)).positive?
   end
 
-  def find_normalized_offsets_for_work_column(work_id, column, clauses, expected_lock_version:)
+  def find_normalized_offsets_for_work_column(work_id, column, clauses, expected_lock_version:, removed_ranges: [])
     return {} if clauses.empty?
 
     if postgresql?
-      scanner = WorkSearchText::OverflowSearchScanner.new(clauses)
+      scanner = WorkSearchText::OverflowSearchScanner.new(clauses, removed_ranges: removed_ranges)
       outcome = feed_postgresql_search_source_to_scanner(
         scanner,
         work_id,
@@ -305,7 +338,7 @@ class WorkSearch
         expected_lock_version
       )
       if outcome == :cache_incomplete
-        scanner = WorkSearchText::OverflowSearchScanner.new(clauses)
+        scanner = WorkSearchText::OverflowSearchScanner.new(clauses, removed_ranges: removed_ranges)
         feed_postgresql_source_fallback_to_scanner(
           scanner,
           work_id,
@@ -315,7 +348,7 @@ class WorkSearch
       end
       scanner.finish
     else
-      scanner = WorkSearchText::OverflowSearchScanner.new(clauses)
+      scanner = WorkSearchText::OverflowSearchScanner.new(clauses, removed_ranges: removed_ranges)
       feed_sqlite_search_source_to_scanner(scanner, work_id, column, expected_lock_version)
       scanner.finish
     end
@@ -560,12 +593,14 @@ class WorkSearch
     SQL
   end
 
-  def context_for_overflow_column(work_id, column, start_byte, start_character, expected_lock_version:)
+  def context_for_overflow_column(work_id, column, start_byte, start_character, expected_lock_version:, removed_ranges: [])
     if postgresql?
       chunk_context = context_for_postgresql_overflow_chunk(
         work_id,
         column,
         start_byte,
+        start_character,
+        removed_ranges,
         expected_lock_version: expected_lock_version
       )
       return chunk_context if chunk_context
@@ -577,6 +612,7 @@ class WorkSearch
     source = scope.pick(Arel.sql("substr(#{quoted_column}, #{start_character + 1}, 2048)"))
     return "" unless source
 
+    source = remove_source_ranges_from_excerpt(source, start_character, removed_ranges)
     snippet, has_more = collapse_context(source, 0, 180)
     total_characters = scope.pick(Arel.sql("#{postgresql? ? 'char_length' : 'length'}(#{quoted_column})")).to_i
     prefix = start_character.positive? ? "…" : ""
@@ -584,7 +620,7 @@ class WorkSearch
     "#{prefix}#{snippet}#{suffix}"
   end
 
-  def context_for_postgresql_overflow_chunk(work_id, column, start_byte, expected_lock_version:)
+  def context_for_postgresql_overflow_chunk(work_id, column, start_byte, start_character, removed_ranges, expected_lock_version:)
     return unless start_byte
 
     field = postgresql_overflow_chunk_field(column)
@@ -619,6 +655,7 @@ class WorkSearch
     source = source.byteslice(start_byte - chunk_start_byte..).to_s.force_encoding(Encoding::UTF_8)
     return unless source.valid_encoding?
 
+    source = remove_source_ranges_from_excerpt(source, start_character, removed_ranges)
     snippet, has_more = collapse_context(source, 0, 180)
     source_complete = chunks.any? { |_row_start, _text, is_last| is_last }
     prefix = start_byte.positive? ? "…" : ""
@@ -639,14 +676,14 @@ class WorkSearch
   def context_for_work(work, field, normalized_position, indexed_context)
     text = case field
     when "search_title"
-      work.title.to_s
+      work[:search_title_display].to_s
     when "search_aliases"
       aliases = begin
         JSON.parse(work[:search_aliases_raw].presence || "[]")
       rescue JSON::ParserError, TypeError
         []
       end
-      work.document? ? ([work.title] + Array(aliases)).join(" ") : work.title.to_s
+      Array(aliases).join(" ")
     else
       if %w[search_content search_headings].include?(field)
         return indexed_context ? context_for_source_slice(indexed_context, normalized_position) : ""
@@ -682,8 +719,8 @@ class WorkSearch
     offsets_by_id = if content_ids.empty?
       {}
     else
-      version_scope(content_requests).pluck(:id, :lock_version, :search_offsets)
-        .to_h { |id, version, offsets| [[id, version.to_i], offsets] }
+      version_scope(content_requests).pluck(:id, :lock_version, :search_offsets, :search_source_removed_ranges)
+        .to_h { |id, version, offsets, ranges| [[id, version.to_i], [offsets, ranges]] }
     end
     heading_requests = requests.select { |_id, _version, field, _position, _target| field == "search_headings" }
     heading_ids = heading_requests.map(&:first).uniq
@@ -695,17 +732,24 @@ class WorkSearch
     end
 
     prepared = requests.filter_map do |id, lock_version, field, position, target|
-      offsets = field == "search_content" ? offsets_by_id[[id, lock_version]] : heading_offsets_by_id[[id, lock_version]]
+      stored = field == "search_content" ? offsets_by_id[[id, lock_version]] : heading_offsets_by_id[[id, lock_version]]
+      offsets = field == "search_content" ? stored&.first : stored
       next unless offsets
+      removed_ranges = if field == "search_content"
+        parse_source_removed_ranges(stored&.last)
+      else
+        []
+      end
+      next if removed_ranges.nil?
 
       # Anchor the bounded source read at the match. A match can normalize
       # close to the start of the field even when a long whitespace run puts
       # its source bytes far away from the earlier context checkpoint.
       checkpoint = parse_source_offsets(offsets).reverse.find { |_source, normalized, _pending| normalized <= position }
       source_offset, normalized_base, pending_space = checkpoint || [0, 0, false]
-      [id, lock_version, field, position, source_offset, normalized_base, pending_space]
+      [id, lock_version, field, position, source_offset, normalized_base, pending_space, removed_ranges]
     end
-    branches = prepared.map do |id, lock_version, field, _position, source_offset, _normalized_base, _pending_space|
+    branches = prepared.map do |id, lock_version, field, _position, source_offset, _normalized_base, _pending_space, _removed_ranges|
       column = field == "search_content" ? "works.source" : "works.search_headings_raw"
       from = source_offset + 1
       length = WorkSearchText::SOURCE_OFFSET_STRIDE + 181
@@ -718,9 +762,10 @@ class WorkSearch
     snippets = Work.unscoped.where(id: prepared.map(&:first).uniq)
       .pluck(:id, Arel.sql(expression)).to_h
 
-    prepared.each_with_object({}) do |(id, _lock_version, _field, _position, source_offset, normalized_base, pending_space), result|
+    prepared.each_with_object({}) do |(id, _lock_version, field, _position, source_offset, normalized_base, pending_space, removed_ranges), result|
       value = snippets[id].to_s
       next if value.empty?
+      value = remove_source_ranges_from_excerpt(value, source_offset, removed_ranges) if field == "search_content"
 
       result[id.to_s] = {
         text: value,
@@ -746,6 +791,49 @@ class WorkSearch
     end
   rescue JSON::ParserError, TypeError
     []
+  end
+
+  def parse_source_removed_ranges(value)
+    ranges = JSON.parse(value.to_s.presence || "[]")
+    return nil unless ranges.is_a?(Array)
+
+    parsed = ranges.map do |range|
+      return nil unless range.is_a?(Hash)
+
+      from = range["from"]
+      to = range["to"]
+      return nil unless from.is_a?(Integer) && to.is_a?(Integer) && from >= 0 && to > from
+
+      [from, to]
+    end
+    previous_end = 0
+    parsed.each do |from, to|
+      return nil if from < previous_end
+
+      previous_end = to
+    end
+    parsed
+  rescue JSON::ParserError, TypeError
+    nil
+  end
+
+  def remove_source_ranges_from_excerpt(text, source_start_character, ranges)
+    return text.to_s if Array(ranges).empty?
+    return "" unless source_start_character
+
+    source_start_character = source_start_character.to_i
+    range_index = 0
+    output = +""
+    text.to_s.each_char.with_index do |character, relative_offset|
+      absolute_offset = source_start_character + relative_offset
+      while (range = ranges[range_index]) && range[1] <= absolute_offset
+        range_index += 1
+      end
+      range = ranges[range_index]
+      hidden = range && range[0] <= absolute_offset && absolute_offset < range[1]
+      output << character unless hidden
+    end
+    output
   end
 
   def context_for_source_slice(indexed_context, normalized_position)
@@ -812,7 +900,12 @@ class WorkSearch
 
   def field_match(field, clause)
     pattern = Work.connection.quote(like_pattern(clause))
-    "works.#{field} LIKE #{pattern} ESCAPE #{Work.connection.quote('\\')}"
+    match = "works.#{field} LIKE #{pattern} ESCAPE #{Work.connection.quote('\\')}"
+    if %w[search_headings search_content].include?(field) && Work.column_names.include?("search_comment_projection_complete")
+      "(works.search_comment_projection_complete = TRUE AND #{match})"
+    else
+      match
+    end
   end
 
   def constrain_short_clause_candidates(scope, clause)

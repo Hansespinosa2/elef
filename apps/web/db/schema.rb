@@ -211,6 +211,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
     t.datetime "updated_at", null: false
     t.bigint "workspace_id", null: false
     t.text "search_title", default: "", null: false
+    t.text "search_title_display", default: "", null: false
     t.text "search_sort_title", default: "", null: false
     t.text "search_aliases", default: "", null: false
     t.text "search_aliases_raw", default: "[]", null: false
@@ -219,6 +220,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
     t.text "search_heading_offsets", default: "[]", null: false
     t.text "search_content", default: "", null: false
     t.bigint "search_source_bytes", default: 0, null: false
+    t.text "search_source_removed_ranges", default: "[]", null: false
+    t.boolean "search_comment_projection_complete", default: false, null: false
     t.integer "search_overflow_mask", default: 0, null: false
     t.integer "search_short_gram_overflow_mask", default: 0, null: false
     t.integer "search_alias_version", default: 0, null: false

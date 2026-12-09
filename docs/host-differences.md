@@ -220,7 +220,11 @@ Capability keys come from the `HostCapabilities` interface
   that one source in temporary storage while returning bounded BLOB rows. The
   desktop matcher scans bounded source windows with fixed-size matcher state so
   long whitespace, combining-mark, and case-ignorable runs do not expand a
-  whole source into a normalized buffer.
+  whole source into a normalized buffer. Both hosts derive search headings,
+  content, and portable aliases from the shared Markdown comment projection;
+  HTML comments stay in the authored source but do not match or appear in
+  excerpts. If comment ranges cannot be derived within the bounded projection
+  budget, source-derived body, heading, and portable-alias search fails closed.
   Both hosts accept changed/new Markdown sources up to 50 MiB. Legacy sources
   above that write limit remain searchable up to a shared 256 MiB per-source
   search ceiling; larger legacy works are excluded from search on both hosts.

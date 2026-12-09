@@ -51,10 +51,9 @@ export function createCloseFlow({ isDirty, flushForClose, close, confirmDiscard 
         if (outcome === "saved") {
           if (armed) await installArmedUpdate()
           await close()
-        } else if (armed) {
-          // Preserve the approved update while the user resolves the save.
-          // The next safe quit can activate it without asking for consent again.
         } else if (outcome === "failed" && typeof confirmDiscard === "function") {
+          // Preserve any armed update when closing fails or is cancelled;
+          // discarding unsaved edits still allows the window to close.
           if (await confirmDiscard()) await close()
         }
       } catch (error) {

@@ -15,7 +15,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::types::CoreError;
 
-const SEARCH_INDEX_SCHEMA_VERSION: u32 = 10;
+const SEARCH_INDEX_SCHEMA_VERSION: u32 = 11;
 const SEARCH_INDEX_MAX_PAGES: u32 = 2_097_152; // 8 GiB with 4 KiB pages.
 const SEARCH_INDEX_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_HEADING_EXCERPT_WINDOW_BYTES: usize = 128 * 1024;
@@ -36,6 +36,12 @@ pub(crate) struct SearchIndexHit {
     pub(crate) uncertain_fields: Vec<u8>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SourceExcerptOffset {
+    pub(crate) source_offset: u64,
+    pub(crate) removed_ranges: Vec<(u64, u64)>,
+}
+
 pub(crate) struct SearchIndexWork<'a> {
     pub(crate) work_id: &'a str,
     pub(crate) fingerprint: &'a str,
@@ -48,6 +54,7 @@ pub(crate) struct SearchIndexWork<'a> {
     pub(crate) normalized_headings: &'a str,
     pub(crate) normalized_content: &'a str,
     pub(crate) source_offsets: &'a [(u64, u64)],
+    pub(crate) source_removed_ranges: &'a [(u64, u64)],
     pub(crate) heading_text_offsets: &'a [(u64, u64)],
 }
 
@@ -212,6 +219,7 @@ impl SearchIndex {
             normalized_headings,
             normalized_content,
             source_offsets,
+            source_removed_ranges,
             heading_text_offsets,
         } = work;
         if !self.enabled {
@@ -225,6 +233,7 @@ impl SearchIndex {
             .saturating_add(normalized_headings.len())
             .saturating_add(normalized_content.len())
             .saturating_add(source_offsets.len().saturating_mul(16))
+            .saturating_add(source_removed_ranges.len().saturating_mul(16))
             .saturating_add(heading_text_offsets.len().saturating_mul(16))
             .saturating_mul(2)
             .saturating_add(64 * 1024) as u64;
@@ -248,6 +257,7 @@ impl SearchIndex {
             | u8::from(short_headings.overflow) << FIELD_HEADINGS
             | u8::from(short_content.overflow) << FIELD_CONTENT;
         let encoded_source_offsets = encode_source_offsets(source_offsets);
+        let encoded_source_removed_ranges = encode_source_offsets(source_removed_ranges);
         let encoded_heading_text_offsets = encode_source_offsets(heading_text_offsets);
 
         // Keep every write in one transaction so SQLITE_FULL at any insert
@@ -273,7 +283,8 @@ impl SearchIndex {
                      SET path = ?2, fingerprint = ?3, updated_ns = ?4,
                          title = ?5, aliases_raw = ?6, short_overflow = ?7, last_used = ?8,
                          aliases_normalized = ?11, heading_projection = ?12,
-                         source_offsets = ?9, heading_text_offsets = ?10
+                         source_offsets = ?9, heading_text_offsets = ?10,
+                         source_removed_ranges = ?13
                      WHERE id = ?1",
                     params![
                         id,
@@ -287,15 +298,16 @@ impl SearchIndex {
                         encoded_source_offsets,
                         encoded_heading_text_offsets,
                         normalized_aliases,
-                        heading_projection
+                        heading_projection,
+                        encoded_source_removed_ranges
                     ],
                 )?;
                 id
             } else {
                 transaction.execute(
                     "INSERT INTO search_documents
-                     (work_id, path, fingerprint, updated_ns, title, aliases_raw, short_overflow, last_used, source_offsets, heading_text_offsets, aliases_normalized, heading_projection)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     (work_id, path, fingerprint, updated_ns, title, aliases_raw, short_overflow, last_used, source_offsets, heading_text_offsets, aliases_normalized, heading_projection, source_removed_ranges)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         work_id,
                         path,
@@ -308,7 +320,8 @@ impl SearchIndex {
                         encoded_source_offsets,
                         encoded_heading_text_offsets,
                         normalized_aliases,
-                        heading_projection
+                        heading_projection,
+                        encoded_source_removed_ranges
                     ],
                 )?;
                 transaction.last_insert_rowid()
@@ -578,16 +591,22 @@ impl SearchIndex {
         &self,
         work_id: &str,
         clause: &str,
-    ) -> Result<Option<u64>, CoreError> {
+    ) -> Result<Option<SourceExcerptOffset>, CoreError> {
         if !self.enabled {
             return Ok(None);
         }
-        let Some((document_id, source_offsets)) = self
+        let Some((document_id, source_offsets, removed_ranges)) = self
             .connection
             .query_row(
-                "SELECT id, source_offsets FROM search_documents WHERE work_id = ?1",
+                "SELECT id, source_offsets, source_removed_ranges FROM search_documents WHERE work_id = ?1",
                 [work_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(sql_error)?
@@ -602,7 +621,14 @@ impl SearchIndex {
         // The excerpt read is byte-bounded, so start near the match itself.
         // A context checkpoint can be far away in raw Markdown when a long
         // whitespace run collapses to one normalized separator.
-        Ok(nearest_encoded_offset(&source_offsets, normalized_position).map(|(_, source)| source))
+        Ok(
+            nearest_encoded_offset(&source_offsets, normalized_position).map(|(_, source)| {
+                SourceExcerptOffset {
+                    source_offset: source,
+                    removed_ranges: decode_source_offsets(&removed_ranges),
+                }
+            }),
+        )
     }
 
     /// Returns a bounded slice of the shared heading projection around its
@@ -875,6 +901,20 @@ fn encode_source_offsets(offsets: &[(u64, u64)]) -> Vec<u8> {
     encoded
 }
 
+fn decode_source_offsets(encoded: &[u8]) -> Vec<(u64, u64)> {
+    encoded
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                u64::from_le_bytes(entry[0..8].try_into().ok()?),
+                u64::from_le_bytes(entry[8..16].try_into().ok()?),
+            ))
+        })
+        .collect()
+}
+
 fn nearest_encoded_offset(encoded: &[u8], target: u64) -> Option<(u64, u64)> {
     let mut nearest = None;
     for entry in encoded.as_chunks::<16>().0 {
@@ -938,6 +978,7 @@ fn initialize(connection: &Connection) -> Result<(), rusqlite::Error> {
            short_overflow INTEGER NOT NULL DEFAULT 0,
            last_used INTEGER NOT NULL,
            source_offsets BLOB NOT NULL DEFAULT X'',
+           source_removed_ranges BLOB NOT NULL DEFAULT X'',
            heading_text_offsets BLOB NOT NULL DEFAULT X''
          );
          CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
@@ -1001,6 +1042,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_excerpt_lookup_restores_comment_ranges_from_the_index() {
+        let mut index = SearchIndex::open(None).unwrap();
+        let source_offsets = [(0, 7)];
+        let removed_ranges = [(19, 43)];
+        assert!(
+            index
+                .index_work(SearchIndexWork {
+                    work_id: "work-comment",
+                    fingerprint: "fingerprint-comment",
+                    path: "/work-comment/document.md",
+                    updated_ns: 7,
+                    normalized_title: "title",
+                    raw_aliases: "",
+                    normalized_aliases: "",
+                    heading_projection: "",
+                    normalized_headings: "",
+                    normalized_content: "visiblebodyneedle",
+                    source_offsets: &source_offsets,
+                    source_removed_ranges: &removed_ranges,
+                    heading_text_offsets: &[],
+                })
+                .unwrap()
+        );
+
+        assert_eq!(
+            index
+                .source_excerpt_offset("work-comment", "bodyneedle")
+                .unwrap(),
+            Some(SourceExcerptOffset {
+                source_offset: 7,
+                removed_ranges: removed_ranges.to_vec(),
+            })
+        );
+    }
+
+    #[test]
     fn raw_alias_display_failure_defers_disabling_until_excerpts_finish() {
         let mut index = SearchIndex::open(None).unwrap();
         index
@@ -1033,6 +1110,7 @@ mod tests {
                     normalized_headings: "",
                     normalized_content: "persistedneedle",
                     source_offsets: &[],
+                    source_removed_ranges: &[],
                     heading_text_offsets: &[],
                 })
                 .unwrap()
@@ -1087,6 +1165,7 @@ mod tests {
                     normalized_headings: &normalized,
                     normalized_content: "",
                     source_offsets: &[],
+                    source_removed_ranges: &[],
                     heading_text_offsets: &heading_offsets,
                 })
                 .unwrap()
@@ -1129,6 +1208,7 @@ mod tests {
                     normalized_headings: "",
                     normalized_content: "persistedneedle",
                     source_offsets: &[],
+                    source_removed_ranges: &[],
                     heading_text_offsets: &[],
                 })
                 .unwrap()
@@ -1180,6 +1260,7 @@ mod tests {
                         normalized_headings: "",
                         normalized_content: "persistedneedle",
                         source_offsets: &[],
+                        source_removed_ranges: &[],
                         heading_text_offsets: &[],
                     })
                     .unwrap()

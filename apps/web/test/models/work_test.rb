@@ -195,6 +195,7 @@ class WorkTest < ActiveSupport::TestCase
     )
     content_grams = WorkSearchShortGram.where(work_id: document.id, field: "search_content").pluck(:gram)
     content_vector = document.reload[:search_content_vector]
+    search_alias_version = document.reload.search_alias_version
     original_insert = WorkSearchShortGrams.method(:insert_for_work!)
     rebuilt_fields = []
     WorkSearchShortGrams.define_singleton_method(:insert_for_work!) do |**arguments|
@@ -206,9 +207,26 @@ class WorkTest < ActiveSupport::TestCase
 
     assert_equal ["search_title", "search_aliases"], rebuilt_fields
     assert_equal content_grams, WorkSearchShortGram.where(work_id: document.id, field: "search_content").pluck(:gram)
+    assert_equal search_alias_version + 1, document.reload.search_alias_version
+    assert_includes JSON.parse(document.search_aliases_raw), "Large gram source after"
     assert_equal content_vector, document.reload[:search_content_vector]
   ensure
     WorkSearchShortGrams.define_singleton_method(:insert_for_work!, original_insert) if original_insert
+  end
+
+  test "document title changes materialize the new alias before its commit refresh" do
+    document = Document.create!(
+      workspace: Workspace.default,
+      title: "Large source title before",
+      source: "stable document body"
+    )
+    search_alias_version = document.reload.search_alias_version
+
+    document.update!(title: "Large source title after")
+    document.reload
+
+    assert_includes JSON.parse(document.search_aliases_raw), "Large source title after"
+    assert_equal search_alias_version + 1, document.search_alias_version
   end
 
   test "PostgreSQL saves skip oversized optional tsvectors and retain exact search" do

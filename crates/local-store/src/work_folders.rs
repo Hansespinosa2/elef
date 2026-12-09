@@ -280,12 +280,34 @@ impl Library {
         }
 
         let target = self.root.join(new_name);
-        if target.exists() && target != record.path {
-            return Err(CoreError::InvalidInput);
+        let case_only_target = target.exists() && target != record.path;
+        if case_only_target {
+            let same_dir = fs::canonicalize(&target)
+                .map(|resolved| resolved == record.path)
+                .unwrap_or(false);
+            if !same_dir {
+                return Err(CoreError::InvalidInput);
+            }
         }
         self.derived_index.invalidate_path(&record.source_path);
         self.invalidate_asset_owner_index();
-        fs::rename(&record.path, &target)?;
+        if case_only_target {
+            // Case-insensitive filesystems report an existing target for a
+            // case-only rename, so stage through a unique sibling first.
+            let temp = self.root.join(format!(".elef-rename-{}", Uuid::new_v4()));
+            fs::rename(&record.path, &temp)?;
+            if let Err(error) = fs::rename(&temp, &target) {
+                if let Err(rollback_error) = fs::rename(&temp, &record.path) {
+                    return Err(CoreError::Io(std::io::Error::other(format!(
+                        "rename failed ({error}); rollback failed ({rollback_error}); folder staged at {}",
+                        temp.display()
+                    ))));
+                }
+                return Err(error.into());
+            }
+        } else {
+            fs::rename(&record.path, &target)?;
+        }
         let canonical_path = fs::canonicalize(&target)?;
         let source_path = canonical_path.join(&record.source_file);
         let renamed = WorkFolderRecord {

@@ -1,5 +1,6 @@
 mod archives;
 mod assets;
+mod binary_transfer;
 mod diagnostics;
 mod dialogs;
 mod error;
@@ -51,7 +52,7 @@ use crate::work_folders::{
     confirm_discard_unsaved_changes, create_work_folder, delete_work_folder, list_snapshots,
     list_work_folders, merge_external_change, open_work_folder, poll_file_events,
     read_source_snapshot, read_work_folder_preview, rename_work_folder, restore_snapshot,
-    save_source, search_library, take_snapshot,
+    save_source, search_library, stream_search_source, take_snapshot,
 };
 
 macro_rules! app_commands {
@@ -65,6 +66,7 @@ macro_rules! app_commands {
             write_authoring_registry,
             list_work_folders,
             search_library,
+            stream_search_source,
             create_work_folder,
             open_work_folder,
             read_work_folder_preview,
@@ -218,6 +220,9 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
+                "zoom-in" | "zoom-out" | "reset-zoom" => {
+                    let _ = app.emit_to("main", "desktop-zoom", id);
+                }
                 "open-work" | "refresh-library" | "save" | "export-elef" | "export-pptx"
                 | "import-elef" | "print" | "settings" | "export-diagnostics" => {
                     let _ = app.emit("desktop-menu-action", id);

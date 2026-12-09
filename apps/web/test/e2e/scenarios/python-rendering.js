@@ -33,9 +33,11 @@ export async function pythonRenderingWorkflow(ui) {
   try {
     await ui.replaceSource(PYTHON_PARITY_SOURCE)
     await ui.waitForSaved(PYTHON_PARITY_SOURCE)
-    await ui.refreshPreview()
     await ui.showVisualMode()
+    await ui.refreshPreview()
     await ui.waitForPythonBlocks(2)
+    await ui.runPythonBlock(0)
+    await ui.runPythonBlock(1)
 
     const initialBlocks = await ui.readPythonBlockSemantics()
     assert.equal(initialBlocks.length, 2)
@@ -54,7 +56,7 @@ export async function pythonRenderingWorkflow(ui) {
 
     await ui.scrubPythonSlider(3)
     const scrubbedBlocks = await ui.readPythonBlockSemantics()
-    assert.match(scrubbedBlocks[0].stdout, /slope=3/)
+    assert.match(scrubbedBlocks[0].stdout, /slope=3/, `Python slider output did not update: ${JSON.stringify(scrubbedBlocks)}`)
     assert.equal(scrubbedBlocks[0].sliderValue, "3")
   } finally {
     await ui.replaceSource(originalSource)

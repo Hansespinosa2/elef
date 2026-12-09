@@ -3,9 +3,13 @@ const MAX_MEDIA_BYTES = 50 * 1024 * 1024
 export function mediaUrlsForWorkFolder(workFolder) {
   const id = encodeURIComponent(typeof workFolder === "string" ? workFolder : workFolder?.id || "")
   if (!id) throw new TypeError("A work folder id is required to build media URLs.")
+  const generation = typeof workFolder === "string" ? null : workFolder?.library_generation
+  const uploadGeneration = Number.isSafeInteger(generation) && generation >= 0
+    ? `?libraryGeneration=${generation}`
+    : ""
   return {
     previewUrl: `elef-preview://localhost/${id}`,
-    uploadUrl: `elef-upload://localhost/${id}`,
+    uploadUrl: `elef-upload://localhost/${id}${uploadGeneration}`,
     assetBaseUrl: `elefasset://localhost/${id}`
   }
 }
@@ -38,6 +42,10 @@ export function createMediaFetch({ invoke, fetchImpl = globalThis.fetch.bind(glo
     if (url.hostname !== "localhost" || workFolderPath.length !== 1 || !workFolderId || workFolderId.includes("/")) {
       return jsonResponse({ error: "The media upload destination is invalid." }, 400)
     }
+    const libraryGeneration = Number(url.searchParams.get("libraryGeneration"))
+    if (!Number.isSafeInteger(libraryGeneration) || libraryGeneration < 0) {
+      return jsonResponse({ error: "Reopen this Work before adding media." }, 409)
+    }
 
     try {
       const rawBytes = new Uint8Array(await file.arrayBuffer())
@@ -47,7 +55,8 @@ export function createMediaFetch({ invoke, fetchImpl = globalThis.fetch.bind(glo
           // hint separately and let Rust verify it against the file signature.
           "x-elef-declared-media-type": file.type || "application/octet-stream",
           "x-elef-work-id": workFolderId,
-          "x-elef-filename": file.name || "image",
+          "x-elef-library-generation": String(libraryGeneration),
+          "x-elef-filename": encodeURIComponent(file.name || "image"),
           "x-elef-fit": init.body.get("fit") || "contain"
         }
       })

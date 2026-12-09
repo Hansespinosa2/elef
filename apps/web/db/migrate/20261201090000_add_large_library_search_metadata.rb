@@ -15,6 +15,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
 
   def up
     add_column_if_missing :works, :search_title, :text, null: false, default: ""
+    add_column_if_missing :works, :search_title_display, :text, null: false, default: ""
     add_column_if_missing :works, :search_sort_title, :text, null: false, default: ""
     add_column_if_missing :works, :search_aliases, :text, null: false, default: ""
     add_column_if_missing :works, :search_aliases_raw, :text, null: false, default: "[]"
@@ -23,6 +24,8 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     add_column_if_missing :works, :search_heading_offsets, :text, null: false, default: "[]"
     add_column_if_missing :works, :search_content, :text, null: false, default: ""
     add_column_if_missing :works, :search_source_bytes, :bigint, null: false, default: 0
+    add_column_if_missing :works, :search_source_removed_ranges, :text, null: false, default: "[]"
+    add_column_if_missing :works, :search_comment_projection_complete, :boolean, null: false, default: false
     add_column_if_missing :works, :search_overflow_mask, :integer, null: false, default: 0
     add_column_if_missing :works, :search_short_gram_overflow_mask, :integer, null: false, default: 0
     add_column_if_missing :works, :search_alias_version, :integer, null: false, default: 0
@@ -68,8 +71,9 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       remove_column :works, field if postgresql? && column_exists?(:works, field)
     end
     %i[
-      search_title search_sort_title search_aliases search_aliases_raw search_headings search_headings_raw search_heading_offsets search_content
+      search_title search_title_display search_sort_title search_aliases search_aliases_raw search_headings search_headings_raw search_heading_offsets search_content
       search_source_bytes
+      search_source_removed_ranges search_comment_projection_complete
       search_offsets search_overflow_mask search_short_gram_overflow_mask search_alias_version
       preview_warnings document_link_tokens derived_metadata_version presentation_card_preview
     ].each do |column|
@@ -300,12 +304,16 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     else
       []
     end
-    aliases_value = work.kind == "document" ? ([work.title] + stored_aliases).join(" ") : ""
-    search_title, title_overflow = normalize_with_overflow(work.title)
+    projected_values = Source::JavascriptRenderer.omit_markdown_comments_many([work.title.to_s] + stored_aliases)
+    visible_title = projected_values.shift.to_s
+    stored_aliases = projected_values.map { |value| value.to_s.strip }.reject(&:blank?).uniq
+    aliases_value = work.kind == "document" ? visible_title : ""
+    search_title, title_overflow = normalize_with_overflow(visible_title)
     search_aliases, aliases_overflow = normalize_with_overflow(aliases_value)
     search_updates = {
       search_title: search_title,
-      search_sort_title: WorkSearchText.lowercase_unicode(work.title.to_s),
+      search_title_display: visible_title,
+      search_sort_title: WorkSearchText.lowercase_unicode(visible_title),
       search_aliases: search_aliases,
       search_aliases_raw: JSON.generate(stored_aliases),
       search_headings: "",
@@ -313,6 +321,8 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       search_heading_offsets: "[]",
       search_content: "",
       search_source_bytes: source_bytes,
+      search_source_removed_ranges: "[]",
+      search_comment_projection_complete: false,
       search_offsets: "[]",
       search_overflow_mask: (title_overflow ? 1 : 0) | (aliases_overflow ? 2 : 0) | 12
     }
@@ -361,12 +371,22 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
       media_base_url: WorkAssets.asset_base_path(work)
     )
     structure = metadata.fetch(:structure)
-    raw_headings = if source_within_renderer_limit
+    projection_complete = if source_within_renderer_limit
+      metadata[:searchCommentProjectionComplete] != false
+    else
+      !work.source.to_s.include?("<!--")
+    end
+    removed_ranges = projection_complete && source_within_renderer_limit ? Array(metadata[:searchSourceRemovedRanges]) : []
+    raw_headings = if !projection_complete
+      ""
+    elsif source_within_renderer_limit
       metadata.fetch(:searchHeadings).to_s
     else
       WorkSearchText.search_headings(work.source.to_s)
     end
-    portable_aliases = if source_within_renderer_limit
+    portable_aliases = if !projection_complete
+      []
+    elsif source_within_renderer_limit
       Array(metadata.fetch(:searchAliases)).map { |name| name.to_s.strip }.reject(&:blank?)
     else
       Source::Document.portable_document_link_metadata(work.source.to_s)[:aliases]
@@ -376,23 +396,30 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     else
       []
     end
-    search_source = work.source.to_s
-    search_title, title_overflow = normalize_with_overflow(work.title)
-    aliases_value = work.kind == "document" ? ([work.title] + stored_aliases).join(" ") : ""
+    projected_values = Source::JavascriptRenderer.omit_markdown_comments_many([work.title.to_s] + stored_aliases)
+    visible_title = projected_values.shift.to_s
+    stored_aliases = projected_values.map { |value| value.to_s.strip }.reject(&:blank?).uniq
+    search_source = projection_complete ? source_without_removed_ranges(work.source.to_s, removed_ranges) : ""
+    search_title, title_overflow = normalize_with_overflow(visible_title)
+    aliases_value = work.kind == "document" ? ([visible_title] + stored_aliases).join(" ") : ""
     search_aliases, aliases_overflow = normalize_with_overflow(aliases_value)
     search_headings, headings_overflow = normalize_with_overflow(raw_headings)
     search_content, content_overflow = normalize_with_overflow(search_source)
     search_updates = {
       search_title: search_title,
-      search_sort_title: WorkSearchText.lowercase_unicode(work.title.to_s),
+      search_title_display: visible_title,
+      search_sort_title: WorkSearchText.lowercase_unicode(visible_title),
       search_aliases: search_aliases,
       search_aliases_raw: JSON.generate(stored_aliases),
       search_headings: search_headings,
       search_headings_raw: raw_headings,
       search_heading_offsets: headings_overflow ? "[]" : WorkSearchText.source_offsets(raw_headings),
       search_content: search_content,
-      search_source_bytes: search_source.bytesize,
-      search_offsets: content_overflow ? "[]" : WorkSearchText.source_offsets(search_source),
+      search_source_bytes: work.source.to_s.bytesize,
+      search_source_removed_ranges: JSON.generate(removed_ranges),
+      search_comment_projection_complete: projection_complete,
+      search_offsets: content_overflow ? "[]" :
+        (projection_complete ? WorkSearchText.source_offsets_with_removed_ranges(search_source, removed_ranges) : "[]"),
       search_overflow_mask: (title_overflow ? 1 : 0) | (aliases_overflow ? 2 : 0) |
         (headings_overflow ? 4 : 0) | (content_overflow ? 8 : 0)
     }
@@ -406,13 +433,36 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     end
     work.instance_variable_set(:@document_link_tokens_omitted, link_tokens_omitted)
     preview = work.send(:build_presentation_card_preview, structure, metadata, source_within_renderer_limit)
-    write_derived_metadata(work, search_updates, Array(structure[:warnings]), tokens, preview)
+    write_derived_metadata(
+      work,
+      search_updates,
+      Array(structure[:warnings]),
+      tokens,
+      preview,
+      search_content_for_postings: search_source
+    )
     rescue StandardError => error
       raise "Could not materialize search and preview metadata for Work #{work&.id || "unknown"}: #{error.class}: #{error.message}"
   end
 
+  def source_without_removed_ranges(source, ranges)
+    cursor = 0
+    parts = []
+    Array(ranges).each do |range|
+      from = (range[:from] || range["from"]).to_i
+      to = (range[:to] || range["to"]).to_i
+      next if from < cursor || to <= from
+
+      parts << source[cursor...from].to_s
+      cursor = [to, source.length].min
+    end
+    parts << source[cursor..].to_s
+    parts.join
+  end
+
   def write_derived_metadata(work, search_updates, warnings, tokens, preview,
-    compare_source: true, skip_search_postings: false, skip_overflow_chunks: false)
+    compare_source: true, skip_search_postings: false, skip_overflow_chunks: false,
+    search_content_for_postings: nil)
     Work.transaction do
       scope = Work.unscoped.where(
         id: work.id,
@@ -476,13 +526,16 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
         else
           overflow_fields = search_updates.fetch(:search_overflow_mask).to_i
           full_overflow_fields = {}
-          full_overflow_fields["search_title"] = work.title.to_s if (overflow_fields & 1).positive?
+          title_for_search = search_updates.fetch(:search_sort_title).to_s
+          full_overflow_fields["search_title"] = title_for_search if (overflow_fields & 1).positive?
           if (overflow_fields & 2).positive?
             aliases = JSON.parse(search_updates.fetch(:search_aliases_raw).presence || "[]")
-            full_overflow_fields["search_aliases"] = work.kind == "document" ? ([work.title] + Array(aliases)).join(" ") : ""
+            full_overflow_fields["search_aliases"] = work.kind == "document" ? ([title_for_search] + Array(aliases)).join(" ") : ""
           end
           full_overflow_fields["search_headings"] = search_updates.fetch(:search_headings_raw).to_s if (overflow_fields & 4).positive?
-          full_overflow_fields["search_content"] = work.source.to_s if (overflow_fields & 8).positive?
+          if (overflow_fields & 8).positive?
+            full_overflow_fields["search_content"] = search_content_for_postings || work.source.to_s
+          end
           WorkSearchShortGrams.insert_for_work!(
             work_id: work.id,
             workspace_id: work.workspace_id,

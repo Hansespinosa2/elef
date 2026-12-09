@@ -55,6 +55,33 @@ test("compact search heading projection preserves delimiter trimEnd semantics", 
   )
 })
 
+test("search metadata removes comment text from body and headings with codepoint ranges", () => {
+  const source = "😀 # Visible\n\n<!-- hidden body needle -->\n# <!-- hidden heading needle --> Public\ntext <!-- inline needle --> visible"
+  const projection = extractMarkdownSearchProjection(source, "document")
+  const sourceCharacters = Array.from(source)
+  const removedText = projection.sourceRemovedRanges
+    .map(({ from, to }) => sourceCharacters.slice(from, to).join(""))
+    .join("")
+  const headingLines = extractMarkdownSearchHeadingLines(source, "document")
+
+  assert.equal(projection.commentProjectionComplete, true)
+  assert.match(removedText, /hidden body needle/)
+  assert.match(removedText, /hidden heading needle/)
+  assert.match(removedText, /inline needle/)
+  assert.doesNotMatch(projection.headingText, /hidden heading needle/)
+  assert.deepEqual(headingLines.map(({ markdown }) => markdown.includes("Public")), [true])
+  assert.equal(headingLines[0]?.sourceStartByte, new TextEncoder().encode(source.slice(0, source.indexOf("# <!--"))).length)
+})
+
+test("search metadata declines comment projections with an excessive range count", () => {
+  const source = "<!-- x -->".repeat(100_001)
+  const projection = extractMarkdownSearchProjection(source, "document")
+
+  assert.equal(projection.commentProjectionComplete, false)
+  assert.equal(projection.headingText, "")
+  assert.deepEqual(projection.sourceRemovedRanges, [])
+})
+
 test("compact heading projection handles dense heading documents with sparse checkpoints", () => {
   const source = "# dense heading\n".repeat(200_000)
   const projection = extractMarkdownSearchProjection(source, "document")

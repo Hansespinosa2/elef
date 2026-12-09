@@ -1,3 +1,5 @@
+require "set"
+
 module WorkSearchText
   WHITESPACE_PATTERN = /[\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/.freeze
   SEARCH_HEADING_PATTERN = /\A[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]{0,3}\#{1,6}[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/.freeze
@@ -21,7 +23,7 @@ module WorkSearchText
     Node = Struct.new(:edges, :failure, :outputs)
     ScanState = Struct.new(:state, :normalized_offset, :offsets)
 
-    def initialize(clauses, leading_characters: 70)
+    def initialize(clauses, leading_characters: 70, removed_ranges: [])
       @targets = clauses.map(&:to_s).reject(&:empty?).uniq
       @leading_characters = leading_characters
       ring_size = (@targets.map(&:length).max || 0) + leading_characters + 1
@@ -38,6 +40,14 @@ module WorkSearchText
       @pending_space = false
       @pending_sigma_offset = nil
       @has_cased_before = false
+      @removed_ranges = Array(removed_ranges).filter_map do |range|
+        from = range[:from] || range["from"] || range[0]
+        to = range[:to] || range["to"] || range[1]
+        next unless from && to && to.to_i > from.to_i
+
+        [from.to_i, to.to_i]
+      end.sort_by(&:first)
+      @removed_range_index = 0
       build_matcher
     end
 
@@ -52,6 +62,16 @@ module WorkSearchText
         @source_offset += raw_character.bytesize
         source_character_offset = @source_character_offset
         @source_character_offset += 1
+        while (range = @removed_ranges[@removed_range_index]) && range[1] <= source_character_offset
+          @removed_range_index += 1
+        end
+        hidden = if (range = @removed_ranges[@removed_range_index])
+          range[0] <= source_character_offset && source_character_offset < range[1]
+        else
+          false
+        end
+        next if hidden
+
         if raw_character.ascii_only?
           normalize_character(raw_character, source_offset, source_character_offset)
         else
@@ -660,16 +680,17 @@ module WorkSearchText
 
   # Store a coarse mapping from normalized character offsets back to Markdown
   # character offsets. Search only loads one bounded source slice around a hit.
-  def source_offsets(source)
+  def source_offsets(source, additional_offsets: [])
     value = source.to_s
-    return "[]" if value.bytesize <= SOURCE_OFFSET_STRIDE
+    extras = Array(additional_offsets).map(&:to_i).select { |offset| offset >= 0 && offset < value.length }.to_set
+    return "[]" if value.bytesize <= SOURCE_OFFSET_STRIDE && extras.empty?
 
     if value.ascii_only?
       offsets = [[0, 0, false]]
       normalized_count = 0
       pending_space = false
       value.each_byte.with_index do |byte, source_index|
-        if source_index.positive? && (source_index % SOURCE_OFFSET_STRIDE).zero?
+        if source_index.positive? && ((source_index % SOURCE_OFFSET_STRIDE).zero? || extras.include?(source_index))
           offsets << [source_index, normalized_count, pending_space]
         end
         if ascii_whitespace_byte?(byte)
@@ -691,7 +712,7 @@ module WorkSearchText
     normalized_count = 0
     pending_space = false
     value.each_char.with_index do |character, source_index|
-      if source_index.positive? && (source_index % SOURCE_OFFSET_STRIDE).zero?
+      if source_index.positive? && ((source_index % SOURCE_OFFSET_STRIDE).zero? || extras.include?(source_index))
         offsets << [source_index, normalized_count, pending_space]
       end
       expanded = character.unicode_normalize(:nfkd).gsub(/\p{M}/, "").downcase
@@ -706,5 +727,43 @@ module WorkSearchText
       end
     end
     JSON.generate(offsets)
+  end
+
+  # Map normalized offsets from comment-projected Markdown back to the
+  # authoritative source's character offsets. Comment ranges are derived by
+  # the shared Markdown parser and expressed in Unicode code points.
+  def source_offsets_with_removed_ranges(projected_source, removed_ranges)
+    ranges = Array(removed_ranges).filter_map do |range|
+      from = range[:from] || range["from"]
+      to = range[:to] || range["to"]
+      next unless from && to && to.to_i > from.to_i
+
+      [from.to_i, to.to_i]
+    end.sort_by(&:first)
+    return source_offsets(projected_source) if ranges.empty?
+
+    projected_boundaries = []
+    removed_before = 0
+    ranges.each do |from, to|
+      projected_boundaries << from - removed_before
+      removed_before += to - from
+    end
+    serialized = source_offsets(projected_source, additional_offsets: projected_boundaries)
+    return serialized if serialized == "[]"
+
+    removed_before = 0
+    range_index = 0
+    offsets = JSON.parse(serialized)
+    offsets.each do |entry|
+      projected_offset = entry[0].to_i
+      while (range = ranges[range_index]) && projected_offset >= range[0] - removed_before
+        removed_before += range[1] - range[0]
+        range_index += 1
+      end
+      entry[0] = projected_offset + removed_before
+    end
+    JSON.generate(offsets)
+  rescue JSON::ParserError
+    "[]"
   end
 end

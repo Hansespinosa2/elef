@@ -188,23 +188,21 @@ test("a failed safe-quit install reports, disarms, and stays open", async () => 
   assert.deepEqual(state(), { armed: null, installs: 1 })
 })
 
-test("an unsafe save retains its approved update and stays open without prompting", async () => {
-  for (const outcome of ["failed", "conflict"]) {
-    let closes = 0
-    let confirms = 0
-    const { runtime, state } = armedUpdateRuntime()
-    const request = createCloseFlow({
-      isDirty: () => true,
-      flushForClose: async () => outcome,
-      close: () => { closes += 1 },
-      confirmDiscard: () => { confirms += 1; return true },
-      updateRuntime: runtime
-    })
-    await request({ preventDefault() {} })
-    assert.equal(closes, 0, `${outcome} must stay open`)
-    assert.equal(confirms, 0, `${outcome} must not prompt`)
-    assert.deepEqual(state(), { armed: "0.2.0", installs: 0 }, `${outcome} must retain the approved update`)
-  }
+test("a conflicted save retains its approved update and stays open without prompting", async () => {
+  let closes = 0
+  let confirms = 0
+  const { runtime, state } = armedUpdateRuntime()
+  const request = createCloseFlow({
+    isDirty: () => true,
+    flushForClose: async () => "conflict",
+    close: () => { closes += 1 },
+    confirmDiscard: () => { confirms += 1; return true },
+    updateRuntime: runtime
+  })
+  await request({ preventDefault() {} })
+  assert.equal(closes, 0, "conflict must stay open")
+  assert.equal(confirms, 0, "conflict must not prompt")
+  assert.deepEqual(state(), { armed: "0.2.0", installs: 0 }, "conflict must retain the approved update")
 })
 
 test("repeated quits cannot close a clean window while its armed update is installing", async () => {
@@ -265,4 +263,25 @@ test("a failed in-flight update blocks repeated quits, then permits an ordinary 
   assert.equal(prevented, 2)
   assert.deepEqual(errors, [failure])
   request({ preventDefault: () => assert.fail("the next ordinary quit must proceed") })
+})
+
+test("a failed save with an armed update still offers discard confirmation and closes", async () => {
+  let closes = 0
+  let confirms = 0
+  const { runtime, state } = armedUpdateRuntime()
+  const request = createCloseFlow({
+    isDirty: () => true,
+    flushForClose: async () => "failed",
+    confirmDiscard: async () => {
+      confirms += 1
+      return true
+    },
+    close: async () => { closes += 1 },
+    updateRuntime: runtime
+  })
+  await request({ preventDefault() {} })
+  assert.equal(confirms, 1)
+  assert.equal(closes, 1)
+  assert.equal(state().installs, 0)
+  assert.ok(runtime.peekArmedUpdate(), "armed update remains preserved on discard")
 })

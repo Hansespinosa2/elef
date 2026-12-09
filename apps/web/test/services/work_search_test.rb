@@ -61,6 +61,74 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_includes content_results.first[:context], "fluorescence"
   end
 
+  test "indexes visible Markdown while preserving comment examples inside code" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "VisibleTitle <!-- HiddenTitleToken -->",
+      source: "# VisibleHeading\n\n<!--\n# HiddenHeadingToken\nConfidentialBodyToken\n-->\n\n```markdown\n<!-- CodeExampleToken -->\n```"
+    )
+
+    assert_empty WorkSearch.call("HiddenTitleToken", workspace: @workspace)
+    assert_empty WorkSearch.call("HiddenHeadingToken", workspace: @workspace)
+    assert_empty WorkSearch.call("ConfidentialBodyToken", workspace: @workspace)
+    visible = WorkSearch.call("VisibleTitle", workspace: @workspace).find { |result| result[:id] == doc.id }
+    assert_equal "VisibleTitle", visible[:title]
+
+    code = WorkSearch.call("CodeExampleToken", workspace: @workspace).find { |result| result[:id] == doc.id }
+    assert_equal "content", code[:matched_in]
+  end
+
+  test "indexes projected alias text and does not expose comment-only titles" do
+    doc = Document.create!(workspace: @workspace, title: "<!-- Hidden title -->", source: "SharedResultNeedle")
+    doc.document_aliases.create!(workspace: @workspace, alias_name: "VisibleAlias <!-- HiddenAliasToken -->")
+
+    assert_empty WorkSearch.call("HiddenAliasToken", workspace: @workspace)
+    alias_result = WorkSearch.call("VisibleAlias", workspace: @workspace).find { |result| result[:id] == doc.id }
+    assert_equal "alias", alias_result[:matched_in]
+
+    title_result = WorkSearch.call("SharedResultNeedle", workspace: @workspace).find { |result| result[:id] == doc.id }
+    assert_equal "Untitled document", title_result[:title]
+
+    doc.update!(source: "Updated source")
+    assert_empty WorkSearch.call("Hidden title", workspace: @workspace)
+    refute_includes doc.reload.search_aliases, "hidden title"
+  end
+
+  test "overflow aliases exclude hidden title comments from matches and excerpts" do
+    document = Document.create!(
+      workspace: @workspace,
+      title: "Visible title <!-- HiddenTitleNeedle -->",
+      source: "# Initial"
+    )
+    document.update!(source: "# Updated")
+
+    stub_const(WorkSearchText, :MAX_NORMALIZED_SEARCH_BYTES, 16) do
+      DocumentAlias.create!(
+        workspace: @workspace,
+        work: document,
+        alias_name: "A" * 40 + " OverflowAliasNeedle"
+      )
+
+      assert_empty WorkSearch.call("HiddenTitleNeedle", workspace: @workspace)
+      result = WorkSearch.call("OverflowAliasNeedle", workspace: @workspace).sole
+      assert_equal "alias", result[:matched_in]
+      refute_includes result[:context], "HiddenTitleNeedle"
+    end
+  end
+
+  test "content excerpts never return source-only Markdown comments" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Excerpt redaction",
+      source: "Visible before <!-- hidden excerpt secret --> VisibleNeedle after"
+    )
+
+    result = WorkSearch.call("VisibleNeedle", workspace: @workspace).find { |entry| entry[:id] == doc.id }
+
+    assert result
+    refute_includes result[:context], "hidden excerpt secret"
+  end
+
   test "drops a ranked hit if the Work changes before result assembly" do
     doc = Document.create!(workspace: @workspace, title: "Search race", source: "StaleContentNeedle")
     original_lock_version = doc.reload.lock_version
@@ -320,6 +388,23 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal [doc.id], WorkSearch.call("CAFÉ", workspace: @workspace).map { |r| r[:id] }
   end
 
+  test "title excerpts preserve the original case and diacritics without exposing comments" do
+    doc = Document.create!(
+      workspace: @workspace,
+      title: "Éléphant <!-- HiddenTitleNeedle --> Report",
+      source: "# Notes"
+    )
+
+    result = WorkSearch.call("elephant", workspace: @workspace).sole
+
+    assert_equal doc.id, result[:id]
+    assert_equal "title", result[:matched_in]
+    assert_includes result[:context], "Éléphant"
+    assert_includes result[:context], "Report"
+    refute_includes result[:context], "HiddenTitleNeedle"
+    refute_includes result[:context], "éléphant"
+  end
+
   test "strips decomposed spacing marks with the desktop normalization rules" do
     doc = Document.create!(workspace: @workspace, title: "Indic text", source: "# Indic\n\nकि")
 
@@ -392,6 +477,54 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert offsets.key?("aσ'b")
     refute offsets.key?("a'σb")
     assert_equal "οσ:α", WorkSearchText.normalize("ΟΣ:Α")
+  end
+
+  test "overflow scanning skips projected comments and matches across their removed range" do
+    source = "Visible<!-- private overflow needle -->Tail"
+    comment_start = source.index("<!--")
+    comment_end = source.index("-->") + 3
+    removed_ranges = [{ from: comment_start, to: comment_end }]
+    scanner = WorkSearchText::OverflowSearchScanner.new(
+      ["private overflow needle", "visibletail"],
+      removed_ranges: removed_ranges
+    )
+    source.b.bytes.each_slice(5) { |bytes| scanner.feed_bytes(bytes.pack("C*")) }
+    offsets = scanner.finish
+
+    refute offsets.key?("private overflow needle")
+    assert offsets.key?("visibletail")
+    search = WorkSearch.new("visibletail", workspace: @workspace, limit: 12, type: nil)
+    excerpt = search.send(:remove_source_ranges_from_excerpt, source, 0, [[comment_start, comment_end]])
+    assert_equal "VisibleTail", excerpt
+  end
+
+  test "SQLite and PostgreSQL overflow fallbacks ignore comments in authoritative source" do
+    source = "Visible<!-- private needle -->Tail"
+    doc = Document.create!(workspace: @workspace, title: "Projected overflow", source: source)
+    comment_start = source.index("<!--")
+    comment_end = source.index("-->") + 3
+    search = WorkSearch.new("private", workspace: @workspace, limit: 12, type: nil)
+    removed_ranges = [{ from: comment_start, to: comment_end }]
+
+    private_offsets = search.send(
+      :find_normalized_offsets_for_work_column,
+      doc.id,
+      "source",
+      ["private"],
+      expected_lock_version: doc.lock_version,
+      removed_ranges: removed_ranges
+    )
+    visible_offsets = search.send(
+      :find_normalized_offsets_for_work_column,
+      doc.id,
+      "source",
+      ["visibletail"],
+      expected_lock_version: doc.lock_version,
+      removed_ranges: removed_ranges
+    )
+
+    assert_empty private_offsets
+    assert visible_offsets.key?("visibletail")
   end
 
   test "escapes backslash and SQL LIKE metacharacters as literal search text" do
@@ -588,7 +721,7 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_operator bytes_scanned, :<, source.bytesize / 2
     assert_equal 0, scanner.finish.fetch("earlyneedle").first
     raw_connection = Work.connection.raw_connection
-    assert_equal "1", raw_connection.exec("SELECT 1").getvalue(0, 0)
+    assert_equal 1, raw_connection.exec("SELECT 1").getvalue(0, 0).to_i
 
     raising_scanner = WorkSearchText::OverflowSearchScanner.new(["never"])
     raising_scanner.define_singleton_method(:feed_bytes) { |_chunk| raise "scanner failure" }
@@ -601,7 +734,7 @@ class WorkSearchTest < ActiveSupport::TestCase
         expected_lock_version
       )
     end
-    assert_equal "1", raw_connection.exec("SELECT 1").getvalue(0, 0)
+    assert_equal 1, raw_connection.exec("SELECT 1").getvalue(0, 0).to_i
   end
 
   test "PostgreSQL overflow search falls back when cached chunks are missing" do
@@ -1146,6 +1279,16 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal [WorkSearchText::SOURCE_OFFSET_STRIDE, WorkSearchText::SOURCE_OFFSET_STRIDE - 2, true], checkpoint
     result = WorkSearch.call("Needle", workspace: @workspace).find { |hit| hit[:id] == doc.id }
     assert_includes result.fetch(:context), "Needle"
+  end
+
+  test "comment projection checkpoints map to original source after a large removed range" do
+    projected = "beforeNeedle"
+    offsets = WorkSearchText.source_offsets_with_removed_ranges(
+      projected,
+      [{ from: 6, to: 20_006 }]
+    )
+
+    assert_equal [[0, 0, false], [20_006, 6, false]], JSON.parse(offsets)
   end
 
   test "excerpt whitespace follows ECMAScript whitespace without treating NEL as a separator" do

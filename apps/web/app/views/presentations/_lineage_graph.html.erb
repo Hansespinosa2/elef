@@ -51,7 +51,7 @@
                       draggable: false, aria: { label: "Open #{presentation.title}" } do %>
                   <div class="lineage-slide-thumb" aria-hidden="true">
                     <div class="lineage-slide-preview presentation-surface slides slides-theme-<%= presentation.theme %> slides-typography-<%= presentation.typography %> slides-presentation-<%= presentation.presentation_theme %> work-theme-<%= presentation.theme %> work-typography-<%= presentation.typography %>">
-                      <%= raw(presentation.lineage_preview_html) %>
+                      <%= render_cached_lineage_preview(presentation) %>
                     </div>
                   </div>
                   <span class="lineage-hover-card" role="tooltip">

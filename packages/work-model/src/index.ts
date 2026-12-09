@@ -8,6 +8,7 @@ export {
   buildNewWorkSource,
   frontMatterHasKey,
   initialFrontMatter,
+  omitMarkdownComments,
   isExecutablePythonFence,
   MARGIN_SETTING_KEYS,
   METADATA_BOOLEAN_VALUES,
@@ -19,6 +20,7 @@ export {
   POSITION_VOCABULARY,
   presentationTheme,
   PRESENTATION_THEMES,
+  projectMarkdownComments,
   readStyle,
   readStyleOverrides,
   replaceFirstHeading,
@@ -29,6 +31,7 @@ export {
   withFrontMatterValue
 } from "@elef/work-model/document-map"
 export type {
+  EditorMapOptions,
   EditorMap,
   EditorStructure,
   EditorStyle,
@@ -89,7 +92,8 @@ export {
   isLinkableDocumentTitle,
   linkableDocumentTitles,
   parseDocumentLinkAt,
-  parsePortableDocumentLinks
+  parsePortableDocumentLinks,
+  rewriteDocumentLinkTitle
 } from "@elef/work-model/document-links"
 export {
   extractFirstMarkdownHeading,
@@ -118,6 +122,8 @@ export {
   resolveArtBindings
 } from "@elef/work-model/art-source"
 export type {
+  ArtMarkdownParser,
+  ArtMarkdownToken,
   ArtBinding,
   ArtBindings,
   ArtBoundaryMap,
@@ -129,6 +135,8 @@ export type {
   ArtSourceRange,
   ArtTargetLines
 } from "@elef/work-model/art-source"
+export { mathSourceAt, scanMathSource, sourceIsEscaped } from "@elef/work-model/math-source"
+export type { MathSource } from "@elef/work-model/math-source"
 export {
   NON_TRAILING_BOTTOM_WARNING,
   slidePositionClasses,

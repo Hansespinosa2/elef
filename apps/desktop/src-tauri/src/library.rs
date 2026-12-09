@@ -12,6 +12,7 @@ use crate::state::DesktopState;
 #[derive(Debug, Serialize)]
 pub(crate) struct LibraryStatus {
     root: String,
+    library_generation: u64,
     work_folders: Vec<WorkFolderSummary>,
     config: LibraryConfig,
     config_notice: Option<String>,
@@ -20,6 +21,7 @@ pub(crate) struct LibraryStatus {
 pub(crate) fn library_status(
     library: &Library,
     root: &Path,
+    library_generation: u64,
 ) -> Result<LibraryStatus, CommandError> {
     let (config, config_notice) = match library.read_config() {
         Ok(config) => (config, None),
@@ -30,6 +32,7 @@ pub(crate) fn library_status(
     };
     Ok(LibraryStatus {
         root: root.to_string_lossy().into_owned(),
+        library_generation,
         work_folders: library.list_work_folders()?,
         config,
         config_notice,
@@ -119,10 +122,11 @@ pub(crate) async fn get_library_status(
         {
             restore_library_root(&app, &state);
         }
-        let Ok((library, root)) = state.current_library_snapshot() else {
+        let Ok((library, library_generation)) = state.current_library_versioned() else {
             return Ok(None);
         };
-        Ok(Some(library_status(&library, &root)?))
+        let root = library.root().to_path_buf();
+        Ok(Some(library_status(&library, &root, library_generation)?))
     })
     .await
 }
@@ -236,7 +240,10 @@ mod tests {
         let (active_library, generation_after) = state
             .current_library_versioned()
             .expect("current library remains available");
-        assert_eq!(active_library.root(), current_root.path());
+        assert_eq!(
+            active_library.root(),
+            fs::canonicalize(current_root.path()).unwrap().as_path()
+        );
         assert_eq!(generation_after, generation_before);
     }
 

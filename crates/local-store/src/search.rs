@@ -13,7 +13,7 @@ use crate::derived_index::{
 };
 use crate::io::read_regular_file_limited;
 use crate::library::Library;
-use crate::search_index::SearchIndexWork;
+use crate::search_index::{SearchIndexWork, SourceExcerptOffset};
 use crate::types::{
     CoreError, SearchLibraryResult, SearchRanking, SearchWorkMetadata, SearchWorkSource,
     WorkFolderSummary, WorkSearchHit,
@@ -30,6 +30,7 @@ const MAX_QUERY_CHARS: usize = 2_048;
 const MAX_QUERY_CLAUSES: usize = 16;
 const MAX_EXCERPT_SOURCE_BYTES: usize = 32 * 1024;
 const MAX_SEARCH_SOURCE_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const SEARCH_SOURCE_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 const SEARCH_DISCOVERY_CHANGED: &str = "library changed before search index reconciliation";
 const FIELD_WEIGHTS: [(SearchField, i64); 4] = [
     (SearchField::Title, 120),
@@ -67,7 +68,7 @@ struct RankedHit {
     id: String,
     original_position: usize,
     excerpt_clause: String,
-    source_byte_offset: Option<u64>,
+    source_byte_offset: Option<SourceExcerptOffset>,
     prebuilt_excerpt: Option<String>,
 }
 
@@ -136,6 +137,67 @@ fn merge_search_hits(
 }
 
 impl Library {
+    /// Stream one source whose size would exceed the bounded search metadata
+    /// response. Fingerprints bind the stream to the exact file generation
+    /// previously discovered by search; no source hash or full-file buffer is
+    /// needed on this path.
+    pub fn stream_search_source<F>(
+        &self,
+        work_id: &str,
+        expected_fingerprint: &str,
+        mut emit: F,
+    ) -> Result<bool, CoreError>
+    where
+        F: FnMut(&str) -> Result<(), CoreError>,
+    {
+        let record = self.record(work_id)?;
+        self.validate_work_folder_path(&record.path)?;
+        let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
+        if key.size <= MAX_SEARCH_SOURCE_BATCH_BYTES as u64 {
+            return Err(CoreError::InvalidInput);
+        }
+        if key.size > MAX_SEARCH_SOURCE_BYTES {
+            return Err(CoreError::TooLarge);
+        }
+        let fingerprint = serde_json::to_string(&key)
+            .map_err(|error| CoreError::Io(std::io::Error::other(error.to_string())))?;
+        if fingerprint != expected_fingerprint {
+            return Ok(false);
+        }
+
+        let mut file = File::open(&record.source_path)?;
+        let mut buffer = vec![0_u8; SEARCH_SOURCE_STREAM_CHUNK_BYTES];
+        let mut pending = Vec::with_capacity(SEARCH_SOURCE_STREAM_CHUNK_BYTES + 4);
+        let mut total_bytes = 0_u64;
+        loop {
+            let bytes_read = file.read(&mut buffer)?;
+            if bytes_read == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(bytes_read as u64);
+            pending.extend_from_slice(&buffer[..bytes_read]);
+            let valid_bytes = match std::str::from_utf8(&pending) {
+                Ok(_) => pending.len(),
+                Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                Err(_) => return Err(CoreError::InvalidInput),
+            };
+            if valid_bytes > 0 {
+                let chunk = std::str::from_utf8(&pending[..valid_bytes])
+                    .map_err(|_| CoreError::InvalidInput)?;
+                emit(chunk)?;
+                pending.drain(..valid_bytes);
+            }
+        }
+        if !pending.is_empty() || total_bytes != key.size {
+            return Err(CoreError::InvalidInput);
+        }
+        let current_key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
+        if current_key != key {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Compatibility helper for local-store callers without a shared model
     /// host. Production desktop search uses `search_work_folders_with_metadata`;
     /// this path deliberately indexes body/title only instead of parsing
@@ -190,12 +252,17 @@ impl Library {
                     cursor = next_cursor;
                     metadata = works
                         .into_iter()
-                        .map(|work| SearchWorkMetadata {
-                            work_id: work.work_id,
-                            fingerprint: work.fingerprint,
-                            heading_text: String::new(),
-                            heading_checkpoints: Vec::new(),
-                            aliases: Vec::new(),
+                        .map(|work| {
+                            let comment_projection_complete = !work.source.contains("<!--");
+                            SearchWorkMetadata {
+                                work_id: work.work_id,
+                                fingerprint: work.fingerprint,
+                                heading_text: String::new(),
+                                heading_checkpoints: Vec::new(),
+                                source_removed_ranges: Vec::new(),
+                                comment_projection_complete,
+                                aliases: Vec::new(),
+                            }
                         })
                         .collect::<Vec<_>>();
                 }
@@ -421,14 +488,7 @@ impl Library {
                 let fields_and_key = if let Some(fields) = cached {
                     Some(((*fields).clone(), metadata_key.clone()))
                 } else if let Some(entry) = provided {
-                    let heading_text = entry.heading_text.as_str();
-                    match self.cached_search_fields_for_fingerprint(
-                        &record.source_path,
-                        heading_text,
-                        &entry.heading_checkpoints,
-                        &entry.aliases,
-                        &entry.fingerprint,
-                    ) {
+                    match self.cached_search_fields_for_metadata(&record.source_path, entry) {
                         Ok(fields_and_key) => fields_and_key,
                         Err(CoreError::InvalidInput) => {
                             index.remove_work_for_fallback(&summary.id);
@@ -492,8 +552,12 @@ impl Library {
                         break;
                     }
                     pending_bytes = pending_bytes.saturating_add(work.source.len());
+                    let source_stream_required = work.source_stream_required;
                     pending_sources.push(work);
                     first_pending_cursor.get_or_insert(position);
+                    if source_stream_required {
+                        break;
+                    }
                     continue;
                 };
                 if provided.is_some()
@@ -541,6 +605,7 @@ impl Library {
                         normalized_headings: &fields.normalized_headings,
                         normalized_content: &fields.normalized_source,
                         source_offsets: &fields.source_offsets,
+                        source_removed_ranges: &fields.source_removed_ranges,
                         heading_text_offsets: &fields.heading_text_offsets,
                     })?
                 };
@@ -614,7 +679,11 @@ impl Library {
                                 break;
                             }
                             stale_bytes = stale_bytes.saturating_add(work.source.len());
+                            let source_stream_required = work.source_stream_required;
                             stale.push((position, work));
+                            if source_stream_required {
+                                break;
+                            }
                         }
                         Err(CoreError::InvalidInput) => {
                             index.remove_work_for_fallback(&summary.id);
@@ -738,14 +807,7 @@ impl Library {
                     .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
             });
             if let Some(entry) = provided {
-                let heading_text = entry.heading_text.as_str();
-                let result = self.cached_search_fields_for_fingerprint(
-                    &record.source_path,
-                    heading_text,
-                    &entry.heading_checkpoints,
-                    &entry.aliases,
-                    &entry.fingerprint,
-                );
+                let result = self.cached_search_fields_for_metadata(&record.source_path, entry);
                 let Some((fields, current_key)) = (match result {
                     Ok(result) => result,
                     Err(CoreError::InvalidInput) => {
@@ -815,8 +877,12 @@ impl Library {
                 break;
             }
             metadata_needed_bytes = metadata_needed_bytes.saturating_add(work.source.len());
+            let source_stream_required = work.source_stream_required;
             next_candidate_position.get_or_insert(position);
             metadata_needed.push(work);
+            if source_stream_required {
+                break;
+            }
         }
         if !metadata_needed.is_empty() {
             drop(index);
@@ -918,14 +984,8 @@ impl Library {
                                         })
                                     })
                             {
-                                let heading_text = entry.heading_text.as_str();
-                                let result = self.cached_search_fields_for_fingerprint(
-                                    &record.source_path,
-                                    heading_text,
-                                    &entry.heading_checkpoints,
-                                    &entry.aliases,
-                                    &entry.fingerprint,
-                                );
+                                let result = self
+                                    .cached_search_fields_for_metadata(&record.source_path, entry);
                                 let result = match result {
                                     Ok(result) => result,
                                     Err(CoreError::InvalidInput) => {
@@ -1062,14 +1122,7 @@ impl Library {
                 serde_json::to_string(&key)
                     .is_ok_and(|fingerprint| fingerprint == entry.fingerprint)
             }) {
-                let heading_text = entry.heading_text.as_str();
-                let result = self.cached_search_fields_for_fingerprint(
-                    &record.source_path,
-                    heading_text,
-                    &entry.heading_checkpoints,
-                    &entry.aliases,
-                    &entry.fingerprint,
-                );
+                let result = self.cached_search_fields_for_metadata(&record.source_path, entry);
                 match result {
                     Ok(Some((fields, _current_key))) => fields,
                     Ok(None) => continue,
@@ -1217,8 +1270,12 @@ impl Library {
                         if let Some(excerpt) = entry.prebuilt_excerpt {
                             excerpt
                         } else if let Some(offset) = entry.source_byte_offset {
-                            let text =
-                                read_source_excerpt(&entry.source_path, offset).unwrap_or_default();
+                            let text = read_source_excerpt(
+                                &entry.source_path,
+                                offset.source_offset,
+                                &offset.removed_ranges,
+                            )
+                            .unwrap_or_default();
                             let normalized = normalize_search_text(&text);
                             if normalized.contains(&entry.excerpt_clause) {
                                 context_for(&text, &normalized, &entry.excerpt_clause)
@@ -1283,6 +1340,23 @@ fn read_search_source(
 ) -> Result<SearchWorkSource, CoreError> {
     for _ in 0..2 {
         let key = crate::derived_index::FileMetadataKey::read(path)?;
+        if key.size > MAX_SEARCH_SOURCE_BATCH_BYTES as u64 {
+            let current_key = crate::derived_index::FileMetadataKey::read(path)?;
+            if key == current_key {
+                let fingerprint = serde_json::to_string(&current_key)
+                    .map_err(|error| CoreError::Io(std::io::Error::other(error.to_string())))?;
+                return Ok(SearchWorkSource {
+                    work_id: summary.id.clone(),
+                    title: summary.name.clone(),
+                    kind: summary.kind.clone(),
+                    fingerprint,
+                    source: String::new(),
+                    source_bytes: current_key.size,
+                    source_stream_required: true,
+                });
+            }
+            continue;
+        }
         let bytes = read_regular_file_limited(path, MAX_SEARCH_SOURCE_BYTES)?;
         let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;
         let current_key = crate::derived_index::FileMetadataKey::read(path)?;
@@ -1294,6 +1368,8 @@ fn read_search_source(
                 title: summary.name.clone(),
                 kind: summary.kind.clone(),
                 fingerprint,
+                source_bytes: current_key.size,
+                source_stream_required: false,
                 source,
             });
         }
@@ -1314,6 +1390,7 @@ fn first_matching_clause<'a>(clauses: &'a [String], normalized_field: &str) -> &
 fn read_source_excerpt(
     path: &std::path::Path,
     source_byte_offset: u64,
+    removed_ranges: &[(u64, u64)],
 ) -> Result<String, CoreError> {
     let mut file = File::open(path).map_err(CoreError::Io)?;
     file.seek(SeekFrom::Start(source_byte_offset))
@@ -1329,8 +1406,38 @@ fn read_source_excerpt(
     if let Err(error) = std::str::from_utf8(&bytes) {
         bytes.truncate(error.valid_up_to());
     }
-    String::from_utf8(bytes)
-        .map_err(|error| CoreError::Io(std::io::Error::other(error.to_string())))
+    let mut excerpt = String::from_utf8(bytes)
+        .map_err(|error| CoreError::Io(std::io::Error::other(error.to_string())))?;
+    project_source_excerpt(&mut excerpt, source_byte_offset, removed_ranges);
+    Ok(excerpt)
+}
+
+fn project_source_excerpt(
+    excerpt: &mut String,
+    source_byte_offset: u64,
+    removed_ranges: &[(u64, u64)],
+) {
+    if removed_ranges.is_empty() || excerpt.is_empty() {
+        return;
+    }
+    let mut redacted = String::with_capacity(excerpt.len());
+    let mut range_index = 0usize;
+    for (relative_offset, character) in excerpt.char_indices() {
+        let absolute_offset = source_byte_offset.saturating_add(relative_offset as u64);
+        while removed_ranges
+            .get(range_index)
+            .is_some_and(|(_, to)| *to <= absolute_offset)
+        {
+            range_index += 1;
+        }
+        let hidden = removed_ranges
+            .get(range_index)
+            .is_some_and(|(from, to)| *from <= absolute_offset && absolute_offset < *to);
+        if !hidden {
+            redacted.push(character);
+        }
+    }
+    *excerpt = redacted;
 }
 
 #[cfg(test)]
@@ -1759,6 +1866,21 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
 
+    #[test]
+    fn bounded_source_excerpt_projects_removed_comment_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("document.md");
+        let source = "α visible<!-- private comment -->tail";
+        fs::write(&path, source).unwrap();
+        let from = source.find("<!--").unwrap() as u64;
+        let to = (source.find("-->").unwrap() + 3) as u64;
+
+        let excerpt = read_source_excerpt(&path, 0, &[(from, to)]).unwrap();
+
+        assert_eq!(excerpt, "α visibletail");
+        assert!(!excerpt.contains("private"));
+    }
+
     fn add_work(library: &Library, name: &str, source: &str) -> String {
         let work = library.create_work_folder(name, "document").unwrap();
         library
@@ -1840,6 +1962,8 @@ mod tests {
                                 fingerprint: work.fingerprint,
                                 heading_text,
                                 heading_checkpoints,
+                                source_removed_ranges: Vec::new(),
+                                comment_projection_complete: !work.source.contains("<!--"),
                                 aliases,
                             },
                         );
@@ -2537,6 +2661,78 @@ mod tests {
     }
 
     #[test]
+    fn shared_comment_projection_controls_desktop_search_and_excerpts() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let source = "# Visible <!-- secretheadingneedle --> section\n\nVisible<!-- secretbodyneedle -->Tail";
+        let work_id = add_work(&library, "Projected comments", source);
+        let SearchLibraryResult::NeedsMetadata { works, .. } = library
+            .search_work_folders_with_metadata("secretbodyneedle", 30, &[])
+            .unwrap()
+        else {
+            panic!("a cold work needs shared projection metadata");
+        };
+        let work = works
+            .into_iter()
+            .find(|work| work.work_id == work_id)
+            .unwrap();
+        let comment_range = |needle: &str| {
+            let marker = source.find(needle).unwrap();
+            let start = source[..marker].rfind("<!--").unwrap();
+            let end = source[start..]
+                .find("-->")
+                .map(|offset| start + offset + 3)
+                .unwrap();
+            crate::types::SearchSourceRange {
+                from: source[..start].chars().count() as u64,
+                to: source[..end].chars().count() as u64,
+            }
+        };
+        let metadata = SearchWorkMetadata {
+            work_id: work.work_id,
+            fingerprint: work.fingerprint,
+            heading_text: "# Visible section".into(),
+            heading_checkpoints: vec![SearchHeadingOffsetCheckpoint {
+                heading_text_offset: 0,
+                source_offset: 0,
+            }],
+            source_removed_ranges: vec![
+                comment_range("secretheadingneedle"),
+                comment_range("secretbodyneedle"),
+            ],
+            comment_projection_complete: true,
+            aliases: Vec::new(),
+        };
+
+        let indexed = library
+            .search_work_folders_with_metadata(
+                "secretbodyneedle",
+                30,
+                std::slice::from_ref(&metadata),
+            )
+            .unwrap();
+        assert!(matches!(indexed, SearchLibraryResult::Complete { .. }));
+        let SearchLibraryResult::Complete { hits, .. } = library
+            .search_work_folders_with_metadata("secretheadingneedle", 30, &[metadata])
+            .unwrap()
+        else {
+            panic!("a warm index completes without requesting projection metadata");
+        };
+        assert!(hits.is_empty());
+
+        let visible = library
+            .search_work_folders_with_metadata("visibletail", 30, &[])
+            .unwrap();
+        let SearchLibraryResult::Complete { hits, .. } = visible else {
+            panic!("the projected source should be searchable from the warm index");
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].work_folder.id, work_id);
+        assert!(hits[0].excerpt.to_lowercase().contains("visibletail"));
+        assert!(!hits[0].excerpt.contains("secretbodyneedle"));
+    }
+
+    #[test]
     fn search_strips_decomposed_spacing_marks_like_the_web_host() {
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
@@ -2627,12 +2823,17 @@ mod tests {
         }));
 
         let stale_projection = library
-            .cached_search_fields_for_fingerprint(
+            .cached_search_fields_for_metadata(
                 &path,
-                "# Old heading",
-                &[],
-                &[],
-                &old_fingerprint,
+                &crate::types::SearchWorkMetadata {
+                    work_id: work_id.clone(),
+                    fingerprint: old_fingerprint,
+                    heading_text: "# Old heading".into(),
+                    heading_checkpoints: Vec::new(),
+                    source_removed_ranges: Vec::new(),
+                    comment_projection_complete: true,
+                    aliases: Vec::new(),
+                },
             )
             .unwrap();
         assert!(stale_projection.is_none());
@@ -2646,12 +2847,17 @@ mod tests {
         );
         let current_fingerprint = serde_json::to_string(&current_key).unwrap();
         let current_projection = library
-            .cached_search_fields_for_fingerprint(
+            .cached_search_fields_for_metadata(
                 &path,
-                "# New heading",
-                &[],
-                &[],
-                &current_fingerprint,
+                &crate::types::SearchWorkMetadata {
+                    work_id,
+                    fingerprint: current_fingerprint,
+                    heading_text: "# New heading".into(),
+                    heading_checkpoints: Vec::new(),
+                    source_removed_ranges: Vec::new(),
+                    comment_projection_complete: true,
+                    aliases: Vec::new(),
+                },
             )
             .unwrap()
             .unwrap()
@@ -2822,12 +3028,17 @@ mod tests {
                     cursor = next_cursor;
                     request_metadata = works
                         .into_iter()
-                        .map(|work| SearchWorkMetadata {
-                            work_id: work.work_id,
-                            fingerprint: work.fingerprint,
-                            heading_text: String::new(),
-                            heading_checkpoints: Vec::new(),
-                            aliases: Vec::new(),
+                        .map(|work| {
+                            let comment_projection_complete = !work.source.contains("<!--");
+                            SearchWorkMetadata {
+                                work_id: work.work_id,
+                                fingerprint: work.fingerprint,
+                                heading_text: String::new(),
+                                heading_checkpoints: Vec::new(),
+                                source_removed_ranges: Vec::new(),
+                                comment_projection_complete,
+                                aliases: Vec::new(),
+                            }
                         })
                         .collect::<Vec<_>>();
                     metadata_work_count += request_metadata.len();
@@ -2856,7 +3067,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_source_larger_than_the_metadata_budget_is_sent_by_itself() {
+    fn a_single_source_larger_than_the_metadata_budget_is_streamed_by_itself() {
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
         let large = add_work(&library, "Batch 1", &"a".repeat(4_500_000));
@@ -2871,7 +3082,41 @@ mod tests {
 
         assert_eq!(works.len(), 1);
         assert_eq!(works[0].work_id, large);
-        assert!(works[0].source.len() > MAX_SEARCH_SOURCE_BATCH_BYTES);
+        assert!(works[0].source.is_empty());
+        assert_eq!(works[0].source_bytes, 4_500_000);
+        assert!(works[0].source_stream_required);
+    }
+
+    #[test]
+    fn large_search_source_streams_utf8_in_bounded_chunks() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let source = format!(
+            "{}😀{}",
+            "x".repeat(MAX_SEARCH_SOURCE_BATCH_BYTES - 1),
+            "y".repeat(1_000_000)
+        );
+        add_work(&library, "Streamed source", &source);
+        let SearchLibraryResult::NeedsMetadata { works, .. } = library
+            .search_work_folders_with_metadata("no-match", 30, &[])
+            .unwrap()
+        else {
+            panic!("a cold library should request source metadata");
+        };
+        let work = works.first().unwrap();
+        assert!(work.source_stream_required);
+        let mut chunks = Vec::new();
+
+        assert!(
+            library
+                .stream_search_source(&work.work_id, &work.fingerprint, |chunk| {
+                    assert!(chunk.len() <= SEARCH_SOURCE_STREAM_CHUNK_BYTES + 3);
+                    chunks.push(chunk.to_owned());
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(chunks.concat(), source);
     }
 
     #[test]

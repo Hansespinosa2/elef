@@ -16,9 +16,9 @@ pub(crate) struct DesktopState {
     // Serializes library replacement against pending-import commits. Readers
     // may complete work against the active root while a switch waits.
     pub(crate) library_binding: RwLock<()>,
-    pub(crate) pending_import: std::sync::Mutex<Option<PendingImport>>,
+    pub(crate) pending_import: Arc<std::sync::Mutex<Option<PendingImport>>>,
     pub(crate) open_files: std::sync::Mutex<VecDeque<PathBuf>>,
-    pub(crate) import_in_flight: std::sync::atomic::AtomicBool,
+    pub(crate) import_in_flight: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(any(
         target_os = "macos",
         all(feature = "desktop-dev", feature = "webdriver")
@@ -106,12 +106,16 @@ impl DesktopState {
         let library = Arc::new(Library::open_with_cache(path, cache_file)?);
         library.enable_watching()?;
         let root = library.root().to_path_buf();
-        let status = library_status(&library, &root)?;
+        let next_generation = self
+            .library_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            .wrapping_add(1);
+        let status = library_status(&library, &root, next_generation)?;
         before_commit(&status)?;
         *self.library.write().expect("library state lock poisoned") = Some(library);
         *self.root.write().expect("root state lock poisoned") = Some(root.clone());
         self.library_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .store(next_generation, std::sync::atomic::Ordering::Release);
         Ok(status)
     }
 
@@ -135,11 +139,15 @@ impl DesktopState {
         let library = Arc::new(Library::open_with_cache(path, cache_file)?);
         library.enable_watching()?;
         let root = library.root().to_path_buf();
-        library_status(&library, &root)?;
+        let next_generation = self
+            .library_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            .wrapping_add(1);
+        library_status(&library, &root, next_generation)?;
         *self.library.write().expect("library state lock poisoned") = Some(library);
         *self.root.write().expect("root state lock poisoned") = Some(root);
         self.library_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .store(next_generation, std::sync::atomic::Ordering::Release);
         Ok(true)
     }
 
@@ -151,6 +159,7 @@ impl DesktopState {
             .ok_or_else(|| CommandError::new("not_found", "Choose a library folder first.", false))
     }
 
+    #[cfg(test)]
     pub(crate) fn current_library_snapshot(&self) -> Result<(Arc<Library>, PathBuf), CommandError> {
         let _binding = self
             .library_binding
@@ -172,6 +181,21 @@ impl DesktopState {
             .load(std::sync::atomic::Ordering::Acquire);
         Ok((library, generation))
     }
+
+    pub(crate) fn library_for_generation(
+        &self,
+        expected_generation: u64,
+    ) -> Result<Arc<Library>, CommandError> {
+        let (library, current_generation) = self.current_library_versioned()?;
+        if current_generation != expected_generation {
+            return Err(CommandError::new(
+                "library_changed",
+                "The selected library changed. Reopen this Work before continuing.",
+                true,
+            ));
+        }
+        Ok(library)
+    }
 }
 
 #[cfg(test)]
@@ -185,15 +209,16 @@ mod tests {
     fn library_status_snapshot_waits_for_an_atomic_library_switch() {
         let first_root = tempfile::tempdir().unwrap();
         let second_root = tempfile::tempdir().unwrap();
-        let first_path = first_root.path().to_path_buf();
-        let second_path = second_root.path().to_path_buf();
-        let first = Arc::new(Library::open(first_root.path()).unwrap());
-        let second = Arc::new(Library::open(second_root.path()).unwrap());
+        let first_path = fs::canonicalize(first_root.path()).unwrap();
+        let second_path = fs::canonicalize(second_root.path()).unwrap();
+        let writer_second_path = second_path.clone();
+        let first = Arc::new(Library::open(&first_path).unwrap());
+        let second = Arc::new(Library::open(&second_path).unwrap());
         let state = Arc::new(DesktopState::default());
         {
             let _binding = state.library_binding.write().unwrap();
             *state.library.write().unwrap() = Some(first);
-            *state.root.write().unwrap() = Some(first_root.path().to_path_buf());
+            *state.root.write().unwrap() = Some(first_path.clone());
         }
 
         let (switched_sender, switched_receiver) = mpsc::channel();
@@ -204,7 +229,7 @@ mod tests {
             *writer_state.library.write().unwrap() = Some(second);
             switched_sender.send(()).unwrap();
             continue_receiver.recv().unwrap();
-            *writer_state.root.write().unwrap() = Some(second_path);
+            *writer_state.root.write().unwrap() = Some(writer_second_path);
         });
         switched_receiver.recv().unwrap();
 
@@ -233,7 +258,7 @@ mod tests {
         assert!(!restore.join().unwrap().unwrap());
 
         assert_eq!(root, library.root());
-        assert_eq!(root, second_root.path());
+        assert_eq!(root, second_path);
     }
 
     #[test]
@@ -247,8 +272,40 @@ mod tests {
         state.use_library(second_root.path().to_path_buf()).unwrap();
         let (second_library, second_generation) = state.current_library_versioned().unwrap();
 
-        assert_eq!(first_library.root(), first_root.path());
-        assert_eq!(second_library.root(), second_root.path());
+        let expected_first_root = fs::canonicalize(first_root.path()).unwrap();
+        let expected_second_root = fs::canonicalize(second_root.path()).unwrap();
+        assert_eq!(first_library.root(), expected_first_root.as_path());
+        assert_eq!(second_library.root(), expected_second_root.as_path());
         assert!(second_generation > first_generation);
+    }
+
+    #[test]
+    fn stale_library_generation_cannot_select_the_new_library() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let state = DesktopState::default();
+        state.use_library(first.path().to_path_buf()).unwrap();
+        let first_generation = state
+            .library_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        state.use_library(second.path().to_path_buf()).unwrap();
+
+        let error = match state.library_for_generation(first_generation) {
+            Ok(_) => panic!("a stale library generation must be rejected"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.code, "library_changed");
+        assert_eq!(
+            state
+                .library_for_generation(
+                    state
+                        .library_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                )
+                .unwrap()
+                .root(),
+            fs::canonicalize(second.path()).unwrap()
+        );
     }
 }

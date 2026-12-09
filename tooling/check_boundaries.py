@@ -25,7 +25,8 @@ Rules (constitution section 4, Phase 01 plan section 8):
       package.json (private) and a frozen public entry (types field).
   R6  package dependencies point one way and stay host-free: work-model
       imports only its own barrel subpaths (bare self-reference keeps the
-      browser-loaded barrel free of relative imports); renderer imports
+      browser-loaded barrel free of relative imports) and pure
+      @lezer/markdown (never markdown-it); renderer imports
       only relative sources, @elef/work-model, and its pinned markdown
       vendor modules.
   R7  package sources stay pure: no DOM/host-environment tokens in
@@ -146,6 +147,8 @@ def check_deep_imports() -> list[str]:
     return violations
 
 
+WORK_MODEL_ALLOWED_BARE = ("@lezer/markdown",)
+
 RENDERER_ALLOWED_BARE = (
     "@elef/work-model",
     "markdown-it",
@@ -193,7 +196,12 @@ def package_sources(package: str) -> list[Path]:
     root = PACKAGES / package / "src"
     if not root.is_dir():
         return []
-    return sorted(p for p in root.rglob("*.js") if "node_modules" not in p.parts)
+    return sorted(
+        p
+        for suffix in ("*.ts", "*.tsx")
+        for p in root.rglob(suffix)
+        if "node_modules" not in p.parts
+    )
 
 
 def check_package_direction() -> list[str]:
@@ -209,7 +217,7 @@ def check_package_direction() -> list[str]:
                         f"R6 work-model escapes its package: {source.relative_to(ROOT)} -> {specifier}"
                     )
                 continue
-            if specifier.startswith("@elef/work-model/"):
+            if specifier in WORK_MODEL_ALLOWED_BARE or specifier.startswith("@elef/work-model/"):
                 continue
             violations.append(
                 f"R6 work-model imports executable {specifier!r}: {source.relative_to(ROOT)}"
@@ -569,6 +577,16 @@ def run_all() -> list[str]:
 # the self-test stage programmatically (the scopes they cover have no file
 # fixtures under tooling/canary/).
 STAGED_CANARIES = {
+    # R3: local-store must not depend on the desktop host's Tauri API.
+    "crates/local-store/src/canary.rs": (
+        "// DELIBERATE CANARY (R3): local-store must remain host-free.\n"
+        'const HOST: &str = "tauri";\n'
+    ),
+    # R5: every direct package directory must have a frozen manifest.
+    "packages/canary-missing-manifest/src/index.ts": (
+        "// DELIBERATE CANARY (R5): this package has no package.json.\n"
+        "export const canary = true;\n"
+    ),
     # R2 repo-wide: a web test reaching into package internals relatively.
     "apps/web/test/javascript/canary-deep.js": (
         "// DELIBERATE CANARY (R2 repo-wide): a test importing beneath a\n"
@@ -601,6 +619,13 @@ STAGED_CANARIES = {
         'import { x } from "@elef/editor-runtime/controllers/visual_editor_controller.js";\n'
         "\n"
         "export const canary = x;\n"
+    ),
+    # R6: work-model must not import markdown-it (owned by renderer).
+    "packages/work-model/src/canary-markdown-it.ts": (
+        "// DELIBERATE CANARY (R6): work-model must not import markdown-it.\n"
+        'import MarkdownIt from "markdown-it";\n'
+        "\n"
+        "export const canary = MarkdownIt;\n"
     ),
     # R13: a JavaScript source under a package src/ directory.
     "packages/client/src/canary-plain.js": (
@@ -646,12 +671,18 @@ def self_test() -> int:
             found = run_all()
         finally:
             ROOT, PACKAGES = old_root, old_packages
-    expected = {"R1", "R2", "R4", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13"}
+    expected = {"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13"}
     seen = {line.split()[0] for line in found}
     missing = expected - seen
     if missing:
         print(f"canary NOT rejected for: {sorted(missing)}", file=sys.stderr)
         for line in found:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    r6 = [line for line in found if line.startswith("R6")]
+    if not any("canary-markdown-it" in line for line in r6):
+        print("R6 did not reject markdown-it in work-model:", file=sys.stderr)
+        for line in r6:
             print(f"  {line}", file=sys.stderr)
         return 1
     r11 = [line for line in found if line.startswith("R11")]

@@ -34,6 +34,10 @@
       "types": "./src/math_source.ts",
       "default": "./dist/math-source.js"
     },
+    "./markdown-comments": {
+      "types": "./src/markdown_comments.ts",
+      "default": "./dist/markdown-comments.js"
+    },
     "./style-vocab": {
       "types": "./src/style_vocab.ts",
       "default": "./dist/style-vocab.js"
@@ -48,6 +52,9 @@
     }
   },
   "dependencies": {
+    "@lezer/markdown": "1.8.0"
+  },
+  "devDependencies": {
     "markdown-it": "14.3.3"
   },
   "files": [

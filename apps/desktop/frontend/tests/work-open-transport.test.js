@@ -13,7 +13,7 @@ const deferred = () => {
 
 test("same-work reopen rereads edits saved while its earlier snapshot was pending", async () => {
   const reading = deferred()
-  let disk = { id: "A", source: "original", content_hash: hashA }
+  let disk = { id: "A", source: "original", content_hash: hashA, library_generation: 3 }
   let source = disk.source
   let reads = 0
   const saves = []
@@ -40,7 +40,7 @@ test("same-work reopen rereads edits saved while its earlier snapshot was pendin
   assert.equal(transition.work.source, source)
   assert.equal(transition.work.content_hash, hashB)
   assert.equal(reads, 3)
-  assert.deepEqual(saves, [{ id: "A", source, baseHash: hashA }])
+  assert.deepEqual(saves, [{ id: "A", source, baseHash: hashA, libraryGeneration: 3 }])
 })
 
 test("a same-work read never authorizes overwriting an external version while local edits are pending", async () => {
@@ -51,7 +51,7 @@ test("a same-work read never authorizes overwriting an external version while lo
   const saves = []
   const adapter = createTransportAdapter({ invoke: async (command, args) => {
     if (command === "open_work_folder") return ++reads === 1
-      ? { id: "A", source: "original", content_hash: hashA } : reading.promise
+      ? { id: "A", source: "original", content_hash: hashA, library_generation: 3 } : reading.promise
     saves.push(args)
     if (args.baseHash !== disk.content_hash) throw { code: "conflict" }
     assert.fail("An external version must not be overwritten")
@@ -75,7 +75,7 @@ test("a same-work read never authorizes overwriting an external version while lo
 test("typing during a new document's graph preparation saves to the old work before activation", async () => {
   const graph = deferred()
   const disk = {
-    A: { id: "A", source: "A original", content_hash: hashA },
+    A: { id: "A", source: "A original", content_hash: hashA, library_generation: 3 },
     B: { id: "B", source: "B original", content_hash: hashB }
   }
   let owner = "A"
@@ -83,7 +83,7 @@ test("typing during a new document's graph preparation saves to the old work bef
   let baseline = local
   const saves = []
   const adapter = createTransportAdapter({ invoke: async (command, args) => {
-    if (command === "open_work_folder") return { ...disk[args.id] }
+    if (command === "open_work_folder") return { ...disk[args.id], library_generation: 3 }
     saves.push(args)
     assert.equal(args.id, "A")
     assert.equal(args.baseHash, hashA)

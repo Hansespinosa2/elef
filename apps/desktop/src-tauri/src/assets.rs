@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use base64::Engine as _;
-use local_store::{AssetOwner, StoredAsset, UploadedAsset};
+use local_store::{AssetOwner, CoreError, MAX_ASSET_BYTES, StoredAsset, UploadedAsset};
 use tauri::http::{Request as ProtocolRequest, Response as ProtocolResponse, StatusCode, header};
 use tauri::ipc::{InvokeBody, Request as IpcRequest};
 use tauri::{AppHandle, Manager, State};
@@ -231,6 +231,31 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+fn decode_utf8_percent(component: &str) -> Option<String> {
+    let input = component.as_bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            let high = *input.get(index + 1)?;
+            let low = *input.get(index + 2)?;
+            decoded.push((hex_nibble(high)? << 4) | hex_nibble(low)?);
+            index += 3;
+        } else {
+            decoded.push(input[index]);
+            index += 1;
+        }
+    }
+    if decoded.iter().any(u8::is_ascii_control) {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn decode_header_filename(raw: &str) -> String {
+    decode_utf8_percent(raw).unwrap_or_else(|| raw.to_owned())
+}
+
 #[tauri::command]
 pub(crate) async fn upload_asset(
     request: IpcRequest<'_>,
@@ -245,7 +270,18 @@ pub(crate) async fn upload_asset(
     let id = header_value("x-elef-work-id").ok_or_else(|| {
         CommandError::new("invalid_input", "Choose a Work before adding media.", false)
     })?;
-    let filename = header_value("x-elef-filename").unwrap_or("image");
+    let library_generation = header_value("x-elef-library-generation")
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| {
+            CommandError::new(
+                "invalid_input",
+                "Reopen this Work before adding media.",
+                false,
+            )
+        })?;
+    let filename = header_value("x-elef-filename")
+        .map(decode_header_filename)
+        .unwrap_or_else(|| "image".to_owned());
     let media_type = header_value("x-elef-declared-media-type").unwrap_or("");
     let fit = header_value("x-elef-fit").unwrap_or("contain");
     let InvokeBody::Raw(bytes) = request.body() else {
@@ -255,12 +291,22 @@ pub(crate) async fn upload_asset(
             false,
         ));
     };
+    if bytes.is_empty() {
+        return Err(CommandError::new(
+            "invalid_input",
+            "The media upload did not contain a binary file.",
+            false,
+        ));
+    }
+    if bytes.len() > MAX_ASSET_BYTES {
+        return Err(CommandError::from(CoreError::TooLarge));
+    }
+    let library = state.library_for_generation(library_generation)?;
     let id = id.to_owned();
     let filename = filename.to_owned();
     let media_type = media_type.to_owned();
     let fit = fit.to_owned();
     let bytes = bytes.to_vec();
-    let library = state.current_library()?;
     crate::error::run_blocking(move || {
         Ok(library.upload_asset(&id, &filename, &media_type, &bytes, &fit)?)
     })

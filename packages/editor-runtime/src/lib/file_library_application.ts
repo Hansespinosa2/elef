@@ -944,7 +944,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   elements.editorForm.addEventListener("elef:editor-mode-change", () => {
     document.body.classList.toggle("is-editing-source", (elements.editorForm.dataset.editorMode || "source") === "source")
   })
-  function showLibrary(): void {
+  function showLibrary({ preserveNotice = false }: { preserveNotice?: boolean } = {}): void {
     activeWorkSessionToken += 1
     unfreezeEditorForPrint()
     elements.editorForm.previewController?.finishEditing()
@@ -966,7 +966,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // the explicit reload to see them).
     if (libraryShown) {
       shell.setFilter("all")
-      void refreshLibrary()
+      void refreshLibrary({ preserveNotice })
     } else libraryShown = true
     if (updateEnabled) void startupUpdateCheck.resume()
   }
@@ -1018,7 +1018,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     }
   }
 
-  async function refreshLibrary(): Promise<void> {
+  async function refreshLibrary({ preserveNotice = false }: { preserveNotice?: boolean } = {}): Promise<void> {
     if (!library) return
     try {
       const [listedWorkFolders] = await Promise.all([
@@ -1030,8 +1030,10 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       libraryHost?.noteListedWorkFolders(listedWorkFolders)
       await shell.refresh()
       if (currentFilter() === "documents") await showDocumentGraph()
-      setStatus(`${workFolders.length} ${workFolders.length === 1 ? "Work" : "Works"}`)
-      clearNotice()
+      if (!preserveNotice) {
+        setStatus(`${workFolders.length} ${workFolders.length === 1 ? "Work" : "Works"}`)
+        clearNotice()
+      }
     } catch (error) {
       showError(error)
     }
@@ -1049,6 +1051,11 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         setStatus("Library selection cancelled")
         return
       }
+      closeSession()
+      setActiveWorkFolder(null)
+      delete elements.editorForm.dataset.loadedWorkId
+      elements.editorForm.dataset.mediaUploadUrlValue = ""
+      elements.editorForm.dataset.mediaEnabledValue = "false"
       library = selected
       libraryHost?.noteRootChanged()
       rootChangeCommitted = true
@@ -1141,6 +1148,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     // through showLibrary.
     const libraryWasHidden = elements.library.hidden
     elements.library.hidden = true
+    let swappedToEditor = false
     const restoreLibrary = () => { elements.library.hidden = libraryWasHidden }
     try {
       if (document.body.classList.contains("presenting-work")) await exitPresentation()
@@ -1201,6 +1209,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       // able to schedule a write for B during graph/controller preparation.
       closeSession()
       setActiveWorkFolder(null)
+      swappedToEditor = true
       try {
         configureEditorKind(elements.editorField.closest(".editor-shell"), isDocument ? "document" : "presentation", {
           documentTitles,
@@ -1221,7 +1230,6 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         })
       } catch (error) {
         elements.editorInput.disabled = true
-        showLibrary()
         throw error
       }
       // The shared client presentation editor only handles presentation
@@ -1287,6 +1295,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       focusOpenedEditor(editorFor(elements.editorField), elements.editorForm.dataset.editorMode || "source")
       return true
     } catch (error) {
+      if (swappedToEditor) showLibrary({ preserveNotice: true })
+      else restoreLibrary()
       showError(error)
       return false
     }

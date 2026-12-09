@@ -24,6 +24,7 @@ fn main() {
                 "upload_asset",
                 "list_media",
                 "search_library",
+                "stream_search_source",
                 "find_asset_owner",
                 "remove_media",
                 "import_elef_bytes",

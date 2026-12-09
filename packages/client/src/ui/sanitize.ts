@@ -51,10 +51,11 @@ export interface SanitizeOptions {
   readonly interactive?: boolean;
   readonly documentPagination?: boolean;
   readonly mediaBaseUrl?: string;
+  readonly allowRemoteMedia?: boolean;
 }
 
 export function sanitizePreview(container: Element, html: string, options: SanitizeOptions = {}): void {
-  const { interactive = true, documentPagination = false, mediaBaseUrl = "" } = options;
+  const { interactive = true, documentPagination = false, mediaBaseUrl = "", allowRemoteMedia = false } = options;
   const document = container.ownerDocument;
   const template = document.createElement("template");
   markStage("sanitize-parse-start");
@@ -79,7 +80,7 @@ export function sanitizePreview(container: Element, html: string, options: Sanit
       continue;
     }
     for (const attribute of [...element.attributes]) {
-      if (!safeAttribute(element, attribute.name, attribute.value, interactive, documentPagination, mediaBaseUrl)) {
+      if (!safeAttribute(element, attribute.name, attribute.value, interactive, documentPagination, mediaBaseUrl, allowRemoteMedia)) {
         element.removeAttribute(attribute.name);
       }
     }
@@ -97,6 +98,7 @@ function safeAttribute(
   interactive: boolean,
   documentPagination: boolean,
   mediaBaseUrl: string,
+  allowRemoteMedia: boolean,
 ): boolean {
   const lower = name.toLowerCase();
   const tag = element.tagName.toUpperCase();
@@ -180,7 +182,7 @@ function safeAttribute(
   }
   if (lower === "href" && tag === "A") return safeUrl(value);
   if (lower === "src" && ["IMG", "VIDEO"].includes(tag)) {
-    return (safeUrl(value) || isWithinMediaBase(value, mediaBaseUrl)) && !/^(?:https?:|data:|javascript:)/i.test(value);
+    return safeMediaSrc(value, mediaBaseUrl, allowRemoteMedia);
   }
   return false;
 }
@@ -196,7 +198,18 @@ function safePreviewButton(element: Element, interactive: boolean): boolean {
 
 function safeUrl(value: string): boolean {
   const trimmed = value.trim();
+  if (/[\u0000-\u001f\u007f]/.test(trimmed) || /^[/\\]{2}/.test(trimmed)) return false;
   return SAFE_PROTOCOLS.test(trimmed) && !/^(?:javascript|data|vbscript):/i.test(trimmed);
+}
+
+function safeMediaSrc(value: string, mediaBaseUrl: string, allowRemoteMedia: boolean): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[/\\]{2}/.test(trimmed)) return false;
+  if (isWithinMediaBase(trimmed, mediaBaseUrl)) return true;
+  if (allowRemoteMedia && /^https?:/i.test(trimmed)) return true;
+  if (allowRemoteMedia && /^data:(?:image|video)\//i.test(trimmed)) return true;
+  if (/^(?:https?:|data:|javascript:|vbscript:|mailto:|tel:)/i.test(trimmed)) return false;
+  return /^(?:#|\/|\.\.?\/|[^:]*$)/.test(trimmed);
 }
 
 function isWithinMediaBase(value: string, mediaBaseUrl: string): boolean {

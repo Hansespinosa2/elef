@@ -11,7 +11,7 @@ test("save sends the last loaded hash and advances it after success", async () =
   const adapter = createTransportAdapter({
     invoke: async (command, payload) => {
       calls.push([command, payload])
-      if (command === "open_work_folder") return { id: "work-1", content_hash: hashA }
+      if (command === "open_work_folder") return { id: "work-1", content_hash: hashA, library_generation: 4 }
       return { ok: true, content_hash: hashB }
     }
   })
@@ -21,6 +21,7 @@ test("save sends the last loaded hash and advances it after success", async () =
   await adapter.saveSource("work-1", "# edited again")
 
   assert.deepEqual(calls.map(([, payload]) => payload.baseHash), [undefined, hashA, hashB])
+  assert.deepEqual(calls.slice(1).map(([, payload]) => payload.libraryGeneration), [4, 4])
   assert.equal("base_hash" in calls[1][1], false)
   assert.equal(calls[1][1].source, "# edited")
 })
@@ -32,7 +33,7 @@ test("conflicts preserve the base hash until the user accepts the disk version",
   const adapter = createTransportAdapter({
     onConflict: event => conflicts.push(event),
     invoke: async (command, payload) => {
-      if (command === "open_work_folder") return { id: "work-1", content_hash: hashA }
+      if (command === "open_work_folder") return { id: "work-1", content_hash: hashA, library_generation: 4 }
       saves.push(payload)
       if (conflict) {
         throw {
@@ -60,14 +61,41 @@ test("first-open manifest creation and UUID repair save with the returned identi
     const calls = []
     const adapter = createTransportAdapter({ invoke: async (command, payload) => {
       calls.push([command, payload])
-      if (command === "open_work_folder") return { id: "new-uuid", source: "old", content_hash: hashA }
+      if (command === "open_work_folder") return { id: "new-uuid", source: "old", content_hash: hashA, library_generation: 7 }
       return { content_hash: hashB }
     } })
     const workFolder = await adapter.openWorkFolder(requested)
     await adapter.saveSource(workFolder.id, "edited")
-    assert.deepEqual(calls[1], ["save_source", { id: "new-uuid", source: "edited", baseHash: hashA }])
+    assert.deepEqual(calls[1], ["save_source", {
+      id: "new-uuid", source: "edited", baseHash: hashA, libraryGeneration: 7
+    }])
     await assert.rejects(adapter.saveSource(requested, "stale"), error => error.code === "not_found")
   }
+})
+
+test("a save completing after work reactivation cannot replace the new library binding", async () => {
+  let finishSave
+  let saveCalls = 0
+  const calls = []
+  const adapter = createTransportAdapter({ invoke: async (command, payload) => {
+    calls.push([command, payload])
+    if (command === "open_work_folder") {
+      return { id: "work-1", content_hash: hashA, library_generation: 1 }
+    }
+    if (saveCalls++ === 0) return new Promise(resolve => { finishSave = resolve })
+    return { content_hash: "d".repeat(64) }
+  } })
+  await adapter.openWorkFolder("work-1")
+  const pending = adapter.saveSource("work-1", "old library edit")
+  adapter.activateWorkFolder({ id: "work-1", content_hash: hashB, library_generation: 2 })
+  finishSave({ content_hash: "c".repeat(64) })
+  await pending
+
+  await adapter.saveSource("work-1", "new library edit")
+
+  assert.equal(calls[1][1].libraryGeneration, 1)
+  assert.equal(calls[2][1].libraryGeneration, 2)
+  assert.equal(calls[2][1].baseHash, hashB)
 })
 
 test("quiet-save transport drains watcher events and snapshots either side", async () => {

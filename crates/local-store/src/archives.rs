@@ -43,6 +43,7 @@ pub(crate) struct ArchiveMember {
     pub(crate) name: String,
     pub(crate) is_directory: bool,
     pub(crate) size: u64,
+    pub(crate) compressed_size: u64,
 }
 
 pub(crate) fn collect_archive_items(
@@ -155,6 +156,7 @@ pub(crate) fn extract_archive<R: Read + Seek>(
             name,
             is_directory,
             size: file.size(),
+            compressed_size: file.compressed_size(),
         });
     }
 
@@ -193,16 +195,28 @@ pub(crate) fn extract_archive<R: Read + Seek>(
         if !canonical_parent.starts_with(&canonical_root) {
             return Err(CoreError::PathRejected);
         }
-        let mut input = archive
+        let remaining_budget = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(extracted_size);
+        let read_cap = member.size.min(remaining_budget);
+        let input = archive
             .by_index(member.index)
             .map_err(|_| CoreError::InvalidInput)?;
         let mut output = create_new_file(&destination)?;
-        let copied = std::io::copy(&mut input, &mut output)?;
+        let mut limited = input.take(read_cap.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut output)?;
+        if copied > remaining_budget {
+            return Err(CoreError::TooLarge);
+        }
         extracted_size = extracted_size
             .checked_add(copied)
             .ok_or(CoreError::TooLarge)?;
-        if copied != member.size || extracted_size > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+        if copied != member.size {
             return Err(CoreError::InvalidInput);
+        }
+        if copied >= MAX_ARCHIVE_RATIO_CHECK_BYTES
+            && (member.compressed_size == 0
+                || copied / member.compressed_size.max(1) > MAX_ARCHIVE_COMPRESSION_RATIO)
+        {
+            return Err(CoreError::TooLarge);
         }
         output.sync_all()?;
     }
@@ -314,6 +328,7 @@ impl Library {
                 name,
                 is_directory,
                 size: file.size(),
+                compressed_size: file.compressed_size(),
             });
         }
         let wrapper = single_wrapper_name(&members);
@@ -1102,5 +1117,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn extract_archive_rejects_forged_zip_header_exceeding_declared_size() {
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut buffer);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file("document.md", options).unwrap();
+            let payload = format!("# Forged\n{}", "a".repeat(4087));
+            assert_eq!(payload.len(), 4096);
+            writer.write_all(payload.as_bytes()).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut bytes = buffer.into_inner();
+        let actual_len = 4096_u32.to_le_bytes();
+        let forged_len = 10_u32.to_le_bytes();
+        let mut patched = 0;
+        for window in 0..bytes.len().saturating_sub(4) {
+            if bytes[window..window + 4] == actual_len {
+                bytes[window..window + 4].copy_from_slice(&forged_len);
+                patched += 1;
+            }
+        }
+        assert!(
+            patched >= 2,
+            "expected local and central headers to be patched"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let error = super::extract_archive(&mut archive, temp.path()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CoreError::Io(_) | CoreError::InvalidInput | CoreError::TooLarge
+            ),
+            "unexpected error: {error:?}"
+        );
+        let extracted = fs::read(temp.path().join("document.md")).unwrap();
+        assert!(
+            extracted.len() <= 11,
+            "streaming read cap must stop before copying the full forged stream, got {} bytes",
+            extracted.len()
+        );
     }
 }

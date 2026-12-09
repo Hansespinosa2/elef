@@ -6,6 +6,8 @@ Rails.application.config.assets.version = "1.0"
 # Add additional assets to the asset load path.
 # Rails.application.config.assets.paths << Emoji.images_path
 
-# Shared Elef packages are served to the browser by logical path so importmap
-# can pin them (e.g. "@elef/work-model" → "work-model/dist/elef-work-model.js").
-Rails.application.config.assets.paths << Rails.root.join("..", "..", "packages")
+# Only built package artifacts are public assets. Package source, tests, and
+# build scripts stay outside Propshaft's load path.
+Rails.application.config.assets.paths.concat(
+  Dir[Rails.root.join("..", "..", "packages", "*", "dist").to_s].sort
+)

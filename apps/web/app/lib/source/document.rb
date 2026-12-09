@@ -6,8 +6,8 @@ module Source
     PORTABLE_DOCUMENT_KEY = "elef_document_key".freeze
     PORTABLE_DOCUMENT_ALIASES = "elef_aliases".freeze
     Position = Data.define(:horizontal, :vertical, :vertical_explicit)
-    Block = Data.define(:markdown, :position, :art, :reveal_event)
-    Slide = Data.define(:id, :index, :markdown, :layout, :blocks, :title, :regions, :section, :subsection, :footnote, :warnings, :art_diagnostics) do
+    Block = Data.define(:markdown, :position, :art, :reveal_event, :static_python_fence_lines)
+    Slide = Data.define(:id, :index, :markdown, :layout, :blocks, :title, :regions, :section, :subsection, :footnote, :warnings, :art_diagnostics, :static_python_fence_lines) do
       def reveal_event_count
         blocks.filter_map(&:reveal_event).uniq.length
       end
@@ -48,6 +48,12 @@ module Source
 
     def slide_from_structure(slide, source_name:, index: 0)
       blocks = Array(slide[:blocks]).map { |block| build_block(block) }
+      static_python_fence_lines = []
+      line_offset = 0
+      blocks.each do |block|
+        static_python_fence_lines.concat(block.static_python_fence_lines.map { |line| line + line_offset })
+        line_offset += block.markdown.to_s.scan(/\r\n|\r|\n/).length + 2
+      end
       Slide.new(
         id: "#{source_name}-#{index + 1}",
         index: index,
@@ -60,7 +66,8 @@ module Source
         subsection: slide[:subsection],
         footnote: slide[:footnote],
         warnings: slide[:warnings],
-        art_diagnostics: slide[:art_diagnostics] || []
+        art_diagnostics: slide[:art_diagnostics] || [],
+        static_python_fence_lines: static_python_fence_lines
       )
     end
 
@@ -510,7 +517,8 @@ module Source
         markdown: block[:markdown],
         position: position_from(block[:position]),
         art: block[:art],
-        reveal_event: block[:reveal_event]
+        reveal_event: block[:reveal_event],
+        static_python_fence_lines: Array(block[:static_python_fence_lines])
       )
     end
 
@@ -534,7 +542,8 @@ module Source
       block.markdown == hash[:markdown] &&
         block.position == position_from(hash[:position]) &&
         block.art == hash[:art] &&
-        block.reveal_event == hash[:reveal_event]
+        block.reveal_event == hash[:reveal_event] &&
+        block.static_python_fence_lines == Array(hash[:static_python_fence_lines])
     end
 
     # Slide-position grouping for server-rendered slides. The grouping

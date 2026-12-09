@@ -145,6 +145,21 @@ class DocumentsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "Document imported.", flash[:notice]
   end
 
+  test "invalid uploaded work packages return an alert without creating a document" do
+    Tempfile.create(["invalid-package", ".zip"]) do |file|
+      file.write("not a ZIP archive")
+      file.rewind
+      upload = Rack::Test::UploadedFile.new(file.path, "application/zip")
+
+      assert_no_difference("Document.count") do
+        post import_documents_path, params: { package: upload }
+      end
+    end
+
+    assert_redirected_to root_path
+    assert_equal "This work package is invalid or exceeds import limits.", flash[:alert]
+  end
+
   test "editor projections resolve document links through the shared renderer" do
     source = Document.create!(source: "# Source notes\n\n[[Target notes]]")
     target = Document.create!(title: "Target notes", source: "# Target notes")

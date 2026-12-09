@@ -1,8 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { Channel } from "@tauri-apps/api/core"
 
 import { extractMarkdownSearchProjection, parsePortableDocumentLinks } from "@elef/work-model"
 import { createTauriHost } from "../src/tauri-host.js"
+
+const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window")
+globalThis.window = { __TAURI_INTERNALS__: { transformCallback: () => 1 } }
+test.after(() => {
+  if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor)
+  else delete globalThis.window
+})
 
 function folder({ id, name, kind = "document", modified_ms = 1_700_000_000_000 }) {
   return { id, name, kind, modified_ms, source_file: `${kind}.md`, warnings: [] }
@@ -92,6 +100,95 @@ test("cold search derives headings and portable aliases in one bounded worker ba
   assert.deepEqual(update.headingCheckpoints, [{ headingTextOffset: 0, sourceOffset: source.indexOf("# Shared heading") }])
   assert.deepEqual(update.aliases, ["Previous title"])
   assert.equal(calls.some(([command]) => command === "read_source_snapshot"), false)
+})
+
+test("large cold search streams Markdown through a generation-bound IPC channel", async () => {
+  const calls = []
+  const source = "# Streamed heading\n\n" + "body ".repeat(900_000)
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extractStreaming(works, streamSource) {
+        const result = []
+        for (const work of works) {
+          let markdown = ""
+          await streamSource(work, chunk => { markdown += chunk })
+          result.push({ ...extractMarkdownSearchProjection(markdown, work.kind), aliases: [] })
+        }
+        return result
+      },
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      if (command === "stream_search_source") {
+        assert.ok(payload.onChunk instanceof Channel)
+        assert.equal(payload.libraryGeneration, 12)
+        payload.onChunk.onmessage({ chunk: source.slice(0, 100_000), done: false })
+        payload.onChunk.onmessage({ chunk: source.slice(100_000), done: false })
+        payload.onChunk.onmessage({ chunk: "", done: true })
+        return
+      }
+      if (command !== "search_library") throw new Error(`unexpected command ${command}`)
+      if (payload.metadata.length === 0) {
+        return {
+          status: "needs_metadata",
+          libraryGeneration: 12,
+          includePriorMetadata: false,
+          nextCursor: 0,
+          works: [{
+            workId: "work-streamed",
+            title: "Streamed",
+            kind: "document",
+            fingerprint: "fingerprint-streamed",
+            source: "",
+            sourceBytes: source.length,
+            sourceStreamRequired: true,
+          }],
+        }
+      }
+      return { status: "complete", libraryGeneration: 12, hits: [] }
+    },
+  })
+
+  const result = await host.search.search({ requestId: "req-streamed", query: "heading" })
+
+  assert.deepEqual(result.hits, [])
+  assert.equal(calls.filter(([command]) => command === "stream_search_source").length, 1)
+  const metadataCall = calls.find(([command, payload]) => command === "search_library" && payload.metadata.length > 0)
+  assert.equal(metadataCall[1].metadata[0].headingText, "# Streamed heading")
+  assert.equal(metadataCall[1].metadata[0].workId, "work-streamed")
+  assert.equal(calls.some(([command]) => command === "read_source_snapshot"), false)
+})
+
+test("cold search carries shared comment ranges to the native index", async () => {
+  const calls = []
+  const source = "# Visible heading\n\n<!-- private needle -->\nVisible body"
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extract(works) {
+        return works.map(({ source: markdown, mode }) => ({
+          ...extractMarkdownSearchProjection(markdown, mode),
+          aliases: [],
+        }))
+      },
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      if (payload.metadata.length === 0) {
+        return {
+          status: "needs_metadata",
+          includePriorMetadata: false,
+          works: [{ workId: "work-comment", title: "Comment source", kind: "document", fingerprint: "fingerprint-comment", source }],
+        }
+      }
+      return { status: "complete", hits: [] }
+    },
+  })
+
+  await host.search.search({ requestId: "req-comment", query: "private" })
+
+  const [metadata] = calls[1][1].metadata
+  assert.equal(metadata.commentProjectionComplete, true)
+  assert.deepEqual(metadata.sourceRemovedRanges, [{ from: source.indexOf("<!--"), to: source.indexOf("-->") + 4 }])
 })
 
 test("metadata batches merge with indexed hits using the Rust ranking tuple", async () => {

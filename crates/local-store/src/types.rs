@@ -91,6 +91,15 @@ pub struct SearchWorkMetadata {
     pub heading_text: String,
     #[serde(default)]
     pub heading_checkpoints: Vec<SearchHeadingOffsetCheckpoint>,
+    /// Unicode codepoint ranges removed by the shared Markdown comment
+    /// projection. These are derived from the source and never persisted as
+    /// authoritative work data.
+    #[serde(default)]
+    pub source_removed_ranges: Vec<SearchSourceRange>,
+    /// False means the shared parser could not safely project this source.
+    /// In that case body, heading, and alias search must remain unavailable.
+    #[serde(default)]
+    pub comment_projection_complete: bool,
     pub aliases: Vec<String>,
 }
 
@@ -103,12 +112,21 @@ pub struct SearchHeadingOffsetCheckpoint {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct SearchSourceRange {
+    pub from: u64,
+    pub to: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchWorkSource {
     pub work_id: String,
     pub title: String,
     pub kind: String,
     pub fingerprint: String,
     pub source: String,
+    pub source_bytes: u64,
+    pub source_stream_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

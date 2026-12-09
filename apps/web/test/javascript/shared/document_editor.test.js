@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { DocumentEditor } from "@elef/client"
-import { buildEditorMap } from "@elef/work-model"
+import { buildEditorMap } from "@elef/renderer"
 
 test("document block kind classification follows the source grammar", () => {
   const editor = new DocumentEditor({})

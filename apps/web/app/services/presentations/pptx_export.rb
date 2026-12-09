@@ -79,20 +79,36 @@ module Presentations
 
     def block_payload(block)
       {
-        html: markdown_html(block.markdown, art: !!block.art),
+        html: markdown_html(
+          block.markdown,
+          art: !!block.art,
+          static_python_fence_lines: block.static_python_fence_lines
+        ),
         position: block.position&.to_h
       }
     end
 
-    def markdown_html(markdown, art: false)
+    def markdown_html(markdown, art: false, static_python_fence_lines: [])
       # Art blocks render through the same art pipeline as the saved preview
       # (`render_art_block` carries no editor chrome), so the export model
       # keeps the `elef-art` section wrapper the presentation views show
       # instead of degrading to a plain list.
       html = if art
-        Source::Renderer.render_art_block(markdown, host_mode: "fixed", media_resolver: method(:resolve_asset))
+        Source::Renderer.render_art_block(
+          markdown,
+          host_mode: "fixed",
+          media_resolver: method(:resolve_asset),
+          static_python_fence_lines: static_python_fence_lines,
+          projected: true
+        )
       else
-        Source::Renderer.render(markdown, media_resolver: method(:resolve_asset), bare: true)
+        Source::Renderer.render(
+          markdown,
+          media_resolver: method(:resolve_asset),
+          bare: true,
+          static_python_fence_lines: static_python_fence_lines,
+          projected: true
+        )
       end
       fragment = Nokogiri::HTML::DocumentFragment.parse(html.to_s)
       fragment.css("img[src]").each do |image|
@@ -115,7 +131,7 @@ module Presentations
         release_id: @release_id,
         script_name: Rails.application.config.relative_url_root
       )
-      [path, blob.content_type]
+      [path, WorkAssets.safe_content_type(blob.content_type)]
     end
 
     def remote_image_url?(source)

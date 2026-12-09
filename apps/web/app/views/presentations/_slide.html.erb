@@ -28,7 +28,7 @@
       <% title_region = title_block && editor_regions.find { |region| region[:block_id] == title_block[:id] } %>
       <% if editable %><div class="slide-block-shell slide-title-shell <%= position_classes(slide.blocks.first&.position, vertical: "top") %>"><% end %>
       <div class="slide-title slide-block <%= position_classes(slide.blocks.first&.position, vertical: "top") %>"<% if slide.blocks.first&.reveal_event %> data-elef-reveal-event="<%= slide.blocks.first.reveal_event %>"<% end %><% if editable && title_block %> data-editor-block-id="<%= title_block[:id] %>" data-editor-region-id="<%= title_region&.dig(:id) %>" data-editor-source-editable="<%= title_region&.dig(:editable) ? "true" : "false" %>"<% if title_region&.dig(:editable) %> contenteditable="true" role="textbox" aria-label="Editable slide title" aria-multiline="true" spellcheck="true" data-action="input->presentation-editor#blockInput focus->presentation-editor#blockFocus blur->presentation-editor#blockBlur"<% else %> contenteditable="false" aria-readonly="true"<% end %><% end %>>
-        <%= render_markdown(slide.title, work: presentation) %>
+        <%= render_markdown(slide.title, work: presentation, projected: true) %>
       </div>
       <% if editable && title_block %>
         <div class="presentation-editor-block-controls" aria-label="Block alignment">
@@ -89,7 +89,7 @@
       <% if margin_settings.footnote && slide.footnote.present? %>
         <span class="slide-margin-footnote" aria-label="Footnote">
           <span class="slide-margin-footnote-marker">*</span>
-          <span class="slide-margin-footnote-text"><%= render_markdown(slide.footnote, work: presentation) %></span>
+          <span class="slide-margin-footnote-text"><%= render_markdown(slide.footnote, work: presentation, projected: true) %></span>
         </span>
       <% end %>
     </div>

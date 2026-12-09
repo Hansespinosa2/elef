@@ -207,3 +207,38 @@ test("delete evicts the cached summary", async () => {
   await host.library.deleteWork(MANIFESTLESS_ID)
   await assert.rejects(() => host.works.getWork(MANIFESTLESS_ID), /missing/)
 })
+
+test("addMedia sends Uint8Array with percent-encoded filename, importElef skips conflict resolution on name_collision, and summary derives kind from source_file", async () => {
+  const calls = []
+  const host = createTauriHost({
+    invoke: async (command, args, options) => {
+      calls.push([command, args, options])
+      if (command === "upload_asset") {
+        return { digest: "a".repeat(64), content_type: "image/png" }
+      }
+      if (command === "import_elef_bytes") {
+        return {
+          name_collision: true,
+          work_folder: { id: "w2", name: "Talk (2)", source_file: "talk.md", modified_ms: 1000 },
+        }
+      }
+      if (command === "open_work_folder") {
+        return { id: "w3", name: "Notes", source_file: "document.md", modified_ms: 1000 }
+      }
+      throw new Error(`unexpected command ${command}`)
+    },
+  })
+
+  await host.media.addMedia("w1", {
+    name: "café.png",
+    mimeType: "image/png",
+    bytes: new Uint8Array([1, 2, 3]),
+  })
+  assert.equal(calls[0][0], "upload_asset")
+  assert.ok(calls[0][1] instanceof Uint8Array)
+  assert.equal(calls[0][2].headers["x-elef-filename"], encodeURIComponent("café.png"))
+
+  const imported = await host.transfer.importElef(new Uint8Array([1, 2]))
+  assert.equal(calls.filter(([cmd]) => cmd === "resolve_import_conflict").length, 0)
+  assert.equal(imported[0].kind, "presentation")
+})

@@ -1,15 +1,24 @@
-/// <reference path="../../work-model/src/types/markdown-it.d.ts" />
+/// <reference path="./types/markdown-it.d.ts" />
 /// <reference path="./types/highlightjs-common.d.ts" />
-import MarkdownIt from "markdown-it"
+import MarkdownIt, { type MarkdownItInstance } from "markdown-it"
 import hljs from "highlight.js/lib/common"
 import katex from "katex"
-import { buildEditorStructure, createDocumentLinkResolver, parseDocumentLinkAt, parsePythonFenceInfo } from "@elef/work-model"
-import { mathSourceAt, sourceIsEscaped } from "@elef/work-model/math-source"
-import { analyzeArtList, ART_DIAGNOSTICS } from "@elef/work-model/art-source"
-import { slidePositionClasses, slidePositionLayout } from "@elef/work-model/slide-position-layout"
+import {
+  createDocumentLinkResolver,
+  isLinkableDocumentTitle,
+  mathSourceAt,
+  omitMarkdownComments,
+  parseDocumentLinkAt,
+  parsePythonFenceInfo,
+  projectMarkdownComments,
+  slidePositionClasses,
+  slidePositionLayout,
+  sourceIsEscaped
+} from "@elef/work-model"
+import { analyzeArtList, ART_DIAGNOSTICS } from "./art_source.js"
+import { buildEditorStructure } from "./document_map.js"
 import type {
   EditorMap,
-  EditorStructure,
   EditorStyle,
   LinkableDocument,
   MapArtDiagnostic,
@@ -18,6 +27,7 @@ import type {
   MapRegion,
   MarginSettings,
   ParsedBlock,
+  EditorStructure,
   ResolvedDocument,
   SourcePosition,
   SourceRange
@@ -82,6 +92,8 @@ export interface MarkdownBlockOptions {
   readonly documentNodes?: readonly unknown[]
   readonly resolveDocumentLink?: DocumentLinkResolver
   readonly chrome?: RendererChrome
+  readonly isCommentSplicedPythonFenceLine?: (line: number) => boolean
+  readonly staticPythonFenceLines?: readonly number[]
 }
 
 export interface PreviewStyleOverrides {
@@ -103,16 +115,18 @@ export interface RenderPreviewInput {
   readonly firstSlideOnly?: boolean
 }
 
-export interface RenderPreviewOptions {
-  readonly chrome?: RendererChrome
-  readonly structure?: EditorStructure
-}
+const MAX_RENDER_BYTES = 50 * 1024 * 1024
 
 export interface RenderPreviewOutput {
   readonly html: string
   readonly warnings: string[]
   readonly editor_map: EditorMap
   readonly style: EditorStyle
+}
+
+export interface RenderPreviewOptions {
+  readonly chrome?: RendererChrome
+  readonly structure?: EditorStructure
 }
 
 // Client-flavored aliases (packages/client re-exports these names for card
@@ -146,7 +160,16 @@ interface RenderEnv {
   documentNodes: readonly unknown[]
   resolveDocumentLink: DocumentLinkResolver
   chrome: RendererChrome
+  isCommentSplicedPythonFenceLine?: (line: number) => boolean
 }
+
+interface ProjectedSourceContext {
+  projection: ReturnType<typeof projectMarkdownComments>
+  lines: string[]
+  lineStarts: number[]
+}
+
+const projectedSourceContextCache = new WeakMap<object, ProjectedSourceContext>()
 
 interface ResolvedAsset {
   readonly src: string
@@ -184,67 +207,15 @@ function asRenderEnv(env: unknown): RenderEnv {
 
 const SAFE_LINK = /^(?:https?:|mailto:|tel:|#|\/|\.\.?\/|[^:]*$)/i
 
-interface WikiLinkCloseCursor {
-  source: string
-  close: number
-  searchFrom: number
-}
-
-const wikiLinkCloseCursors = new WeakMap<object, WikiLinkCloseCursor>()
-
-function nextWikiLinkClose(state: { src: string }, start: number): number {
-  let cursor = wikiLinkCloseCursors.get(state)
-  if (!cursor || cursor.source !== state.src) {
-    const close = state.src.indexOf("]]", start + 2)
-    cursor = {
-      source: state.src,
-      close,
-      searchFrom: close < 0 ? state.src.length : close + 2
-    }
-    wikiLinkCloseCursors.set(state, cursor)
-  }
-  while (cursor.close >= 0 && cursor.close < start + 2) {
-    cursor.close = state.src.indexOf("]]", cursor.searchFrom)
-    cursor.searchFrom = cursor.close < 0 ? state.src.length : cursor.close + 2
-  }
-  return cursor.close
-}
-
-const MAX_RENDER_BYTES = 50 * 1024 * 1024
-
-function exceedsUtf8ByteLimit(source: string, limit: number): boolean {
-  let bytes = 0
-  for (let index = 0; index < source.length; index += 1) {
-    const code = source.charCodeAt(index)
-    if (code <= 0x7f) {
-      bytes += 1
-    } else if (code <= 0x7ff) {
-      bytes += 2
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      const next = source.charCodeAt(index + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4
-        index += 1
-      } else {
-        bytes += 3
-      }
-    } else {
-      // TextEncoder replaces a lone low surrogate with U+FFFD (three bytes).
-      bytes += 3
-    }
-    if (bytes > limit) return true
-  }
-  return false
-}
-
-const markdown = new MarkdownIt({
+let markdown: MarkdownItInstance
+markdown = new MarkdownIt({
   html: false,
   linkify: true,
   breaks: false,
   typographer: false,
   highlight(code, language) {
     if (language?.trim().toLowerCase() === "mermaid") {
-      return `<pre class="mermaid">${escapeHtml(code)}</pre>`
+      return `<pre class="mermaid">${markdown.utils.escapeHtml(code)}</pre>`
     }
     if (language && hljs.getLanguage(language)) {
       try {
@@ -346,14 +317,13 @@ markdown.inline.ruler.after("backticks", "elef_math", (state, silent) => {
 
 markdown.inline.ruler.after("backticks", "elef_wiki_link", (state, silent) => {
   const start = state.pos
-  if (state.src[start] !== "[") return false
-  const token = parseDocumentLinkAt(state.src, start, nextWikiLinkClose(state, start))
+  const token = parseDocumentLinkAt(state.src, start)
   if (!token) return false
   const close = token.end - 2
   const raw = token.title.trim()
   const [targetText, displayText] = raw.split("|", 2)
   const target = (targetText || "").trim()
-  if (!target || target.length > 200 || /[<>\u0000-\u001f]/.test(target)) return false
+  if (!target || target.length > 200 || /[\u0000-\u001f]/.test(target) || !isLinkableDocumentTitle(target)) return false
   if (silent) return true
 
   // collectMediaReferences parses with an empty env: link resolution is
@@ -415,7 +385,9 @@ const defaultFenceRenderer = markdown.renderer.rules.fence
 markdown.renderer.rules.fence = (tokens, index, options, env, self) => {
   const token = tokens[index]
   const parsedPython = token ? parsePythonFenceInfo(token.info ?? "") : { executable: false, showCode: false }
-  if (token && parsedPython.executable) {
+  const renderEnv = asRenderEnv(env)
+  const line = token?.map?.[0]
+  if (token && parsedPython.executable && !renderEnv.isCommentSplicedPythonFenceLine?.(line ?? -1)) {
     const code = token.content
     const escapedSource = markdown.utils.escapeHtml(code)
     const showCodeClass = parsedPython.showCode ? " elef-python-show-code" : ""
@@ -436,7 +408,135 @@ markdown.renderer.rules.fence = (tokens, index, options, env, self) => {
   return defaultFenceRenderer ? defaultFenceRenderer(tokens, index, options, env, self) : ""
 }
 
+function openingFence(line: string): { marker: string; length: number; info: string; inContainer: boolean; indent: number } | null {
+  let remaining = line
+  let inContainer = false
+  while (true) {
+    const quote = /^[ \t]*>[ \t]?/.exec(remaining)
+    if (quote) {
+      remaining = remaining.slice(quote[0].length)
+      inContainer = true
+      continue
+    }
+    const listItem = /^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.exec(remaining)
+    if (listItem) {
+      remaining = remaining.slice(listItem[0].length)
+      inContainer = true
+      continue
+    }
+    break
+  }
+  // This guard only receives lines that Markdown parsed as fences. Allow
+  // container continuation indentation here (which can exceed three spaces
+  // in nested lists) so the original source line can still be checked.
+  const match = /^([ \t]*)(`{3,}|~{3,})([^\r\n]*)$/.exec(remaining)
+  if (!match) return null
+  return {
+    marker: match[2] ?? "",
+    length: (match[2] ?? "").length,
+    info: match[3] ?? "",
+    inContainer,
+    indent: line.length - remaining.length + (match[1] ?? "").length
+  }
+}
+
+function followsCommentOnSourceLine(projection: ReturnType<typeof projectMarkdownComments>, offset: number): boolean {
+  return projection.hasCommentEndingOnSourceLineBefore(offset)
+}
+
+function projectedSourceContext(projection: ReturnType<typeof projectMarkdownComments>): ProjectedSourceContext {
+  const cached = projectedSourceContextCache.get(projection)
+  if (cached) return cached
+  const lines = projection.text.split(/\r\n|\r|\n/)
+  const lineStarts = [0]
+  for (let offset = 0; offset < projection.text.length; offset += 1) {
+    if (projection.text[offset] === "\r" && projection.text[offset + 1] === "\n") {
+      offset += 1
+      lineStarts.push(offset + 1)
+    } else if (projection.text[offset] === "\n" || projection.text[offset] === "\r") {
+      lineStarts.push(offset + 1)
+    }
+  }
+  const context = { projection, lines, lineStarts }
+  projectedSourceContextCache.set(projection, context)
+  return context
+}
+
+function sourceLineIndexAtOffset(lineStarts: number[], offset: number): number {
+  let left = 0
+  let right = lineStarts.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (lineStarts[middle]! <= offset) left = middle + 1
+    else right = middle
+  }
+  return Math.max(0, left - 1)
+}
+
+function parsedBlockPythonFenceGuard(
+  sourceContext: ProjectedSourceContext,
+  markdownSource: string,
+  sourceRangeStart: number | undefined
+): (line: number) => boolean {
+  if (sourceRangeStart === undefined) return () => true
+
+  const { projection, lines: sourceLines, lineStarts: sourceLineStarts } = sourceContext
+  const projectedStart = projection.projectedOffset(sourceRangeStart)
+  const blockLine = sourceLineIndexAtOffset(sourceLineStarts, projectedStart)
+  const markdownLines = markdownSource.split(/\r\n|\r|\n/)
+
+  return (line) => {
+    const sourceLineIndex = blockLine + line
+    const sourceLine = sourceLines[sourceLineIndex]
+    const sourceLineStart = sourceLineStarts[sourceLineIndex]
+    const markdownLine = markdownLines[line]
+    const fence = markdownLine === undefined ? null : openingFence(markdownLine)
+    // Keep a parsed fence static if its original source context cannot be mapped.
+    if (sourceLine === undefined || sourceLineStart === undefined || !fence) return true
+
+    const fenceOffset = sourceLineStart + fence.indent
+    const lineEnd = sourceLineStart + sourceLine.length
+    return projection.hasCommentEndingOnSourceLineBefore(fenceOffset) ||
+      projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
+      (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(fenceOffset))
+  }
+}
+
+// Lines classified as static after Markdown comments are omitted. Export
+// builders that already hold projected block text use this to retain the
+// original source context for executable Python fences.
+export function staticPythonFenceLinesForBlock(
+  source: string,
+  markdownSource: string,
+  sourceRangeStart?: number,
+  existingProjection?: ReturnType<typeof projectMarkdownComments>
+): number[] {
+  const projection = existingProjection ?? projectMarkdownComments(source)
+  const guard = parsedBlockPythonFenceGuard(projectedSourceContext(projection), markdownSource, sourceRangeStart)
+  return markdownSource.split(/\r\n|\r|\n/).flatMap((line, index) => {
+    const fence = openingFence(line)
+    return fence && parsePythonFenceInfo(fence.info).executable && guard(index) ? [index] : []
+  })
+}
+
+function markdownOptionsForParsedBlock(
+  env: RenderEnv,
+  sourceContext: ProjectedSourceContext,
+  markdownSource: string,
+  mapped: MapBlock | undefined
+): RenderEnv {
+  return {
+    ...env,
+    isCommentSplicedPythonFenceLine: parsedBlockPythonFenceGuard(sourceContext, markdownSource, mapped?.range.start)
+  }
+}
+
 export function collectMediaReferences(source = ""): string[] {
+  if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  return collectProjectedMediaReferences(omitMarkdownComments(source))
+}
+
+export function collectProjectedMediaReferences(source = ""): string[] {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   const references: string[] = []
   for (const token of markdown.parse(source, {})) {
@@ -450,6 +550,73 @@ export function collectMediaReferences(source = ""): string[] {
 export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions = {}): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
+  const projection = projectMarkdownComments(source)
+  return renderProjectedMarkdown(projection.text, options, commentSplicedPythonFenceGuard(projection, options))
+}
+
+export function commentSplicedPythonFenceOffsets(
+  source: string,
+  existingProjection?: ReturnType<typeof projectMarkdownComments>
+): number[] {
+  const projection = existingProjection ?? projectMarkdownComments(source)
+  const context = projectedSourceContext(projection)
+  const isStatic = commentSplicedPythonFenceGuard(projection, {})
+  const offsets: number[] = []
+  for (const [line, text] of context.lines.entries()) {
+    const fence = openingFence(text)
+    if (!fence || !parsePythonFenceInfo(fence.info).executable || !isStatic(line)) continue
+    offsets.push(projection.originalOffset(context.lineStarts[line]! + fence.indent, "after"))
+  }
+  return offsets
+}
+
+function commentSplicedPythonFenceGuard(
+  projection: ReturnType<typeof projectMarkdownComments>,
+  options: MarkdownBlockOptions
+): (line: number) => boolean {
+  const explicitlyStaticLines = new Set(options.staticPythonFenceLines ?? [])
+  const lines = projection.text.split(/\r\n|\r|\n/)
+  const lineOffsets = [0]
+  for (let offset = 0; offset < projection.text.length; offset += 1) {
+    if (projection.text[offset] === "\r" && projection.text[offset + 1] === "\n") {
+      offset += 1
+      lineOffsets.push(offset + 1)
+    } else if (projection.text[offset] === "\n" || projection.text[offset] === "\r") {
+      lineOffsets.push(offset + 1)
+    }
+  }
+  return (line: number): boolean => {
+    const fence = openingFence(lines[line] ?? "")
+    if (!fence) return true
+    const lineStart = lineOffsets[line] ?? 0
+    const offset = lineStart + fence.indent
+    const lineEnd = lineStart + (lines[line]?.length ?? 0)
+    return explicitlyStaticLines.has(line) ||
+      options.isCommentSplicedPythonFenceLine?.(line) === true ||
+      followsCommentOnSourceLine(projection, offset) ||
+      projection.hasCommentEndingOnSourceLineBefore(lineEnd) ||
+      (!fence.inContainer && !projection.hasOnlyWhitespaceBeforeOnSourceLine(offset))
+  }
+}
+
+function renderAlreadyProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
+  const explicitlyStaticLines = new Set(options.staticPythonFenceLines ?? [])
+  return renderProjectedMarkdown(source, options, line =>
+    explicitlyStaticLines.has(line) || (options.isCommentSplicedPythonFenceLine?.(line) ?? true)
+  )
+}
+
+export function renderProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
+  if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
+  return renderAlreadyProjectedMarkdownBlock(source, options)
+}
+
+function renderProjectedMarkdown(
+  source: string,
+  options: MarkdownBlockOptions,
+  isCommentSplicedPythonFenceLine: (line: number) => boolean
+): string {
   const documentNodes = options.documentNodes || []
   return markdown.render(source, {
     mediaBaseUrl: options.mediaBaseUrl || "",
@@ -457,12 +624,34 @@ export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions =
     allowRemoteMedia: options.allowRemoteMedia === true,
     documentNodes,
     resolveDocumentLink: options.resolveDocumentLink || createDocumentLinkResolver(documentNodes as readonly LinkableDocument[]),
-    chrome: options.chrome ?? bareChrome
+    chrome: options.chrome ?? bareChrome,
+    isCommentSplicedPythonFenceLine
   })
 }
 
 export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
+  const projection = projectMarkdownComments(source)
+  const projectedOptions: MarkdownBlockOptions = {
+    ...env,
+    isCommentSplicedPythonFenceLine: commentSplicedPythonFenceGuard(projection, env)
+  }
+  return renderArtBlockWithRenderer(projection.text, projectedOptions, hostMode, renderAlreadyProjectedMarkdownBlock)
+}
+
+export function renderProjectedArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
+  if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
+  return renderArtBlockWithRenderer(source, env, hostMode, renderAlreadyProjectedMarkdownBlock)
+}
+
+function renderArtBlockWithRenderer(
+  source: string,
+  env: MarkdownBlockOptions,
+  hostMode: string,
+  renderContent: (source: string, options: MarkdownBlockOptions) => string
+): string {
   const analysis = analyzeArtList(source)
   let status = hostMode === "fixed" ? "pending" : "ready"
   let layout = analysis?.mode === "sequence" ? "sequence-vertical" : "peers-wrap"
@@ -477,7 +666,7 @@ export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, h
     diagnostic = ART_DIAGNOSTICS.UNSUPPORTED_CONTENT
   }
 
-  let content = renderMarkdownBlock(source, env)
+  let content = renderContent(source, env)
   content = content.replace(/<(ul|ol)(?=\s|>)/, (opening: string, tag: string) => {
     let decorated = /\bclass=/.test(opening)
       ? opening.replace(/\bclass=(['"])(.*?)\1/, (_match: string, quote: string, value: string) => `class=${quote}${value} elef-art-list${quote}`)
@@ -511,12 +700,16 @@ export function renderPreviewCore({
   style: styleOverrides = {},
   marginSettings: marginOverrides = {},
   firstSlideOnly = false
-}: RenderPreviewInput = {}, { chrome = bareChrome, structure: cachedStructure }: RenderPreviewOptions = {}): RenderPreviewOutput {
+}: RenderPreviewInput = {}, { chrome = bareChrome, structure: suppliedStructure }: RenderPreviewOptions = {}): RenderPreviewOutput {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
   if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to preview.")
   const mode = kind === "document" ? "document" : "presentation"
   const sourceName = String(title || "Untitled")
-  const structure = cachedStructure ?? buildEditorStructure(source, { sourceName, mode })
+  const projection = projectMarkdownComments(source)
+  const sourceContext = projectedSourceContext(projection)
+  const structure = suppliedStructure?.editorMap.source_length === source.length && suppliedStructure.editorMap.mode === mode
+    ? suppliedStructure
+    : buildEditorStructure(source, { sourceName, mode }, projection)
   const map = structure.editorMap
   const slides: RenderSlide[] = structure.slides.map(({ map: slideMap, art_diagnostics: structureDiagnostics, ...metadata }) => {
     // Rendered slides carry the map diagnostics (absolute ranges); the
@@ -547,19 +740,26 @@ export function renderPreviewCore({
   }
 
   const html = mode === "document"
-    ? renderDocument(source, slides[0], style, env, chrome)
-    : renderPresentation(source, slides, style, marginSettings, env, chrome, firstSlideOnly)
+    ? renderDocument(source, slides[0], style, env, chrome, sourceContext)
+    : renderPresentation(source, firstSlideOnly ? slides.slice(0, 1) : slides, style, marginSettings, env, chrome, sourceContext)
   return { html, warnings, editor_map: map, style }
 }
 
-function renderDocument(source: string, slide: RenderSlide | undefined, style: EditorStyle, env: RenderEnv, chrome: RendererChrome): string {
+function renderDocument(
+  source: string,
+  slide: RenderSlide | undefined,
+  style: EditorStyle,
+  env: RenderEnv,
+  chrome: RendererChrome,
+  sourceContext: ProjectedSourceContext
+): string {
   if (!slide) return ""
   const mappedBlocks = slide.blocks.filter(block => !block.empty_placeholder)
   const emptyBlocks = slide.blocks.filter(block => block.empty_placeholder)
   const regions = new Map<string, MapRegion>(slide.editable_regions.map((region): [string, MapRegion] => [region.block_id, region]))
   const blocks: string[] = []
-  let mappedIndex = 0
   let emptyIndex = 0
+  let mappedIndex = 0
   const appendEmpty = (mapped: MapBlock): void => {
     const region = regions.get(mapped.id)
     if (!region?.editable) return
@@ -574,18 +774,19 @@ function renderDocument(source: string, slide: RenderSlide | undefined, style: E
       empty = emptyBlocks[emptyIndex]
     }
     const region = mapped ? regions.get(mapped.id) : undefined
-    const sourceMatches = mapped !== undefined && equivalentMarkdown(mapped.markdown, block.markdown)
+    const sourceMatches = mapped !== undefined && equivalentMarkdown(projectMarkdownComments(mapped.markdown).text, block.markdown)
     const valid = mapped !== undefined && region !== undefined && region.editable && sourceMatches && mapped.editable_region_id === region.id && region.block_id === mapped.id
     const positionClass = positionClasses(block.position)
     const attributes = chrome.documentBlockAttributes({ valid, mapped, region, positionClass })
     const structured = mapped !== undefined && valid && !mapped.art && ["list", "quote"].includes(mapped.kind)
       ? editableStructuredSource(block.markdown, mapped.kind)
       : { source: block.markdown, caretToken: null }
+    const blockEnv = markdownOptionsForParsedBlock(env, sourceContext, block.markdown, mapped)
     let rendered = region?.empty_heading
       ? "<h1><br></h1>"
       : mapped?.art
-        ? renderArtBlock(block.markdown, env, "flowing")
-        : renderMarkdownBlock(structured.source, env)
+        ? renderProjectedArtBlock(block.markdown, blockEnv, "flowing")
+        : renderAlreadyProjectedMarkdownBlock(structured.source, blockEnv)
     if (mapped !== undefined && valid && structured.caretToken) {
       rendered = emptyStructuredLine(rendered, structured.caretToken, mapped.kind)
     }
@@ -641,18 +842,25 @@ function emptyStructuredLine(rendered: string, caretToken: string, kind: string)
   return `${rendered.slice(0, tagEnd + 1)}<br>${rendered.slice(endTag)}`
 }
 
-function renderPresentation(source: string, slides: RenderSlide[], style: EditorStyle, margin: MarginSettings, env: RenderEnv, chrome: RendererChrome, firstSlideOnly = false): string {
-  const renderedSlides = firstSlideOnly ? slides.slice(0, 1) : slides
-  const frames = renderedSlides.map((slide, index) => {
+function renderPresentation(
+  source: string,
+  slides: RenderSlide[],
+  style: EditorStyle,
+  margin: MarginSettings,
+  env: RenderEnv,
+  chrome: RendererChrome,
+  sourceContext: ProjectedSourceContext
+): string {
+  const frames = slides.map((slide, index) => {
     // Positional pairing runs against non-empty blocks only; empty
     // placeholders interleave by source position (mirroring documents)
     // so they never shift parsed alignment.
     const mappedBlocks = slide.blocks.filter(block => !block.empty_placeholder)
     const emptyBlocks = slide.blocks.filter(block => block.empty_placeholder)
+    const mappedIndexes = new Map(slide.blocks.map((block, blockIndex) => [block.id, blockIndex]))
     const regions = new Map<string, MapRegion>(slide.editable_regions.map((region): [string, MapRegion] => [region.block_id, region]))
     const blocks = slide.parsed_blocks
-    const mappedIndexById = new Map(slide.blocks.map((block, mappedIndex) => [block.id, mappedIndex]))
-    const parsedIndexByBlock = new Map(blocks.map((block, blockIndex) => [block, blockIndex]))
+    const parsedIndexes = new Map(blocks.map((block, blockIndex) => [block, blockIndex]))
     let emptyIndex = 0
     const flushEmptyBefore = (boundary: number): string => {
       let markup = ""
@@ -675,21 +883,22 @@ function renderPresentation(source: string, slides: RenderSlide[], style: Editor
       const mapped = mappedBlocks[blockIndex]
       const prefix = flushEmptyBefore(mapped?.range.start ?? Number.POSITIVE_INFINITY)
       const region = mapped ? regions.get(mapped.id) : undefined
-      const sourceMatches = mapped !== undefined && equivalentMarkdown(mapped.markdown, block.markdown)
+      const sourceMatches = mapped !== undefined && equivalentMarkdown(projectMarkdownComments(mapped.markdown).text, block.markdown)
       const valid = mapped !== undefined && region !== undefined && sourceMatches && mapped.editable_region_id === region.id && region.block_id === mapped.id
       const className = [title ? "slide-title" : "", "slide-block", slidePositionClasses(block.position, vertical)].filter(Boolean).join(" ")
       const label = title ? "Editable slide title" : "Editable slide block"
       const attributes = chrome.presentationBlockAttributes({ valid, mapped, region, label })
+      const blockEnv = markdownOptionsForParsedBlock(env, sourceContext, block.markdown, mapped)
       const rendered = mapped?.art
-        ? renderArtBlock(block.markdown, env, "fixed")
-        : renderMarkdownBlock(block.markdown, env)
+        ? renderProjectedArtBlock(block.markdown, blockEnv, "fixed")
+        : renderAlreadyProjectedMarkdownBlock(block.markdown, blockEnv)
       const content = valid && mapped !== undefined && mapped.kind === "image"
         ? chrome.mediaFigure({ rendered, alt: /^\s*!\[([^\]]*)\]/.exec(block.markdown)?.[1] || "" })
         : rendered
       // Controls address the full mapped list (placeholders included):
       // the client resolves blocks from the same map.
-      const controlBlockIndex = mapped ? mappedIndexById.get(mapped.id) ?? blockIndex : blockIndex
-      const controls = valid ? chrome.presentationBlockControls({ slideIndex: index, blockIndex: controlBlockIndex, blockCount: slide.blocks.length, position: block.position }) : ""
+      const mappedIndex = mapped ? (mappedIndexes.get(mapped.id) ?? blockIndex) : blockIndex
+      const controls = valid ? chrome.presentationBlockControls({ slideIndex: index, blockIndex: mappedIndex, blockCount: slide.blocks.length, position: block.position }) : ""
       const blockMarkup = chrome.slideBlock({ className, attributes, content, controls, revealEvent: block.reveal_event })
       const markup = wrapInArtRegion
         ? `<div class="slide-region-block ${slidePositionClasses(block.position, vertical)}">${blockMarkup}</div>`
@@ -725,7 +934,7 @@ function renderPresentation(source: string, slides: RenderSlide[], style: Editor
       ? `<div class="slide-regions">${slide.regions.map(region => {
         const regionArtHost = region.some(block => block.art)
         const hostAttribute = regionArtHost ? ` data-art-host="fixed" data-art-overfull="false"` : ""
-        const regionBlocks = renderPlacedBlocks(region, (block, localIndex) => parsedIndexByBlock.get(block) ?? localIndex, { artHost: regionArtHost })
+        const regionBlocks = renderPlacedBlocks(region, block => parsedIndexes.get(block) ?? 0, { artHost: regionArtHost })
         return `<div class="slide-region"${hostAttribute}>${regionBlocks}</div>`
       }).join("")}</div>`
       : renderPlacedBlocks(contentBlocks, (_block, localIndex) => localIndex + contentOffset, {
@@ -739,7 +948,7 @@ function renderPresentation(source: string, slides: RenderSlide[], style: Editor
       ? `<div class="slide-margin slide-margin-top" aria-hidden="true">${margin.subsection ? `<span class="slide-margin-subsection">${escapeHtml(slide.subsection || "")}</span>` : ""}${margin.section ? `<span class="slide-margin-section">${escapeHtml(slide.section || "")}</span>` : ""}</div>`
       : ""
     const bottomMargin = margin.slide_count || margin.footnote
-      ? `<div class="slide-margin slide-margin-bottom" aria-hidden="true">${margin.slide_count ? `<span class="slide-margin-count">${index + 1} / ${slides.length}</span>` : ""}${margin.footnote && slide.footnote ? `<span class="slide-margin-footnote" aria-label="Footnote"><span class="slide-margin-footnote-marker">*</span><span class="slide-margin-footnote-text">${renderMarkdownBlock(slide.footnote, env)}</span></span>` : ""}</div>`
+      ? `<div class="slide-margin slide-margin-bottom" aria-hidden="true">${margin.slide_count ? `<span class="slide-margin-count">${index + 1} / ${slides.length}</span>` : ""}${margin.footnote && slide.footnote ? `<span class="slide-margin-footnote" aria-label="Footnote"><span class="slide-margin-footnote-marker">*</span><span class="slide-margin-footnote-text">${renderAlreadyProjectedMarkdownBlock(slide.footnote, env)}</span></span>` : ""}</div>`
       : ""
     const frameArtHost = !slide.title && contentBlocks.some((block) => block.art)
     return chrome.slideFrame({ index, layout: slide.layout, toolbar, topMargin, content: `${titleMarkup}${slideContent}${trailingEmpty}${empty}`, bottomMargin, artHost: frameArtHost, revealEventCount: slide.reveal_event_count })
@@ -851,6 +1060,27 @@ function escapeHtml(value: unknown): string {
 
 function escapeAttribute(value: unknown): string {
   return escapeHtml(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;")
+}
+
+function exceedsUtf8ByteLimit(source: string, limit: number): boolean {
+  if (source.length > limit) return true
+
+  let bytes = 0
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index)
+    if (code <= 0x7f) bytes += 1
+    else if (code <= 0x7ff) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < source.length) {
+      const next = source.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        index += 1
+      } else bytes += 3
+    } else bytes += 3
+
+    if (bytes > limit) return true
+  }
+  return false
 }
 
 function typedError(code: string, message: string): Error & { code: string; retryable: boolean } {
