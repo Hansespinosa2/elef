@@ -51,6 +51,12 @@ test("the desktop packages Rails-owned host markup and styles", () => {
   assert.match(shellStyles, /\.desktop-app-header \.app-header-inner\s*\{/)
   assert.match(shellStyles, /\.file-library-editor-form\s*\{/)
   assert.match(shellStyles, /\.desktop-app-shell\s*\{[^}]*max-width: 1440px/)
+  const resetLayer = shellStyles.match(/@layer\s+elef-desktop-reset\s*\{([\s\S]*?)\n\}/)?.[1] || ""
+  assert.match(
+    resetLayer,
+    /\.desktop-app-shell\s*\{[^}]*max-width:\s*1440px/,
+    "desktop shell max-width must stay inside @layer elef-desktop-reset so shared full-bleed rules in @layer elef-components override it when zoomed out"
+  )
   assert.doesNotMatch(shellStyles, /^h1\s*\{/m)
   assert.match(bootstrap, /app\/assets\/stylesheets\/application\.css/)
   assert.doesNotMatch(editorRuntime, /vim_settings_controller/)
