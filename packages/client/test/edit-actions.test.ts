@@ -239,7 +239,11 @@ test("the reference renders every registry action plus the editor triggers", () 
   for (const trigger of ["[[", "@", "/diagram", "Enter / Tab"]) {
     assert.ok(html.includes(trigger), `missing ${trigger}`);
   }
+  assert.ok(html.includes("Alt+↑ / Alt+↓"));
+  assert.ok(html.includes("Move an item within its ordered list"));
+  assert.ok(html.includes("does nothing at list boundaries"));
   assert.ok(html.includes("Ctrl+S"));
+  assert.ok(renderKeyboardReference("mac").includes("⌥+↑ / ⌥+↓"));
 });
 
 test("block rows render only when the host owns block structure", () => {
@@ -257,7 +261,7 @@ test("block rows render only when the host owns block structure", () => {
 
   const actions: string[] = [];
   const host = { applyVisualBlockAction: (action: string) => { actions.push(action); return true; } };
-  const blocked = mountEditActions({ field, getEditor: () => editor, host, renderReference: renderKeyboardReference });
+  const blocked = mountEditActions({ field, getEditor: () => editor, host, platform: "other", renderReference: renderKeyboardReference });
   assert.ok(blocked);
   assert.deepEqual(
     [...blocked.root.querySelectorAll("[data-edit-actions-row]")].map((row) => row.getAttribute("data-edit-actions-row")),
@@ -266,12 +270,37 @@ test("block rows render only when the host owns block structure", () => {
   assert.equal(blocked.root.dataset.editActionsBlocks, "true");
   assert.equal(activeRow(blocked, "block:add-block-after").querySelector("kbd")?.textContent, "Enter");
   assert.equal(activeRow(blocked, "block:move-block-down").querySelector("kbd")?.textContent, "Alt+↓");
+  assert.equal(activeRow(blocked, "block:move-block-down").querySelector("span")?.textContent, "Move slide block down");
+  assert.equal(
+    activeRow(blocked, "block:move-block-down").getAttribute("aria-description"),
+    "In an ordered list, Alt+↑/↓ moves its item. Choose this action to move the slide block.",
+  );
   const dialog = blocked.root.querySelector("dialog.keyboard-reference") as HTMLElement;
-  assert.ok(dialog.innerHTML.includes("Slide blocks"));
-  assert.ok(dialog.innerHTML.includes("Alt+↑ / Alt+↓"));
+  const slideBlocksHeading = [...dialog.querySelectorAll("h3")].find((heading) => heading.textContent === "Slide blocks");
+  assert.ok(slideBlocksHeading);
+  const slideBlocksList = slideBlocksHeading.nextElementSibling;
+  assert.ok(slideBlocksList?.textContent?.includes("Alt+↑ / Alt+↓"));
+  assert.ok(slideBlocksList?.textContent?.includes("caret is outside an ordered list"));
+  assert.ok(dialog.innerHTML.includes("takes priority over slide movement"));
+  assert.ok(dialog.innerHTML.includes("Use Edit → Move slide block"));
 
   activeRow(blocked, "block:move-block-up").dispatchEvent(mouseEvent(field.ownerDocument, "mousedown"));
   assert.deepEqual(actions, ["move-block-up"]);
   assert.equal((blocked.root.querySelector(".edit-actions-menu") as HTMLElement).hidden, true);
   blocked.dispose();
+
+  const mac = mountEditActions({ field, getEditor: () => editor, host, platform: "mac", renderReference: renderKeyboardReference });
+  assert.ok(mac);
+  assert.equal(activeRow(mac, "block:move-block-down").querySelector("kbd")?.textContent, "⌥+↓");
+  assert.equal(activeRow(mac, "block:move-block-down").querySelector("span")?.textContent, "Move slide block down");
+  assert.equal(
+    activeRow(mac, "block:move-block-down").getAttribute("aria-description"),
+    "In an ordered list, ⌥+↑/↓ moves its item. Choose this action to move the slide block.",
+  );
+  const macDialog = mac.root.querySelector("dialog.keyboard-reference") as HTMLElement;
+  const macSlideBlocksHeading = [...macDialog.querySelectorAll("h3")].find((heading) => heading.textContent === "Slide blocks");
+  assert.ok(macSlideBlocksHeading);
+  const macSlideBlocksList = macSlideBlocksHeading.nextElementSibling;
+  assert.ok(macSlideBlocksList?.textContent?.includes("⌥+↑ / ⌥+↓"));
+  mac.dispose();
 });

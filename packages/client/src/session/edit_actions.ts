@@ -82,8 +82,8 @@ export interface EditBlockAction {
 export const EDIT_BLOCK_ACTIONS: readonly EditBlockAction[] = Object.freeze([
   Object.freeze({ id: "add-block-after", label: "Add block below", keys: "Enter" }),
   Object.freeze({ id: "delete-block", label: "Delete block", keys: "Backspace" }),
-  Object.freeze({ id: "move-block-up", label: "Move block up", keys: "Alt+↑" }),
-  Object.freeze({ id: "move-block-down", label: "Move block down", keys: "Alt+↓" }),
+  Object.freeze({ id: "move-block-up", label: "Move slide block up", keys: "Alt+↑" }),
+  Object.freeze({ id: "move-block-down", label: "Move slide block down", keys: "Alt+↓" }),
 ]);
 
 export interface KeyboardReferenceOptions {
@@ -134,7 +134,12 @@ export function mountEditActions({ field, getEditor, host = null, renderReferenc
   // (presentations); documents edit flowing text and never offer them.
   const blockActions = typeof host?.applyVisualBlockAction === "function" ? EDIT_BLOCK_ACTIONS : [];
   for (const action of blockActions) {
-    rows.push(`<button type="button" role="menuitem" data-edit-actions-row="block:${action.id}"><span>${action.label}</span><kbd>${action.keys}</kbd></button>`);
+    const keys = platform === "mac" ? action.keys.replaceAll("Alt+", "⌥+") : action.keys;
+    const shortcutHelp = action.id.startsWith("move-block-")
+      ? `In an ordered list, ${platform === "mac" ? "⌥+↑/↓" : "Alt+↑/↓"} moves its item. Choose this action to move the slide block.`
+      : null;
+    const description = shortcutHelp ? ` title="${shortcutHelp}" aria-description="${shortcutHelp}"` : "";
+    rows.push(`<button type="button" role="menuitem" data-edit-actions-row="block:${action.id}"${description}><span>${action.label}</span><kbd>${keys}</kbd></button>`);
   }
   if (mediaOffered) rows.push(`<button type="button" role="menuitem" data-edit-actions-row="media"><span>Add image…</span></button>`);
   rows.push(`<button type="button" role="menuitem" data-edit-actions-row="keyboard-shortcuts"><span>Keyboard shortcuts…</span></button>`);

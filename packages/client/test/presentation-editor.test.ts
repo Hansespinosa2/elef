@@ -8,6 +8,7 @@ import {
   PresentationEditor,
   type PresentationEditorHost,
 } from "../src/features/presentation/editor.js";
+import { observeProjectionCaretRestoreFocus } from "../src/session/projection_keys.js";
 
 // The assist-insert patch reads Node.TEXT_NODE (linkedom provides nodeType
 // values but no global Node).
@@ -83,6 +84,13 @@ function fakeEditor() {
     selectionEnd: 0,
     selectionHead: 0,
     selectionRangeCount: 1,
+    selectionRangesOverride: null as Array<{ anchor: number; head: number }> | null,
+    get selectionRanges() {
+      return state.selectionRangesOverride ?? [{ anchor: state.selectionStart, head: state.selectionHead }];
+    },
+    set selectionRanges(ranges: Array<{ anchor: number; head: number }>) {
+      state.selectionRangesOverride = ranges;
+    },
     vimEnabled: false,
     insertMode: true,
     editingMode: "visual",
@@ -479,6 +487,106 @@ test("presentation ranged selections stay projection-side", () => {
   mount.destroy();
 });
 
+test("presentation distinguishes its Vim range from a stale native projection range", () => {
+  const { mount, editor, block } = syncFixture({ collapsed: false });
+  editor.vimEnabled = true;
+  editor.insertMode = false;
+  editor.selectionStart = 9;
+  editor.selectionEnd = 12;
+  editor.selectionHead = 12;
+  const text = block.firstChild as unknown as Node;
+  mount.editor.selectionPointForSourceOffset = (sourceOffset) => ({
+    element: block as unknown as HTMLElement,
+    node: text,
+    offset: sourceOffset === 9 ? 1 : 2,
+    visibleOffset: sourceOffset - 9,
+    blockId: "b1",
+  });
+  mount.editor.getSelection = () => ({
+    isCollapsed: false,
+    anchorNode: text,
+    anchorOffset: 1,
+    focusNode: text,
+    focusOffset: 3,
+  }) as unknown as Selection;
+
+  assert.equal(mount.editor.hasProjectionRangeSelection(), true);
+  assert.equal(mount.editor.projectionSelectionMatchesEngine(), false);
+
+  mount.editor.getSelection = () => ({
+    isCollapsed: false,
+    anchorNode: text,
+    anchorOffset: 1,
+    focusNode: text,
+    focusOffset: 2,
+  }) as unknown as Selection;
+  assert.equal(mount.editor.hasProjectionRangeSelection(), false);
+  assert.equal(mount.editor.projectionSelectionMatchesEngine(), true);
+  mount.destroy();
+});
+
+test("presentation recognizes a non-Vim engine selection painted on the projection", () => {
+  const { mount, editor, block } = syncFixture({ collapsed: false });
+  editor.selectionStart = 9;
+  editor.selectionEnd = 11;
+  editor.selectionHead = 11;
+  editor.selectionRanges = [{ anchor: 9, head: 11 }];
+  const text = block.firstChild as unknown as Node;
+  mount.editor.selectionPointForSourceOffset = (sourceOffset) => ({
+    element: block as unknown as HTMLElement,
+    node: text,
+    offset: sourceOffset - 9,
+    visibleOffset: sourceOffset - 9,
+    blockId: "b1",
+  });
+  mount.editor.getSelection = () => ({
+    isCollapsed: false,
+    anchorNode: text,
+    anchorOffset: 0,
+    focusNode: text,
+    focusOffset: 2,
+  }) as unknown as Selection;
+
+  assert.equal(mount.editor.hasProjectionRangeSelection(), false);
+  assert.equal(mount.editor.projectionSelectionMatchesEngine(), true);
+  mount.destroy();
+});
+
+test("presentation accepts concealed-marker and source-aligned Vim caret mappings", () => {
+  const { mount, editor, block } = syncFixture();
+  editor.vimEnabled = true;
+  editor.insertMode = false;
+  editor.selectionStart = 10;
+  editor.selectionEnd = 10;
+  editor.selectionHead = 10;
+  const text = block.firstChild as unknown as Node;
+  mount.editor.selectionPointForSourceOffset = (sourceOffset) => ({
+    element: block as unknown as HTMLElement,
+    node: text,
+    offset: sourceOffset === 10 ? 0 : sourceOffset,
+    visibleOffset: 0,
+    blockId: "b1",
+  });
+  mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 });
+  mount.editor.getSelection = () => ({
+    isCollapsed: true,
+    anchorNode: text,
+    anchorOffset: 0,
+    focusNode: text,
+    focusOffset: 0,
+  }) as unknown as Selection;
+
+  assert.equal(mount.editor.projectionSelectionMatchesEngine(), true);
+  // At a formatting boundary the visible DOM point may stay at the end
+  // of one text node while the source mapper attaches it to the next.
+  editor.selectionStart = 9;
+  editor.selectionEnd = 9;
+  editor.selectionHead = 9;
+  mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 });
+  assert.equal(mount.editor.projectionSelectionMatchesEngine(), true);
+  mount.destroy();
+});
+
 test("presentation flush commits then syncs the engine selection", () => {
   const { mount, editor, block } = syncFixture();
   mount.editor.pendingProjectionEdits = new Map([
@@ -734,6 +842,221 @@ test("presentation blockKeydown wires shortcuts after Vim", () => {
 
   mount.editor.blockKeydown(vimKeyEvent(block as unknown as Element, "a"));
   assert.deepEqual(editor.keymapCalls, ["z"]);
+  mount.destroy();
+});
+
+test("ordered-list item moves reach the shared keymap before presentation block movement", () => {
+  const { mount, editor, block } = syncFixture();
+  const moved: number[] = [];
+  mount.editor.locateBlock = () => ({
+    slideIndex: 0,
+    block: { id: "b1", range: { start: 0, end: 5 } },
+  });
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+  (editor as unknown as { hasOrderedListMoveContext: () => boolean }).hasOrderedListMoveContext = () => true;
+  editor.runKeymap = (event) => {
+    editor.keymapCalls.push(event.key);
+    return true;
+  };
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.deepEqual(editor.keymapCalls, ["ArrowDown"]);
+  assert.deepEqual(moved, []);
+  assert.equal(event.defaultPrevented, true);
+  mount.destroy();
+});
+
+test("presentation list-move caret restores are discarded after source replacement", () => {
+  const { mount, editor } = syncFixture();
+  editor.value = "replacement source";
+  let scheduled = 0;
+  mount.editor.scheduleFrame = () => { scheduled += 1; return scheduled; };
+  mount.editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedSourceValue: "old source",
+  };
+
+  mount.editor.restorePendingCaret();
+
+  assert.equal(mount.editor.pendingCaretRestore, null);
+  assert.equal(scheduled, 0);
+  mount.destroy();
+});
+
+test("presentation editor cancels a queued caret restore on destroy", () => {
+  const { mount } = syncFixture();
+  const callbacks: Array<() => void> = [];
+  const canceled: number[] = [];
+  const focusListeners = new Set<EventListenerOrEventListenerObject>();
+  const focusDocument = {
+    addEventListener(_type: string, listener: EventListenerOrEventListenerObject) { focusListeners.add(listener); },
+    removeEventListener(_type: string, listener: EventListenerOrEventListenerObject) { focusListeners.delete(listener); },
+  };
+  mount.editor.scheduleFrame = (callback) => { callbacks.push(callback); return callbacks.length; };
+  mount.editor.cancelFrame = (handle) => { canceled.push(handle); };
+  const pending = { sourceOffset: 2, preferredBlockId: "b1" };
+  observeProjectionCaretRestoreFocus(pending, focusDocument);
+  mount.editor.pendingCaretRestore = pending;
+
+  mount.editor.restorePendingCaret();
+  assert.equal(focusListeners.size, 1);
+  mount.destroy();
+
+  assert.equal(callbacks.length, 1);
+  assert.deepEqual(canceled, [1]);
+  assert.equal(focusListeners.size, 0);
+});
+
+test("a native visual range consumes Alt movement instead of moving a presentation block", () => {
+  const { mount, editor, block } = syncFixture({ collapsed: false });
+  (editor as unknown as { hasOrderedListMoveContext: () => boolean }).hasOrderedListMoveContext = () => true;
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(editor.keymapCalls, []);
+  mount.destroy();
+});
+
+test("presentation multi-cursors in an ordered list consume Alt before caret sync or block movement", () => {
+  const { mount, editor, block } = syncFixture();
+  editor.selectionRangeCount = 2;
+  (editor as unknown as { hasOrderedListMoveContext: () => boolean }).hasOrderedListMoveContext = () => true;
+  let syncs = 0;
+  mount.editor.syncEngineSelectionFromCaret = () => { syncs += 1; };
+  const moved: number[] = [];
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(syncs, 0);
+  assert.deepEqual(moved, []);
+  mount.destroy();
+});
+
+test("visual presentation multi-cursors outside ordered lists consume Alt instead of moving source lines", () => {
+  const { mount, editor, block } = syncFixture();
+  editor.selectionRangeCount = 2;
+  (editor as unknown as { hasOrderedListMoveContext: () => boolean }).hasOrderedListMoveContext = () => false;
+  let syncs = 0;
+  mount.editor.syncEngineSelectionFromCaret = () => { syncs += 1; };
+  const moved: number[] = [];
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(syncs, 0);
+  assert.deepEqual(moved, []);
+  assert.deepEqual(editor.keymapCalls, []);
+  mount.destroy();
+});
+
+test("a native text range outside an ordered list still moves its presentation block", () => {
+  const { mount, editor, block } = syncFixture({ collapsed: false });
+  editor.vimEnabled = true;
+  editor.insertMode = false;
+  (editor as unknown as {
+    hasOrderedListMoveContext: () => boolean;
+    hasOrderedListMoveContextAt: (sourceOffset: number) => boolean;
+    hasOrderedListMoveContextInRange: (from: number, to: number) => boolean;
+  }).hasOrderedListMoveContext = () => true;
+  (editor as unknown as { hasOrderedListMoveContextAt: (sourceOffset: number) => boolean })
+    .hasOrderedListMoveContextAt = () => false;
+  (editor as unknown as { hasOrderedListMoveContextInRange: (from: number, to: number) => boolean })
+    .hasOrderedListMoveContextInRange = () => false;
+  mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 12 });
+  mount.editor.locateBlock = () => ({ block: { id: "b1", range: { start: 0, end: 1 } }, slideIndex: 0 });
+  const moved: number[] = [];
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.deepEqual(moved, [1]);
+  assert.equal(event.defaultPrevented, true);
+  mount.destroy();
+});
+
+test("a native range crossing an ordered list consumes Alt movement in either direction", () => {
+  const selections: Array<[number, number]> = [[0, 3], [3, 0]];
+  for (const [anchorOffset, focusOffset] of selections) {
+    const { mount, editor, block } = syncFixture({ collapsed: false });
+    const textNode = block.firstChild as unknown as Text;
+    mount.editor.getSelection = () => ({
+      isCollapsed: false,
+      anchorNode: textNode,
+      anchorOffset,
+      focusNode: textNode,
+      focusOffset,
+    }) as unknown as Selection;
+    mount.editor.deps.visibleOffsetAtPoint = (_block, _node, offset) => offset;
+    (editor as unknown as {
+      hasOrderedListMoveContext: () => boolean;
+      hasOrderedListMoveContextAt: (offset: number) => boolean;
+      hasOrderedListMoveContextInRange: (from: number, to: number) => boolean;
+    })
+      .hasOrderedListMoveContext = () => false;
+    (editor as unknown as { hasOrderedListMoveContextAt: (offset: number) => boolean })
+      .hasOrderedListMoveContextAt = () => false;
+    (editor as unknown as { hasOrderedListMoveContextInRange: (from: number, to: number) => boolean })
+      .hasOrderedListMoveContextInRange = (from, to) => Math.min(from, to) === 9 && Math.max(from, to) === 12;
+    mount.editor.captureCaret = () => ({ blockId: "b1", sourceOffset: 9 + focusOffset });
+    mount.editor.locateBlock = () => ({ block: { id: "b1", range: { start: 0, end: 1 } }, slideIndex: 0 });
+    const moved: number[] = [];
+    mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+    const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+    mount.editor.blockKeydown(event);
+
+    assert.deepEqual(moved, []);
+    assert.equal(event.defaultPrevented, true);
+    mount.destroy();
+  }
+});
+
+test("presentation caret restore yields when focus moved after a list reorder", () => {
+  const { form } = mountForm();
+  const mount = mountEditor(form);
+  const expectedFocus = {} as Element;
+  const toolbar = {} as Element;
+  let activeElement: Element | null = expectedFocus;
+  Object.defineProperty(form.ownerDocument, "activeElement", {
+    configurable: true,
+    get: () => activeElement,
+  });
+  const callbacks: Array<() => void> = [];
+  mount.editor.scheduleFrame = (callback) => { callbacks.push(callback); return callbacks.length; };
+  let restores = 0;
+  mount.editor.restoreCaret = () => { restores += 1; return true; };
+  mount.editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedActiveElementAfterBlur: expectedFocus,
+  };
+
+  mount.editor.restorePendingCaret();
+  assert.equal(callbacks.length, 1);
+  activeElement = toolbar;
+  callbacks[0]?.();
+  assert.equal(restores, 0);
+
+  mount.editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedActiveElementAfterBlur: toolbar,
+  };
+  activeElement = expectedFocus;
+  mount.editor.restorePendingCaret();
+  assert.equal(callbacks.length, 1, "a focus mismatch before scheduling must discard the restore");
+  assert.equal(mount.editor.pendingCaretRestore, null);
   mount.destroy();
 });
 
@@ -1175,7 +1498,7 @@ function fakeSelectionCanvas(existing: { remove(): void } | null = null) {
 
 function multiRangeEditor(ranges: Array<{ anchor: number; head: number }>) {
   const editor = fakeEditor();
-  (editor as unknown as { selectionRanges: Array<{ anchor: number; head: number }> }).selectionRanges = ranges;
+  editor.selectionRanges = ranges;
   editor.selectionRangeCount = ranges.length;
   return editor;
 }

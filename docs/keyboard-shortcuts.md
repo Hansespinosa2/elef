@@ -50,6 +50,7 @@ actions ride the native menu and editor chrome.
 | Present work | `⌘↵` (new; publish + open stage) | `⌘↵` (new; webview-level, all platforms) | yes |
 | Print / save PDF | — (palette/button; `⌘P` is search on web) | `⌘P` (menu, pre-existing) | yes |
 | Download PowerPoint | — (palette/button) | — (menu item, no chord) | yes |
+| Move ordered-list item within its list | `⌥↑` / `⌥↓` (Mac), `Alt+↑` / `Alt+↓` (other) | same as Web | no |
 | Report a bug | — (palette) | n/a (no desktop control) | yes |
 | Load sample works | — (palette) | n/a (no desktop control) | yes |
 | Toggle Vim mode | — (palette) | — (menu/settings, no chord) | yes |
@@ -57,6 +58,10 @@ actions ride the native menu and editor chrome.
 | Zoom in / out / reset | Browser controls | `⌘+` (also `⌘=`) / `⌘-` / `⌘0` and View menu | no |
 | Keyboard shortcuts | — (palette; opens the reference dialog) | — (Edit-actions menu, no chord) | yes |
 | New snippet, appearance, settings pages, library views, Vim settings | — (palette) | n/a or menu | yes |
+
+In presentations, `⌥` on Mac or `Alt` elsewhere plus ↑/↓ moves an ordered-list
+item before it moves the slide block. At list boundaries it does nothing; use
+Edit → Move slide block up/down to move the slide while the caret is in a list.
 
 Nothing is mouse-only: every on-screen control is reachable by direct chord,
 palette entry, native-menu accelerator, or plain Tab (`button`/`a`/`select`
@@ -67,8 +72,8 @@ for the editor context only (elsewhere the browser default is untouched).
 ## Display convention
 
 One convention everywhere — kbd chips, menu accelerators, palette rows, and
-this doc: `⌘S` on Mac, `Ctrl+S` elsewhere; Enter renders as `↵` (`⌘↵` /
-`Ctrl+↵`). A palette row shows label + description + chord chip; icon-only
+this doc: `⌘S` on Mac, `Ctrl+S` elsewhere; `⌥` means Option on Mac and Alt
+elsewhere; Enter renders as `↵` (`⌘↵` / `Ctrl+↵`). A palette row shows label + description + chord chip; icon-only
 buttons show icon + chip (when chorded) with full `aria-label`/`title`.
 
 ## Icon choices (trial, to-be-judged visually)

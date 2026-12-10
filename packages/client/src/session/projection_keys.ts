@@ -20,24 +20,86 @@ export interface ProjectionKeyEventLike {
   preventDefault(): void
 }
 
+export interface PendingProjectionCaretRestore {
+  sourceOffset: number
+  preferredBlockId: string | null
+  anchorSourceOffset?: number
+  expectedActiveElementAfterBlur?: Element | null
+  expectedSourceValue?: string
+}
+
+const invalidatedCaretRestores = new WeakSet<PendingProjectionCaretRestore>()
+const caretRestoreFocusCleanups = new WeakMap<PendingProjectionCaretRestore, () => void>()
+
+type ProjectionCaretRestoreOwner<T extends PendingProjectionCaretRestore> = {
+  pendingCaretRestore: T | null | undefined
+  cancelPendingCaretRestoreFrame?(): void
+}
+
+export function disposeProjectionCaretRestoreFocusTracking(pending: PendingProjectionCaretRestore | null | undefined): void {
+  if (!pending) return
+  caretRestoreFocusCleanups.get(pending)?.()
+  caretRestoreFocusCleanups.delete(pending)
+}
+
+export function observeProjectionCaretRestoreFocus(
+  pending: PendingProjectionCaretRestore,
+  ownerDocument: Pick<Document, "addEventListener" | "removeEventListener"> | null | undefined
+): void {
+  if (!ownerDocument || typeof ownerDocument.addEventListener !== "function" ||
+      typeof ownerDocument.removeEventListener !== "function") return
+  const onFocusIn = () => {
+    invalidatedCaretRestores.add(pending)
+    disposeProjectionCaretRestoreFocusTracking(pending)
+  }
+  caretRestoreFocusCleanups.set(pending, () => ownerDocument.removeEventListener("focusin", onFocusIn, true))
+  ownerDocument.addEventListener("focusin", onFocusIn, true)
+}
+
+export function setPendingProjectionCaretRestore<T extends PendingProjectionCaretRestore>(
+  owner: ProjectionCaretRestoreOwner<T>,
+  pending: T | null | undefined
+): void {
+  if (owner.pendingCaretRestore !== pending) {
+    disposeProjectionCaretRestoreFocusTracking(owner.pendingCaretRestore)
+    owner.cancelPendingCaretRestoreFrame?.()
+  }
+  owner.pendingCaretRestore = pending
+}
+
+export function projectionCaretRestoreFocusMatches(
+  pending: PendingProjectionCaretRestore,
+  activeElement: Element | null
+): boolean {
+  const matches = !invalidatedCaretRestores.has(pending) &&
+    (pending.expectedActiveElementAfterBlur === undefined || pending.expectedActiveElementAfterBlur === activeElement)
+  if (!matches) disposeProjectionCaretRestoreFocusTracking(pending)
+  return matches
+}
+
 export interface ProjectionKeyEditor {
   readonly value: string
   readonly selectionStart: number
   readonly selectionEnd: number
   readonly selectionHead: number
   readonly selectionRangeCount: number
+  readonly selectionRanges?: Array<{ anchor: number; head: number }>
+  readonly orderedListMoveHistoryVersion?: number
   readonly vimEnabled: boolean
   readonly insertMode: boolean
   readonly projectionPanelFocused?: boolean
   setSelectionRange(anchor: number, head?: number): void
   handleVimKey(event: ProjectionKeyEventLike): boolean
   runKeymap(event: ProjectionKeyEventLike): boolean
+  hasOrderedListMoveContext?(): boolean
+  hasOrderedListMoveContextAt?(sourceOffset: number): boolean
+  hasOrderedListMoveContextInRange?(from: number, to: number): boolean
 }
 
 export interface ProjectionKeyHost {
   editorController: ProjectionKeyEditor | null | undefined
   pendingProjectionEdits: { readonly size: number } | null | undefined
-  pendingCaretRestore: { sourceOffset: number; preferredBlockId: string | null } | null | undefined
+  pendingCaretRestore: PendingProjectionCaretRestore | null | undefined
   suppressProjectionInput: boolean
   flushPendingProjectionEdits(): void
   restoreCaret(sourceOffset: number, preferredBlockId: string | null): boolean
@@ -45,11 +107,21 @@ export interface ProjectionKeyHost {
   refreshVimNormalCaret?(): void
   restoreSelections?(): void
   syncEngineSelectionFromCaret?(): void
+  syncEngineSelectionFromProjectionRange?(): boolean
+  hasProjectionRangeSelection?(): boolean
+  hasProjectionOrderedListMoveContext?(): boolean
+  refreshProjectionPreviewNow?(): void
+  projectionSelectionMatchesEngine?(): boolean
   regionRangeForBlock?(blockId: string | null): { start: number; end: number } | null
 }
 
 function hasModifier(event: ProjectionKeyEventLike): boolean {
   return event.altKey || event.ctrlKey || event.metaKey
+}
+
+function isOrderedListMove(event: ProjectionKeyEventLike): boolean {
+  return event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+    (event.key === "ArrowUp" || event.key === "ArrowDown")
 }
 
 // Ctrl/Command-C must reach the browser even when the Vim layer would
@@ -81,6 +153,7 @@ function afterProjectionEngineKey(
   // enshrine block-scoped replacement), while Vim operators consume
   // the engine range directly.
   freeRange: boolean,
+  historyVersionBefore: number,
 ): void {
   let head = editor.selectionHead
   const blockId = (blockElement as HTMLElement).dataset.editorBlockId ?? null
@@ -114,29 +187,57 @@ function afterProjectionEngineKey(
       head = adjusted
     }
   }
-  if (!editor.projectionPanelFocused) host.restoreCaret(head, preferredBlockId)
-  // A ranged main selection (Vim visual) paints on the rendered text;
-  // the collapsed head above stays as the fallback when either end
-  // cannot map (concealed syntax) or the host has no range support.
-  if (editor.selectionStart !== editor.selectionEnd && !editor.projectionPanelFocused) {
-    const anchor = head === editor.selectionEnd ? editor.selectionStart : editor.selectionEnd
-    // A Vim visual range that leaves the originating block must not pin
-    // either end to it: forcing the origin preference strands the head
-    // at the old block's edge (the collapsed path above drops the
-    // preference the same way). Either end outside the origin range
-    // resolves freely, so cross-block visual ranges paint end to end.
-    // Keymap ranges (select-all) keep the forced preference: the input
-    // bridge replaces block-scoped native ranges.
-    const range = blockId && freeRange ? host.regionRangeForBlock?.(blockId) : null
-    const crossed = range && ((anchor < range.start || anchor > range.end) || (head < range.start || head > range.end))
-    host.restoreSelection?.(anchor, head, crossed ? null : blockId)
+  const changedOrderedList = editor.value !== valueBefore &&
+    editor.orderedListMoveHistoryVersion !== undefined &&
+    editor.orderedListMoveHistoryVersion > historyVersionBefore
+  if (changedOrderedList) {
+    const pending: NonNullable<ProjectionKeyHost["pendingCaretRestore"]> = {
+      sourceOffset: head,
+      preferredBlockId,
+      expectedSourceValue: editor.value
+    }
+    if (editor.selectionStart !== editor.selectionEnd) {
+      pending.anchorSourceOffset = head === editor.selectionEnd ? editor.selectionStart : editor.selectionEnd
+    }
+    setPendingProjectionCaretRestore(host, pending)
+    // The preview controller defers projection replacement while an
+    // editable has focus. Save the mapped source caret first, then blur the
+    // active editable so the input refresh can install the reordered list.
+    const ownerDocument = (blockElement as HTMLElement).ownerDocument
+    const active = ownerDocument?.activeElement as HTMLElement | null | undefined
+    if (active && blockElement.contains(active)) {
+      active.blur?.()
+      pending.expectedActiveElementAfterBlur = ownerDocument?.activeElement ?? null
+      // Start observing only after the intentional blur. Any later focusin
+      // records user navigation even if focus subsequently returns to the
+      // same body element, preventing a delayed restore from stealing it.
+      observeProjectionCaretRestoreFocus(pending, ownerDocument)
+    }
+  } else {
+    if (!editor.projectionPanelFocused) host.restoreCaret(head, preferredBlockId)
+    // A ranged main selection (Vim visual) paints on the rendered text;
+    // the collapsed head above stays as the fallback when either end
+    // cannot map (concealed syntax) or the host has no range support.
+    if (editor.selectionStart !== editor.selectionEnd && !editor.projectionPanelFocused) {
+      const anchor = head === editor.selectionEnd ? editor.selectionStart : editor.selectionEnd
+      // A Vim visual range that leaves the originating block must not pin
+      // either end to it: forcing the origin preference strands the head
+      // at the old block's edge (the collapsed path above drops the
+      // preference the same way). Either end outside the origin range
+      // resolves freely, so cross-block visual ranges paint end to end.
+      // Keymap ranges (select-all) keep the forced preference: the input
+      // bridge replaces block-scoped native ranges.
+      const range = blockId && freeRange ? host.regionRangeForBlock?.(blockId) : null
+      const crossed = range && ((anchor < range.start || anchor > range.end) || (head < range.start || head > range.end))
+      host.restoreSelection?.(anchor, head, crossed ? null : blockId)
+    }
+    // Mode switches (normal/insert/visual) rarely move the selection, so
+    // the normal-mode block cannot rely on selectionchange alone.
+    host.refreshVimNormalCaret?.()
+    host.restoreSelections?.()
   }
-  // Mode switches (normal/insert/visual) rarely move the selection, so
-  // the normal-mode block cannot rely on selectionchange alone.
-  host.refreshVimNormalCaret?.()
-  host.restoreSelections?.()
   if (editor.value !== valueBefore) {
-    host.pendingCaretRestore = { sourceOffset: head, preferredBlockId }
+    if (!changedOrderedList) host.pendingCaretRestore = { sourceOffset: head, preferredBlockId }
     // The engine already holds the new source; the block DOM still shows
     // the old text until the refresh lands. Suppress the input
     // reconciliation for this dispatch, or it reads the stale DOM and
@@ -144,8 +245,12 @@ function afterProjectionEngineKey(
     // listeners still run. The flag clears synchronously in case the
     // block detached before its own input handler ran.
     host.suppressProjectionInput = true
-    blockElement.dispatchEvent(new Event("input", { bubbles: true }))
-    host.suppressProjectionInput = false
+    try {
+      blockElement.dispatchEvent(new Event("input", { bubbles: true }))
+    } finally {
+      host.suppressProjectionInput = false
+    }
+    if (changedOrderedList) host.refreshProjectionPreviewNow?.()
   }
 }
 
@@ -171,6 +276,27 @@ export function routeProjectionVimKey(
   if (!editor || !editor.vimEnabled) return false
   if ((blockElement as HTMLElement).contentEditable !== "true") return false
   if (event.isComposing || isClipboardCopy(event)) return false
+  const orderedListMove = isOrderedListMove(event)
+  if (orderedListMove && host.hasProjectionRangeSelection?.()) {
+    // Native ranges are not mirrored into the engine selection. Keep list
+    // moves away from stale engine state, but let the host handle ordinary
+    // projection ranges (for example, presentation block movement).
+    if (host.hasProjectionOrderedListMoveContext?.() ?? true) {
+      event.preventDefault()
+      return true
+    }
+    return false
+  }
+  if (orderedListMove && editor.selectionRangeCount > 1) {
+    // Keep an engine-owned multi-cursor selection intact. If any cursor is
+    // in an ordered list, consume the chord until multi-range list moves are
+    // supported; otherwise let the shared keymap handle all cursors.
+    if (editor.hasOrderedListMoveContext?.()) {
+      event.preventDefault()
+      return true
+    }
+    return false
+  }
   const modified = hasModifier(event)
   if (editor.insertMode && event.key !== "Escape" && !modified) return false
   if (host.pendingProjectionEdits?.size) host.flushPendingProjectionEdits()
@@ -178,6 +304,11 @@ export function routeProjectionVimKey(
   // first, or motions replay from a stale head and land apparently at
   // random. Visual ranges stay engine-owned (the sync skips them).
   host.syncEngineSelectionFromCaret?.()
+  if (orderedListMove && host.projectionSelectionMatchesEngine?.() === false) {
+    event.preventDefault()
+    return true
+  }
+  const historyVersionBefore = editor.orderedListMoveHistoryVersion ?? 0
   const valueBefore = editor.value
   const headBefore = editor.selectionHead
   if (!editor.handleVimKey(event)) {
@@ -186,7 +317,10 @@ export function routeProjectionVimKey(
     return true
   }
   event.preventDefault()
-  afterProjectionEngineKey(host, editor, blockElement, valueBefore, headBefore, !modified && VERTICAL_PROJECTION_KEYS.has(event.key), true)
+  afterProjectionEngineKey(
+    host, editor, blockElement, valueBefore, headBefore,
+    !modified && VERTICAL_PROJECTION_KEYS.has(event.key), true, historyVersionBefore
+  )
   return true
 }
 
@@ -210,10 +344,37 @@ export function routeProjectionKeymapKey(
   const multipleEdit = editor.selectionRangeCount > 1 && ["Backspace", "Delete", "Enter"].includes(event.key)
   if (!modified && event.key !== "Tab" && !multipleEdit) return false
   if (host.pendingProjectionEdits?.size) host.flushPendingProjectionEdits()
+  let projectionRangeSynced = false
+  if (isOrderedListMove(event)) {
+    if (host.hasProjectionRangeSelection?.()) {
+      if (host.hasProjectionOrderedListMoveContext?.() !== false ||
+          !host.syncEngineSelectionFromProjectionRange?.()) {
+        event.preventDefault()
+        return true
+      }
+      projectionRangeSynced = true
+    }
+    if (editor.selectionRangeCount > 1) {
+      if (editor.hasOrderedListMoveContext?.()) {
+        event.preventDefault()
+        return true
+      }
+    } else if (!projectionRangeSynced) {
+      host.syncEngineSelectionFromCaret?.()
+      if (host.projectionSelectionMatchesEngine?.() === false) {
+        event.preventDefault()
+        return true
+      }
+    }
+  }
+  const historyVersionBefore = editor.orderedListMoveHistoryVersion ?? 0
   const valueBefore = editor.value
   const headBefore = editor.selectionHead
   if (!editor.runKeymap(event)) return false
   event.preventDefault()
-  afterProjectionEngineKey(host, editor, blockElement, valueBefore, headBefore, !modified && VERTICAL_PROJECTION_KEYS.has(event.key), false)
+  afterProjectionEngineKey(
+    host, editor, blockElement, valueBefore, headBefore,
+    !modified && VERTICAL_PROJECTION_KEYS.has(event.key), false, historyVersionBefore
+  )
   return true
 }

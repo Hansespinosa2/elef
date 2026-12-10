@@ -66,6 +66,14 @@ interface SourceChange extends MediaInsertRange {
 import { snippetStopsField } from "./snippet_stops.js"
 import { editorTabKeymap } from "./tab_keymap.js"
 import { markdownSelectionWrapping } from "./markdown_wrap.js"
+import {
+  hasOrderedListItemContext,
+  hasOrderedListItemContextAt,
+  hasOrderedListItemContextInRange,
+  OrderedListMoveHistory,
+  orderedListMoveHistoryEffects,
+  orderedListMoveKeymap
+} from "./ordered_list_move.js"
 import { editorLineNumbers } from "./line_numbers.js"
 import {
   caretAfterInsert,
@@ -137,6 +145,7 @@ const theme = EditorView.theme({
 export const EDITOR_TARGETS = ["surface", "input", "mode", "command", "vimToggle", "escapeKey", "editingMode", "visualButton", "sourceButton", "lineNumbers", "modeAwareCursor", "metadataToggle"] as const
 
 export class EditorEngine {
+  readonly orderedListMoveHistory = new OrderedListMoveHistory()
   declare view: EditorView;
   declare surfaceTarget: HTMLElement;
   declare inputTarget: HTMLTextAreaElement;
@@ -227,6 +236,25 @@ export class EditorEngine {
     }
   }
 
+  createDocumentExtensions(): Extension[] {
+    return [
+      this.panelCompartment.of(panels()),
+      this.vimCompartment.of(this.vimEnabled ? vim() : []),
+      this.lineNumbersCompartment.of(editorLineNumbers(this.lineNumberMode)),
+      ...basicSetup.slice(1),
+      markdownSelectionWrapping,
+      editorTabKeymap,
+      orderedListMoveKeymap,
+      orderedListMoveHistoryEffects,
+      markdown({ extensions: [elefMetadata, elefMath] }),
+      elefSourceHighlighting,
+      livePreviewField,
+      snippetStopsField,
+      theme,
+      EditorView.updateListener.of((update: ViewUpdate) => this.handleUpdate(update))
+    ]
+  }
+
   dispose(): void { this.disconnect() }
 
 
@@ -262,20 +290,7 @@ export class EditorEngine {
     this.inputTarget.addEventListener("click", this.handleProxyClick = () => this.focus())
     this.surfaceTarget.addEventListener("click", this.handleSurfaceClick = (event: MouseEvent) => this.focusFromSurface(event))
 
-    this.documentExtensions = [
-      this.panelCompartment.of(panels()),
-      this.vimCompartment.of(this.vimEnabled ? vim() : []),
-      this.lineNumbersCompartment.of(editorLineNumbers(this.lineNumberMode)),
-      ...basicSetup.slice(1),
-      markdownSelectionWrapping,
-      editorTabKeymap,
-      markdown({ extensions: [elefMetadata, elefMath] }),
-      elefSourceHighlighting,
-      livePreviewField,
-      snippetStopsField,
-      theme,
-      EditorView.updateListener.of((update: ViewUpdate) => this.handleUpdate(update))
-    ]
+    this.documentExtensions = this.createDocumentExtensions()
     this.view = new EditorView({
       state: createDocumentState(EditorState, this.initialSource, this.documentExtensions).state,
       parent: this.surfaceTarget
@@ -645,6 +660,10 @@ export class EditorEngine {
     return this.view.state.selection.ranges.length
   }
 
+  get orderedListMoveHistoryVersion(): number {
+    return this.orderedListMoveHistory.version
+  }
+
   get selectionRanges(): Array<{ anchor: number; head: number }> {
     return this.view.state.selection.ranges.map(({ anchor, head }) => ({ anchor, head }))
   }
@@ -705,6 +724,18 @@ export class EditorEngine {
   }): boolean {
     if (this.destroyed || !this.view) return false
     return runScopeHandlers(this.view, event as KeyboardEvent, "editor")
+  }
+
+  hasOrderedListMoveContext(): boolean {
+    return !this.destroyed && Boolean(this.view) && hasOrderedListItemContext(this.view.state)
+  }
+
+  hasOrderedListMoveContextAt(sourceOffset: number): boolean {
+    return !this.destroyed && Boolean(this.view) && hasOrderedListItemContextAt(this.view.state, sourceOffset)
+  }
+
+  hasOrderedListMoveContextInRange(from: number, to: number): boolean {
+    return !this.destroyed && Boolean(this.view) && hasOrderedListItemContextInRange(this.view.state, from, to)
   }
 
   get projectionPanelFocused(): boolean {
@@ -822,6 +853,7 @@ export class EditorEngine {
   }
 
   handleUpdate(update: ViewUpdate): void {
+    this.orderedListMoveHistory.record(update.transactions ?? [])
     this.reportLivePreviewState(update.state)
     if (update.selectionSet && this.projectionPanelFocused) {
       const field = document.activeElement as HTMLElement

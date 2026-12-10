@@ -28,10 +28,15 @@ import {
   removeBlock as removeBlockFromSource
 } from "@elef/work-model/document-transforms"
 import { alignSourceOffset, alignVisibleOffset, projectionCommentRanges, touchesConcealedBoundary, translateProjectionInput, visibleBlockText } from "../../session/projection_input.js"
-import { routeProjectionKeymapKey, routeProjectionVimKey } from "../../session/projection_keys.js"
-import { paintProjectionSelections } from "../../session/projection_selections.js"
+import {
+  disposeProjectionCaretRestoreFocusTracking,
+  projectionCaretRestoreFocusMatches,
+  routeProjectionKeymapKey,
+  routeProjectionVimKey,
+  setPendingProjectionCaretRestore,
+  type PendingProjectionCaretRestore
+} from "../../session/projection_keys.js"
 import { updateVimNormalCaret } from "../../session/vim_caret.js"
-import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/projection_assist.js"
 import { tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource, tableVisibleOffset } from "../../session/table_motion.js"
 import { activeDisplayMathForNodes, mathEndPlacement, mathMatchForSpan } from "../../session/projection_math.js"
 import { expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
@@ -113,6 +118,9 @@ export interface PresentationEditorSeam {
   setSelectionRange(anchor: number, head?: number): void
   handleVimKey(event: ProjectionKeyEvent): boolean
   runKeymap(event: ProjectionKeyEvent): boolean
+  hasOrderedListMoveContext?(): boolean
+  hasOrderedListMoveContextAt?(sourceOffset: number): boolean
+  hasOrderedListMoveContextInRange?(from: number, to: number): boolean
 }
 
 export interface ProjectionEvent {
@@ -251,6 +259,10 @@ export class PresentationEditor extends ProjectionEditorCore {
   operationPending: boolean
   updatingSource: boolean
   pendingProjectionFrame: number | undefined
+  pendingCaretRestoreFrame: {
+    handle: number | undefined
+    pending: PendingProjectionCaretRestore & { relativeOffset?: number }
+  } | undefined = undefined
   pendingProjectionEdits: Map<string, ProjectionEdit> | undefined
   activeProjectionBlock: Element | null | undefined
   lastProjectionCaret: { blockId: string; visibleOffset: number } | undefined
@@ -260,7 +272,7 @@ export class PresentationEditor extends ProjectionEditorCore {
   // constructs alike). Reset on flush and reinstall (below).
   lastRevealSyncBlockId: string | null | undefined
   lastRevealSyncSpan: Element | null | undefined
-  pendingCaretRestore: { sourceOffset: number; preferredBlockId: string | null; relativeOffset?: number; anchorSourceOffset?: number } | null | undefined
+  pendingCaretRestore: (PendingProjectionCaretRestore & { relativeOffset?: number }) | null | undefined
   caretSyncEstablished = false
   suppressProjectionInput = false
 
@@ -306,7 +318,7 @@ export class PresentationEditor extends ProjectionEditorCore {
       getVisibleTextLength: (element) => visibleBlockText(element).length,
       getVisibleOffsetInBlockGroup: (element, node, offset) => this.deps.visibleOffsetAtPoint(element, node, offset),
       getProjectionFresh: () => this.isProjectionFresh(),
-      setPendingCaretRestore: (value) => { this.pendingCaretRestore = value },
+      setPendingCaretRestore: (value) => { setPendingProjectionCaretRestore(this, value) },
       getLastProjectionCaret: () => this.lastProjectionCaret,
       setLastProjectionCaret: (value) => { this.lastProjectionCaret = value },
       getLastRevealSyncKey: () => ({ blockId: this.lastRevealSyncBlockId, span: this.lastRevealSyncSpan }),
@@ -391,6 +403,8 @@ export class PresentationEditor extends ProjectionEditorCore {
   }
 
   destroy(): void {
+    setPendingProjectionCaretRestore(this, null)
+    this.cancelPendingCaretRestoreFrame()
     if (this.pendingProjectionFrame) this.cancelFrame(this.pendingProjectionFrame)
     this.flushPendingProjectionEdits()
     this.disposers.splice(0).forEach((dispose) => dispose())
@@ -420,7 +434,7 @@ export class PresentationEditor extends ProjectionEditorCore {
   applyMode(mode: string): void {
     const visual = mode !== "source"
     this.element.dataset.editorMode = visual ? "visual" : "source"
-    if (!visual) this.pendingCaretRestore = null
+    if (!visual) setPendingProjectionCaretRestore(this, null)
     this.source()?.classList.toggle("is-source-hidden", visual)
     this.syncProjectionEditability()
     this.refreshVimNormalCaret()
@@ -507,7 +521,7 @@ export class PresentationEditor extends ProjectionEditorCore {
       const forward = anchor <= head
       const newAnchor = safeRange.from + (forward ? result.from : result.to)
       const newHead = safeRange.from + (forward ? result.to : result.from)
-      this.pendingCaretRestore = { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: newHead, anchorSourceOffset: newAnchor, preferredBlockId: null })
       editor.replaceRangeWithSelection(result.text, safeRange.from, safeRange.to,
         { from: newAnchor - safeRange.from, to: newHead - safeRange.from })
       ;(this.activeElement() as HTMLElement | null)?.blur()
@@ -517,7 +531,7 @@ export class PresentationEditor extends ProjectionEditorCore {
     if (ranged) {
       event.preventDefault?.()
       const safeEdit = preserveProjectionComments(editor.value, ranged)
-      this.pendingCaretRestore = { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: safeEdit.from + (safeEdit.insertedLength ?? ranged.insert.length), preferredBlockId: null })
       editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       ;(this.activeElement() as HTMLElement | null)?.blur()
       return
@@ -722,6 +736,100 @@ export class PresentationEditor extends ProjectionEditorCore {
 
 
 
+  private sourceOffsetForNativePoint(node: Node | null, offset: number): number | null {
+    if (!node) return null
+    const container = (node.nodeType === this.Node.ELEMENT_NODE ? node : node.parentElement) as Element | null
+    const block = container?.closest?.("[data-editor-block-id]") as HTMLElement | null | undefined
+    const canvas = this.canvas()
+    const region = this.regionForBlock(block?.dataset.editorBlockId)
+    const editor = this.editorController
+    if (!block || !canvas?.contains(block) || !region || !editor) return null
+
+    const source = editor.value.slice(region.content_range.start, region.content_range.end)
+    const activeMath = container?.closest?.(".editor-math-active")
+    if (activeMath) {
+      const match = mathMatchForSpan([block], source, activeMath)
+      if (match) {
+        const visibleOffset = this.deps.visibleOffsetAtPoint(activeMath, node, offset)
+        if (visibleOffset !== null) return region.content_range.start + match.start + visibleOffset
+      }
+    }
+    const visibleOffset = this.deps.visibleOffsetAtPoint(block, node, offset)
+    if (visibleOffset === null) return null
+    const tableRelative = tableRelativeForVisible(source, block, visibleOffset)
+    if (tableRelative !== null) return region.content_range.start + tableRelative
+    const aligned = alignVisibleOffset(source, visibleBlockText(block), visibleOffset)
+    return region.content_range.start + (aligned ?? this.deps.sourceOffsetForVisibleOffset(source, visibleOffset))
+  }
+
+  hasProjectionRangeSelection(): boolean {
+    const editor = this.editorController
+    const selection = this.getSelection()
+    if (!selection || selection.isCollapsed) return false
+    const canvas = this.canvas()
+    if (!canvas) return false
+    const anchor = selection.anchorNode?.nodeType === this.Node.ELEMENT_NODE
+      ? selection.anchorNode as Element
+      : selection.anchorNode?.parentElement
+    const focus = selection.focusNode?.nodeType === this.Node.ELEMENT_NODE
+      ? selection.focusNode as Element
+      : selection.focusNode?.parentElement
+    const insideCanvas = Boolean(anchor && canvas.contains(anchor) || focus && canvas.contains(focus))
+    if (!insideCanvas) return false
+    for (const range of editor?.selectionRanges ?? []) {
+      const engineAnchor = range && this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = range && this.selectionPointForSourceOffset(range.head, null)
+      if (engineAnchor && engineHead &&
+          selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
+          selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return false
+    }
+    return true
+  }
+
+  hasProjectionOrderedListMoveContext(): boolean {
+    const editor = this.editorController
+    if (!editor) return false
+    const selection = this.getSelection()
+    const positions = [
+      this.sourceOffsetForNativePoint(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0),
+      this.sourceOffsetForNativePoint(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
+    ].filter((position): position is number => position !== null)
+    if (positions.length !== 2 || !editor.hasOrderedListMoveContextInRange) return true
+    return editor.hasOrderedListMoveContextInRange(positions[0]!, positions[1]!)
+  }
+
+  syncEngineSelectionFromProjectionRange(): boolean {
+    const editor = this.editorController
+    const selection = this.getSelection()
+    const anchor = this.sourceOffsetForNativePoint(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0)
+    const focus = this.sourceOffsetForNativePoint(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
+    if (anchor === null || focus === null || !editor) return false
+    editor.setSelectionRange(anchor, focus)
+    return true
+  }
+
+  projectionSelectionMatchesEngine(): boolean {
+    const editor = this.editorController
+    if (!editor) return false
+    const selection = this.getSelection()
+    if (!selection) return false
+    for (const range of editor.selectionRanges ?? []) {
+      const engineAnchor = this.selectionPointForSourceOffset(range.anchor, null)
+      const engineHead = this.selectionPointForSourceOffset(range.head, null)
+      if (engineAnchor && engineHead &&
+        selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
+        selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return true
+    }
+    if (editor.vimEnabled && !editor.insertMode) {
+      const caret = this.captureCaret()
+      return Boolean(selection.isCollapsed && editor.selectionStart === editor.selectionEnd &&
+        caret && editor.selectionStart === caret.sourceOffset)
+    }
+    if (!selection?.isCollapsed) return false
+    const caret = this.captureCaret()
+    return Boolean(caret && editor.selectionStart === caret.sourceOffset && editor.selectionEnd === caret.sourceOffset)
+  }
+
   // Routes visual-mode keys through the live Vim machinery when Vim is
   // Shared visual key routing (session/projection_keys); documents and
   // presentations execute identical behavior through these delegates.
@@ -806,7 +914,7 @@ export class PresentationEditor extends ProjectionEditorCore {
     const before = source.slice(contentStart, contentEnd).replace(/[ \t]+$/, "")
     const updated = source.slice(0, contentStart) + before + "\n\n" + source.slice(contentEnd)
     if (updated === source) return
-    this.pendingCaretRestore = { sourceOffset: contentStart + before.length + 2, preferredBlockId: null }
+    setPendingProjectionCaretRestore(this, { sourceOffset: contentStart + before.length + 2, preferredBlockId: null })
     this.replaceSource(updated)
     // Preview installs hold while an editable has focus; yield it so the
     // new block installs and the pending restore lands the caret there.
@@ -880,10 +988,10 @@ export class PresentationEditor extends ProjectionEditorCore {
         directive.range.end = from + replacement.length
         directive.source_range.end = directive.range.end
         block.position = { horizontal, vertical, vertical_explicit: verticalExplicit }
-        this.pendingCaretRestore = {
+        setPendingProjectionCaretRestore(this, {
           sourceOffset: sourceOffset >= to ? sourceOffset + delta : sourceOffset,
           preferredBlockId: block.id
-        }
+        })
       } else {
         // Alignment removal strips the directive line. Position directives
         // apply to their single following block; the grammar has no
@@ -933,10 +1041,10 @@ export class PresentationEditor extends ProjectionEditorCore {
       block.position_directive_id = directiveId
       block.position = { horizontal, vertical, vertical_explicit: verticalExplicit }
       const delta = replacement.length
-      this.pendingCaretRestore = {
+      setPendingProjectionCaretRestore(this, {
         sourceOffset: sourceOffset >= to ? sourceOffset + delta : sourceOffset,
         preferredBlockId: block.id
-      }
+      })
     } else {
       return
     }
@@ -971,7 +1079,7 @@ export class PresentationEditor extends ProjectionEditorCore {
       } catch {
         // linkedom's HTMLSelectElement.value is getter-only; option.selected above handles it.
       }
-      this.pendingCaretRestore = undefined
+      setPendingProjectionCaretRestore(this, undefined)
       this.updatingSource = false
       this.operationPending = false
       this.setControlsDisabled(false)
@@ -1061,7 +1169,7 @@ export class PresentationEditor extends ProjectionEditorCore {
         const before = source.slice(0, insertion)
         caretOffset = insertion + (before.trim() === "" ? 0 : before.endsWith("\n") ? 1 : 2)
       }
-      this.pendingCaretRestore = { sourceOffset: caretOffset, preferredBlockId: null }
+      setPendingProjectionCaretRestore(this, { sourceOffset: caretOffset, preferredBlockId: null })
       this.replaceSource(updated)
       return true
     }
@@ -1072,7 +1180,7 @@ export class PresentationEditor extends ProjectionEditorCore {
       if (updated === null || updated === source) return false
       // Post-delete the offset is a gap boundary; nearest-region
       // resolution lands the caret at the end of the previous block.
-      if (span) this.pendingCaretRestore = { sourceOffset: span.from, preferredBlockId: null }
+      if (span) setPendingProjectionCaretRestore(this, { sourceOffset: span.from, preferredBlockId: null })
       this.replaceSource(updated)
       return true
     }
@@ -1082,7 +1190,39 @@ export class PresentationEditor extends ProjectionEditorCore {
   moveBlockWithKeyboard(event: ProjectionKeyEvent): boolean {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false
+    const editor = this.editorController
+    if (editor?.selectionRangeCount && editor.selectionRangeCount > 1) {
+      if (editor.hasOrderedListMoveContext?.()) {
+        event.preventDefault()
+        return true
+      }
+      // In visual presentation mode Alt+Arrow is a block action. Without a
+      // single projection caret to identify that block, consume the chord
+      // instead of letting the shared source keymap move Markdown lines.
+      if (this.element.dataset.editorMode !== "source") {
+        event.preventDefault()
+        return true
+      }
+      return false
+    }
+    this.syncEngineSelectionFromCaret()
     const caret = this.captureCaret()
+    const projectionRange = this.hasProjectionRangeSelection()
+    let listContext = false
+    if (projectionRange) {
+      listContext = this.hasProjectionOrderedListMoveContext()
+    } else if (caret && editor?.hasOrderedListMoveContextAt) {
+      listContext = Boolean(editor.hasOrderedListMoveContext?.()) || editor.hasOrderedListMoveContextAt(caret.sourceOffset)
+    } else {
+      listContext = Boolean(editor?.hasOrderedListMoveContext?.())
+    }
+    if (listContext) {
+      if (projectionRange) {
+        event.preventDefault()
+        return true
+      }
+      return false
+    }
     const located = caret && this.locateBlock(caret.blockId)
     // Placeless keys stay with the engine; inside a block Alt always means
     // the block move, so busy/boundary presses swallow instead of flipping
@@ -1121,7 +1261,7 @@ export class PresentationEditor extends ProjectionEditorCore {
     // Numbered block ids are dense among non-empty blocks, so an adjacent
     // swap hands the moved block its neighbor's id; the pending restore
     // resolves the preserved relative caret against the fresh map.
-    this.pendingCaretRestore = { sourceOffset: 0, preferredBlockId: neighbor.id, relativeOffset: Math.max(0, relative) }
+    setPendingProjectionCaretRestore(this, { sourceOffset: 0, preferredBlockId: neighbor.id, relativeOffset: Math.max(0, relative) })
     this.replaceSource(updated)
     // Release the focus-held preview so the reorder installs (Enter splits
     // do the same); the staged restore returns focus to the moved block.
@@ -1295,7 +1435,12 @@ export class PresentationEditor extends ProjectionEditorCore {
   restorePendingCaret(): void {
     const pending = this.pendingCaretRestore
     if (!pending || this.element.dataset.editorMode !== "visual") return
+    if (pending.expectedSourceValue !== undefined && this.sourceValue() !== pending.expectedSourceValue) {
+      setPendingProjectionCaretRestore(this, null)
+      return
+    }
     this.pendingCaretRestore = null
+    if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
     let sourceOffset = pending.sourceOffset
     const preferredBlockId = pending.preferredBlockId
     // Block moves resolve against the fresh map: the moved block inherits
@@ -1304,15 +1449,47 @@ export class PresentationEditor extends ProjectionEditorCore {
     // than landing the caret at an unrelated offset.
     if (pending.relativeOffset !== undefined && preferredBlockId) {
       const region = this.regionForBlock(preferredBlockId)
-      if (!region) return
+      if (!region) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
       const length = region.content_range.end - region.content_range.start
       sourceOffset = region.content_range.start + Math.max(0, Math.min(pending.relativeOffset, length))
     }
-    this.scheduleFrame(() => {
+    this.cancelPendingCaretRestoreFrame()
+    const frame: {
+      handle: number | undefined
+      pending: PendingProjectionCaretRestore & { relativeOffset?: number }
+    } = { handle: undefined, pending }
+    this.pendingCaretRestoreFrame = frame
+    frame.handle = this.scheduleFrame(() => {
+      if (this.pendingCaretRestoreFrame !== frame) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
+      this.pendingCaretRestoreFrame = undefined
+      if (pending.expectedSourceValue !== undefined && this.sourceValue() !== pending.expectedSourceValue) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
+      if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
+      disposeProjectionCaretRestoreFocusTracking(pending)
       this.restoreCaret(sourceOffset, preferredBlockId)
       if (pending.anchorSourceOffset !== undefined) this.restoreSelection(pending.anchorSourceOffset, sourceOffset, preferredBlockId)
       this.restoreSelections()
     })
+  }
+
+  cancelPendingCaretRestoreFrame(): void {
+    const frame = this.pendingCaretRestoreFrame
+    if (!frame) return
+    if (frame.handle !== undefined) this.cancelFrame(frame.handle)
+    disposeProjectionCaretRestoreFocusTracking(frame.pending)
+    this.pendingCaretRestoreFrame = undefined
+  }
+
+  refreshProjectionPreviewNow(): void {
+    this.element.previewController?.refreshNow?.()
   }
 
   editableText(element: Element): string {
