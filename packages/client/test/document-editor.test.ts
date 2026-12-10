@@ -57,6 +57,70 @@ test("document leaves assist-consumed keys out of block handling", () => {
   assert.equal(mathKeys, 0);
 });
 
+test("document permits a mapped native range outside ordered lists to use Alt line movement", () => {
+  const { editor, projection } = mountDocument();
+  const block = projection.querySelector<HTMLElement>("[data-editor-block-id]");
+  assert.ok(block);
+  block.setAttribute("contenteditable", "true");
+  Object.defineProperty(block, "contentEditable", { configurable: true, value: "true" });
+  const text = block.firstChild as Text;
+  const selection = {
+    isCollapsed: false,
+    anchorNode: text,
+    anchorOffset: 0,
+    focusNode: text,
+    focusOffset: 3,
+  } as unknown as Selection;
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { getSelection: () => selection },
+  });
+  let sourceAnchor = 0;
+  let sourceHead = 0;
+  const calls: string[] = [];
+  editor.readyEditor = {
+    value: "One\n\nTwo",
+    get selectionStart() { return sourceAnchor; },
+    get selectionEnd() { return sourceHead; },
+    get selectionHead() { return sourceHead; },
+    get selectionRangeCount() { return 1; },
+    get selectionRanges() { return [{ anchor: sourceAnchor, head: sourceHead }]; },
+    vimEnabled: false,
+    insertMode: false,
+    setSelectionRange(anchor: number, head = anchor) { sourceAnchor = anchor; sourceHead = head; },
+    runKeymap(event: { key: string }) { calls.push(event.key); return true; },
+    hasOrderedListMoveContextInRange() { return false; },
+  } as unknown as NonNullable<typeof editor.editorController>;
+  editor.blockFragments = () => [block];
+  editor.mapNativePointToSource = (_node, offset) => offset;
+  editor.restoreCaret = () => true;
+  editor.restoreSelection = () => true;
+  let prevented = false;
+  const event = {
+    key: "ArrowDown",
+    target: block,
+    isComposing: false,
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    get defaultPrevented() { return prevented; },
+    preventDefault() { prevented = true; },
+  };
+
+  try {
+    assert.equal(editor.hasProjectionRangeSelection(), true);
+    assert.equal(editor.routeKeymapKey(event, block), true);
+    assert.deepEqual(calls, ["ArrowDown"]);
+    assert.deepEqual([sourceAnchor, sourceHead], [0, 3]);
+    assert.equal(prevented, true);
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
 test("document cross-block beforeinput replaces visible text while retaining hidden notes", () => {
   const { editor, projection } = mountDocument();
   const blocks = [...projection.querySelectorAll<HTMLElement>("[data-editor-block-id]")];

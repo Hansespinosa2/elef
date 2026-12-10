@@ -418,6 +418,13 @@ test("quoted fenced code keeps its rendered payload when the list marker width c
   const code = (source: string) => renderMarkdownBlock(source).match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/)?.[1]
   assert.equal(code(doc), "  foo\n")
   assert.equal(code(move.newDoc.toString()), code(doc))
+
+  const nestedFence = "9. First\n   >  ```\n   >\tfoo\n   > ```\n10. Second"
+  const nestedMove = moveOrderedListItems(editor(nestedFence, nestedFence.indexOf("First")), 1)
+  assert.ok(nestedMove)
+  assert.equal(nestedMove.docChanged, true)
+  assert.equal(code(nestedFence), "  foo\n")
+  assert.equal(code(nestedMove.newDoc.toString()), code(nestedFence))
 })
 
 test("tabs contributing to fenced-code indentation do not change the rendered payload", () => {
@@ -496,11 +503,12 @@ test("an unfinished Markdown parse cannot fall through to a raw line move", ({ m
 test("a truncated ordered list with continuations cannot move either way", ({ mock }) => {
   let time = Date.now()
   mock.method(Date, "now", () => (time += 100))
-  const continuations = "\n\n   continuation paragraph".repeat(500)
-  const doc = `1. Alpha\n2. Bravo${continuations}\n3. Charlie`
-  const caret = doc.indexOf("Bravo") + 2
-  const state = editor(doc, caret)
-  assert.ok(syntaxTree(state).length < doc.length)
-  assert.equal(moveOrderedListItems(state, -1)?.docChanged, false)
-  assert.equal(moveOrderedListItems(state, 1)?.docChanged, false)
+  const continuations = "\n\n   continuation paragraph".repeat(300)
+  const doc = `1. A\n2. B${continuations}`
+  const first = editor(doc, doc.indexOf("A"))
+  const second = editor(doc, doc.indexOf("B"))
+  assert.ok(syntaxTree(first).length < doc.length)
+  assert.ok(syntaxTree(second).length < doc.length)
+  assert.equal(moveOrderedListItems(first, 1)?.docChanged, false)
+  assert.equal(moveOrderedListItems(second, -1)?.docChanged, false)
 })

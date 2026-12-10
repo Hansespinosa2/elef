@@ -228,10 +228,15 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   }
 
   const list = first.parent
-  // A list that reaches the parser's current boundary may have continuation
-  // paragraphs that have not been parsed yet. Reordering this partial tree
-  // would leave those lines behind in their old source position.
-  if (list && tree.length < state.doc.length && list.to >= tree.length) return state.update()
+  // A list at the edge of a partial parse has no confirmed end boundary.
+  // Lezer can end the list node just before the tree boundary while leaving
+  // more indented continuation paragraphs unparsed, so require either the
+  // end of the document or a parsed following block before rewriting it.
+  if (list && tree.length < state.doc.length) {
+    let following = list.nextSibling
+    while (following?.name === "QuoteMark") following = following.nextSibling
+    if (!following || list.to >= tree.length) return state.update()
+  }
 
   const neighbor = direction < 0 ? siblingItem(first, -1) : siblingItem(last, 1)
   // An ordered-list move stops at the edge of its list. Falling back to a
