@@ -229,6 +229,7 @@ export class DocumentEditor extends ProjectionEditorCore {
   vimCaretRefreshHandler: (() => void) | undefined
   hasPresentationProjection: boolean | undefined
   pendingProjectionFrame: number | undefined
+  pendingCaretRestoreFrame: number | undefined = undefined
   pendingProjectionEdits: Map<string, DocumentProjectionEdit> | undefined
   pendingCaretRestore: PendingProjectionCaretRestore | null | undefined
   suppressProjectionInput = false
@@ -396,6 +397,7 @@ export class DocumentEditor extends ProjectionEditorCore {
 
   disconnect(): void {
     setPendingProjectionCaretRestore(this, null)
+    this.cancelPendingCaretRestoreFrame()
     this.element.removeEventListener("elef:editor-ready", this.editorReady as EventListener)
     this.element.removeEventListener("elef:editor-mode-change", this.modeChangedHandler as EventListener)
     this.element.removeEventListener("elef:preview-updated", this.previewHandler as EventListener)
@@ -1007,17 +1009,36 @@ export class DocumentEditor extends ProjectionEditorCore {
   restoreProjectionCaret(): void {
     const pending = this.pendingCaretRestore
     if (!pending || this.element.dataset.editorMode !== "visual") return
+    if (pending.expectedSourceValue !== undefined && this.editorController?.value !== pending.expectedSourceValue) {
+      setPendingProjectionCaretRestore(this, null)
+      return
+    }
     // Keep focus tracking alive in the scheduled frame after transferring
     // this pending entry into its closure.
     this.pendingCaretRestore = null
     if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
-    requestAnimationFrame(() => {
+    this.cancelPendingCaretRestoreFrame()
+    this.pendingCaretRestoreFrame = requestAnimationFrame(() => {
+      this.pendingCaretRestoreFrame = undefined
+      if (pending.expectedSourceValue !== undefined && this.editorController?.value !== pending.expectedSourceValue) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
       if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
       disposeProjectionCaretRestoreFocusTracking(pending)
       this.restoreCaret(pending.sourceOffset, pending.preferredBlockId)
       if (pending.anchorSourceOffset !== undefined) this.restoreSelection(pending.anchorSourceOffset, pending.sourceOffset, pending.preferredBlockId)
       this.restoreSelections()
     })
+  }
+
+  cancelPendingCaretRestoreFrame(): void {
+    if (this.pendingCaretRestoreFrame !== undefined) cancelAnimationFrame(this.pendingCaretRestoreFrame)
+    this.pendingCaretRestoreFrame = undefined
+  }
+
+  refreshProjectionPreviewNow(): void {
+    this.element?.previewController?.refreshNow?.()
   }
 
 

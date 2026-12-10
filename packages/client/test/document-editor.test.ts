@@ -464,6 +464,55 @@ test("projection caret restore yields when focus moved after a list reorder", ()
   }
 });
 
+test("document list-move caret restores are discarded after source replacement", () => {
+  const { editor } = mountDocument();
+  editor.readyEditor = { value: "replacement source" } as unknown as NonNullable<typeof editor.editorController>;
+  editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedSourceValue: "old source",
+  };
+
+  editor.restoreProjectionCaret();
+
+  assert.equal(editor.pendingCaretRestore, null);
+});
+
+test("document editor cancels a queued caret restore on disconnect", () => {
+  const { editor, host } = mountDocument();
+  const callbacks: FrameRequestCallback[] = [];
+  const canceled: number[] = [];
+  const previous = {
+    requestAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame"),
+    cancelAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    window: Object.getOwnPropertyDescriptor(globalThis, "window"),
+  };
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    configurable: true,
+    value: (callback: FrameRequestCallback) => { callbacks.push(callback); return callbacks.length; },
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    configurable: true,
+    value: (handle: number) => { canceled.push(handle); },
+  });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: host.ownerDocument });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { removeEventListener() {} } });
+  try {
+    editor.readyEditor = { value: "source" } as unknown as NonNullable<typeof editor.editorController>;
+    editor.pendingCaretRestore = { sourceOffset: 2, preferredBlockId: "b1" };
+    editor.restoreProjectionCaret();
+    editor.disconnect();
+    assert.equal(callbacks.length, 1);
+    assert.deepEqual(canceled, [1]);
+  } finally {
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  }
+});
+
 test("failed preview updates retain the complete ordered-list caret restore", () => {
   const { editor } = mountDocument();
   const pending = {

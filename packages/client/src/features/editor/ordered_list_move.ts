@@ -1,4 +1,5 @@
 import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language"
+import { isolateHistory } from "@codemirror/commands"
 import { ChangeSet, countColumn, EditorSelection, Prec } from "@codemirror/state"
 import type { EditorState, Transaction } from "@codemirror/state"
 import { keymap } from "@codemirror/view"
@@ -226,6 +227,12 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       : null
   }
 
+  const list = first.parent
+  // A list that reaches the parser's current boundary may have continuation
+  // paragraphs that have not been parsed yet. Reordering this partial tree
+  // would leave those lines behind in their old source position.
+  if (list && tree.length < state.doc.length && list.to >= tree.length) return state.update()
+
   const neighbor = direction < 0 ? siblingItem(first, -1) : siblingItem(last, 1)
   // An ordered-list move stops at the edge of its list. Falling back to a
   // raw line move could split the item or change the list's starting marker.
@@ -236,7 +243,6 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     if (parent.name === "Blockquote") quoteDepth++
   }
 
-  const list = first.parent
   const slots = []
   for (let item: MarkdownNode | null = list?.firstChild ?? null; item; item = siblingItem(item, 1)) {
     const marker = item.getChild("ListMark")
@@ -347,6 +353,27 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     }
     const oldStart = contentColumn(entry.line.text, entryMarkerEnd)
     const newStart = contentColumn(slotPrefix + newPadding + entryTail.slice(padding.length), markerEnd)
+
+    // Shrinking the final marker can pull an indented sibling block into
+    // the last item. Leave the move untouched if its indentation falls
+    // between the old and new content columns.
+    if (!siblingItem(slot.item, 1)) {
+      const oldSlotContentColumn = contentColumn(slot.line.text, slot.marker.to - slot.line.from)
+      if (newStart < oldSlotContentColumn) {
+        let following = slot.item.parent?.nextSibling
+        while (following?.name === "QuoteMark") following = following.nextSibling
+        if (following) {
+          const followingLine = state.doc.lineAt(following.from)
+          const quoteEnd = afterQuotes(followingLine.text, quoteDepth)
+          if (quoteEnd !== null) {
+            const indent = leadingWhitespace(followingLine.text.slice(quoteEnd))
+            const prefixWidth = countColumn(followingLine.text.slice(0, quoteEnd), 4)
+            const followingIndent = countColumn(followingLine.text.slice(0, quoteEnd + indent.length), 4) - prefixWidth
+            if (followingIndent >= newStart && followingIndent < oldSlotContentColumn) return state.update()
+          }
+        }
+      }
+    }
 
     // An empty first item needs a blank line after a paragraph to stay a list.
     const list = slot.item.parent
@@ -469,7 +496,8 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       Math.min(state.doc.length + shift, mappedHead)
     ),
     scrollIntoView: true,
-    userEvent: "move.line"
+    userEvent: "move.line",
+    annotations: isolateHistory.of("full")
   })
 }
 

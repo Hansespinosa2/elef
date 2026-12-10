@@ -259,6 +259,7 @@ export class PresentationEditor extends ProjectionEditorCore {
   operationPending: boolean
   updatingSource: boolean
   pendingProjectionFrame: number | undefined
+  pendingCaretRestoreFrame: number | undefined = undefined
   pendingProjectionEdits: Map<string, ProjectionEdit> | undefined
   activeProjectionBlock: Element | null | undefined
   lastProjectionCaret: { blockId: string; visibleOffset: number } | undefined
@@ -400,6 +401,7 @@ export class PresentationEditor extends ProjectionEditorCore {
 
   destroy(): void {
     setPendingProjectionCaretRestore(this, null)
+    this.cancelPendingCaretRestoreFrame()
     if (this.pendingProjectionFrame) this.cancelFrame(this.pendingProjectionFrame)
     this.flushPendingProjectionEdits()
     this.disposers.splice(0).forEach((dispose) => dispose())
@@ -1423,6 +1425,10 @@ export class PresentationEditor extends ProjectionEditorCore {
   restorePendingCaret(): void {
     const pending = this.pendingCaretRestore
     if (!pending || this.element.dataset.editorMode !== "visual") return
+    if (pending.expectedSourceValue !== undefined && this.sourceValue() !== pending.expectedSourceValue) {
+      setPendingProjectionCaretRestore(this, null)
+      return
+    }
     this.pendingCaretRestore = null
     if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
     let sourceOffset = pending.sourceOffset
@@ -1440,13 +1446,28 @@ export class PresentationEditor extends ProjectionEditorCore {
       const length = region.content_range.end - region.content_range.start
       sourceOffset = region.content_range.start + Math.max(0, Math.min(pending.relativeOffset, length))
     }
-    this.scheduleFrame(() => {
+    this.cancelPendingCaretRestoreFrame()
+    this.pendingCaretRestoreFrame = this.scheduleFrame(() => {
+      this.pendingCaretRestoreFrame = undefined
+      if (pending.expectedSourceValue !== undefined && this.sourceValue() !== pending.expectedSourceValue) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
       if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
       disposeProjectionCaretRestoreFocusTracking(pending)
       this.restoreCaret(sourceOffset, preferredBlockId)
       if (pending.anchorSourceOffset !== undefined) this.restoreSelection(pending.anchorSourceOffset, sourceOffset, preferredBlockId)
       this.restoreSelections()
     })
+  }
+
+  cancelPendingCaretRestoreFrame(): void {
+    if (this.pendingCaretRestoreFrame !== undefined) this.cancelFrame(this.pendingCaretRestoreFrame)
+    this.pendingCaretRestoreFrame = undefined
+  }
+
+  refreshProjectionPreviewNow(): void {
+    this.element.previewController?.refreshNow?.()
   }
 
   editableText(element: Element): string {

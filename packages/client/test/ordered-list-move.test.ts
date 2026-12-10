@@ -34,6 +34,24 @@ test("moving an ordered item changes its source marker and keeps the caret and u
   assert.equal(state.selection.main.head, 14)
 })
 
+test("typing immediately after a list move undoes separately from the move", () => {
+  const original = editor("1. Alpha\n2. Bravo", 3)
+  const move = moveOrderedListItems(original, 1)
+  assert.ok(move)
+  let state = move.state
+  const head = state.selection.main.head
+  state = state.update({
+    changes: { from: head, insert: "!" },
+    selection: { anchor: head + 1 },
+    userEvent: "input.type"
+  }).state
+
+  assert.equal(undo({ state, dispatch(tr) { state = tr.state } }), true)
+  assert.equal(state.doc.toString(), "1. Bravo\n2. Alpha")
+  assert.equal(undo({ state, dispatch(tr) { state = tr.state } }), true)
+  assert.equal(state.doc.toString(), original.doc.toString())
+})
+
 test("moving up keeps a custom starting marker and the delimiter", () => {
   const state = editor("9) Alpha\n10) Bravo\n11) Charlie", 14)
   assert.equal(moveOrderedListItems(state, -1)?.newDoc.toString(), "9) Bravo\n10) Alpha\n11) Charlie")
@@ -340,6 +358,14 @@ test("the destination padding keeps following blocks outside the list", () => {
     "1. Bravo\n2.   Alpha\n\n   - Outside")
 })
 
+test("a shrinking final marker cannot absorb an indented following list", () => {
+  const doc = "1. Alpha\n100. Bravo\n\n   - Outside"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+  assert.equal(move.newDoc.toString(), doc)
+})
+
 test("moving across an empty item preserves the following outside list", () => {
   const doc = "1.\n2.   Bravo\n\n   - Outside"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)
@@ -387,7 +413,10 @@ test("quoted fenced code keeps its rendered payload when the list marker width c
   const doc = "9. First\n   >  ```\n   >\tfoo\n   >  ```\n10. Second"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
   assert.ok(move)
+  assert.equal(move.docChanged, true)
+  assert.equal(move.newDoc.toString(), "9. Second\n10. First\n    >  ```\n       >\tfoo\n    >  ```")
   const code = (source: string) => renderMarkdownBlock(source).match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/)?.[1]
+  assert.equal(code(doc), "  foo\n")
   assert.equal(code(move.newDoc.toString()), code(doc))
 })
 
@@ -461,5 +490,17 @@ test("an unfinished Markdown parse cannot fall through to a raw line move", ({ m
   const state = editor(doc, caret)
   assert.ok(syntaxTree(state).length < caret)
   assert.equal(hasOrderedListItemContext(state), true)
+  assert.equal(moveOrderedListItems(state, 1)?.docChanged, false)
+})
+
+test("a truncated ordered list with continuations cannot move either way", ({ mock }) => {
+  let time = Date.now()
+  mock.method(Date, "now", () => (time += 100))
+  const continuations = "\n\n   continuation paragraph".repeat(500)
+  const doc = `1. Alpha\n2. Bravo${continuations}\n3. Charlie`
+  const caret = doc.indexOf("Bravo") + 2
+  const state = editor(doc, caret)
+  assert.ok(syntaxTree(state).length < doc.length)
+  assert.equal(moveOrderedListItems(state, -1)?.docChanged, false)
   assert.equal(moveOrderedListItems(state, 1)?.docChanged, false)
 })

@@ -846,6 +846,12 @@ test("presentation blockKeydown wires shortcuts after Vim", () => {
 
 test("ordered-list item moves reach the shared keymap before presentation block movement", () => {
   const { mount, editor, block } = syncFixture();
+  const moved: number[] = [];
+  mount.editor.locateBlock = () => ({
+    slideIndex: 0,
+    block: { id: "b1", range: { start: 0, end: 5 } },
+  });
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
   (editor as unknown as { hasOrderedListMoveContext: () => boolean }).hasOrderedListMoveContext = () => true;
   editor.runKeymap = (event) => {
     editor.keymapCalls.push(event.key);
@@ -856,8 +862,42 @@ test("ordered-list item moves reach the shared keymap before presentation block 
   mount.editor.blockKeydown(event);
 
   assert.deepEqual(editor.keymapCalls, ["ArrowDown"]);
+  assert.deepEqual(moved, []);
   assert.equal(event.defaultPrevented, true);
   mount.destroy();
+});
+
+test("presentation list-move caret restores are discarded after source replacement", () => {
+  const { mount, editor } = syncFixture();
+  editor.value = "replacement source";
+  let scheduled = 0;
+  mount.editor.scheduleFrame = () => { scheduled += 1; return scheduled; };
+  mount.editor.pendingCaretRestore = {
+    sourceOffset: 12,
+    preferredBlockId: "b1",
+    expectedSourceValue: "old source",
+  };
+
+  mount.editor.restorePendingCaret();
+
+  assert.equal(mount.editor.pendingCaretRestore, null);
+  assert.equal(scheduled, 0);
+  mount.destroy();
+});
+
+test("presentation editor cancels a queued caret restore on destroy", () => {
+  const { mount } = syncFixture();
+  const callbacks: Array<() => void> = [];
+  const canceled: number[] = [];
+  mount.editor.scheduleFrame = (callback) => { callbacks.push(callback); return callbacks.length; };
+  mount.editor.cancelFrame = (handle) => { canceled.push(handle); };
+  mount.editor.pendingCaretRestore = { sourceOffset: 2, preferredBlockId: "b1" };
+
+  mount.editor.restorePendingCaret();
+  mount.destroy();
+
+  assert.equal(callbacks.length, 1);
+  assert.deepEqual(canceled, [1]);
 });
 
 test("a native visual range consumes Alt movement instead of moving a presentation block", () => {

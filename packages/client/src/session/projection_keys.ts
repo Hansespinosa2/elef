@@ -25,6 +25,7 @@ export interface PendingProjectionCaretRestore {
   preferredBlockId: string | null
   anchorSourceOffset?: number
   expectedActiveElementAfterBlur?: Element | null
+  expectedSourceValue?: string
 }
 
 const invalidatedCaretRestores = new WeakSet<PendingProjectionCaretRestore>()
@@ -34,6 +35,7 @@ const orderedListMoveHistory = new WeakMap<object, OrderedListMoveHistoryEntry[]
 
 type ProjectionCaretRestoreOwner<T extends PendingProjectionCaretRestore> = {
   pendingCaretRestore: T | null | undefined
+  cancelPendingCaretRestoreFrame?(): void
 }
 
 export function disposeProjectionCaretRestoreFocusTracking(pending: PendingProjectionCaretRestore | null | undefined): void {
@@ -62,6 +64,7 @@ export function setPendingProjectionCaretRestore<T extends PendingProjectionCare
 ): void {
   if (owner.pendingCaretRestore !== pending) {
     disposeProjectionCaretRestoreFocusTracking(owner.pendingCaretRestore)
+    owner.cancelPendingCaretRestoreFrame?.()
   }
   owner.pendingCaretRestore = pending
 }
@@ -108,6 +111,7 @@ export interface ProjectionKeyHost {
   syncEngineSelectionFromProjectionRange?(): boolean
   hasProjectionRangeSelection?(): boolean
   hasProjectionOrderedListMoveContext?(): boolean
+  refreshProjectionPreviewNow?(): void
   projectionSelectionMatchesEngine?(): boolean
   regionRangeForBlock?(blockId: string | null): { start: number; end: number } | null
 }
@@ -234,7 +238,11 @@ function afterProjectionEngineKey(
     host, valueBefore, editor.value, releaseProjectionFocusForListMove, historyAction
   )
   if (changedOrderedList) {
-    const pending: NonNullable<ProjectionKeyHost["pendingCaretRestore"]> = { sourceOffset: head, preferredBlockId }
+    const pending: NonNullable<ProjectionKeyHost["pendingCaretRestore"]> = {
+      sourceOffset: head,
+      preferredBlockId,
+      expectedSourceValue: editor.value
+    }
     if (editor.selectionStart !== editor.selectionEnd) {
       pending.anchorSourceOffset = head === editor.selectionEnd ? editor.selectionStart : editor.selectionEnd
     }
@@ -289,6 +297,7 @@ function afterProjectionEngineKey(
     } finally {
       host.suppressProjectionInput = false
     }
+    if (changedOrderedList) host.refreshProjectionPreviewNow?.()
   }
 }
 
