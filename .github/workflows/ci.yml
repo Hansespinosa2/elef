@@ -98,19 +98,44 @@ jobs:
       - name: Run quick checks in resource-bounded lanes
         run: |
           started=$SECONDS
-          npm run build:packages
-          npm run build --prefix apps/cli
           lanes_dir="$(mktemp -d)"
           trap 'rm -rf "$lanes_dir"' EXIT
+          run_with_deadline() {
+            command_label="$1"
+            command="$2"
+            remaining=$((180 - (SECONDS - started)))
+            command_timeout=$((remaining - 5))
+            if ((command_timeout <= 0)); then
+              echo "$command_label exceeded the quick-tier deadline before starting" >&2
+              return 124
+            fi
+            if timeout --signal=TERM --kill-after=5s "${command_timeout}s" bash -c "$command"; then
+              return 0
+            else
+              command_status=$?
+              echo "$command_label failed or exceeded the quick-tier deadline (exit $command_status)" >&2
+              return "$command_status"
+            fi
+          }
+          run_with_deadline "shared package build" "npm run build:packages"
+          run_with_deadline "CLI build" "npm run build --prefix apps/cli"
           run_lane() {
             lane_name="$1"
             lane_command="$2"
             lane_started=$SECONDS
-            if bash -c "$lane_command" >"$lanes_dir/$lane_name.log" 2>&1; then
+            remaining=$((180 - (SECONDS - started)))
+            command_timeout=$((remaining - 5))
+            if ((command_timeout <= 0)); then
+              lane_status=124
+            elif timeout --signal=TERM --kill-after=5s "${command_timeout}s" bash -c "$lane_command" >"$lanes_dir/$lane_name.log" 2>&1; then
               echo "lane $lane_name: OK in $((SECONDS - lane_started))s"
             else
               lane_status=$?
-              echo "lane $lane_name: FAILED (exit $lane_status) in $((SECONDS - lane_started))s"
+              echo "lane $lane_name: FAILED or timed out (exit $lane_status) in $((SECONDS - lane_started))s"
+              return 1
+            fi
+            if ((command_timeout <= 0)); then
+              echo "lane $lane_name: FAILED before start because the quick-tier deadline expired"
               return 1
             fi
           }

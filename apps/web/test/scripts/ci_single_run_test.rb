@@ -139,11 +139,16 @@ quick_commands_json, quick_commands_stderr, quick_commands_status = Open3.captur
 )
 abort "could not load the canonical quick command list: #{quick_commands_stderr}" unless quick_commands_status.success?
 JSON.parse(quick_commands_json).each do |command|
-  matches = desktop_fast_run.scan(/#{Regexp.escape(command)}(?= && |'|\n|\z)/).length
+  matches = desktop_fast_run.scan(/#{Regexp.escape(command)}(?= && |'|"|\n|\z)/).length
   abort "desktop-fast must run #{command.inspect} exactly once, found #{matches}" unless matches == 1
 end
 abort "desktop-fast must retain the release CI wiring check" unless desktop_fast_run.scan("npm run check:release-ci").length == 1
 abort "desktop-fast must preserve the quick tier's 180-second ceiling" unless desktop_fast_run.include?('test "$elapsed" -lt 180')
+abort "desktop-fast must enforce and reap a hard quick-tier deadline for builds and every lane" unless
+  desktop_fast_run.include?('timeout --signal=TERM --kill-after=5s "${command_timeout}s" bash -c "$command"') &&
+    desktop_fast_run.include?('timeout --signal=TERM --kill-after=5s "${command_timeout}s" bash -c "$lane_command"') &&
+    desktop_fast_run.scan('remaining=$((180 - (SECONDS - started)))').length == 2 &&
+    desktop_fast_run.scan('command_timeout=$((remaining - 5))').length == 2
 
 abort "the explicit JavaScript file block must stay removed" if
   workflow.to_s.include?("node test/javascript/")
