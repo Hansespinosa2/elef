@@ -1771,8 +1771,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         if (target.url.startsWith("#")) location.hash = target.url
         if (parseLibraryRoute(target.url)?.filter === "documents") void showDocumentGraph()
       },
-      resolveMediaBaseUrl: work => library
-        ? mediaUrlsForWorkFolder({ id: work.id, library_generation: library.library_generation }).assetBaseUrl
+      resolveMediaBaseUrl: work => typeof work.libraryGeneration === "number" && Number.isSafeInteger(work.libraryGeneration)
+        ? mediaUrlsForWorkFolder({ id: work.id, library_generation: work.libraryGeneration }).assetBaseUrl
         : "",
       presentWork: work => {
         void openWork(work.id).then(opened => {

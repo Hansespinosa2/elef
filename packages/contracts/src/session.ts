@@ -17,6 +17,9 @@ export interface WorkSummary {
   // Host-provided source revision for derived previews. It must change when
   // saved content changes, even when two writes share one timestamp tick.
   previewVersion?: string;
+  // Optional native-library binding. Switchable local roots use this to
+  // reject reads that outlive the Work summary that initiated them.
+  libraryGeneration?: number;
   // Non-blocking library notices for the card (name/path notices). Optional
   // in the type; every adapter populates it (possibly empty) and the
   // conformance suite asserts its presence.

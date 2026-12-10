@@ -38,6 +38,7 @@ export function sameWorks(a: readonly WorkSummary[], b: readonly WorkSummary[]):
       work.kind === other.kind &&
       (work.updatedAt ?? null) === (other.updatedAt ?? null) &&
       (work.previewVersion ?? null) === (other.previewVersion ?? null) &&
+      (work.libraryGeneration ?? null) === (other.libraryGeneration ?? null) &&
       (work.warnings ?? []).join("\n") === (other.warnings ?? []).join("\n")
     );
   });

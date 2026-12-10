@@ -157,7 +157,7 @@ function loadPreview(
         return { phase: "unavailable", message: "Preview unavailable." };
       }
       const [previewSource, previewCore] = await Promise.all([
-        host.works.getWorkPreview(work.id),
+        host.works.getWorkPreview(work.id, work.libraryGeneration),
         import("@elef/client/preview-core"),
       ]);
       if (![...consumers].some((consumer) => consumer())) return { phase: "idle" };

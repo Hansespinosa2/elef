@@ -20,7 +20,7 @@ test("the file library transport keeps native command names and payloads at the 
   await transport.createWorkFolder("Notes", "document", 4)
   await transport.renameWorkFolder("work-id", "Renamed", 4)
   await transport.deleteWorkFolder("work-id")
-  await transport.readSourcePreview("work-id")
+  await transport.readSourcePreview("work-id", 4)
   await transport.readDocumentGraph()
   await transport.readAuthoringRegistries()
   await transport.writeAuthoringRegistry({ registry: "snippets", entries: [], libraryGeneration: 4 })
@@ -43,7 +43,7 @@ test("the file library transport keeps native command names and payloads at the 
     ["create_work_folder", { name: "Notes", kind: "document", libraryGeneration: 4 }],
     ["rename_work_folder", { id: "work-id", name: "Renamed", libraryGeneration: 4 }],
     ["delete_work_folder", { id: "work-id" }],
-    ["read_work_folder_preview", { id: "work-id" }],
+    ["read_work_folder_preview", { id: "work-id", libraryGeneration: 4 }],
     ["document_graph", undefined],
     ["read_authoring_registries", undefined],
     ["write_authoring_registry", { registry: "snippets", entries: [], libraryGeneration: 4 }],
@@ -72,13 +72,13 @@ test("the stable file library transport keeps the base commands and omits the do
 
   assert.equal(typeof transport.readDocumentGraph, "undefined")
   await transport.listWorkFolders()
-  await transport.readSourcePreview("work-id")
+  await transport.readSourcePreview("work-id", 4)
   await transport.exportDiagnostics()
   await transport.printWork()
 
   assert.deepEqual(calls, [
     ["list_work_folders", undefined],
-    ["read_work_folder_preview", { id: "work-id" }],
+    ["read_work_folder_preview", { id: "work-id", libraryGeneration: 4 }],
     ["export_diagnostics", undefined],
     ["print_work", undefined]
   ])

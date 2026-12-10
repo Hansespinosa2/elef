@@ -191,6 +191,7 @@ export function createTauriHost({
       workFolder.kind ?? (workFolder.source_file === "document.md" ? "document" : "presentation");
     const modifiedMs = workFolder.modified_ms ?? workFolder.fingerprint?.modified_ms;
     const previewVersion = workFolder.preview_version ?? workFolder.previewVersion;
+    const workLibraryGeneration = workFolder.library_generation ?? workFolder.libraryGeneration ?? libraryGeneration;
     return {
       id: String(workFolder.id),
       workspaceId: "local",
@@ -204,11 +205,12 @@ export function createTauriHost({
         ? {}
         : { previewVersion: String(previewVersion) }),
       warnings: [...(workFolder.warnings ?? []), ...(workFolder.notices ?? [])].map(String),
-      ...(Number.isSafeInteger(workFolder.library_generation) && workFolder.library_generation >= 0
-        ? { library_generation: workFolder.library_generation }
-        : Number.isSafeInteger(libraryGeneration) && libraryGeneration >= 0
-          ? { library_generation: libraryGeneration }
-          : {}),
+      ...(Number.isSafeInteger(workLibraryGeneration) && workLibraryGeneration >= 0
+        ? {
+          library_generation: workLibraryGeneration,
+          libraryGeneration: workLibraryGeneration,
+        }
+        : {}),
     };
   }
 
@@ -476,8 +478,19 @@ export function createTauriHost({
     async getWork(workId) {
       return snapshotOf(workId);
     },
-    async getWorkPreview(workId) {
-      const preview = await call("read_work_folder_preview", { id: workId });
+    async getWorkPreview(workId, expectedGeneration) {
+      if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) {
+        throw libraryChangedError();
+      }
+      await waitForStableRoot();
+      const revision = rootRevision;
+      assertLibraryBinding(revision, expectedGeneration);
+      const preview = await call("read_work_folder_preview", {
+        id: workId,
+        libraryGeneration: expectedGeneration,
+      });
+      await waitForStableRoot();
+      assertLibraryBinding(revision, expectedGeneration);
       return { text: String(preview.source ?? "") };
     },
     async saveWork(workId, text, baseline) {

@@ -243,18 +243,29 @@ pub(crate) async fn open_work_folder(
 #[tauri::command]
 pub(crate) async fn read_work_folder_preview(
     app: AppHandle,
-    state: State<'_, DesktopState>,
     id: String,
+    library_generation: u64,
 ) -> Result<WorkFolderPreview, CommandError> {
-    let library = state.current_library()?;
+    let blocking_app = app.clone();
     let result = crate::error::run_blocking(move || {
-        library
-            .read_work_folder_preview(&id)
-            .map_err(CommandError::from)
+        let state = blocking_app.state::<DesktopState>();
+        read_work_folder_preview_for_generation(&state, library_generation, &id)
     })
     .await;
     record_command_result(&app, EventCode::Render, &result);
     result
+}
+
+fn read_work_folder_preview_for_generation(
+    state: &DesktopState,
+    library_generation: u64,
+    id: &str,
+) -> Result<WorkFolderPreview, CommandError> {
+    state.with_library_generation(library_generation, |library| {
+        library
+            .read_work_folder_preview(id)
+            .map_err(CommandError::from)
+    })
 }
 
 #[tauri::command]
@@ -480,7 +491,7 @@ pub(crate) async fn merge_external_change(
 mod tests {
     use super::{
         SearchLibraryCommandResponse, delete_work_folder_from_snapshot,
-        take_snapshot_for_generation,
+        read_work_folder_preview_for_generation, take_snapshot_for_generation,
     };
     use crate::state::DesktopState;
     use local_store::SearchLibraryResult;
@@ -589,5 +600,62 @@ mod tests {
         assert_eq!(error.code, "library_changed");
         assert!(second_library.list_snapshots(&work.id).unwrap().is_empty());
         assert!(first_library.list_snapshots(&work.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn card_preview_rejects_a_stale_library_generation_for_a_copied_work_id() {
+        use std::fs;
+
+        fn copy_directory(source: &std::path::Path, target: &std::path::Path) {
+            fs::create_dir_all(target).unwrap();
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let destination = target.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_directory(&entry.path(), &destination);
+                } else {
+                    fs::copy(entry.path(), destination).unwrap();
+                }
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let first_root = temp.path().join("first-library");
+        let second_root = temp.path().join("second-library");
+        fs::create_dir(&first_root).unwrap();
+        fs::create_dir(&second_root).unwrap();
+        let state = DesktopState::default();
+        state.use_library(first_root).unwrap();
+        let first_library = state.current_library().unwrap();
+        let work = first_library
+            .create_work_folder("Same Work", "document")
+            .unwrap();
+        first_library
+            .save_source(&work.id, "# First library", &work.content_hash)
+            .unwrap();
+        let first_generation = state.library_generation.load(Ordering::Acquire);
+        let summary = first_library.work_folder_summary(&work.id).unwrap();
+        copy_directory(
+            std::path::Path::new(&summary.path),
+            &second_root.join("Same Work"),
+        );
+
+        state.use_library(second_root).unwrap();
+        let second_library = state.current_library().unwrap();
+        let copied_work = second_library.open_work_folder(&work.id).unwrap();
+        second_library
+            .save_source(&work.id, "# Second library", &copied_work.content_hash)
+            .unwrap();
+        let second_generation = state.library_generation.load(Ordering::Acquire);
+        assert_eq!(
+            read_work_folder_preview_for_generation(&state, second_generation, &work.id)
+                .unwrap()
+                .source,
+            "# Second library"
+        );
+
+        let error = read_work_folder_preview_for_generation(&state, first_generation, &work.id)
+            .unwrap_err();
+        assert_eq!(error.code, "library_changed");
     }
 }

@@ -30,6 +30,11 @@ test("sameWorks detects every displayed-field change", () => {
   assert.equal(sameWorks(base, [work("a", { kind: "presentation" }), work("b")]), false, "kind");
   assert.equal(sameWorks(base, [work("a", { workspaceId: ws("ws-2") }), work("b")]), false, "workspace");
   assert.equal(sameWorks(base, [work("a", { updatedAt: "2026-10-08T00:00:01.000Z" }), work("b")]), false, "updatedAt");
+  assert.equal(
+    sameWorks([work("a", { libraryGeneration: 3 })], [work("a", { libraryGeneration: 4 })]),
+    false,
+    "library generation",
+  );
   assert.equal(sameWorks(base, [work("a", { warnings: ["new"] }), work("b")]), false, "warnings");
   assert.equal(sameWorks(base, [work("b"), work("a")]), false, "order");
 });
@@ -37,7 +42,11 @@ test("sameWorks detects every displayed-field change", () => {
 test("sameWorks normalizes missing optional fields", () => {
   // Untyped JS adapters can pass explicit undefined at runtime even though
   // exactOptionalPropertyTypes forbids writing it in a typed literal.
-  const explicitUndefined = { updatedAt: undefined, warnings: undefined } as unknown as Partial<WorkSummary>;
+  const explicitUndefined = {
+    updatedAt: undefined,
+    warnings: undefined,
+    libraryGeneration: undefined,
+  } as unknown as Partial<WorkSummary>;
   assert.equal(sameWorks([work("a")], [work("a", explicitUndefined)]), true);
   assert.equal(sameWorks([work("a", { warnings: [] })], [work("a")]), true);
 });

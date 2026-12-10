@@ -63,6 +63,13 @@ Capability keys come from the `HostCapabilities` interface
   capability offers no library folder picker": asserts `#change-library`
   count 0 on the library page; the button exists only in the desktop host
   template `apps/web/app/views/desktop_host.html`).
+- Root binding: desktop Work summaries carry `libraryGeneration`; bounded card
+  preview reads and media URLs use that same generation, and the native read
+  rejects a stale generation after a library switch
+  (`apps/desktop/frontend/tests/tauri-host-library-binding.test.js` and
+  `apps/desktop/src-tauri/src/work_folders.rs`, test
+  `card_preview_rejects_a_stale_library_generation_for_a_copied_work_id`).
+  The web host resolves previews through the selected workspace's HTTP route.
 
 ## HD-04 deleteProgrammatic policy (dialog-mediated on desktop)
 

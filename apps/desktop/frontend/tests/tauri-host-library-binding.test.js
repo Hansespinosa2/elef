@@ -80,6 +80,38 @@ test("media owner lookup cannot authorize removal or resolution after a library 
   }
 })
 
+test("card preview reads stay bound to the library generation in their Work summary", async () => {
+  let resolvePreview
+  const previewResult = new Promise(resolve => { resolvePreview = resolve })
+  const calls = []
+  const host = createTauriHost({
+    initialStatus: {
+      root: "/library-a",
+      library_generation: 3,
+      work_folders: [{ id: "same-id", name: "Notes", kind: "document", modified_ms: 1 }],
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      if (command === "read_work_folder_preview") return previewResult
+      throw new Error(`unexpected command ${command}`)
+    },
+  })
+  const [work] = await host.library.listWorks("local")
+  assert.equal(work.libraryGeneration, 3)
+
+  const pending = host.works.getWorkPreview(work.id, work.libraryGeneration)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [[
+    "read_work_folder_preview",
+    { id: "same-id", libraryGeneration: 3 },
+  ]])
+
+  host.noteRootChanging()
+  host.noteRootChanged(4)
+  resolvePreview({ source: "source from the newly selected library" })
+  await assert.rejects(pending, error => error.code === "library_changed")
+})
+
 test("resolved media URLs carry their library generation", async () => {
   const host = createTauriHost({
     initialStatus: { root: "/library-a", library_generation: 3 },

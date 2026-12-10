@@ -2415,7 +2415,11 @@ class DesktopLibraryUi {
         // longer carries the retired data-work-id attribute.
         const workId = card?.id?.replace(/^(?:presentation|document)_/, "")
         try {
-          const workFolder = await window.__TAURI__.core.invoke("read_work_folder_preview", { id: workId })
+          const status = await window.__TAURI__.core.invoke("get_library_status")
+          const workFolder = await window.__TAURI__.core.invoke("read_work_folder_preview", {
+            id: workId,
+            libraryGeneration: status.library_generation
+          })
           return {
             previewState: preview?.dataset.previewState ?? null,
             previewMissing: !preview,
