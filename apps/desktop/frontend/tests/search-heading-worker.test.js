@@ -30,3 +30,37 @@ test("worker reconstructs a heading projection from streamed source fragments", 
     else globalThis.self = priorSelf
   }
 })
+
+test("worker discards a streamed source that grows past the search limit", async () => {
+  const listeners = []
+  const replies = []
+  const priorSelf = globalThis.self
+  globalThis.self = {
+    addEventListener: (_type, listener) => listeners.push(listener),
+    postMessage: message => replies.push(message)
+  }
+
+  try {
+    await import(`../src/search-heading-worker.js?case=${Date.now()}`)
+    const onMessage = listeners[0]
+    onMessage({ data: {
+      id: "oversized-stream",
+      type: "begin",
+      works: [{ workId: "work-1", kind: "document" }]
+    } })
+    onMessage({ data: { id: "oversized-stream", type: "chunk", workId: "work-1", chunk: "# partial heading" } })
+    onMessage({ data: { id: "oversized-stream", type: "skip_work", workId: "work-1" } })
+
+    assert.equal(replies.length, 1)
+    assert.deepEqual(replies[0].metadata[0], {
+      headingText: "",
+      headingCheckpoints: [],
+      aliases: [],
+      sourceRemovedRanges: [],
+      commentProjectionComplete: false,
+    })
+  } finally {
+    if (priorSelf === undefined) delete globalThis.self
+    else globalThis.self = priorSelf
+  }
+})

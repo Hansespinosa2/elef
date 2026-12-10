@@ -159,6 +159,66 @@ test("large cold search streams Markdown through a generation-bound IPC channel"
   assert.equal(calls.some(([command]) => command === "read_source_snapshot"), false)
 })
 
+test("cold search skips a source that grows past the stream limit and keeps the search alive", async () => {
+  const calls = []
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extractStreaming(works, streamSource) {
+        const result = []
+        for (const work of works) {
+          let markdown = ""
+          const complete = await streamSource(work, chunk => { markdown += chunk })
+          result.push(complete
+            ? { ...extractMarkdownSearchProjection(markdown, work.kind), aliases: [] }
+            : {
+                headingText: "",
+                headingCheckpoints: [],
+                aliases: [],
+                sourceRemovedRanges: [],
+                commentProjectionComplete: false,
+              })
+        }
+        return result
+      },
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      if (command === "stream_search_source") {
+        assert.ok(payload.onChunk instanceof Channel)
+        payload.onChunk.onmessage({ chunk: "# partial heading", done: false, tooLarge: false })
+        payload.onChunk.onmessage({ chunk: "", done: true, tooLarge: true })
+        return
+      }
+      if (command !== "search_library") throw new Error(`unexpected command ${command}`)
+      if (payload.metadata.length === 0) {
+        return {
+          status: "needs_metadata",
+          libraryGeneration: 13,
+          includePriorMetadata: false,
+          nextCursor: 0,
+          works: [{
+            workId: "work-grown",
+            title: "Grown source",
+            kind: "document",
+            fingerprint: "fingerprint-grown",
+            source: "",
+            sourceBytes: 4_500_000,
+            sourceStreamRequired: true,
+          }],
+        }
+      }
+      return { status: "complete", libraryGeneration: 13, hits: [] }
+    },
+  })
+
+  const result = await host.search.search({ requestId: "req-grown", query: "heading" })
+
+  assert.deepEqual(result.hits, [])
+  const metadataCall = calls.find(([command, payload]) => command === "search_library" && payload.metadata.length > 0)
+  assert.equal(metadataCall[1].metadata[0].headingText, "")
+  assert.equal(metadataCall[1].metadata[0].commentProjectionComplete, false)
+})
+
 test("cold search carries shared comment ranges to the native index", async () => {
   const calls = []
   const source = "# Visible heading\n\n<!-- private needle -->\nVisible body"

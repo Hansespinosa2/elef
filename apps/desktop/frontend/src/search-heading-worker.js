@@ -17,6 +17,25 @@ self.addEventListener("message", (event) => {
     streamedRequests.delete(id);
     return;
   }
+  if (type === "skip_work") {
+    const request = streamedRequests.get(id);
+    const index = request?.byId.get(String(workId));
+    if (!request || index === undefined) return;
+    request.works[index].source = "";
+    request.metadata[index] = {
+      headingText: "",
+      headingCheckpoints: [],
+      aliases: [],
+      sourceRemovedRanges: [],
+      commentProjectionComplete: false,
+    };
+    request.completed += 1;
+    if (request.completed === request.works.length) {
+      streamedRequests.delete(id);
+      self.postMessage({ id, metadata: request.metadata });
+    }
+    return;
+  }
   if (type === "chunk" || type === "finish_work") {
     const request = streamedRequests.get(id);
     const index = request?.byId.get(String(workId));

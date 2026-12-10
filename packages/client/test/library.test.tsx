@@ -264,9 +264,15 @@ test("rename form renames through the port and refreshes the card", async () => 
   };
   const { element, shell } = await mountInto(host, options);
   try {
+    const cardMenu = element.querySelector("details.library-card-menu");
+    const renameMenu = element.querySelector("details.rename-menu");
+    cardMenu?.setAttribute("open", "");
+    renameMenu?.setAttribute("open", "");
     await setInputValue(element.querySelector(".library-rename input"), "Renamed doc");
     await submitForm(element.querySelector(".library-rename"));
     assert.deepEqual(titles(element), ["Renamed doc", "Beta work"]);
+    assert.equal(cardMenu?.hasAttribute("open"), false, "successful rename closes the card action menu");
+    assert.equal(renameMenu?.hasAttribute("open"), false, "successful rename closes its submenu");
     const works = await host.library.listWorks(ws("ws-1"));
     assert.ok(works.some((work) => work.title === "Renamed doc"));
     assert.equal(

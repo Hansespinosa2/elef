@@ -51,6 +51,7 @@ pub(crate) enum SearchLibraryCommandResponse {
 pub(crate) struct SearchSourceStreamEvent {
     chunk: String,
     done: bool,
+    too_large: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,29 +155,34 @@ pub(crate) async fn stream_search_source(
         ));
     }
     crate::error::run_blocking(move || {
-        let unchanged = library
-            .stream_search_source(&work_id, &fingerprint, |chunk| {
-                on_chunk
-                    .send(SearchSourceStreamEvent {
-                        chunk: chunk.to_owned(),
-                        done: false,
-                    })
-                    .map_err(|error| {
-                        local_store::CoreError::Io(std::io::Error::other(error.to_string()))
-                    })
-            })
-            .map_err(CommandError::from)?;
-        if !unchanged {
-            return Err(CommandError::new(
-                "library_changed",
-                "The Work changed during search.",
-                true,
-            ));
-        }
+        let stream_result = library.stream_search_source(&work_id, &fingerprint, |chunk| {
+            on_chunk
+                .send(SearchSourceStreamEvent {
+                    chunk: chunk.to_owned(),
+                    done: false,
+                    too_large: false,
+                })
+                .map_err(|error| {
+                    local_store::CoreError::Io(std::io::Error::other(error.to_string()))
+                })
+        });
+        let too_large = match stream_result {
+            Ok(true) => false,
+            Ok(false) => {
+                return Err(CommandError::new(
+                    "library_changed",
+                    "The Work changed during search.",
+                    true,
+                ));
+            }
+            Err(local_store::CoreError::TooLarge) => true,
+            Err(error) => return Err(CommandError::from(error)),
+        };
         on_chunk
             .send(SearchSourceStreamEvent {
                 chunk: String::new(),
                 done: true,
+                too_large,
             })
             .map_err(|error| {
                 CommandError::from(local_store::CoreError::Io(std::io::Error::other(

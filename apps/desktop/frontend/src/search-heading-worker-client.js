@@ -97,9 +97,14 @@ export function createSearchHeadingWorkerClient({
                   chunk: String(chunk ?? ""),
                 });
               };
-              if (work.sourceStreamRequired === true) await streamSource(work, sendChunk);
-              else sendChunk(work.source);
-              currentWorker.postMessage({ id, type: "finish_work", workId: String(work.workId) });
+              const shouldFinish = work.sourceStreamRequired === true
+                ? (await streamSource(work, sendChunk)) !== false
+                : (sendChunk(work.source), true);
+              currentWorker.postMessage({
+                id,
+                type: shouldFinish ? "finish_work" : "skip_work",
+                workId: String(work.workId),
+              });
             }
           } catch (error) {
             currentWorker.postMessage({ id, type: "abort" });

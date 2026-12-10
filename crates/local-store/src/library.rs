@@ -38,6 +38,8 @@ pub struct Library {
     #[cfg(test)]
     pub(crate) search_fields_after_read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    pub(crate) search_fields_before_source_read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     pub(crate) asset_hash_read_count: AtomicU64,
     pub(crate) asset_owner_index: Mutex<Option<AssetOwnerIndex>>,
     pub(crate) asset_owner_index_epoch: Arc<AtomicU64>,
@@ -107,6 +109,8 @@ impl Library {
             search_after_list_hook: Mutex::new(None),
             #[cfg(test)]
             search_fields_after_read_hook: Mutex::new(None),
+            #[cfg(test)]
+            search_fields_before_source_read_hook: Mutex::new(None),
             #[cfg(test)]
             asset_hash_read_count: AtomicU64::new(0),
             asset_owner_index: Mutex::new(None),
@@ -189,6 +193,15 @@ impl Library {
             }
             if let Some(fields) = self.derived_index.cached_search_fields(&key) {
                 return Ok(Some(((*fields).clone(), key)));
+            }
+            #[cfg(test)]
+            if let Some(hook) = self
+                .search_fields_before_source_read_hook
+                .lock()
+                .expect("search fields hook lock poisoned")
+                .take()
+            {
+                hook();
             }
             let bytes = read_regular_file_limited(path, MAX_SEARCH_SOURCE_BYTES)?;
             let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;

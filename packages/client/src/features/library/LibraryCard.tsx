@@ -369,10 +369,13 @@ function RenameControl({
 
   async function submit(event: FormEvent): Promise<void> {
     event.preventDefault();
+    const cardMenu = (event.currentTarget as HTMLFormElement).closest("details.library-card-menu");
     const next = title.trim();
     if (next === "" || next === work.title) return;
     try {
       const renamed = await host.library.renameWork(work.id, next);
+      cardMenu?.querySelectorAll("details").forEach((submenu) => submenu.removeAttribute("open"));
+      cardMenu?.removeAttribute("open");
       options.onLibraryEvent?.({ type: "renamed", work: renamed });
       onChanged(options.operationNotice?.("renamed", renamed) ?? null);
     } catch (error) {

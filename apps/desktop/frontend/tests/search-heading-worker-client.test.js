@@ -14,7 +14,7 @@ class FakeWorker {
 
   postMessage(message) {
     this.messages.push(message)
-    if (message.type !== "finish_work") return
+    if (message.type !== "finish_work" && message.type !== "skip_work") return
     this.finished.add(message.workId)
     const request = this.messages.find(entry => entry.type === "begin" && entry.id === message.id)
     if (this.finished.size === request.works.length) {
@@ -47,6 +47,25 @@ test("worker client forwards streamed and inline source in ordered bounded chunk
     ["finish_work", "large", undefined],
     ["chunk", "small", "small source"],
     ["finish_work", "small", undefined],
+  ])
+})
+
+test("worker client skips a streamed work after the source exceeds its limit", async () => {
+  const fakeWorker = new FakeWorker()
+  const client = createSearchHeadingWorkerClient({ WorkerClass: class { constructor() { return fakeWorker } } })
+
+  await client.extractStreaming(
+    [{ workId: "oversized", kind: "document", sourceStreamRequired: true }],
+    async (_work, sendChunk) => {
+      sendChunk("bounded prefix")
+      return false
+    },
+  )
+
+  assert.deepEqual(fakeWorker.messages.map(({ type, workId, chunk }) => [type, workId, chunk]), [
+    ["begin", undefined, undefined],
+    ["chunk", "oversized", "bounded prefix"],
+    ["skip_work", "oversized", undefined],
   ])
 })
 

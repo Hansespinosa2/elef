@@ -154,9 +154,11 @@ export function createTauriHost({
       resolveDone = resolve;
       rejectDone = reject;
     });
+    let tooLarge = false;
     channel.onmessage = (event) => {
       try {
         if (event?.done === true) {
+          tooLarge = event.tooLarge === true;
           receivedDone = true;
           resolveDone();
           return;
@@ -176,6 +178,7 @@ export function createTauriHost({
       done,
     ]);
     if (!receivedDone) throw new Error("The source stream ended without a completion marker.");
+    return !tooLarge;
   }
 
   function remember(workFolder) {

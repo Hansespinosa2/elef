@@ -657,6 +657,7 @@ class WorkSearchTest < ActiveSupport::TestCase
         source: "ab<!-- removed private text -->cd"
       )
     end
+    replace_postgresql_short_gram_field(document, "search_content", "abcd")
 
     assert_operator document.reload.search_overflow_mask.to_i & 8, :>, 0
     result = WorkSearch.call("abcd", workspace: @workspace).sole

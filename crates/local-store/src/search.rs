@@ -145,6 +145,24 @@ impl Library {
         &self,
         work_id: &str,
         expected_fingerprint: &str,
+        emit: F,
+    ) -> Result<bool, CoreError>
+    where
+        F: FnMut(&str) -> Result<(), CoreError>,
+    {
+        self.stream_search_source_with_limit(
+            work_id,
+            expected_fingerprint,
+            MAX_SEARCH_SOURCE_BYTES,
+            emit,
+        )
+    }
+
+    fn stream_search_source_with_limit<F>(
+        &self,
+        work_id: &str,
+        expected_fingerprint: &str,
+        max_source_bytes: u64,
         mut emit: F,
     ) -> Result<bool, CoreError>
     where
@@ -156,7 +174,7 @@ impl Library {
         if key.size <= MAX_SEARCH_SOURCE_BATCH_BYTES as u64 {
             return Err(CoreError::InvalidInput);
         }
-        if key.size > MAX_SEARCH_SOURCE_BYTES {
+        if key.size > max_source_bytes {
             return Err(CoreError::TooLarge);
         }
         let fingerprint = serde_json::to_string(&key)
@@ -174,7 +192,11 @@ impl Library {
             if bytes_read == 0 {
                 break;
             }
-            total_bytes = total_bytes.saturating_add(bytes_read as u64);
+            let next_total_bytes = total_bytes.saturating_add(bytes_read as u64);
+            if next_total_bytes > max_source_bytes {
+                return Err(CoreError::TooLarge);
+            }
+            total_bytes = next_total_bytes;
             pending.extend_from_slice(&buffer[..bytes_read]);
             let valid_bytes = match std::str::from_utf8(&pending) {
                 Ok(_) => pending.len(),
@@ -192,10 +214,7 @@ impl Library {
             return Err(CoreError::InvalidInput);
         }
         let current_key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
-        if current_key != key {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(current_key == key)
     }
 
     /// Compatibility helper for local-store callers without a shared model
@@ -833,6 +852,11 @@ impl Library {
                         ) {
                             push_top_metadata_hit(&mut metadata_hits, hit, limit);
                         }
+                        continue;
+                    }
+                    Err(CoreError::TooLarge) => {
+                        index.remove_work_for_fallback(&summary.id);
+                        unindexed.insert(summary.id.clone());
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -3155,6 +3179,108 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(chunks.concat(), source);
+    }
+
+    #[test]
+    fn streamed_search_stops_forwarding_when_source_grows_past_its_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let source = "x".repeat(MAX_SEARCH_SOURCE_BATCH_BYTES + 128 * 1024);
+        let work_id = add_work(&library, "Growing stream", &source);
+        let source_path = library.record(&work_id).unwrap().source_path;
+        let key = crate::derived_index::FileMetadataKey::read(&source_path).unwrap();
+        let fingerprint = serde_json::to_string(&key).unwrap();
+        let max_source_bytes = key.size + 1024;
+        let mut grew = false;
+        let mut forwarded_bytes = 0_u64;
+
+        let result = library.stream_search_source_with_limit(
+            &work_id,
+            &fingerprint,
+            max_source_bytes,
+            |chunk| {
+                forwarded_bytes += chunk.len() as u64;
+                if !grew {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&source_path)
+                        .map_err(CoreError::Io)?;
+                    file.set_len(max_source_bytes + 1).map_err(CoreError::Io)?;
+                    grew = true;
+                }
+                Ok(())
+            },
+        );
+
+        assert!(grew);
+        assert!(matches!(result, Err(CoreError::TooLarge)));
+        assert!(forwarded_bytes <= max_source_bytes);
+    }
+
+    #[test]
+    fn oversized_source_growth_during_metadata_verification_does_not_abort_healthy_hits() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let unique_symbols = (0..100_001)
+            .map(|index| {
+                let mut symbol = char::from_u32(0xF0000 + index).unwrap().to_string();
+                symbol.push(' ');
+                symbol
+            })
+            .collect::<String>();
+        let growing_id = add_work(
+            &library,
+            "Growing candidate",
+            &format!("# Growing candidate\n\nab {unique_symbols}"),
+        );
+        let healthy_id = add_work(&library, "Healthy candidate", "# Healthy candidate\n\nab");
+        library.search_work_folders("ab", 30).unwrap();
+
+        let source_path = library.record(&growing_id).unwrap().source_path;
+        library.derived_index.invalidate_path(&source_path);
+        let key = crate::derived_index::FileMetadataKey::read(&source_path).unwrap();
+        let fingerprint = serde_json::to_string(&key).unwrap();
+        let grow_path = source_path.clone();
+        *library
+            .search_fields_before_source_read_hook
+            .lock()
+            .unwrap() = Some(Box::new(move || {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(grow_path)
+                .unwrap();
+            file.set_len(MAX_SEARCH_SOURCE_BYTES + 1).unwrap();
+        }));
+
+        let response = library
+            .search_work_folders_with_metadata(
+                "ab",
+                30,
+                &[crate::types::SearchWorkMetadata {
+                    work_id: growing_id,
+                    fingerprint,
+                    heading_text: String::new(),
+                    heading_checkpoints: Vec::new(),
+                    aliases: Vec::new(),
+                    source_removed_ranges: Vec::new(),
+                    comment_projection_complete: true,
+                }],
+            )
+            .unwrap();
+        let SearchLibraryResult::Complete { hits, .. } = response else {
+            panic!("the over-limit candidate should not request more metadata");
+        };
+
+        assert_eq!(
+            std::fs::metadata(&source_path).unwrap().len(),
+            MAX_SEARCH_SOURCE_BYTES + 1
+        );
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.work_folder.id.as_str())
+                .collect::<Vec<_>>(),
+            [healthy_id.as_str()]
+        );
     }
 
     #[test]
