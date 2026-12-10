@@ -261,7 +261,7 @@ test("block rows render only when the host owns block structure", () => {
 
   const actions: string[] = [];
   const host = { applyVisualBlockAction: (action: string) => { actions.push(action); return true; } };
-  const blocked = mountEditActions({ field, getEditor: () => editor, host, renderReference: renderKeyboardReference });
+  const blocked = mountEditActions({ field, getEditor: () => editor, host, platform: "other", renderReference: renderKeyboardReference });
   assert.ok(blocked);
   assert.deepEqual(
     [...blocked.root.querySelectorAll("[data-edit-actions-row]")].map((row) => row.getAttribute("data-edit-actions-row")),
