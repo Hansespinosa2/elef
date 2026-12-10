@@ -168,6 +168,7 @@ function loadPreview(
         workId: work.id,
         mediaBaseUrl,
         documentNodes,
+        firstSlideOnly: work.kind === "presentation",
       });
       return {
         phase: "ready",

@@ -80,6 +80,32 @@ class AddLargeLibrarySearchMetadataTest < ActiveSupport::TestCase
     assert_equal :restrict, key&.on_delete
   end
 
+  test "PostgreSQL rejects Work writes from a process without the metadata callback" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    work = Document.create!(workspace: @workspace, title: "Writer guard", source: "# Original")
+    ActiveRecord::Base.connection.select_value("SELECT set_config('elef.derived_metadata_writer', '', true)")
+
+    assert_raises(ActiveRecord::StatementInvalid) do
+      Work.transaction(requires_new: true) do
+        Work.where(id: work.id).update_all(source: "# Stale writer")
+      end
+    end
+    assert_equal "# Original", work.reload.source
+
+    work.update!(source: "# Current writer")
+    assert_equal "# Current writer", work.reload.source
+
+    alias_record = DocumentAlias.create!(workspace: @workspace, work: work, alias_name: "Guarded alias")
+    ActiveRecord::Base.connection.select_value("SELECT set_config('elef.derived_metadata_writer', '', true)")
+    assert_raises(ActiveRecord::StatementInvalid) do
+      DocumentAlias.transaction(requires_new: true) do
+        DocumentAlias.where(id: alias_record.id).update_all(alias_name: "Stale alias writer")
+      end
+    end
+    assert_equal "Guarded alias", alias_record.reload.alias_name
+  end
+
   test "PostgreSQL link streaming closes source COPY before writing link batches" do
     skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
 

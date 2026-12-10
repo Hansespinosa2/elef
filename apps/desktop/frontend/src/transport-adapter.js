@@ -48,7 +48,20 @@ export function createTransportAdapter({ invoke, onConflict = () => {} }) {
     },
 
     takeSnapshot(id, reason, source) {
-      return invoke("take_snapshot", { id, reason, source: source ?? null })
+      const binding = baseHashes.get(id)
+      if (!Number.isSafeInteger(binding?.libraryGeneration)) {
+        return Promise.reject({
+          code: "not_found",
+          message: "Open this Work again before creating a snapshot.",
+          retryable: false
+        })
+      }
+      return invoke("take_snapshot", {
+        id,
+        reason,
+        source: source ?? null,
+        libraryGeneration: binding.libraryGeneration
+      })
     },
 
     async mergeExternalChange(id, localSource) {

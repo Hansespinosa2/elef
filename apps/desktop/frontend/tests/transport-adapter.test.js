@@ -106,14 +106,30 @@ test("quiet-save transport drains watcher events and snapshots either side", asy
     if (command === "poll_file_events") return events
     return { id: "snap-1" }
   } })
+  adapter.activateWorkFolder({ id: "work-1", content_hash: hashA, library_generation: 9 })
   assert.deepEqual(await adapter.pollFileEvents(), events)
   await adapter.takeSnapshot("work-1", "pre-merge", "local")
   await adapter.takeSnapshot("work-1", "external-change")
   assert.deepEqual(calls, [
     ["poll_file_events", {}],
-    ["take_snapshot", { id: "work-1", reason: "pre-merge", source: "local" }],
-    ["take_snapshot", { id: "work-1", reason: "external-change", source: null }]
+    ["take_snapshot", { id: "work-1", reason: "pre-merge", source: "local", libraryGeneration: 9 }],
+    ["take_snapshot", { id: "work-1", reason: "external-change", source: null, libraryGeneration: 9 }]
   ])
+})
+
+test("snapshot transport carries the generation bound to the active Work", async () => {
+  const calls = []
+  const adapter = createTransportAdapter({ invoke: async (command, payload) => {
+    calls.push([command, payload])
+    return { id: "snap-1" }
+  } })
+  adapter.activateWorkFolder({ id: "work-1", content_hash: hashA, library_generation: 4 })
+  await adapter.takeSnapshot("work-1", "pre-merge", "local source")
+  adapter.activateWorkFolder({ id: "work-1", content_hash: hashB, library_generation: 5 })
+  await adapter.takeSnapshot("work-1", "external-change")
+
+  assert.deepEqual(calls.map(([, payload]) => payload.libraryGeneration), [4, 5])
+  await assert.rejects(adapter.takeSnapshot("unknown", "external-change"), error => error.code === "not_found")
 })
 
 test("quiet-save transport normalizes merge outcomes and rejects unknown shapes", async () => {

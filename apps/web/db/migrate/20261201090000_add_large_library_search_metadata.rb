@@ -60,6 +60,7 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   end
 
   def down
+    drop_derived_metadata_writer_guard
     remove_index :works, name: "index_works_for_library_order", if_exists: true
     remove_index :works, name: "index_works_for_search_overflow", if_exists: true
     remove_index :works, name: "index_works_for_search_short_gram_overflow", if_exists: true
@@ -243,12 +244,16 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   def backfill_derived_metadata
     # One Work at a time keeps the migration's source and renderer structures
     # bounded by the largest Markdown file. PostgreSQL takes a write barrier
-    # before the first batch read so no legacy or current writer can create an
-    # id behind the cursor or mutate a row after its metadata was rebuilt.
-    # Deploy this migration in the documented write-quiesced window.
+    # before the first batch read so no writer can create an id behind the
+    # cursor or mutate a row after its metadata was rebuilt.
+    # Install the writer guard under the table lock. New Rails transactions
+    # declare their writer version; legacy processes blocked on this lock are
+    # rejected after it is released instead of committing stale projections.
     Work.transaction do
       if postgresql?
         execute "LOCK TABLE works, document_aliases, document_links IN SHARE ROW EXCLUSIVE MODE"
+        execute File.read(File.expand_path("../derived_metadata_writer_guard.sql", __dir__))
+        execute "SELECT set_config('elef.derived_metadata_writer', '1', true)"
       end
 
       # The same shared work-model result supplies search headings, previews,
@@ -268,6 +273,14 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
         end
       end
     end
+  end
+
+  def drop_derived_metadata_writer_guard
+    return unless postgresql?
+
+    execute "DROP TRIGGER IF EXISTS document_aliases_derived_metadata_writer_guard ON document_aliases"
+    execute "DROP TRIGGER IF EXISTS works_derived_metadata_writer_guard ON works"
+    execute "DROP FUNCTION IF EXISTS elef_require_derived_metadata_writer()"
   end
 
   def backfill_work_by_id(id)

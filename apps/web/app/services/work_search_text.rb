@@ -310,8 +310,10 @@ module WorkSearchText
   end
 
   # Yield normalized windows without building a whole expanded copy of a
-  # large overflow field. One raw character of overlap preserves every
-  # normalized two-character gram across window boundaries.
+  # large overflow field. The raw-character overlap preserves boundary
+  # expansion; consumers that build normalized grams must also carry their
+  # prior normalized character across windows because normalization can erase
+  # arbitrarily long runs of combining marks.
   def each_normalized_chunk(value, chunk_bytes: NORMALIZATION_CHUNK_BYTES)
     return enum_for(__method__, value, chunk_bytes:) unless block_given?
 

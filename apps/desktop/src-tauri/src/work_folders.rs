@@ -371,6 +371,20 @@ pub(crate) async fn save_source(
     result
 }
 
+fn take_snapshot_for_generation(
+    state: &DesktopState,
+    library_generation: u64,
+    id: &str,
+    reason: &str,
+    source: Option<&str>,
+) -> Result<SnapshotInfo, CommandError> {
+    state.with_library_generation(library_generation, |library| {
+        library
+            .take_snapshot(id, reason, source)
+            .map_err(CommandError::from)
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn poll_file_events(
     state: State<'_, DesktopState>,
@@ -382,16 +396,15 @@ pub(crate) async fn poll_file_events(
 #[tauri::command]
 pub(crate) async fn take_snapshot(
     app: AppHandle,
-    state: State<'_, DesktopState>,
     id: String,
     reason: String,
     source: Option<String>,
+    library_generation: u64,
 ) -> Result<SnapshotInfo, CommandError> {
-    let library = state.current_library()?;
+    let blocking_app = app.clone();
     let result = crate::error::run_blocking(move || {
-        library
-            .take_snapshot(&id, &reason, source.as_deref())
-            .map_err(CommandError::from)
+        let state = blocking_app.state::<DesktopState>();
+        take_snapshot_for_generation(&state, library_generation, &id, &reason, source.as_deref())
     })
     .await;
     record_command_result(&app, EventCode::Snapshot, &result);
@@ -465,7 +478,10 @@ pub(crate) async fn merge_external_change(
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchLibraryCommandResponse, delete_work_folder_from_snapshot};
+    use super::{
+        SearchLibraryCommandResponse, delete_work_folder_from_snapshot,
+        take_snapshot_for_generation,
+    };
     use crate::state::DesktopState;
     use local_store::SearchLibraryResult;
     use std::sync::atomic::Ordering;
@@ -522,5 +538,56 @@ mod tests {
 
         assert_eq!(error.code, "conflict");
         assert!(original_library.work_folder_summary(&work.id).is_ok());
+    }
+
+    #[test]
+    fn snapshot_rejects_a_stale_library_generation_before_writing_source() {
+        use std::fs;
+        fn copy_directory(source: &std::path::Path, target: &std::path::Path) {
+            fs::create_dir_all(target).unwrap();
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let destination = target.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_directory(&entry.path(), &destination);
+                } else {
+                    fs::copy(entry.path(), destination).unwrap();
+                }
+            }
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let first_root = temp.path().join("first-library");
+        let second_root = temp.path().join("second-library");
+        fs::create_dir(&first_root).unwrap();
+        fs::create_dir(&second_root).unwrap();
+        let state = DesktopState::default();
+        state.use_library(first_root).unwrap();
+        let first_library = state.current_library().unwrap();
+        let work = first_library
+            .create_work_folder("Same Work", "document")
+            .unwrap();
+        let first_generation = state.library_generation.load(Ordering::Acquire);
+        let summary = first_library.work_folder_summary(&work.id).unwrap();
+        copy_directory(
+            std::path::Path::new(&summary.path),
+            &second_root.join("Same Work"),
+        );
+
+        state.use_library(second_root).unwrap();
+        let second_library = state.current_library().unwrap();
+        assert!(second_library.work_folder_summary(&work.id).is_ok());
+        let error = take_snapshot_for_generation(
+            &state,
+            first_generation,
+            &work.id,
+            "pre-merge",
+            Some("unsaved source from the former library"),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, "library_changed");
+        assert!(second_library.list_snapshots(&work.id).unwrap().is_empty());
+        assert!(first_library.list_snapshots(&work.id).unwrap().is_empty());
     }
 }

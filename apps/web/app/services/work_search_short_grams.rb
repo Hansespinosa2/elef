@@ -29,8 +29,10 @@ module WorkSearchShortGrams
       overflow = false
       catch(:too_many_grams) do
         if full_overflow_fields.key?(field)
+          # Keep normalized adjacency across independently normalized windows;
+          # a stripped run of combining marks can span any number of windows.
+          previous_variants = nil
           WorkSearchText.each_normalized_chunk(full_overflow_fields.fetch(field)) do |chunk|
-            previous_variants = nil
             chunk.each_char do |character|
               variants = contextual_sigma_variants(character)
               grams.merge(variants)

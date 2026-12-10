@@ -203,6 +203,12 @@ test("Python fences after comments keep source offsets without enabling comment-
   assert.ok(!joinedDecorations.some((item) => item.spec.startsWith("widget:python:")));
 });
 
+test("Python fence scan fails closed when the immediately prior line exceeds its byte budget", () => {
+  const doc = `${"x".repeat(1024 * 1024)}\n\`\`\`python\nprint(1)\n\`\`\``;
+  const state = previewState(doc);
+  assert.equal(findExecutablePythonFenceAt(state, doc.indexOf("print(1)")), null);
+});
+
 test("an invalid backtick fence info string does not hide a later Python fence", () => {
   const doc = "```not`code\n```python run\nprint(1)\n```\n";
   const fence = findExecutablePythonFenceAt(previewState(doc), doc.indexOf("print(1)"));

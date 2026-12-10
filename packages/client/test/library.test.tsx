@@ -464,6 +464,67 @@ test("card previews render sanitized renderer output", async () => {
   }
 });
 
+test("presentation card previews render only the first slide", async () => {
+  const host = typedHost();
+  await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Many slides",
+    kind: "presentation",
+    text: "# First slide\n\nVisible card preview.\n\n---\n\n# Second slide\n\nThis slide stays out of the card preview.\n",
+  });
+  const { element, shell } = await mountInto(host);
+  try {
+    await settled();
+    const preview = element.querySelector(".library-card-preview");
+    assert.match(preview?.textContent ?? "", /First slide/);
+    assert.doesNotMatch(preview?.textContent ?? "", /Second slide/);
+    assert.equal(preview?.querySelectorAll(".slide").length, 1);
+  } finally {
+    shell.unmount();
+  }
+});
+
+test("body-only refresh preserves document-node identity for unchanged card previews", async () => {
+  const host = typedHost();
+  const revised = await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Revised body",
+    kind: "document",
+    text: "# Revised body\n\nBefore.\n",
+  });
+  const stable = await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Stable body",
+    kind: "document",
+    text: "# Stable body\n\nUnchanged.\n",
+  });
+  const previewReads = new Map<string, number>();
+  const works = host.works as unknown as { getWorkPreview: (id: string) => Promise<{ text: string }> };
+  const originalGetWorkPreview = works.getWorkPreview.bind(host.works);
+  works.getWorkPreview = async (id: string) => {
+    previewReads.set(id, (previewReads.get(id) ?? 0) + 1);
+    return originalGetWorkPreview(id);
+  };
+  const { shell } = await mountInto(host);
+  try {
+    await settled();
+    const beforeStableReads = previewReads.get(stable.id) ?? 0;
+    const beforeRevisedReads = previewReads.get(revised.id) ?? 0;
+    assert.ok(beforeStableReads > 0);
+    assert.ok(beforeRevisedReads > 0);
+
+    const snapshot = await host.works.getWork(revised.id);
+    await host.works.saveWork(revised.id, "# Revised body\n\nAfter.\n", snapshot.baseline);
+    await shell.refresh();
+    await settled();
+
+    assert.equal(previewReads.get(stable.id), beforeStableReads);
+    assert.equal(previewReads.get(revised.id), beforeRevisedReads + 1);
+  } finally {
+    shell.unmount();
+  }
+});
+
 test("preview sanitizer accepts media only with the active library generation", () => {
   const { document } = parseHTML('<html><body><div id="preview"></div></body></html>');
   const preview = document.querySelector("#preview") as Element;

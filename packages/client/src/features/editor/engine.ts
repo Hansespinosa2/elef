@@ -199,7 +199,7 @@ export class EditorEngine {
   declare editingMode: string;
   declare projectionNavigationOccurred: boolean;
   declare pendingProjectionInteraction: {
-    source: string;
+    doc: EditorState["doc"];
     anchorNode: Node | null | undefined;
     anchorOffset: number | undefined;
     focusNode: Node | null | undefined;
@@ -572,7 +572,7 @@ export class EditorEngine {
     if (this.projectionNavigationOccurred) return
     const selection = window.getSelection()
     const before = {
-      source: this.value,
+      doc: this.view.state.doc,
       anchorNode: selection?.anchorNode,
       anchorOffset: selection?.anchorOffset,
       focusNode: selection?.focusNode,
@@ -590,7 +590,7 @@ export class EditorEngine {
     if (!before) return
     this.pendingProjectionInteraction = null
     const selection = window.getSelection()
-    if (before.source !== this.value || before.anchorNode !== selection?.anchorNode ||
+    if (before.doc !== this.view.state.doc || before.anchorNode !== selection?.anchorNode ||
       before.anchorOffset !== selection?.anchorOffset || before.focusNode !== selection?.focusNode ||
       before.focusOffset !== selection?.focusOffset) {
       this.projectionNavigationOccurred = true
@@ -617,6 +617,10 @@ export class EditorEngine {
 
   get value() {
     return this.view.state.doc.sliceString(0, this.view.state.doc.length, "\n")
+  }
+
+  readRange(from: number, to: number): string {
+    return this.view.state.doc.sliceString(from, to, "\n")
   }
 
   get sourceValue() {

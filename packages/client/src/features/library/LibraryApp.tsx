@@ -47,6 +47,16 @@ const KIND_LABELS: Record<LibraryFilter, string> = {
   presentations: "presentation",
 };
 
+function sameDocumentNodes(
+  current: readonly { id: string; title: string }[],
+  next: readonly { id: string; title: string }[],
+): boolean {
+  return current.length === next.length && current.every((node, index) => {
+    const candidate = next[index];
+    return candidate !== undefined && node.id === candidate.id && node.title === candidate.title;
+  });
+}
+
 function localTarget(value: string, label: string): string {
   if (!/^(?:\/(?!\/)|#)/.test(value)) throw new TypeError(`${label} must be a local target`);
   return value;
@@ -54,6 +64,7 @@ function localTarget(value: string, label: string): string {
 
 export function LibraryApp({ host, initialFilter, options: mountOptions, registerControl }: LibraryAppProps): JSX.Element {
   const [works, setWorks] = useState<readonly WorkSummary[]>([]);
+  const [documentNodes, setDocumentNodes] = useState<readonly { id: string; title: string }[]>([]);
   const [filter, setFilter] = useState<LibraryFilter>(initialFilter);
   const [query, setQuery] = useState("");
   const [ready, setReady] = useState(false);
@@ -119,6 +130,8 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
         for (const space of spaces) {
           loaded.push(...(await host.library.listWorks(space.id)));
         }
+        const loadedNodes = loaded.map(({ id, title }) => ({ id, title }));
+        setDocumentNodes((current) => sameDocumentNodes(current, loadedNodes) ? current : loadedNodes);
         // Bail out on identical data: returning the current array skips the
         // commit, so a no-change refresh costs the fetch but no render.
         setWorks((current) => (sameWorks(current, loaded) ? current : loaded));
@@ -420,7 +433,6 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
     query.trim() !== "" ? ` · ${visible.length} shown` : ""
   }`;
   const isEmptyState = visible.length === 0 && query.trim() === "";
-  const nodes = useMemo(() => works.map((work) => ({ id: work.id, title: work.title })), [works]);
   const handleChanged = useCallback(
     (notice: string | null, tone?: NoticeTone) => {
       void reload(notice, tone);
@@ -597,7 +609,7 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
                   key={work.id}
                   host={host}
                   work={work}
-                  documentNodes={nodes}
+                  documentNodes={documentNodes}
                   options={options}
                   onChanged={handleChanged}
                   isSelected={work.id === activeSelectedId}
@@ -674,7 +686,7 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
               </div>
             </div>
             <div className="library-stage-preview">
-              <StagePreview key={popoverWork.id} host={host} work={popoverWork} documentNodes={nodes} options={options} />
+              <StagePreview key={popoverWork.id} host={host} work={popoverWork} documentNodes={documentNodes} options={options} />
             </div>
           </div>
         ) : null}

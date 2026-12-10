@@ -94,6 +94,18 @@ class WorkSearchTest < ActiveSupport::TestCase
     refute_includes doc.reload.search_aliases, "hidden title"
   end
 
+  test "reassigning a database alias refreshes both former and current Works" do
+    former = Document.create!(workspace: @workspace, title: "Former owner", source: "# Former owner")
+    current = Document.create!(workspace: @workspace, title: "Current owner", source: "# Current owner")
+    alias_record = DocumentAlias.create!(workspace: @workspace, work: former, alias_name: "MovableAliasNeedle")
+
+    assert_equal [former.id], WorkSearch.call("MovableAliasNeedle", workspace: @workspace).map { |result| result[:id] }
+
+    alias_record.update!(work: current)
+
+    assert_equal [current.id], WorkSearch.call("MovableAliasNeedle", workspace: @workspace).map { |result| result[:id] }
+  end
+
   test "overflow aliases exclude hidden title comments from matches and excerpts" do
     document = Document.create!(
       workspace: @workspace,
@@ -608,6 +620,26 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal document.id, mixed_result[:id]
   end
 
+  test "PostgreSQL overflow chunks preserve comment projection source offsets on save" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    document = nil
+    stub_const(WorkSearchText, :MAX_NORMALIZED_SEARCH_BYTES, 2) do
+      document = Document.create!(
+        workspace: @workspace,
+        title: "Overflow projection",
+        source: "ab<!-- removed private text -->cd"
+      )
+    end
+
+    assert_operator document.reload.search_overflow_mask.to_i & 8, :>, 0
+    result = WorkSearch.call("abcd", workspace: @workspace).sole
+    assert_equal document.id, result[:id]
+    assert_equal "content", result[:matched_in]
+    assert_includes result[:context].downcase, "abcd"
+    assert_not_includes result[:context], "private"
+  end
+
   test "SQLite overflow search streams bounded source blobs into the scanner" do
     skip unless ActiveRecord::Base.connection.adapter_name == "SQLite"
 
@@ -1057,6 +1089,25 @@ class WorkSearchTest < ActiveSupport::TestCase
       assert WorkSearchShortGrams.candidate_grams(normalized_query).all? { |gram| indexed_grams.include?(gram) },
         "expected normalized grams for #{query.inspect} in the full overflow field"
     end
+  end
+
+  test "short gram postings carry normalized adjacency across stripped combining marks" do
+    source = "a" + ("\u0301" * 12) + "b"
+    indexed_grams = nil
+
+    stub_const(WorkSearchText, :NORMALIZATION_CHUNK_BYTES, 4) do
+      WorkSearchShortGrams.each_field(
+        { "search_content" => "" },
+        full_overflow_fields: { "search_content" => source }
+      ) do |_field, grams, overflow|
+        indexed_grams = grams
+        assert_not overflow
+      end
+    end
+
+    assert_equal "ab", WorkSearchText.normalize(source)
+    required_grams = WorkSearchShortGrams.candidate_grams("ab")
+    assert required_grams.all? { |gram| indexed_grams.include?(gram) }
   end
 
   test "overflow search narrows to full-field gram candidates and refreshes changed tails" do

@@ -11,6 +11,12 @@ class Work < ApplicationRecord
   MAX_LINEAGE_PREVIEW_MARKDOWN_BYTES = 8 * 1024
   MAX_READER_PREVIEW_BYTES = 256 * 1024
 
+  def self.authorize_derived_metadata_writer!
+    return unless connection.adapter_name == "PostgreSQL"
+
+    connection.select_value("SELECT set_config('elef.derived_metadata_writer', '1', true)")
+  end
+
   belongs_to :workspace
   belongs_to :latest_checkpoint, class_name: "WorkRevision", optional: true
   belongs_to :published_release, class_name: "PresentationRelease", optional: true
@@ -28,6 +34,7 @@ class Work < ApplicationRecord
   before_validation :derive_title, if: -> { title.blank? }
   before_validation :ensure_workspace
   before_validation :ensure_created_at
+  before_save :authorize_derived_metadata_writer
   before_save :record_document_alias, if: :persisted_document_title_changed?
   before_save :materialize_preview_metadata, if: :preview_source_changed?
   before_save :materialize_search_fields, if: :search_source_changed?
@@ -278,6 +285,7 @@ class Work < ApplicationRecord
       end
 
       updated = Work.transaction do
+        self.class.authorize_derived_metadata_writer!
         count = Work.where(
           id: id,
           source: expected_source,
@@ -389,6 +397,10 @@ class Work < ApplicationRecord
   end
 
   private
+
+  def authorize_derived_metadata_writer
+    self.class.authorize_derived_metadata_writer!
+  end
 
   def style_overrides
     @style_overrides ||= begin
@@ -650,7 +662,7 @@ class Work < ApplicationRecord
         work_id: id,
         lock_version: lock_version,
         overflow_mask: self[:search_overflow_mask],
-        source: @materialized_search_content || source,
+        source: source,
         headings: self[:search_headings_raw]
       )
     else

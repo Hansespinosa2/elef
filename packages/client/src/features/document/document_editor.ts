@@ -12,7 +12,7 @@ import { applyVisualAssistInsert, type AssistInsertEdit } from "../../session/pr
 import { fragmentedTableSourceOffset, tableGridForBlock, tableRelativeForVisible, tableSourceOffset, tableVisibleForSource } from "../../session/table_motion.js"
 import { activeDisplayMathForNodes, mathEndPlacement, mathMatchForSpan } from "../../session/projection_math.js"
 import { markStage } from "../../session/stage_marks.js"
-import { expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
+import { canSkipCommentProjectionForPlainTextChange, expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../../session/projection_range.js"
 import { wrapMarkdownText } from "../../session/markdown_wrap.js"
 import { paintProjectionSelections } from "../../session/projection_selections.js"
 import { appendPageFragment } from "./page_fragments.js"
@@ -81,6 +81,7 @@ export interface DocumentEditorMap {
 
 export interface DocumentEditorSeam {
   value: string
+  readRange?(from: number, to: number): string
   selectionStart: number
   selectionEnd: number
   selectionHead: number
@@ -97,6 +98,21 @@ export interface DocumentEditorSeam {
   setSelectionRange(anchor: number, head?: number): void
   handleVimKey(event: DocumentProjectionKeyEvent): boolean
   runKeymap(event: DocumentProjectionKeyEvent): boolean
+}
+
+function readEditorRange(editor: DocumentEditorSeam, from: number, to: number): string {
+  return editor.readRange?.(from, to) ?? editor.value.slice(from, to)
+}
+
+function preserveEditorProjectionEdit(
+  editor: DocumentEditorSeam,
+  blockSource: string,
+  blockStart: number,
+  edit: { from: number; to: number; insert: string },
+): { from: number; to: number; insert: string; insertedLength?: number } {
+  const localEdit = { ...edit, from: edit.from - blockStart, to: edit.to - blockStart }
+  if (canSkipCommentProjectionForPlainTextChange(blockSource, localEdit)) return edit
+  return preserveProjectionComments(editor.value, edit)
 }
 
 export interface DocumentProjectionEvent {
@@ -637,7 +653,7 @@ export class DocumentEditor {
     // line maps exactly. Unpaired spans decline to legacy.
     const activeDisplay = activeDisplayMathForNodes(selection.anchorNode, selection.focusNode)
     if (activeDisplay) {
-      const displaySlice = editor.value.slice(region.content_range.start, region.content_range.end)
+      const displaySlice = readEditorRange(editor, region.content_range.start, region.content_range.end)
       const displayMatch = mathMatchForSpan(this.blockFragments(blockId), displaySlice, activeDisplay)
       const anchorRaw = displayMatch ? this.deps.visibleOffsetAtPoint(activeDisplay, selection.anchorNode, selection.anchorOffset) : null
       const focusRaw = displayMatch ? this.deps.visibleOffsetAtPoint(activeDisplay, selection.focusNode, selection.focusOffset) : null
@@ -655,7 +671,12 @@ export class DocumentEditor {
       if (!displayEdit || displayEdit.fromVisible < 0 || displayEdit.toVisible > spanLength) return
       const displayFrom = region.content_range.start + displayMatch.start + displayEdit.fromVisible
       const displayTo = region.content_range.start + displayMatch.start + displayEdit.toVisible
-      const safeEdit = preserveProjectionComments(editor.value, { from: displayFrom, to: displayTo, insert: displayEdit.insert })
+      const safeEdit = preserveEditorProjectionEdit(
+        editor,
+        displaySlice,
+        region.content_range.start,
+        { from: displayFrom, to: displayTo, insert: displayEdit.insert },
+      )
       this.shiftMapAfterEdit(safeEdit.from, safeEdit.to, safeEdit.insert.length, blockId)
       editor.replaceRange(safeEdit.insert, safeEdit.from, safeEdit.to)
       this.suppressProjectionInput = true
@@ -674,7 +695,7 @@ export class DocumentEditor {
       kind: region.kind ?? "paragraph"
     }, visibleText)
     if (!edit) return
-    const slice = editor.value.slice(region.content_range.start, region.content_range.end)
+    const slice = readEditorRange(editor, region.content_range.start, region.content_range.end)
     // The precise path is an optimization over a correct legacy: it runs
     // only when the DOM and the source model agree on the block's
     // visible text modulo whitespace the DOM never rendered (trimmed
@@ -702,7 +723,7 @@ export class DocumentEditor {
     markStage("key-align-end")
     const from = region.content_range.start + mappedFrom
     const to = region.content_range.start + mappedTo
-    const safeEdit = preserveProjectionComments(editor.value, { from, to, insert: edit.insert })
+    const safeEdit = preserveEditorProjectionEdit(editor, slice, region.content_range.start, { from, to, insert: edit.insert })
     markStage("key-renderinline-start")
     if (region.kind !== "code") this.blockFragments(blockId).forEach((fragment) => this.deps.renderInlineMath(fragment))
     markStage("key-renderinline-end")

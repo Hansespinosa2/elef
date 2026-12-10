@@ -106,12 +106,17 @@ rolling web release without revisiting migrations that materialize derived
 Work metadata. The large-library search migration rebuilds search, preview,
 and backlink data while all older web and job processes are stopped from
 accepting writes. PostgreSQL holds a write lock through the backfill
-transaction; that lock does not protect writes made by an older process after
-the migration commits. Deploy the indexed application before allowing writes
-again. An application-only rollback to a version that does not maintain these
-projections requires a quiesced rebuild before returning to the indexed
-version. Follow the [backup and recovery procedure](#backups-and-recovery)
-before this migration; copies must be kept off the Mac mini.
+transaction and installs a database guard before releasing the lock. Current
+Rails writes mark their transaction; old app versions cannot update Work source,
+title, kind, workspace, or aliases after the migration, so those writes fail
+instead of leaving stale derived metadata. Keep all old web and job writers
+stopped until the migration completes and callback-capable workers serve traffic;
+the guard is a last line of defense, not a maintenance mode. Do not resume
+writes from an older app version. An application-only rollback to a version
+that does not maintain these projections requires a quiesced rebuild before
+returning to the indexed version. Follow the [backup and recovery
+procedure](#backups-and-recovery) before this migration; copies must be kept
+off the Mac mini.
 
 If an application-only rollback allowed old processes to write Works, stop all
 web and job writers again after restoring the indexed application version. Run

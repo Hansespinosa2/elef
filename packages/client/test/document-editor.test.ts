@@ -8,7 +8,7 @@ import {
 } from "../src/features/document/document_editor.js";
 
 function mountDocument(mode = "visual") {
-  const { document } = parseHTML(
+  const { document, Node: DomNode } = parseHTML(
     `<div id="host" data-editor-mode="${mode}"><div id="projection">` +
       `<div class="document-editor-block" data-editor-block-id="b1">One</div>` +
       `<div class="document-editor-block" data-editor-block-id="b2">Two</div>` +
@@ -23,7 +23,7 @@ function mountDocument(mode = "visual") {
     },
   } as unknown as DocumentEditorDeps;
   const editor = new DocumentEditor({ element: host, projection, deps });
-  return { editor, host, projection, calls };
+  return { editor, host, projection, calls, Node: DomNode };
 }
 
 function withActiveElement(activeElement: unknown, run: () => void) {
@@ -264,6 +264,65 @@ test("document cross-block beforeinput replaces visible text while retaining hid
   } finally {
     if (previous) Object.defineProperty(globalThis, "window", previous);
     else delete (globalThis as Record<string, unknown>).window;
+  }
+});
+
+test("ordinary visual typing reads only the active source range", () => {
+  const { editor, host, projection, Node: DomNode } = mountDocument();
+  editor.deps.renderInlineMath = () => {};
+  projection.replaceChildren();
+  const block = projection.ownerDocument.createElement("div");
+  block.dataset.editorBlockId = "active";
+  block.textContent = "This is ordinary editable text.";
+  projection.append(block);
+  Object.defineProperty(block, "contentEditable", { value: "true" });
+  const source = block.textContent ?? "";
+  const offset = source.indexOf(" editable");
+  let rangeReads = 0;
+  let writes = 0;
+  editor.readyEditor = {
+    get value(): string { throw new Error("visual typing must not serialize the entire document"); },
+    readRange(from: number, to: number) {
+      rangeReads += 1;
+      assert.deepEqual([from, to], [0, source.length]);
+      return source.slice(from, to);
+    },
+    replaceRange(insert: string, from: number, to: number) {
+      writes += 1;
+      assert.deepEqual([insert, from, to], ["X", offset, offset]);
+    },
+  } as unknown as NonNullable<typeof editor.editorController>;
+  editor.map = { editable_regions: [
+    { id: "active-region", block_id: "active", kind: "paragraph", editable: true, content_range: { start: 0, end: source.length } },
+  ] };
+  editor.blockFragments = () => [block];
+  editor.combinedBlockForId = () => block;
+  editor.visibleOffsetInBlockGroup = (_element, _node, visibleOffset) => visibleOffset;
+
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const previousNode = Object.getOwnPropertyDescriptor(globalThis, "Node");
+  Object.defineProperty(globalThis, "Node", { configurable: true, value: DomNode });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { getSelection: () => ({
+    isCollapsed: true,
+    anchorNode: block.firstChild,
+    anchorOffset: offset,
+    focusNode: block.firstChild,
+    focusOffset: offset,
+  }) } });
+  try {
+    withActiveElement(block, () => editor.projectionBeforeinput({
+      target: block,
+      inputType: "insertText",
+      data: "X",
+      preventDefault() {},
+    }));
+    assert.equal(rangeReads, 1);
+    assert.equal(writes, 1);
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+    if (previousNode) Object.defineProperty(globalThis, "Node", previousNode);
+    else delete (globalThis as Record<string, unknown>).Node;
   }
 });
 

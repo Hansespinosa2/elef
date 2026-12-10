@@ -559,6 +559,7 @@ function hasUnclosedFenceBefore(state: EditorState, lineNumber: number): boolean
     prefixStartLine += 1
   }
   const prefixStart = state.doc.line(prefixStartLine).from
+  if (prefixEnd - prefixStart > MAX_LIVE_PREVIEW_MARKUP_SCAN_CHARS) return true
   const prefix = projectMarkdownComments(state.doc.sliceString(prefixStart, prefixEnd)).text
   const lines = prefix.split(/\r\n|\r|\n/)
   for (let index = lines.length - 1; index >= 0; index -= 1) {
