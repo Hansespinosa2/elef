@@ -187,7 +187,8 @@ function afterProjectionEngineKey(
       head = adjusted
     }
   }
-  const changedOrderedList = editor.orderedListMoveHistoryVersion !== undefined &&
+  const changedOrderedList = editor.value !== valueBefore &&
+    editor.orderedListMoveHistoryVersion !== undefined &&
     editor.orderedListMoveHistoryVersion > historyVersionBefore
   if (changedOrderedList) {
     const pending: NonNullable<ProjectionKeyHost["pendingCaretRestore"]> = {

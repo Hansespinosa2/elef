@@ -477,6 +477,39 @@ test("handled shortcuts preventDefault and follow with the caret", () => {
   assert.deepEqual(host.dispatched, []);
 });
 
+test("an unchanged ordered-list move keeps projection focus and restores the ordinary caret", () => {
+  const editor = stubEditor({
+    value: "1. A\n2. A",
+    selectionStart: 3,
+    selectionEnd: 3,
+    selectionHead: 3,
+    hasOrderedListMoveContext: () => true,
+  });
+  const mutable = editor as unknown as {
+    selectionStart: number;
+    selectionEnd: number;
+    selectionHead: number;
+    orderedListMoveHistoryVersion: number;
+  };
+  editor.runKeymap = () => {
+    mutable.selectionStart = 8;
+    mutable.selectionEnd = 8;
+    mutable.selectionHead = 8;
+    mutable.orderedListMoveHistoryVersion += 1;
+    return true;
+  };
+  const host = stubHost(editor);
+  let refreshes = 0;
+  host.refreshProjectionPreviewNow = () => { refreshes += 1; };
+
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
+
+  assert.deepEqual(host.restored, [[8, "b1"]]);
+  assert.deepEqual(host.dispatched, []);
+  assert.equal(host.pendingCaretRestore, null);
+  assert.equal(refreshes, 0);
+});
+
 test("a source-changing ordered-list move releases projection focus before requesting refresh", () => {
   const editor = stubEditor({
     value: "1. Alpha\n2. Bravo",
