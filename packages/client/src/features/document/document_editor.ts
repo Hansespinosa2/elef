@@ -229,7 +229,7 @@ export class DocumentEditor extends ProjectionEditorCore {
   vimCaretRefreshHandler: (() => void) | undefined
   hasPresentationProjection: boolean | undefined
   pendingProjectionFrame: number | undefined
-  pendingCaretRestoreFrame: number | undefined = undefined
+  pendingCaretRestoreFrame: { handle: number; pending: PendingProjectionCaretRestore } | undefined = undefined
   pendingProjectionEdits: Map<string, DocumentProjectionEdit> | undefined
   pendingCaretRestore: PendingProjectionCaretRestore | null | undefined
   suppressProjectionInput = false
@@ -1018,7 +1018,13 @@ export class DocumentEditor extends ProjectionEditorCore {
     this.pendingCaretRestore = null
     if (!projectionCaretRestoreFocusMatches(pending, this.element.ownerDocument?.activeElement ?? null)) return
     this.cancelPendingCaretRestoreFrame()
-    this.pendingCaretRestoreFrame = requestAnimationFrame(() => {
+    const frame: { handle: number; pending: PendingProjectionCaretRestore } = { handle: 0, pending }
+    this.pendingCaretRestoreFrame = frame
+    frame.handle = requestAnimationFrame(() => {
+      if (this.pendingCaretRestoreFrame !== frame) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
       this.pendingCaretRestoreFrame = undefined
       if (pending.expectedSourceValue !== undefined && this.editorController?.value !== pending.expectedSourceValue) {
         disposeProjectionCaretRestoreFocusTracking(pending)
@@ -1033,7 +1039,10 @@ export class DocumentEditor extends ProjectionEditorCore {
   }
 
   cancelPendingCaretRestoreFrame(): void {
-    if (this.pendingCaretRestoreFrame !== undefined) cancelAnimationFrame(this.pendingCaretRestoreFrame)
+    const frame = this.pendingCaretRestoreFrame
+    if (!frame) return
+    cancelAnimationFrame(frame.handle)
+    disposeProjectionCaretRestoreFocusTracking(frame.pending)
     this.pendingCaretRestoreFrame = undefined
   }
 

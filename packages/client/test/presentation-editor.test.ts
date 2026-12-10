@@ -8,6 +8,7 @@ import {
   PresentationEditor,
   type PresentationEditorHost,
 } from "../src/features/presentation/editor.js";
+import { observeProjectionCaretRestoreFocus } from "../src/session/projection_keys.js";
 
 // The assist-insert patch reads Node.TEXT_NODE (linkedom provides nodeType
 // values but no global Node).
@@ -889,15 +890,24 @@ test("presentation editor cancels a queued caret restore on destroy", () => {
   const { mount } = syncFixture();
   const callbacks: Array<() => void> = [];
   const canceled: number[] = [];
+  const focusListeners = new Set<EventListenerOrEventListenerObject>();
+  const focusDocument = {
+    addEventListener(_type: string, listener: EventListenerOrEventListenerObject) { focusListeners.add(listener); },
+    removeEventListener(_type: string, listener: EventListenerOrEventListenerObject) { focusListeners.delete(listener); },
+  };
   mount.editor.scheduleFrame = (callback) => { callbacks.push(callback); return callbacks.length; };
   mount.editor.cancelFrame = (handle) => { canceled.push(handle); };
-  mount.editor.pendingCaretRestore = { sourceOffset: 2, preferredBlockId: "b1" };
+  const pending = { sourceOffset: 2, preferredBlockId: "b1" };
+  observeProjectionCaretRestoreFocus(pending, focusDocument);
+  mount.editor.pendingCaretRestore = pending;
 
   mount.editor.restorePendingCaret();
+  assert.equal(focusListeners.size, 1);
   mount.destroy();
 
   assert.equal(callbacks.length, 1);
   assert.deepEqual(canceled, [1]);
+  assert.equal(focusListeners.size, 0);
 });
 
 test("a native visual range consumes Alt movement instead of moving a presentation block", () => {

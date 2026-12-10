@@ -86,6 +86,8 @@ export interface ProjectionKeyEditor {
   readonly selectionHead: number
   readonly selectionRangeCount: number
   readonly selectionRanges?: Array<{ anchor: number; head: number }>
+  readonly undoDepth?: number
+  readonly redoDepth?: number
   readonly vimEnabled: boolean
   readonly insertMode: boolean
   readonly projectionPanelFocused?: boolean
@@ -137,25 +139,28 @@ function projectionHistoryAction(event: ProjectionKeyEventLike): "undo" | "redo"
 
 function releasesProjectionForListHistory(
   host: ProjectionKeyHost,
+  editor: ProjectionKeyEditor,
   before: string,
   after: string,
   listMove: boolean,
   action: "undo" | "redo" | null
 ): boolean {
   if (before === after) return false
-  const history = orderedListMoveHistory.get(host) ?? []
+  let history = orderedListMoveHistory.get(host) ?? []
+  let changedOrderedList = false
   if (listMove) {
     const activeHistory = history.filter((entry) => entry.phase === "applied")
     activeHistory.push({ before, after, phase: "applied" })
-    orderedListMoveHistory.set(host, activeHistory.slice(-4))
-    return true
+    history = activeHistory
+    changedOrderedList = true
   }
-  if (action === "undo") {
+  else if (action === "undo") {
     for (let index = history.length - 1; index >= 0; index--) {
       const entry = history[index]
       if (entry?.phase === "applied" && entry.after === before && entry.before === after) {
         entry.phase = "undone"
-        return true
+        changedOrderedList = true
+        break
       }
     }
   } else if (action === "redo") {
@@ -163,11 +168,25 @@ function releasesProjectionForListHistory(
       const entry = history[index]
       if (entry?.phase === "undone" && entry.before === before && entry.after === after) {
         entry.phase = "applied"
-        return true
+        changedOrderedList = true
+        break
       }
     }
   }
-  return false
+  const active = history.filter((entry) => entry.phase === "applied")
+  const undone = history.filter((entry) => entry.phase === "undone")
+  const undoDepth = editor.undoDepth ?? active.length
+  const redoDepth = editor.redoDepth ?? undone.length
+  const withinDepth = (entries: OrderedListMoveHistoryEntry[], depth: number) => {
+    if (!Number.isFinite(depth)) return entries
+    const count = Math.max(0, Math.floor(depth))
+    return count === 0 ? [] : entries.slice(-count)
+  }
+  const retained = new Set([...withinDepth(active, undoDepth), ...withinDepth(undone, redoDepth)])
+  history = history.filter((entry) => retained.has(entry))
+  if (history.length) orderedListMoveHistory.set(host, history)
+  else orderedListMoveHistory.delete(host)
+  return changedOrderedList
 }
 
 // Ctrl/Command-C must reach the browser even when the Vim layer would
@@ -235,7 +254,7 @@ function afterProjectionEngineKey(
     }
   }
   const changedOrderedList = releasesProjectionForListHistory(
-    host, valueBefore, editor.value, releaseProjectionFocusForListMove, historyAction
+    host, editor, valueBefore, editor.value, releaseProjectionFocusForListMove, historyAction
   )
   if (changedOrderedList) {
     const pending: NonNullable<ProjectionKeyHost["pendingCaretRestore"]> = {

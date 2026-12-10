@@ -6,6 +6,7 @@ import {
   DocumentEditor,
   type DocumentEditorDeps,
 } from "../src/features/document/document_editor.js";
+import { observeProjectionCaretRestoreFocus } from "../src/session/projection_keys.js";
 
 function mountDocument(mode = "visual") {
   const { document } = parseHTML(
@@ -546,6 +547,11 @@ test("document editor cancels a queued caret restore on disconnect", () => {
   const { editor, host } = mountDocument();
   const callbacks: FrameRequestCallback[] = [];
   const canceled: number[] = [];
+  const focusListeners = new Set<EventListenerOrEventListenerObject>();
+  const focusDocument = {
+    addEventListener(_type: string, listener: EventListenerOrEventListenerObject) { focusListeners.add(listener); },
+    removeEventListener(_type: string, listener: EventListenerOrEventListenerObject) { focusListeners.delete(listener); },
+  };
   const previous = {
     requestAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame"),
     cancelAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame"),
@@ -564,11 +570,15 @@ test("document editor cancels a queued caret restore on disconnect", () => {
   Object.defineProperty(globalThis, "window", { configurable: true, value: { removeEventListener() {} } });
   try {
     editor.readyEditor = { value: "source" } as unknown as NonNullable<typeof editor.editorController>;
-    editor.pendingCaretRestore = { sourceOffset: 2, preferredBlockId: "b1" };
+    const pending = { sourceOffset: 2, preferredBlockId: "b1" };
+    observeProjectionCaretRestoreFocus(pending, focusDocument);
+    editor.pendingCaretRestore = pending;
     editor.restoreProjectionCaret();
+    assert.equal(focusListeners.size, 1);
     editor.disconnect();
     assert.equal(callbacks.length, 1);
     assert.deepEqual(canceled, [1]);
+    assert.equal(focusListeners.size, 0);
   } finally {
     for (const [key, descriptor] of Object.entries(previous)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);

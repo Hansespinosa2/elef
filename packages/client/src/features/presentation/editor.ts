@@ -259,7 +259,10 @@ export class PresentationEditor extends ProjectionEditorCore {
   operationPending: boolean
   updatingSource: boolean
   pendingProjectionFrame: number | undefined
-  pendingCaretRestoreFrame: number | undefined = undefined
+  pendingCaretRestoreFrame: {
+    handle: number | undefined
+    pending: PendingProjectionCaretRestore & { relativeOffset?: number }
+  } | undefined = undefined
   pendingProjectionEdits: Map<string, ProjectionEdit> | undefined
   activeProjectionBlock: Element | null | undefined
   lastProjectionCaret: { blockId: string; visibleOffset: number } | undefined
@@ -1447,7 +1450,16 @@ export class PresentationEditor extends ProjectionEditorCore {
       sourceOffset = region.content_range.start + Math.max(0, Math.min(pending.relativeOffset, length))
     }
     this.cancelPendingCaretRestoreFrame()
-    this.pendingCaretRestoreFrame = this.scheduleFrame(() => {
+    const frame: {
+      handle: number | undefined
+      pending: PendingProjectionCaretRestore & { relativeOffset?: number }
+    } = { handle: undefined, pending }
+    this.pendingCaretRestoreFrame = frame
+    frame.handle = this.scheduleFrame(() => {
+      if (this.pendingCaretRestoreFrame !== frame) {
+        disposeProjectionCaretRestoreFocusTracking(pending)
+        return
+      }
       this.pendingCaretRestoreFrame = undefined
       if (pending.expectedSourceValue !== undefined && this.sourceValue() !== pending.expectedSourceValue) {
         disposeProjectionCaretRestoreFocusTracking(pending)
@@ -1462,7 +1474,10 @@ export class PresentationEditor extends ProjectionEditorCore {
   }
 
   cancelPendingCaretRestoreFrame(): void {
-    if (this.pendingCaretRestoreFrame !== undefined) this.cancelFrame(this.pendingCaretRestoreFrame)
+    const frame = this.pendingCaretRestoreFrame
+    if (!frame) return
+    if (frame.handle !== undefined) this.cancelFrame(frame.handle)
+    disposeProjectionCaretRestoreFocusTracking(frame.pending)
     this.pendingCaretRestoreFrame = undefined
   }
 

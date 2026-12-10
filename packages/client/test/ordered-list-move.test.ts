@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { history, undo } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
-import { syntaxTree } from "@codemirror/language"
+import { Language, syntaxTree } from "@codemirror/language"
 import { EditorSelection, EditorState } from "@codemirror/state"
 import type { Transaction } from "@codemirror/state"
 import { renderMarkdownBlock } from "@elef/renderer/projection"
@@ -22,6 +22,30 @@ function editor(doc: string, anchor: number, head = anchor) {
   return EditorState.create({ doc, selection: { anchor, head }, extensions: [markdownSupport, history()] })
 }
 
+function partiallyParsedEditor(doc: string, anchor: number, parsedLength: number) {
+  const completeState = editor(doc, anchor)
+  const completeTree = syntaxTree(completeState)
+  const treeConstructor = completeTree.constructor as unknown as new (
+    type: typeof completeTree.type,
+    children: unknown[],
+    positions: number[],
+    length: number
+  ) => typeof completeTree
+  const paragraph = new treeConstructor(completeTree.resolve(anchor, 1).type, [], [], parsedLength)
+  const partialTree = new treeConstructor(completeTree.type, [paragraph], [0], parsedLength)
+  const parser = {
+    startParse: () => ({
+      parsedPos: parsedLength,
+      stoppedAt: null,
+      stopAt() {},
+      advance: () => partialTree
+    }),
+    parse: () => partialTree
+  } as unknown as ConstructorParameters<typeof Language>[1]
+  const partialLanguage = new Language(markdownSupport.language.data, parser)
+  return EditorState.create({ doc, selection: EditorSelection.cursor(anchor), extensions: [partialLanguage.extension] })
+}
+
 test("moving an ordered item changes its source marker and keeps the caret and undo", () => {
   const original = editor("1. Alpha\n2. Bravo\n3. Charlie", 14)
   const move = moveOrderedListItems(original, 1)
@@ -32,6 +56,15 @@ test("moving an ordered item changes its source marker and keeps the caret and u
   assert.equal(undo({ state, dispatch(tr) { state = tr.state } }), true)
   assert.equal(state.doc.toString(), original.doc.toString())
   assert.equal(state.selection.main.head, 14)
+})
+
+test("moving an ordered item does not remap offsets inside unchanged later item bodies", () => {
+  const doc = "1. Alpha\n2. Bravo\n3. Charlie"
+  const state = editor(doc, doc.indexOf("Alpha"))
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  const offset = doc.indexOf("Charlie") + 3
+  assert.equal(move.changes.mapPos(offset), move.newDoc.toString().indexOf("Charlie") + 3)
 })
 
 test("typing immediately after a list move undoes separately from the move", () => {
@@ -425,6 +458,16 @@ test("quoted fenced code keeps its rendered payload when the list marker width c
   assert.equal(nestedMove.docChanged, true)
   assert.equal(code(nestedFence), "  foo\n")
   assert.equal(code(nestedMove.newDoc.toString()), code(nestedFence))
+
+  const returned = moveOrderedListItems(nestedMove.state, -1)
+  assert.ok(returned)
+  assert.equal(returned.newDoc.toString(), "9. First\n   >  ```\n       >\tfoo\n   > ```\n10. Second")
+  assert.equal(code(returned.newDoc.toString()), "  foo\n")
+})
+
+test("quote-only separator lines outside lists reach the normal line mover without recursion", () => {
+  const doc = "> Before\n>\n>\n> After"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("\n") + 1), 1), null)
 })
 
 test("tabs contributing to fenced-code indentation do not change the rendered payload", () => {
@@ -440,6 +483,20 @@ test("moving a list near the start of a large document uses the parsed list", ()
   const trailing = "\n\n" + "Some paragraph content.\n\n".repeat(30000)
   const state = editor("1. Alpha\n2. Bravo" + trailing, 3)
   assert.equal(moveOrderedListItems(state, 1)?.newDoc.toString(), "1. Bravo\n2. Alpha" + trailing)
+})
+
+test("an available partial paragraph tree leaves safe line moves to the default keymap", () => {
+  const doc = "Current paragraph\nNeighbor paragraph\n\n" + "Unparsed paragraph.\n\n".repeat(300)
+  const anchor = doc.indexOf("Current") + 2
+  const neighborEnd = doc.indexOf("\n", doc.indexOf("Neighbor")) + 1
+  const confirmed = partiallyParsedEditor(doc, anchor, neighborEnd)
+  assert.ok(syntaxTree(confirmed).length < doc.length)
+  assert.equal(moveOrderedListItems(confirmed, 1), null)
+
+  const uncertain = partiallyParsedEditor(doc, anchor, doc.indexOf("\n"))
+  const consumed = moveOrderedListItems(uncertain, 1)
+  assert.ok(consumed)
+  assert.equal(consumed.docChanged, false)
 })
 
 test("reordering preserves a standalone paragraph after a list item heading", () => {

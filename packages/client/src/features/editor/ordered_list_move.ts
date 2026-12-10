@@ -46,12 +46,40 @@ function orderedItemAtNestedPrefix(
 function parsedTree(state: EditorState, position: number): MarkdownTree | null {
   const parsed = syntaxTree(state)
   const target = Math.min(state.doc.length, position + 2048)
-  return parsed.length >= target ? parsed : ensureSyntaxTree(state, target)
+  return parsed.length >= target ? parsed : ensureSyntaxTree(state, target) ?? parsed
+}
+
+function parsedParagraphAt(tree: MarkdownTree, position: number): boolean {
+  for (let node: MarkdownNode | null = tree.resolve(position, 1); node; node = node.parent) {
+    if (node.name === "Paragraph") return true
+    if (node.name === "ListItem" || node.name === "FencedCode" || node.name === "CodeBlock") return false
+  }
+  return false
+}
+
+function confirmedPlainParagraphMove(
+  state: EditorState,
+  tree: MarkdownTree,
+  from: number,
+  to: number,
+  direction: -1 | 1
+): boolean {
+  if (from !== to) return false
+  const line = state.doc.lineAt(from)
+  const neighborNumber = line.number + direction
+  if (neighborNumber < 1 || neighborNumber > state.doc.lines) return false
+  const neighbor = state.doc.line(neighborNumber)
+  if (Math.max(line.to, neighbor.to) > tree.length) return false
+  return parsedParagraphAt(tree, line.from) && parsedParagraphAt(tree, neighbor.from)
+}
+
+function isBlankSeparatorLine(text: string): boolean {
+  return /^(?:[ \t]*>)*[ \t]*$/.test(text)
 }
 
 function orderedListItemAt(state: EditorState, tree: MarkdownTree, position: number, side: -1 | 1): ItemLookup {
   const line = state.doc.lineAt(position)
-  if (/^(?:[ \t]*>)*[ \t]*$/.test(line.text)) {
+  if (isBlankSeparatorLine(line.text)) {
     // Whitespace-only lines still belong to fenced/indented code in a list.
     // Consume the shortcut there so CodeMirror's raw line mover cannot pull
     // the blank payload line across the code fence. Outside list code these
@@ -90,9 +118,9 @@ function orderedListItemAt(state: EditorState, tree: MarkdownTree, position: num
 
 function blankLineBetweenItems(state: EditorState, tree: MarkdownTree, line: { from: number; to: number; number: number }): boolean {
   let previous = line.number > 1 ? state.doc.line(line.number - 1) : null
-  while (previous && !previous.text.trim()) previous = previous.number > 1 ? state.doc.line(previous.number - 1) : null
+  while (previous && isBlankSeparatorLine(previous.text)) previous = previous.number > 1 ? state.doc.line(previous.number - 1) : null
   let next = line.number < state.doc.lines ? state.doc.line(line.number + 1) : null
-  while (next && !next.text.trim()) next = next.number < state.doc.lines ? state.doc.line(next.number + 1) : null
+  while (next && isBlankSeparatorLine(next.text)) next = next.number < state.doc.lines ? state.doc.line(next.number + 1) : null
   if (!previous || !next) return false
   const previousLists = orderedListsContaining(tree, previous.to, -1)
   const nextLists = orderedListsContaining(tree, next.from, 1)
@@ -206,6 +234,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   // Without enough syntax to identify the item and its neighbor, a raw
   // line move could separate a marker from its continuation.
   if (!tree) return state.facet(language) ? state.update() : null
+  if (tree.length < to) return state.facet(language) ? state.update() : null
 
   // Keep nested code and unordered items from falling through to an enclosing ordered item.
   const forward = orderedListItemAt(state, tree, from, 1)
@@ -222,9 +251,13 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     return state.update()
   }
   if (!first || !last || first.parent?.from !== last.parent?.from || first.parent?.to !== last.parent?.to) {
-    return overlapsOrderedList || firstLookup.kind === "blocked" && firstLookup.consume || lastLookup.kind === "blocked" && lastLookup.consume
-      ? state.update()
-      : null
+    const consumedContext = overlapsOrderedList || firstLookup.kind === "blocked" && firstLookup.consume ||
+      lastLookup.kind === "blocked" && lastLookup.consume
+    if (consumedContext) return state.update()
+    if (!first && !last && tree.length < state.doc.length) {
+      return confirmedPlainParagraphMove(state, tree, from, to, direction) ? null : state.update()
+    }
+    return null
   }
 
   const list = first.parent
@@ -406,6 +439,17 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
             const node = tree.resolve(line.from + end, end === line.length ? -1 : 1)
             const code = enclosingCode(node)
             if (code) {
+              const isFenceMarkerLine = code.name === "FencedCode" &&
+                [...code.getChildren("CodeMark")].some(mark => state.doc.lineAt(mark.from).number === line.number)
+              const hasQuotedTabContent = code.name === "FencedCode" && !isFenceMarkerLine &&
+                blockquoteDepthInsideItem(code, entry.item) > 0 &&
+                line.text.indexOf("\t", line.text.lastIndexOf(">")) >= 0
+              // A quoted fence content line can use its tab's absolute
+              // column as rendered code indentation. When shrinking a
+              // marker, leave that literal prefix in place; adjusting it
+              // from the opening fence's width loses rendered spaces on a
+              // move back across the marker-width boundary.
+              if (newStart < oldStart && hasQuotedTabContent) continue
               const replacement = codeIndentReplacement(
                 state, code, line, quoteEnd, end, quoteDepth, prefixWidth, oldStart, newStart
               )
@@ -475,7 +519,8 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     if (numberedMarker !== state.doc.sliceString(slot.marker.from, slot.marker.to)) {
       changes.push({ from: slot.marker.from, to: slot.marker.to, insert: numberedMarker })
     }
-    changes.push({ from: slot.marker.to, to: slot.end, insert })
+    const slotBody = state.doc.sliceString(slot.marker.to, slot.end)
+    if (insert.toString() !== slotBody) changes.push({ from: slot.marker.to, to: slot.end, insert })
     shift += markerDelta + insert.length - (slot.end - slot.marker.to)
 
     if (!siblingItem(slot.item, 1)) {
@@ -525,6 +570,14 @@ function enclosingCode(node: MarkdownNode): MarkdownNode | null {
     if (current.name === "FencedCode" || current.name === "CodeBlock") return current
   }
   return null
+}
+
+function blockquoteDepthInsideItem(node: MarkdownNode, item: MarkdownNode): number {
+  let depth = 0
+  for (let parent = node.parent; parent && parent !== item; parent = parent.parent) {
+    if (parent.name === "Blockquote") depth++
+  }
+  return depth
 }
 
 function indentationPayload(text: string, startColumn: number, consumedColumn: number): string {

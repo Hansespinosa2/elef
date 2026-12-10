@@ -1,5 +1,6 @@
 /// <reference path="./vendor.d.ts" />
 import { createDocumentState } from "./document_state.js"
+import { redoDepth, undoDepth } from "@codemirror/commands"
 import { Compartment, EditorState } from "@codemirror/state"
 import type { ChangeSet, Extension } from "@codemirror/state"
 import { EditorView, panels, runScopeHandlers } from "@codemirror/view"
@@ -645,6 +646,14 @@ export class EditorEngine {
 
   get selectionRangeCount(): number {
     return this.view.state.selection.ranges.length
+  }
+
+  get undoDepth(): number {
+    return this.destroyed || !this.view ? 0 : undoDepth(this.view.state)
+  }
+
+  get redoDepth(): number {
+    return this.destroyed || !this.view ? 0 : redoDepth(this.view.state)
   }
 
   get selectionRanges(): Array<{ anchor: number; head: number }> {

@@ -605,6 +605,55 @@ test("undoing an ordered-list move releases projection focus for the stale previ
   assert.deepEqual(host.dispatched, ["input", "input", "input"]);
 });
 
+test("ordered-list move tracking covers every available undo and redo entry", () => {
+  const sources = ["state 0", "state 1", "state 2", "state 3", "state 4", "state 5"];
+  let step = 0;
+  let undoDepth = 0;
+  let redoDepth = 0;
+  const editor = stubEditor({
+    value: sources[0],
+    hasOrderedListMoveContext: () => true,
+  });
+  const mutable = editor as unknown as { value: string; selectionHead: number };
+  Object.defineProperties(editor, {
+    undoDepth: { get: () => undoDepth },
+    redoDepth: { get: () => redoDepth },
+  });
+  editor.runKeymap = (event) => {
+    if (event.altKey) {
+      step += 1;
+      undoDepth += 1;
+      redoDepth = 0;
+    } else if (event.key.toLowerCase() === "z" && event.metaKey && event.shiftKey) {
+      step += 1;
+      undoDepth += 1;
+      redoDepth -= 1;
+    } else if (event.key.toLowerCase() === "z" && event.metaKey) {
+      step -= 1;
+      undoDepth -= 1;
+      redoDepth += 1;
+    }
+    mutable.value = sources[step] ?? "";
+    return true;
+  };
+  const host = stubHost(editor);
+  let refreshes = 0;
+  host.refreshProjectionPreviewNow = () => { refreshes += 1; };
+
+  for (let index = 0; index < 5; index += 1) {
+    assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
+  }
+  for (let index = 0; index < 5; index += 1) {
+    assert.equal(routeProjectionKeymapKey(host, keyEvent("z", { metaKey: true }), host.block), true);
+  }
+  for (let index = 0; index < 5; index += 1) {
+    assert.equal(routeProjectionKeymapKey(host, keyEvent("z", { metaKey: true, shiftKey: true }), host.block), true);
+  }
+
+  assert.equal(refreshes, 15);
+  assert.equal(mutable.value, "state 5");
+});
+
 test("undoing ordinary typing does not release projection focus", () => {
   const editor = stubEditor({ value: "typed" });
   editor.runKeymap = () => {
