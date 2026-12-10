@@ -1,6 +1,6 @@
 import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language"
-import { isolateHistory } from "@codemirror/commands"
-import { ChangeSet, countColumn, EditorSelection, Prec } from "@codemirror/state"
+import { invertedEffects, isolateHistory } from "@codemirror/commands"
+import { ChangeSet, countColumn, EditorSelection, Prec, StateEffect } from "@codemirror/state"
 import type { EditorState, Transaction } from "@codemirror/state"
 import { keymap } from "@codemirror/view"
 import type { Command } from "@codemirror/view"
@@ -11,6 +11,29 @@ type ItemLookup = { kind: "item"; item: MarkdownNode } | { kind: "blocked"; cons
 type OrderedListMoveView = {
   state: EditorState
   dispatch(transaction: Transaction): void
+}
+
+export const orderedListMoveHistoryEffect = StateEffect.define<boolean>()
+
+export const orderedListMoveHistoryEffects = invertedEffects.of(transaction => {
+  const effect = transaction.effects.find(effect => effect.is(orderedListMoveHistoryEffect))
+  return effect ? [orderedListMoveHistoryEffect.of(!effect.value)] : []
+})
+
+export class OrderedListMoveHistory {
+  private changeVersion = 0
+
+  get version(): number {
+    return this.changeVersion
+  }
+
+  record(transactions: readonly Transaction[]): void {
+    for (const transaction of transactions) {
+      if (transaction.effects.some(effect => effect.is(orderedListMoveHistoryEffect))) {
+        this.changeVersion++
+      }
+    }
+  }
 }
 
 function siblingItem(item: MarkdownNode, direction: -1 | 1): MarkdownNode | null {
@@ -547,6 +570,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     ),
     scrollIntoView: true,
     userEvent: "move.line",
+    effects: orderedListMoveHistoryEffect.of(true),
     annotations: isolateHistory.of("full")
   })
 }

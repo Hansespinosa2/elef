@@ -1,17 +1,19 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { history, undo } from "@codemirror/commands"
+import { history, isolateHistory, redo, undo, undoDepth } from "@codemirror/commands"
 import { markdown } from "@codemirror/lang-markdown"
 import { Language, syntaxTree } from "@codemirror/language"
-import { EditorSelection, EditorState } from "@codemirror/state"
+import { Compartment, EditorSelection, EditorState } from "@codemirror/state"
 import type { Transaction } from "@codemirror/state"
 import { renderMarkdownBlock } from "@elef/renderer/projection"
-import { elefMetadata } from "../src/features/editor/engine.js"
+import { EditorEngine, elefMetadata } from "../src/features/editor/engine.js"
 import {
   hasOrderedListItemContext,
   hasOrderedListItemContextAt,
   hasOrderedListItemContextInRange,
   moveOrderedListItems,
+  orderedListMoveHistoryEffect,
+  orderedListMoveHistoryEffects,
   runOrderedListMove
 } from "../src/features/editor/ordered_list_move.js"
 import { elefMath } from "../src/features/editor/source_highlighting.js"
@@ -19,7 +21,46 @@ import { elefMath } from "../src/features/editor/source_highlighting.js"
 const markdownSupport = markdown({ extensions: [elefMetadata, elefMath] })
 
 function editor(doc: string, anchor: number, head = anchor) {
-  return EditorState.create({ doc, selection: { anchor, head }, extensions: [markdownSupport, history()] })
+  return EditorState.create({ doc, selection: { anchor, head }, extensions: [markdownSupport, history(), orderedListMoveHistoryEffects] })
+}
+
+function engineConfiguredEditor(doc: string, anchor: number): { engine: EditorEngine; state: EditorState } {
+  const engine = new EditorEngine({ querySelector: () => null, dispatchEvent() {} } as unknown as HTMLElement)
+  Object.assign(engine, {
+    panelCompartment: new Compartment(),
+    vimCompartment: new Compartment(),
+    lineNumbersCompartment: new Compartment(),
+    vimEnabled: false,
+    lineNumberMode: "off",
+    reportLivePreviewState() {},
+    mapPendingMediaRanges() {},
+    syncInput() {},
+    refreshFrontmatterRange() {},
+    syncFrontmatterVisibility() {},
+    dispatchFieldEvent() {},
+    updateMode() {},
+    syncMetadataToggle() {},
+    editingMode: "source",
+    lineSeparator: "\n",
+  })
+  engine.documentExtensions = engine.createDocumentExtensions()
+  const state = EditorState.create({
+    doc,
+    selection: EditorSelection.cursor(anchor),
+    extensions: engine.documentExtensions,
+  })
+  return { engine, state }
+}
+
+function recordEngineTransaction(engine: EditorEngine, transaction: Transaction): void {
+  engine.handleUpdate({
+    state: transaction.state,
+    transactions: [transaction],
+    changes: transaction.changes,
+    docChanged: transaction.docChanged,
+    selectionSet: transaction.selection !== undefined,
+    viewportChanged: false,
+  } as never)
 }
 
 function partiallyParsedEditor(doc: string, anchor: number, parsedLength: number) {
@@ -56,6 +97,83 @@ test("moving an ordered item changes its source marker and keeps the caret and u
   assert.equal(undo({ state, dispatch(tr) { state = tr.state } }), true)
   assert.equal(state.doc.toString(), original.doc.toString())
   assert.equal(state.selection.main.head, 14)
+})
+
+test("the shared editor tracks ordered-list history across Source and Visual undo and redo", () => {
+  const original = "1. Alpha\n2. Bravo\n3. Charlie\n4. Delta"
+  const configured = engineConfiguredEditor(original, original.indexOf("Alpha"))
+  let state = configured.state
+  const { engine } = configured
+
+  const apply = (transaction: Transaction) => {
+    state = transaction.state
+    recordEngineTransaction(engine, transaction)
+  }
+
+  for (let index = 0; index < 3; index++) {
+    const transaction = moveOrderedListItems(state, 1)
+    assert.ok(transaction)
+    assert.ok(transaction.effects.some(effect => effect.is(orderedListMoveHistoryEffect) && effect.value))
+    apply(transaction)
+  }
+  assert.equal(engine.orderedListMoveHistoryVersion, 3)
+
+  const dispatchHistory = (command: typeof undo | typeof redo) => {
+    let transaction: Transaction | undefined
+    assert.equal(command({ state, dispatch(value) { transaction = value; state = value.state } }), true)
+    assert.ok(transaction)
+    assert.ok(transaction.effects.some(effect => effect.is(orderedListMoveHistoryEffect) && effect.value === (command === redo)))
+    apply(transaction)
+  }
+
+  dispatchHistory(undo)
+  assert.equal(engine.orderedListMoveHistoryVersion, 4)
+  dispatchHistory(undo)
+  assert.equal(engine.orderedListMoveHistoryVersion, 5)
+  dispatchHistory(undo)
+  assert.equal(state.doc.toString(), original)
+  assert.equal(engine.orderedListMoveHistoryVersion, 6)
+
+  dispatchHistory(redo)
+  assert.equal(engine.orderedListMoveHistoryVersion, 7)
+  dispatchHistory(redo)
+  assert.equal(engine.orderedListMoveHistoryVersion, 8)
+  dispatchHistory(redo)
+  assert.equal(engine.orderedListMoveHistoryVersion, 9)
+  assert.equal(state.doc.toString(), "1. Bravo\n2. Charlie\n3. Delta\n4. Alpha")
+})
+
+test("ordered-list history markers expire with CodeMirror's bounded undo history", () => {
+  const original = "1. Alpha\n2. Bravo"
+  const configured = engineConfiguredEditor(original, 3)
+  let state = configured.state
+  const { engine } = configured
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  state = move.state
+  recordEngineTransaction(engine, move)
+  assert.equal(engine.orderedListMoveHistoryVersion, 1)
+
+  for (let index = 0; index < 125; index++) {
+    const transaction = state.update({
+      changes: { from: state.doc.length, insert: "x" },
+      userEvent: "input.paste",
+      annotations: isolateHistory.of("full"),
+    })
+    state = transaction.state
+    recordEngineTransaction(engine, transaction)
+  }
+
+  while (undoDepth(state) > 0) {
+    let transaction: Transaction | undefined
+    assert.equal(undo({ state, dispatch(value) { transaction = value; state = value.state } }), true)
+    assert.ok(transaction)
+    recordEngineTransaction(engine, transaction)
+  }
+
+  assert.ok(state.doc.toString().startsWith("1. Bravo\n2. Alpha"))
+  assert.notEqual(state.doc.toString(), "1. Bravo\n2. Alpha")
+  assert.equal(engine.orderedListMoveHistoryVersion, 1)
 })
 
 test("moving an ordered item does not remap offsets inside unchanged later item bodies", () => {

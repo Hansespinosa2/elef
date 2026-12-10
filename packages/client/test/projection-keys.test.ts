@@ -35,6 +35,7 @@ function stubEditor(overrides: Record<string, unknown> = {}) {
     selectionEnd: 0,
     selectionHead: 0,
     selectionRangeCount: 1,
+    orderedListMoveHistoryVersion: 0,
     vimEnabled: true,
     insertMode: false,
     vimCalls: [] as string[],
@@ -489,12 +490,14 @@ test("a source-changing ordered-list move releases projection focus before reque
     selectionStart: number;
     selectionEnd: number;
     selectionHead: number;
+    orderedListMoveHistoryVersion: number;
   };
   editor.runKeymap = () => {
     mutable.value = "1. Bravo\n2. Alpha";
     mutable.selectionStart = 12;
     mutable.selectionEnd = 12;
     mutable.selectionHead = 12;
+    mutable.orderedListMoveHistoryVersion += 1;
     return true;
   };
   const host = stubHost(editor);
@@ -558,7 +561,9 @@ test("undoing an ordered-list move releases projection focus for the stale previ
     selectionHead: 3,
     hasOrderedListMoveContext: () => true,
   });
-  const mutable = editor as unknown as { value: string; selectionStart: number; selectionEnd: number; selectionHead: number };
+  const mutable = editor as unknown as {
+    value: string; selectionStart: number; selectionEnd: number; selectionHead: number; orderedListMoveHistoryVersion: number
+  };
   let blurCount = 0;
   let activeElement: object;
   const afterBlur = {} as Element;
@@ -578,6 +583,7 @@ test("undoing an ordered-list move releases projection focus for the stale previ
   block.contains = (value) => value === active;
   block.dispatchEvent = (event) => { host.dispatched.push(event.type); return true; };
   editor.runKeymap = (event) => {
+    mutable.orderedListMoveHistoryVersion += 1;
     if (event.key === "ArrowDown" || event.shiftKey) {
       mutable.value = moved;
       mutable.selectionStart = 12;
@@ -614,12 +620,13 @@ test("ordered-list move tracking covers every available undo and redo entry", ()
     value: sources[0],
     hasOrderedListMoveContext: () => true,
   });
-  const mutable = editor as unknown as { value: string; selectionHead: number };
+  const mutable = editor as unknown as { value: string; selectionHead: number; orderedListMoveHistoryVersion: number };
   Object.defineProperties(editor, {
     undoDepth: { get: () => undoDepth },
     redoDepth: { get: () => redoDepth },
   });
   editor.runKeymap = (event) => {
+    mutable.orderedListMoveHistoryVersion += 1;
     if (event.altKey) {
       step += 1;
       undoDepth += 1;
@@ -652,6 +659,59 @@ test("ordered-list move tracking covers every available undo and redo entry", ()
 
   assert.equal(refreshes, 15);
   assert.equal(mutable.value, "state 5");
+});
+
+test("Source-mode Undo does not hide later Visual ordered-list Undos", () => {
+  const sources = ["state 0", "state 1", "state 2", "state 3"];
+  let step = 0;
+  let undoDepth = 0;
+  let redoDepth = 0;
+  const editor = stubEditor({ value: sources[0], hasOrderedListMoveContext: () => true });
+  const mutable = editor as unknown as { value: string; orderedListMoveHistoryVersion: number };
+  Object.defineProperties(editor, {
+    undoDepth: { get: () => undoDepth },
+    redoDepth: { get: () => redoDepth },
+  });
+  editor.runKeymap = (event) => {
+    if (event.altKey) {
+      step += 1;
+      undoDepth += 1;
+      redoDepth = 0;
+    } else if (event.key.toLowerCase() === "z" && event.metaKey && event.shiftKey) {
+      step += 1;
+      undoDepth += 1;
+      redoDepth -= 1;
+    } else if (event.key.toLowerCase() === "z" && event.metaKey) {
+      step -= 1;
+      undoDepth -= 1;
+      redoDepth += 1;
+    }
+    mutable.value = sources[step] ?? "";
+    mutable.orderedListMoveHistoryVersion += 1;
+    return true;
+  };
+  const host = stubHost(editor);
+  let refreshes = 0;
+  host.refreshProjectionPreviewNow = () => { refreshes += 1; };
+
+  for (let index = 0; index < 3; index += 1) {
+    assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
+  }
+
+  // Source mode reaches the shared engine directly, outside projection key
+  // routing, but still updates its ordered-list history version.
+  step -= 1;
+  undoDepth -= 1;
+  redoDepth += 1;
+  mutable.value = sources[step] ?? "";
+  mutable.orderedListMoveHistoryVersion += 1;
+
+  for (let index = 0; index < 2; index += 1) {
+    assert.equal(routeProjectionKeymapKey(host, keyEvent("z", { metaKey: true }), host.block), true);
+  }
+
+  assert.equal(refreshes, 5);
+  assert.equal(mutable.value, "state 0");
 });
 
 test("undoing ordinary typing does not release projection focus", () => {

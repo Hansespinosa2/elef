@@ -1,6 +1,5 @@
 /// <reference path="./vendor.d.ts" />
 import { createDocumentState } from "./document_state.js"
-import { redoDepth, undoDepth } from "@codemirror/commands"
 import { Compartment, EditorState } from "@codemirror/state"
 import type { ChangeSet, Extension } from "@codemirror/state"
 import { EditorView, panels, runScopeHandlers } from "@codemirror/view"
@@ -67,7 +66,14 @@ interface SourceChange extends MediaInsertRange {
 import { snippetStopsField } from "./snippet_stops.js"
 import { editorTabKeymap } from "./tab_keymap.js"
 import { markdownSelectionWrapping } from "./markdown_wrap.js"
-import { hasOrderedListItemContext, hasOrderedListItemContextAt, hasOrderedListItemContextInRange, orderedListMoveKeymap } from "./ordered_list_move.js"
+import {
+  hasOrderedListItemContext,
+  hasOrderedListItemContextAt,
+  hasOrderedListItemContextInRange,
+  OrderedListMoveHistory,
+  orderedListMoveHistoryEffects,
+  orderedListMoveKeymap
+} from "./ordered_list_move.js"
 import { editorLineNumbers } from "./line_numbers.js"
 import {
   caretAfterInsert,
@@ -139,6 +145,7 @@ const theme = EditorView.theme({
 export const EDITOR_TARGETS = ["surface", "input", "mode", "command", "vimToggle", "escapeKey", "editingMode", "visualButton", "sourceButton", "lineNumbers", "modeAwareCursor", "metadataToggle"] as const
 
 export class EditorEngine {
+  readonly orderedListMoveHistory = new OrderedListMoveHistory()
   declare view: EditorView;
   declare surfaceTarget: HTMLElement;
   declare inputTarget: HTMLTextAreaElement;
@@ -229,6 +236,25 @@ export class EditorEngine {
     }
   }
 
+  createDocumentExtensions(): Extension[] {
+    return [
+      this.panelCompartment.of(panels()),
+      this.vimCompartment.of(this.vimEnabled ? vim() : []),
+      this.lineNumbersCompartment.of(editorLineNumbers(this.lineNumberMode)),
+      ...basicSetup.slice(1),
+      markdownSelectionWrapping,
+      editorTabKeymap,
+      orderedListMoveKeymap,
+      orderedListMoveHistoryEffects,
+      markdown({ extensions: [elefMetadata, elefMath] }),
+      elefSourceHighlighting,
+      livePreviewField,
+      snippetStopsField,
+      theme,
+      EditorView.updateListener.of((update: ViewUpdate) => this.handleUpdate(update))
+    ]
+  }
+
   dispose(): void { this.disconnect() }
 
 
@@ -264,21 +290,7 @@ export class EditorEngine {
     this.inputTarget.addEventListener("click", this.handleProxyClick = () => this.focus())
     this.surfaceTarget.addEventListener("click", this.handleSurfaceClick = (event: MouseEvent) => this.focusFromSurface(event))
 
-    this.documentExtensions = [
-      this.panelCompartment.of(panels()),
-      this.vimCompartment.of(this.vimEnabled ? vim() : []),
-      this.lineNumbersCompartment.of(editorLineNumbers(this.lineNumberMode)),
-      ...basicSetup.slice(1),
-      markdownSelectionWrapping,
-      editorTabKeymap,
-      orderedListMoveKeymap,
-      markdown({ extensions: [elefMetadata, elefMath] }),
-      elefSourceHighlighting,
-      livePreviewField,
-      snippetStopsField,
-      theme,
-      EditorView.updateListener.of((update: ViewUpdate) => this.handleUpdate(update))
-    ]
+    this.documentExtensions = this.createDocumentExtensions()
     this.view = new EditorView({
       state: createDocumentState(EditorState, this.initialSource, this.documentExtensions).state,
       parent: this.surfaceTarget
@@ -648,12 +660,8 @@ export class EditorEngine {
     return this.view.state.selection.ranges.length
   }
 
-  get undoDepth(): number {
-    return this.destroyed || !this.view ? 0 : undoDepth(this.view.state)
-  }
-
-  get redoDepth(): number {
-    return this.destroyed || !this.view ? 0 : redoDepth(this.view.state)
+  get orderedListMoveHistoryVersion(): number {
+    return this.orderedListMoveHistory.version
   }
 
   get selectionRanges(): Array<{ anchor: number; head: number }> {
@@ -845,6 +853,7 @@ export class EditorEngine {
   }
 
   handleUpdate(update: ViewUpdate): void {
+    this.orderedListMoveHistory.record(update.transactions ?? [])
     this.reportLivePreviewState(update.state)
     if (update.selectionSet && this.projectionPanelFocused) {
       const field = document.activeElement as HTMLElement
