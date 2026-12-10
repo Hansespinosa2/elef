@@ -122,6 +122,7 @@ test("large cold search streams Markdown through a generation-bound IPC channel"
       if (command === "stream_search_source") {
         assert.ok(payload.onChunk instanceof Channel)
         assert.equal(payload.libraryGeneration, 12)
+        payload.onChunk.onmessage({ started: true })
         payload.onChunk.onmessage({ chunk: source.slice(0, 100_000), done: false })
         payload.onChunk.onmessage({ chunk: source.slice(100_000), done: false })
         payload.onChunk.onmessage({ chunk: "", done: true })
@@ -157,6 +158,64 @@ test("large cold search streams Markdown through a generation-bound IPC channel"
   assert.equal(metadataCall[1].metadata[0].headingText, "# Streamed heading")
   assert.equal(metadataCall[1].metadata[0].workId, "work-streamed")
   assert.equal(calls.some(([command]) => command === "read_source_snapshot"), false)
+})
+
+test("timed out streamed search cancels its native source reader", async () => {
+  const calls = []
+  let activeStream = null
+  let finishStream = null
+  const host = createTauriHost({
+    searchHeadingWorker: {
+      async extractStreaming(works, streamSource) {
+        const controller = new AbortController()
+        const streamed = streamSource(works[0], () => {}, { signal: controller.signal })
+        await new Promise(resolve => setTimeout(resolve, 0))
+        controller.abort(Object.assign(new Error("timeout"), { code: "search_timeout" }))
+        assert.equal(await streamed, false)
+        return [{ headingText: "", headingCheckpoints: [], aliases: [] }]
+      },
+    },
+    invoke: async (command, payload) => {
+      calls.push([command, payload])
+      if (command === "stream_search_source") {
+        activeStream = payload
+        payload.onChunk.onmessage({ started: true })
+        return new Promise(resolve => { finishStream = resolve })
+      }
+      if (command === "cancel_search_source_stream") {
+        assert.equal(payload.streamId, activeStream.streamId)
+        activeStream.onChunk.onmessage({ done: true, cancelled: true })
+        finishStream()
+        return
+      }
+      if (command !== "search_library") throw new Error(`unexpected command ${command}`)
+      if (payload.metadata.length === 0) {
+        return {
+          status: "needs_metadata",
+          libraryGeneration: 14,
+          includePriorMetadata: false,
+          nextCursor: 0,
+          works: [{
+            workId: "work-timeout",
+            title: "Timed out source",
+            kind: "document",
+            fingerprint: "fingerprint-timeout",
+            source: "",
+            sourceStreamRequired: true,
+          }],
+        }
+      }
+      return { status: "complete", libraryGeneration: 14, hits: [] }
+    },
+  })
+
+  await host.search.search({ requestId: "req-timeout", query: "heading" })
+
+  const streamCall = calls.find(([command]) => command === "stream_search_source")
+  const cancelCall = calls.find(([command]) => command === "cancel_search_source_stream")
+  assert.ok(streamCall)
+  assert.ok(cancelCall)
+  assert.equal(cancelCall[1].streamId, streamCall[1].streamId)
 })
 
 test("cold search skips a source that grows past the stream limit and keeps the search alive", async () => {

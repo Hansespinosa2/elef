@@ -37,6 +37,7 @@
     "allow-list-media",
     "allow-search-library",
     "allow-stream-search-source",
+    "allow-cancel-search-source-stream",
     "allow-find-asset-owner",
     "allow-remove-media",
     "allow-import-elef-bytes",

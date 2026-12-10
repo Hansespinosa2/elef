@@ -1,7 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use local_store::Library;
 
@@ -19,6 +20,7 @@ pub(crate) struct DesktopState {
     pub(crate) pending_import: Arc<std::sync::Mutex<Option<PendingImport>>>,
     pub(crate) open_files: std::sync::Mutex<VecDeque<PathBuf>>,
     pub(crate) import_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    search_source_streams: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     #[cfg(any(
         target_os = "macos",
         all(feature = "desktop-dev", feature = "webdriver")
@@ -41,6 +43,35 @@ pub(crate) struct PendingImport {
     pub(crate) staged: bool,
     pub(crate) library_root: PathBuf,
     pub(crate) existing_name: Option<String>,
+}
+
+/// Keeps a native source stream cancellable for as long as its blocking
+/// reader is alive, even if Tauri drops the async command future.
+pub(crate) struct SearchSourceStreamLease {
+    stream_id: String,
+    cancelled: Arc<AtomicBool>,
+    registry: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl SearchSourceStreamLease {
+    pub(crate) fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+}
+
+impl Drop for SearchSourceStreamLease {
+    fn drop(&mut self) {
+        let mut streams = self
+            .registry
+            .lock()
+            .expect("search stream registry poisoned");
+        if streams
+            .get(&self.stream_id)
+            .is_some_and(|active| Arc::ptr_eq(active, &self.cancelled))
+        {
+            streams.remove(&self.stream_id);
+        }
+    }
 }
 
 pub(crate) fn store_pending_import(
@@ -88,6 +119,50 @@ pub(crate) fn discard_pending_import(pending: &PendingImport) {
 }
 
 impl DesktopState {
+    pub(crate) fn begin_search_source_stream(
+        &self,
+        stream_id: String,
+    ) -> Result<SearchSourceStreamLease, CommandError> {
+        if stream_id.is_empty() || stream_id.len() > 128 {
+            return Err(CommandError::new(
+                "invalid_input",
+                "The source stream identifier is invalid.",
+                false,
+            ));
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut streams = self
+            .search_source_streams
+            .lock()
+            .expect("search stream registry poisoned");
+        if streams.contains_key(&stream_id) {
+            return Err(CommandError::new(
+                "invalid_input",
+                "The source stream identifier is already active.",
+                false,
+            ));
+        }
+        streams.insert(stream_id.clone(), Arc::clone(&cancelled));
+        drop(streams);
+        Ok(SearchSourceStreamLease {
+            stream_id,
+            cancelled,
+            registry: Arc::clone(&self.search_source_streams),
+        })
+    }
+
+    pub(crate) fn cancel_search_source_stream(&self, stream_id: &str) -> bool {
+        let streams = self
+            .search_source_streams
+            .lock()
+            .expect("search stream registry poisoned");
+        let Some(cancelled) = streams.get(stream_id) else {
+            return false;
+        };
+        cancelled.store(true, Ordering::Release);
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn use_library(&self, path: PathBuf) -> Result<LibraryStatus, CommandError> {
         self.use_library_with_cache(path, None)
@@ -328,6 +403,44 @@ mod tests {
                 .unwrap(),
             fs::canonicalize(second.path()).unwrap()
         );
+    }
+
+    #[test]
+    fn search_stream_cancellation_survives_until_the_reader_releases_its_lease() {
+        let state = Arc::new(DesktopState::default());
+        let lease = state
+            .begin_search_source_stream("stream-1".to_owned())
+            .unwrap();
+        let cancelled = lease.cancellation_flag();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let _lease = lease;
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            cancelled.load(Ordering::Acquire)
+        });
+
+        ready_rx.recv().unwrap();
+        assert!(state.cancel_search_source_stream("stream-1"));
+        release_tx.send(()).unwrap();
+        assert!(reader.join().unwrap());
+        assert!(!state.cancel_search_source_stream("stream-1"));
+    }
+
+    #[test]
+    fn active_search_stream_ids_cannot_replace_another_stream() {
+        let state = DesktopState::default();
+        let _lease = state
+            .begin_search_source_stream("stream-1".to_owned())
+            .unwrap();
+
+        let error = match state.begin_search_source_stream("stream-1".to_owned()) {
+            Ok(_) => panic!("an active stream id cannot be reused"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.code, "invalid_input");
     }
 
     #[test]

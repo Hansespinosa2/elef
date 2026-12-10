@@ -83,3 +83,30 @@ test("worker client aborts a partially streamed request after an IPC failure", a
 
   assert.equal(fakeWorker.messages.at(-1).type, "abort")
 })
+
+test("worker timeout aborts the active source and does not start later works", async () => {
+  const fakeWorker = new FakeWorker()
+  const client = createSearchHeadingWorkerClient({
+    WorkerClass: class { constructor() { return fakeWorker } },
+    timeoutMs: 10,
+  })
+  const started = []
+  let streamSignal
+
+  await assert.rejects(
+    client.extractStreaming([
+      { workId: "first", kind: "document", sourceStreamRequired: true },
+      { workId: "second", kind: "document", sourceStreamRequired: true },
+    ], async (work, _sendChunk, { signal }) => {
+      started.push(work.workId)
+      streamSignal = signal
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }))
+    }),
+    error => error.code === "search_timeout",
+  )
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.deepEqual(started, ["first"])
+  assert.equal(streamSignal.aborted, true)
+  assert.equal(fakeWorker.messages.some(message => message.type === "finish_work"), false)
+})

@@ -7,6 +7,7 @@ use local_store::{
 };
 use serde::Serialize;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, State, ipc::Channel};
 use tauri_plugin_dialog::MessageDialogKind;
 
@@ -52,6 +53,8 @@ pub(crate) struct SearchSourceStreamEvent {
     chunk: String,
     done: bool,
     too_large: bool,
+    started: bool,
+    cancelled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +144,7 @@ pub(crate) async fn search_library(
 #[tauri::command]
 pub(crate) async fn stream_search_source(
     state: State<'_, DesktopState>,
+    stream_id: String,
     work_id: String,
     fingerprint: String,
     library_generation: u64,
@@ -154,35 +158,87 @@ pub(crate) async fn stream_search_source(
             true,
         ));
     }
+    let stream_lease = state.begin_search_source_stream(stream_id)?;
+    let cancellation = stream_lease.cancellation_flag();
+    on_chunk
+        .send(SearchSourceStreamEvent {
+            chunk: String::new(),
+            done: false,
+            too_large: false,
+            started: true,
+            cancelled: false,
+        })
+        .map_err(|error| {
+            CommandError::from(local_store::CoreError::Io(std::io::Error::other(
+                error.to_string(),
+            )))
+        })?;
     crate::error::run_blocking(move || {
-        let stream_result = library.stream_search_source(&work_id, &fingerprint, |chunk| {
-            on_chunk
-                .send(SearchSourceStreamEvent {
-                    chunk: chunk.to_owned(),
-                    done: false,
-                    too_large: false,
-                })
-                .map_err(|error| {
-                    local_store::CoreError::Io(std::io::Error::other(error.to_string()))
-                })
-        });
-        let too_large = match stream_result {
-            Ok(true) => false,
-            Ok(false) => {
-                return Err(CommandError::new(
-                    "library_changed",
-                    "The Work changed during search.",
-                    true,
-                ));
+        let _stream_lease = stream_lease;
+        let stream_result = library.stream_search_source_cancellable(
+            &work_id,
+            &fingerprint,
+            || cancellation.load(Ordering::Acquire),
+            |chunk| {
+                if cancellation.load(Ordering::Acquire) {
+                    return Err(local_store::CoreError::Io(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                on_chunk
+                    .send(SearchSourceStreamEvent {
+                        chunk: chunk.to_owned(),
+                        done: false,
+                        too_large: false,
+                        started: false,
+                        cancelled: false,
+                    })
+                    .map_err(|error| {
+                        local_store::CoreError::Io(std::io::Error::other(error.to_string()))
+                    })
+            },
+        );
+        let (cancelled, too_large, still_current) = match stream_result {
+            Ok(Some(still_current)) => (false, false, Some(still_current)),
+            Ok(None) => (true, false, None),
+            Err(local_store::CoreError::TooLarge) => (false, true, None),
+            Err(local_store::CoreError::Io(error))
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && cancellation.load(Ordering::Acquire) =>
+            {
+                (true, false, None)
             }
-            Err(local_store::CoreError::TooLarge) => true,
             Err(error) => return Err(CommandError::from(error)),
         };
+        if cancelled || cancellation.load(Ordering::Acquire) {
+            return on_chunk
+                .send(SearchSourceStreamEvent {
+                    chunk: String::new(),
+                    done: true,
+                    too_large: false,
+                    started: false,
+                    cancelled: true,
+                })
+                .map_err(|error| {
+                    CommandError::from(local_store::CoreError::Io(std::io::Error::other(
+                        error.to_string(),
+                    )))
+                });
+        }
+        if still_current == Some(false) {
+            return Err(CommandError::new(
+                "library_changed",
+                "The Work changed during search.",
+                true,
+            ));
+        }
         on_chunk
             .send(SearchSourceStreamEvent {
                 chunk: String::new(),
                 done: true,
                 too_large,
+                started: false,
+                cancelled: false,
             })
             .map_err(|error| {
                 CommandError::from(local_store::CoreError::Io(std::io::Error::other(
@@ -199,6 +255,15 @@ pub(crate) async fn stream_search_source(
             true,
         ));
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn cancel_search_source_stream(
+    state: State<'_, DesktopState>,
+    stream_id: String,
+) -> Result<(), CommandError> {
+    state.cancel_search_source_stream(&stream_id);
     Ok(())
 }
 

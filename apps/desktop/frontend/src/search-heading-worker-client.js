@@ -12,6 +12,7 @@ export function createSearchHeadingWorkerClient({
   function failAll(error) {
     for (const request of pending.values()) {
       clearTimeout(request.timer);
+      request.abortController?.abort(error);
       request.reject(error);
     }
     pending.clear();
@@ -39,15 +40,12 @@ export function createSearchHeadingWorkerClient({
     return worker;
   }
 
-  function createPendingRequest(id) {
+  function createPendingRequest(id, abortController = null) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        const request = pending.get(id);
-        pending.delete(id);
-        request?.reject(Object.assign(new Error("Search indexing took too long."), { code: "search_timeout" }));
         failAll(Object.assign(new Error("The search worker timed out."), { code: "search_timeout" }));
       }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
+      pending.set(id, { resolve, reject, timer, abortController });
     });
   }
 
@@ -56,6 +54,7 @@ export function createSearchHeadingWorkerClient({
     if (!request) return;
     pending.delete(id);
     clearTimeout(request.timer);
+    request.abortController?.abort(error);
     request.reject(error);
   }
 
@@ -73,7 +72,9 @@ export function createSearchHeadingWorkerClient({
     extractStreaming(works, streamSource) {
       const id = ++nextId;
       if (typeof streamSource !== "function") return Promise.reject(new TypeError("A source stream is required."));
-      const result = createPendingRequest(id);
+      const abortController = new AbortController();
+      const { signal } = abortController;
+      const result = createPendingRequest(id, abortController);
       try {
         const currentWorker = ensureWorker();
         currentWorker.postMessage({
@@ -89,7 +90,9 @@ export function createSearchHeadingWorkerClient({
         void (async () => {
           try {
             for (const work of works) {
+              if (signal.aborted) return;
               const sendChunk = (chunk) => {
+                if (signal.aborted) return;
                 currentWorker.postMessage({
                   id,
                   type: "chunk",
@@ -98,8 +101,9 @@ export function createSearchHeadingWorkerClient({
                 });
               };
               const shouldFinish = work.sourceStreamRequired === true
-                ? (await streamSource(work, sendChunk)) !== false
+                ? (await streamSource(work, sendChunk, { signal, requestId: id })) !== false
                 : (sendChunk(work.source), true);
+              if (signal.aborted) return;
               currentWorker.postMessage({
                 id,
                 type: shouldFinish ? "finish_work" : "skip_work",
@@ -107,6 +111,7 @@ export function createSearchHeadingWorkerClient({
               });
             }
           } catch (error) {
+            if (signal.aborted) return;
             currentWorker.postMessage({ id, type: "abort" });
             rejectRequest(id, error);
           }

@@ -53,10 +53,10 @@ use crate::updates::install_update;
 #[cfg(feature = "desktop-dev")]
 use crate::work_folders::document_graph;
 use crate::work_folders::{
-    confirm_discard_unsaved_changes, create_work_folder, delete_work_folder, list_snapshots,
-    list_work_folders, merge_external_change, open_work_folder, poll_file_events,
-    read_source_snapshot, read_work_folder_preview, rename_work_folder, restore_snapshot,
-    save_source, search_library, stream_search_source, take_snapshot,
+    cancel_search_source_stream, confirm_discard_unsaved_changes, create_work_folder,
+    delete_work_folder, list_snapshots, list_work_folders, merge_external_change, open_work_folder,
+    poll_file_events, read_source_snapshot, read_work_folder_preview, rename_work_folder,
+    restore_snapshot, save_source, search_library, stream_search_source, take_snapshot,
 };
 
 macro_rules! app_commands {
@@ -71,6 +71,7 @@ macro_rules! app_commands {
             list_work_folders,
             search_library,
             stream_search_source,
+            cancel_search_source_stream,
             create_work_folder,
             open_work_folder,
             read_work_folder_preview,

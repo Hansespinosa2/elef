@@ -15,6 +15,8 @@ const DEFAULT_ZOOM = 100;
 const MIN_ZOOM = 50;
 const MAX_ZOOM = 200;
 const ZOOM_STEP = 10;
+const SEARCH_STREAM_CLIENT_ID = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+let nextSearchStreamId = 0;
 
 export function installDesktopZoom(target, {
   webview = getCurrentWebview(),
@@ -142,12 +144,16 @@ export function createTauriHost({
   let settingsBinding = null;
   const searchHeadingClient = searchHeadingWorker ?? createSearchHeadingWorkerClient();
 
-  async function streamSearchWorkSource(work, sendChunk, libraryGeneration) {
+  async function streamSearchWorkSource(work, sendChunk, libraryGeneration, { signal } = {}) {
     if (!Number.isSafeInteger(libraryGeneration)) {
       throw Object.assign(new Error("The search library generation is unavailable."), { code: "library_changed" });
     }
+    const streamId = `${SEARCH_STREAM_CLIENT_ID}:${++nextSearchStreamId}`;
     const channel = new Channel();
     let receivedDone = false;
+    let streamCancelled = false;
+    let streamStarted = false;
+    let cancelSent = false;
     let resolveDone;
     let rejectDone;
     const done = new Promise((resolve, reject) => {
@@ -155,30 +161,52 @@ export function createTauriHost({
       rejectDone = reject;
     });
     let tooLarge = false;
+    function requestCancellation() {
+      if (!signal?.aborted || receivedDone || cancelSent) return;
+      if (!streamStarted) return;
+      cancelSent = true;
+      void invoke("cancel_search_source_stream", { streamId }).catch(error => {
+        console.error("Could not cancel desktop search source stream", error);
+      });
+    }
+    const onAbort = () => requestCancellation();
+    signal?.addEventListener("abort", onAbort);
+    if (signal?.aborted) requestCancellation();
     channel.onmessage = (event) => {
       try {
+        if (event?.started === true) {
+          streamStarted = true;
+          requestCancellation();
+          return;
+        }
         if (event?.done === true) {
           tooLarge = event.tooLarge === true;
+          streamCancelled = event.cancelled === true;
           receivedDone = true;
           resolveDone();
           return;
         }
-        sendChunk(String(event?.chunk ?? ""));
+        if (!signal?.aborted) sendChunk(String(event?.chunk ?? ""));
       } catch (error) {
         rejectDone(error);
       }
     };
-    await Promise.all([
-      invoke("stream_search_source", {
-        workId: String(work.workId),
-        fingerprint: String(work.fingerprint),
-        libraryGeneration,
-        onChunk: channel,
-      }),
-      done,
-    ]);
+    try {
+      await Promise.all([
+        invoke("stream_search_source", {
+          streamId,
+          workId: String(work.workId),
+          fingerprint: String(work.fingerprint),
+          libraryGeneration,
+          onChunk: channel,
+        }),
+        done,
+      ]);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
     if (!receivedDone) throw new Error("The source stream ended without a completion marker.");
-    return !tooLarge;
+    return !tooLarge && !streamCancelled && !signal?.aborted;
   }
 
   function remember(workFolder) {
@@ -679,7 +707,7 @@ export function createTauriHost({
                   sourceStreamRequired: work.sourceStreamRequired === true,
                   kind: work.kind === "presentation" ? "presentation" : "document",
                 })),
-                (work, sendChunk) => streamSearchWorkSource(work, sendChunk, searchGeneration),
+                (work, sendChunk, options) => streamSearchWorkSource(work, sendChunk, searchGeneration, options),
               );
             } else {
               parsed = await searchHeadingClient.extract(works.map((work) => ({

@@ -158,16 +158,63 @@ impl Library {
         )
     }
 
+    /// Stream one source while allowing the caller to stop reading between
+    /// bounded chunks. `None` means the caller cancelled the stream.
+    pub fn stream_search_source_cancellable<C, F>(
+        &self,
+        work_id: &str,
+        expected_fingerprint: &str,
+        mut cancelled: C,
+        emit: F,
+    ) -> Result<Option<bool>, CoreError>
+    where
+        C: FnMut() -> bool,
+        F: FnMut(&str) -> Result<(), CoreError>,
+    {
+        self.stream_search_source_with_limit_and_cancel(
+            work_id,
+            expected_fingerprint,
+            MAX_SEARCH_SOURCE_BYTES,
+            &mut cancelled,
+            emit,
+        )
+    }
+
     fn stream_search_source_with_limit<F>(
         &self,
         work_id: &str,
         expected_fingerprint: &str,
         max_source_bytes: u64,
-        mut emit: F,
+        emit: F,
     ) -> Result<bool, CoreError>
     where
         F: FnMut(&str) -> Result<(), CoreError>,
     {
+        self.stream_search_source_with_limit_and_cancel(
+            work_id,
+            expected_fingerprint,
+            max_source_bytes,
+            &mut || false,
+            emit,
+        )
+        .map(|result| result.expect("the non-cancellable stream cannot be cancelled"))
+    }
+
+    fn stream_search_source_with_limit_and_cancel<C, F>(
+        &self,
+        work_id: &str,
+        expected_fingerprint: &str,
+        max_source_bytes: u64,
+        cancelled: &mut C,
+        mut emit: F,
+    ) -> Result<Option<bool>, CoreError>
+    where
+        C: FnMut() -> bool,
+        F: FnMut(&str) -> Result<(), CoreError>,
+    {
+        if cancelled() {
+            return Ok(None);
+        }
         let record = self.record(work_id)?;
         self.validate_work_folder_path(&record.path)?;
         let key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
@@ -180,7 +227,7 @@ impl Library {
         let fingerprint = serde_json::to_string(&key)
             .map_err(|error| CoreError::Io(std::io::Error::other(error.to_string())))?;
         if fingerprint != expected_fingerprint {
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         let mut file = File::open(&record.source_path)?;
@@ -188,6 +235,9 @@ impl Library {
         let mut pending = Vec::with_capacity(SEARCH_SOURCE_STREAM_CHUNK_BYTES + 4);
         let mut total_bytes = 0_u64;
         loop {
+            if cancelled() {
+                return Ok(None);
+            }
             let bytes_read = file.read(&mut buffer)?;
             if bytes_read == 0 {
                 break;
@@ -204,17 +254,23 @@ impl Library {
                 Err(_) => return Err(CoreError::InvalidInput),
             };
             if valid_bytes > 0 {
+                if cancelled() {
+                    return Ok(None);
+                }
                 let chunk = std::str::from_utf8(&pending[..valid_bytes])
                     .map_err(|_| CoreError::InvalidInput)?;
                 emit(chunk)?;
                 pending.drain(..valid_bytes);
             }
         }
+        if cancelled() {
+            return Ok(None);
+        }
         if !pending.is_empty() || total_bytes != key.size {
             return Err(CoreError::InvalidInput);
         }
         let current_key = crate::derived_index::FileMetadataKey::read(&record.source_path)?;
-        Ok(current_key == key)
+        Ok(Some(current_key == key))
     }
 
     /// Compatibility helper for local-store callers without a shared model
@@ -3179,6 +3235,43 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(chunks.concat(), source);
+    }
+
+    #[test]
+    fn cancelled_search_source_stops_before_reading_the_next_chunk() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let source =
+            "x".repeat(MAX_SEARCH_SOURCE_BATCH_BYTES + 2 * SEARCH_SOURCE_STREAM_CHUNK_BYTES);
+        let work_id = add_work(&library, "Cancelled stream", &source);
+        let SearchLibraryResult::NeedsMetadata { works, .. } = library
+            .search_work_folders_with_metadata("no-match", 30, &[])
+            .unwrap()
+        else {
+            panic!("a cold library should request source metadata");
+        };
+        let work = works
+            .iter()
+            .find(|work| work.work_id == work_id)
+            .expect("the large work should be included");
+        let cancelled = std::cell::Cell::new(false);
+        let mut forwarded_bytes = 0;
+
+        let result = library
+            .stream_search_source_cancellable(
+                &work.work_id,
+                &work.fingerprint,
+                || cancelled.get(),
+                |chunk| {
+                    forwarded_bytes += chunk.len();
+                    cancelled.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(result, None);
+        assert!(forwarded_bytes <= SEARCH_SOURCE_STREAM_CHUNK_BYTES + 3);
     }
 
     #[test]

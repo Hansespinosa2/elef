@@ -23,6 +23,7 @@ fn main() {
         "list_media",
         "search_library",
         "stream_search_source",
+        "cancel_search_source_stream",
         "find_asset_owner",
         "remove_media",
         "import_elef_bytes",
