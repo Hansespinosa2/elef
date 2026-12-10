@@ -1,6 +1,8 @@
 #!/usr/bin/env ruby
 
 require "yaml"
+require "json"
+require "open3"
 
 workflow_path = File.expand_path("../../../../.github/workflows/ci.yml", __dir__)
 workflow = YAML.load_file(workflow_path, aliases: true)
@@ -130,21 +132,18 @@ run_steps = jobs.flat_map do |job_name, job|
 end
 
 desktop_fast_run = run_steps.select { |job_name, _| job_name == "desktop-fast" }.map(&:last).join("\n")
-abort "desktop-fast must run the canonical quick tier" unless desktop_fast_run.include?("bin/check quick")
-abort "desktop-fast must retain the release CI wiring check" unless desktop_fast_run.include?("npm run check:release-ci")
-check_source = File.read(File.expand_path("../../../../bin/check", __dir__))
-quick_block = check_source.split("QUICK_COMMANDS_1 = (", 2).last.to_s.split("\n)\n", 2).first.to_s
-{
-  "npm run test:javascript" => '"npm run test:javascript"',
-  "npm test --prefix apps/desktop/frontend" => 'f"npm test --prefix {DESKTOP_PATH_PREFIX}frontend"',
-  "npm run test:unit --prefix apps/desktop/e2e" => 'f"npm run test:unit --prefix {D_E2E}"',
-  "cargo test --manifest-path Cargo.toml -p local-store --locked" => "LOCAL_STORE_TEST_COMMAND"
-}.each do |command, source_entry|
-  abort "the canonical quick tier must include #{command} exactly once" unless
-    quick_block.scan(Regexp.new(Regexp.escape(source_entry))).length == 1
+repo_root = File.expand_path("../../../../", __dir__)
+quick_commands_json, quick_commands_stderr, quick_commands_status = Open3.capture3(
+  "python3", "-c", "import json, runpy; print(json.dumps(runpy.run_path('bin/check')['QUICK_COMMANDS_1']))",
+  chdir: repo_root
+)
+abort "could not load the canonical quick command list: #{quick_commands_stderr}" unless quick_commands_status.success?
+JSON.parse(quick_commands_json).each do |command|
+  matches = desktop_fast_run.scan(/#{Regexp.escape(command)}(?= && |'|\n|\z)/).length
+  abort "desktop-fast must run #{command.inspect} exactly once, found #{matches}" unless matches == 1
 end
-abort "the quick tier must define its local-store test command exactly once" unless
-  check_source.scan('LOCAL_STORE_TEST_COMMAND = "cargo test --manifest-path Cargo.toml -p local-store --locked"').length == 1
+abort "desktop-fast must retain the release CI wiring check" unless desktop_fast_run.scan("npm run check:release-ci").length == 1
+abort "desktop-fast must preserve the quick tier's 180-second ceiling" unless desktop_fast_run.include?('test "$elapsed" -lt 180')
 
 abort "the explicit JavaScript file block must stay removed" if
   workflow.to_s.include?("node test/javascript/")
