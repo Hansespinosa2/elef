@@ -277,4 +277,11 @@ test("block rows render only when the host owns block structure", () => {
   assert.deepEqual(actions, ["move-block-up"]);
   assert.equal((blocked.root.querySelector(".edit-actions-menu") as HTMLElement).hidden, true);
   blocked.dispose();
+
+  const mac = mountEditActions({ field, getEditor: () => editor, host, platform: "mac", renderReference: renderKeyboardReference });
+  assert.ok(mac);
+  assert.equal(activeRow(mac, "block:move-block-down").querySelector("kbd")?.textContent, "⌥+↓");
+  const macDialog = mac.root.querySelector("dialog.keyboard-reference") as HTMLElement;
+  assert.ok(macDialog.innerHTML.includes("⌥+↑ / ⌥+↓"));
+  mac.dispose();
 });

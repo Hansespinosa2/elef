@@ -48,9 +48,10 @@ export function renderKeyboardReference(platform: "mac" | "other", options: { bl
   const triggerRows = KEYBOARD_REFERENCE_TRIGGERS.map((trigger) =>
     `<li><span class="keyboard-reference-keys"><kbd>${trigger.keys}</kbd></span><span class="keyboard-reference-description">${trigger.description}</span></li>`,
   ).join("");
-  const blockRows = KEYBOARD_REFERENCE_BLOCKS.map((entry) =>
-    `<li><span class="keyboard-reference-keys"><kbd>${entry.keys}</kbd></span><span class="keyboard-reference-description">${entry.description}</span></li>`,
-  ).join("");
+  const blockRows = KEYBOARD_REFERENCE_BLOCKS.map((entry) => {
+    const keys = platform === "mac" ? entry.keys.replaceAll("Alt+", "⌥+") : entry.keys;
+    return `<li><span class="keyboard-reference-keys"><kbd>${keys}</kbd></span><span class="keyboard-reference-description">${entry.description}</span></li>`;
+  }).join("");
   const orderedListMoveKeys = platform === "mac" ? "⌥+↑ / ⌥+↓" : "Alt+↑ / Alt+↓";
   const orderedListSection =
     `<h3>Ordered lists</h3><ul class="keyboard-reference-list"><li><span class="keyboard-reference-keys"><kbd>${orderedListMoveKeys}</kbd></span><span class="keyboard-reference-description">Move an item within its ordered list</span></li></ul>`;

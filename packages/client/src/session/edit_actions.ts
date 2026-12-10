@@ -134,7 +134,8 @@ export function mountEditActions({ field, getEditor, host = null, renderReferenc
   // (presentations); documents edit flowing text and never offer them.
   const blockActions = typeof host?.applyVisualBlockAction === "function" ? EDIT_BLOCK_ACTIONS : [];
   for (const action of blockActions) {
-    rows.push(`<button type="button" role="menuitem" data-edit-actions-row="block:${action.id}"><span>${action.label}</span><kbd>${action.keys}</kbd></button>`);
+    const keys = platform === "mac" ? action.keys.replaceAll("Alt+", "⌥+") : action.keys;
+    rows.push(`<button type="button" role="menuitem" data-edit-actions-row="block:${action.id}"><span>${action.label}</span><kbd>${keys}</kbd></button>`);
   }
   if (mediaOffered) rows.push(`<button type="button" role="menuitem" data-edit-actions-row="media"><span>Add image…</span></button>`);
   rows.push(`<button type="button" role="menuitem" data-edit-actions-row="keyboard-shortcuts"><span>Keyboard shortcuts…</span></button>`);
