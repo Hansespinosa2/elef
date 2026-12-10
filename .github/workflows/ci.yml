@@ -542,15 +542,6 @@ jobs:
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: elef_test
-        ports:
-          - 5432:5432
-        options: --health-cmd "pg_isready -U postgres -d elef_test" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -590,10 +581,7 @@ jobs:
       - name: Run the affected tier with its time ceiling
         env:
           RAILS_ENV: test
-          PGHOST: 127.0.0.1
-          PGUSER: postgres
-          PGPASSWORD: postgres
-          PGTESTDATABASE: elef_test
+          ELEF_USE_SQLITE: "1"
         run: bin/check affected
 
   arch-package:

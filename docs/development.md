@@ -46,9 +46,11 @@ Tagging and publishing a release (draft → publish, Gate A, emergency block) is
 
 | Tier | Command | Covers |
 |---|---|---|
-| quick | `bin/check quick` | shared package builds, JS/package unit suites, ownership/boundary/spec/CI-planner checkers, local-store tests (~20 s) |
-| affected | `bin/check affected` | quick + bundle rebuilds, Rails unit subset, adapter conformance, frontend build, Tauri arch checker, fmt/clippy, Rust workspace tests (~1 min) |
+| quick | `bin/check quick` | shared package builds, JS/package unit suites, ownership/boundary/spec/CI-planner checkers, local-store tests (3 min ceiling) |
+| affected | `bin/check affected` | quick + bundle rebuilds, Rails unit subset, adapter conformance, frontend build, Tauri arch checker, fmt/clippy, Rust workspace tests (7 min ceiling) |
 | all | `bin/check all` | affected + full Rails unit (PostgreSQL + SQLite) + Rails system + desktop e2e + web e2e + native benchmark (~18 min, ceiling 45 min) |
+
+In CI, the affected tier runs its Rails subset on SQLite; the required PostgreSQL test job runs the full Rails suite, including those same tests. This keeps both adapter paths covered without duplicating PostgreSQL work inside the 7-minute affected-tier budget.
 
 Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (same as CI). Browser suites need a graphical harness (`dbus-run-session`, `xvfb-run`, `openbox`, all installed in dev/CI) and /tmp headroom: the client and browser suites stage tens of MB under `/tmp/elef-*`; package test runners remove those temporary bundles on normal exit. A force-killed process can still leave stale entries, so on `ENOSPC` clear stale `elef-*` entries and retry before concluding anything is broken. Keep browser automation headless and run suites one at a time on small machines.
 

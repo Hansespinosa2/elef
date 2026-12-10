@@ -1052,6 +1052,25 @@ class WorkSearchTest < ActiveSupport::TestCase
     WorkSearchText.const_set(:MAX_NORMALIZED_SEARCH_BYTES, original_limit) if original_limit
   end
 
+  test "overflow alias matching includes the title prefix before aliases" do
+    document = Document.create!(workspace: @workspace, title: "CrossPrefix", source: "# CrossPrefix")
+    alias_text = "AliasPrefix " + ("ﷺ" * 80)
+    original_limit = WorkSearchText::MAX_NORMALIZED_SEARCH_BYTES
+    WorkSearchText.send(:remove_const, :MAX_NORMALIZED_SEARCH_BYTES)
+    WorkSearchText.const_set(:MAX_NORMALIZED_SEARCH_BYTES, 128)
+
+    DocumentAlias.create!(workspace: @workspace, work: document, alias_name: alias_text)
+
+    assert_operator document.reload.search_overflow_mask.to_i & 2, :>, 0
+    result = WorkSearch.call('"CrossPrefix AliasPrefix"', workspace: @workspace).sole
+    assert_equal document.id, result[:id]
+    assert_equal "alias", result[:matched_in]
+    assert_includes result[:context], "CrossPrefix AliasPrefix"
+  ensure
+    WorkSearchText.send(:remove_const, :MAX_NORMALIZED_SEARCH_BYTES) if WorkSearchText.const_defined?(:MAX_NORMALIZED_SEARCH_BYTES, false)
+    WorkSearchText.const_set(:MAX_NORMALIZED_SEARCH_BYTES, original_limit) if original_limit
+  end
+
   test "overflow fallback does not load source when only aliases overflow" do
     document = Document.create!(workspace: @workspace, title: "Alias only overflow", source: "# Initial")
     Work.where(id: document.id).update_all(

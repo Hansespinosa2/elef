@@ -2,7 +2,34 @@ require "application_system_test_case"
 
 class ArtTest < ApplicationSystemTestCase
   def wait_for_art_settled
-    return if has_selector?(".presentation-surface[data-controller~='art-layout'] [data-elef-art-root][data-art-settled='true']", wait: 10)
+    settled = page.evaluate_async_script(<<~JAVASCRIPT)
+      const callback = arguments[arguments.length - 1];
+      const surface = document.querySelector('.presentation-surface[data-controller~="art-layout"]');
+      let completed = false;
+      let stableFrames = 0;
+      const finish = (value) => {
+        if (completed) return;
+        completed = true;
+        window.clearTimeout(timeout);
+        callback(value);
+      };
+      const timeout = window.setTimeout(() => finish(false), 10000);
+      const check = () => {
+        if (completed) return;
+        const roots = [...(surface?.querySelectorAll("[data-elef-art-root]") || [])];
+        const allSettled = roots.length > 0 && roots.every((root) =>
+          root.dataset.artSettled === "true" && root.dataset.artStatus !== "pending"
+        );
+        stableFrames = allSettled ? stableFrames + 1 : 0;
+        if (stableFrames >= 2) finish(true);
+        else requestAnimationFrame(check);
+      };
+      Promise.resolve(document.fonts?.ready).then(
+        () => requestAnimationFrame(check),
+        () => requestAnimationFrame(check)
+      );
+    JAVASCRIPT
+    return if settled
 
     state = page.evaluate_script(<<~JAVASCRIPT)
       (() => {

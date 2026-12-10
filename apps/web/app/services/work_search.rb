@@ -276,7 +276,7 @@ class WorkSearch
     scope.find_each(batch_size: 50) do |work|
       aliases = if work.document?
         raw_aliases = JSON.parse(work[:search_aliases_raw].presence || "[]")
-        Array(raw_aliases).join(" ")
+        ([work[:search_title_display].to_s] + Array(raw_aliases)).join(" ")
       else
         ""
       end
