@@ -816,6 +816,10 @@ function normalizedVisibleRanges(
   return merged
 }
 
+function visibleRangesKey(ranges: readonly { readonly from: number; readonly to: number }[]): string {
+  return ranges.map(({ from, to }) => `${from}:${to}`).join(",")
+}
+
 function visibleFences(
   state: EditorState,
   ranges: readonly { readonly from: number; readonly to: number }[]
@@ -1373,6 +1377,7 @@ class LivePreviewDecorations {
   layoutVersion = 0
   destroyed = false
   fenceCache: LivePreviewFenceCache = new Map()
+  private visibleRangeKey = ""
 
   constructor(view: EditorView) {
     this.layout = view.state.field(livePreviewLayoutField, false) ?? Decoration.none
@@ -1389,13 +1394,20 @@ class LivePreviewDecorations {
     const forceRebuild = update.transactions.some((transaction) =>
       transaction.effects.some((effect) => effect.is(pythonFenceRunEffect))
     )
+    const layoutPublished = update.transactions.some((transaction) =>
+      transaction.effects.some((effect) => effect.is(livePreviewLayoutEffect))
+    )
+    // Block math decorations change CodeMirror geometry; reacting to the
+    // viewport change caused by publishing those same decorations loops.
+    const viewportChanged = enabled && !layoutPublished && update.viewportChanged &&
+      visibleRangesKey(update.view.visibleRanges) !== this.visibleRangeKey
     if (
       update.docChanged ||
       update.selectionSet ||
       previousEnabled !== enabled ||
       forceRebuild ||
       syntaxTree(update.startState) !== syntaxTree(update.state) ||
-      (enabled && update.viewportChanged)
+      viewportChanged
     ) {
       this.rebuild(update.view)
     }
@@ -1403,6 +1415,7 @@ class LivePreviewDecorations {
 
   private rebuild(view: EditorView): void {
     const enabled = view.state.field(livePreviewField, false)?.enabled ?? true
+    this.visibleRangeKey = enabled ? visibleRangesKey(view.visibleRanges) : ""
     const result = buildDecorations(view.state, enabled, enabled ? view.visibleRanges : [], this.fenceCache)
     const inlineRanges: Range<Decoration>[] = []
     const layoutRanges: Range<Decoration>[] = []

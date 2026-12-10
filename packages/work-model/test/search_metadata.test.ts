@@ -73,6 +73,50 @@ test("search metadata removes comment text from body and headings with codepoint
   assert.equal(headingLines[0]?.sourceStartByte, new TextEncoder().encode(source.slice(0, source.indexOf("# <!--"))).length)
 })
 
+test("comment masking preserves UTF-8 heading offsets and sparse checkpoints", () => {
+  const encoder = new TextEncoder()
+  const source = `<!-- café 😀 -->\n# Huge <!-- café 😀 -->${"x".repeat(40_000)}`
+  const headingStart = source.indexOf("# Huge")
+  const inlineCommentStart = source.indexOf("<!--", headingStart)
+  const inlineCommentEnd = source.indexOf("-->", inlineCommentStart) + 3
+  const headingLines = extractMarkdownSearchHeadingLines(source, "document")
+  const projection = extractMarkdownSearchProjection(source, "document")
+
+  assert.equal(
+    headingLines[0]?.sourceStartByte,
+    encoder.encode(source.slice(0, headingStart)).length
+  )
+
+  for (const checkpoint of projection.headingCheckpoints) {
+    let sourceByteOffset = 0
+    let sourceUtf16Offset = 0
+    for (const character of source) {
+      if (sourceByteOffset === checkpoint.sourceOffset) break
+      sourceByteOffset += encoder.encode(character).length
+      sourceUtf16Offset += character.length
+    }
+    assert.equal(sourceByteOffset, checkpoint.sourceOffset, "checkpoint is on a UTF-8 boundary")
+
+    let projectedPrefix: string
+    if (sourceUtf16Offset <= inlineCommentStart) {
+      projectedPrefix = source.slice(headingStart, sourceUtf16Offset)
+    } else {
+      const commentPrefix = source
+        .slice(inlineCommentStart, Math.min(sourceUtf16Offset, inlineCommentEnd))
+        .replace(/[^\r\n]/g, " ")
+      projectedPrefix = source.slice(headingStart, inlineCommentStart) + commentPrefix
+      if (sourceUtf16Offset > inlineCommentEnd) {
+        projectedPrefix += source.slice(inlineCommentEnd, sourceUtf16Offset)
+      }
+    }
+    assert.equal(
+      checkpoint.headingTextOffset,
+      encoder.encode(projectedPrefix).length,
+      "heading checkpoint maps to the same point in the comment-masked projection"
+    )
+  }
+})
+
 test("search metadata declines comment projections with an excessive range count", () => {
   const source = "<!-- x -->".repeat(100_001)
   const projection = extractMarkdownSearchProjection(source, "document")

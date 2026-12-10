@@ -96,26 +96,39 @@ function compactSearchHeadingProjection(
   let hasHeading = false
   let headingTextByteOffset = 0
   let nextSourceCheckpoint = 16 * 1024
-  forEachMarkdownSearchHeading(source, (line, sourceStartByte) => {
+  forEachMarkdownSearchHeading(source, (line, sourceStartByte, sourceStartUtf16, sourceEndUtf16) => {
     if (headingCheckpoints) {
       if (hasHeading) headingTextByteOffset += 1
-      if (!hasHeading || sourceStartByte >= nextSourceCheckpoint) {
+      if (!hasHeading) {
         headingCheckpoints.push({ headingTextOffset: headingTextByteOffset, sourceOffset: sourceStartByte })
         nextSourceCheckpoint = (Math.floor(sourceStartByte / (16 * 1024)) + 1) * (16 * 1024)
       }
-      let localByteOffset = 0
-      for (const character of line) {
-        const absoluteSourceOffset = sourceStartByte + localByteOffset
-        while (absoluteSourceOffset >= nextSourceCheckpoint) {
-          headingCheckpoints.push({
-            headingTextOffset: headingTextByteOffset + localByteOffset,
-            sourceOffset: absoluteSourceOffset
-          })
-          nextSourceCheckpoint += 16 * 1024
+      let localProjectedByteOffset = 0
+      let localSourceByteOffset = sourceStartByte
+      let sourceOffset = sourceStartUtf16
+      let commentIndex = 0
+      while (sourceOffset < sourceEndUtf16) {
+        while (commentIndex < commentRanges.length && commentRanges[commentIndex]!.to <= sourceOffset) {
+          commentIndex += 1
         }
-        localByteOffset += utf8ByteLength(character)
+        if (localSourceByteOffset >= nextSourceCheckpoint) {
+          headingCheckpoints.push({
+            headingTextOffset: headingTextByteOffset + localProjectedByteOffset,
+            sourceOffset: localSourceByteOffset
+          })
+          nextSourceCheckpoint =
+            (Math.floor(localSourceByteOffset / (16 * 1024)) + 1) * (16 * 1024)
+        }
+        const codePoint = source.codePointAt(sourceOffset) ?? 0
+        const utf16Length = codePoint > 0xffff ? 2 : 1
+        const sourceByteLength = utf8CodePointByteLength(codePoint)
+        const comment = commentRanges[commentIndex]
+        const isComment = Boolean(comment && comment.from <= sourceOffset && sourceOffset < comment.to)
+        localProjectedByteOffset += isComment ? utf16Length : sourceByteLength
+        localSourceByteOffset += sourceByteLength
+        sourceOffset += utf16Length
       }
-      headingTextByteOffset += localByteOffset
+      headingTextByteOffset += localProjectedByteOffset
     }
     const addition = `${hasHeading ? "\n" : ""}${line}`
     if (chunk.length > 0 && chunk.length + addition.length > 64 * 1024) {
@@ -180,7 +193,7 @@ function markdownSearchHeadingLines(
 /** Visit heading lines without retaining one object per heading. */
 function forEachMarkdownSearchHeading(
   source: string,
-  visit: (markdown: string, sourceStartByte: number) => void,
+  visit: (markdown: string, sourceStartByte: number, sourceStartUtf16: number, sourceEndUtf16: number) => void,
   commentRanges: readonly { readonly from: number; readonly to: number }[] = []
 ): void {
   const firstBodyLine = frontMatterBodyLine(source)
@@ -191,7 +204,12 @@ function forEachMarkdownSearchHeading(
 
   while (utf16Offset <= source.length) {
     const { end: lineEnd, length: newlineLength } = lineEnding(source, utf16Offset)
-    const line = markdownSearchLineWithoutComments(source, utf16Offset, lineEnd, commentRanges)
+    const { markdown: line, sourceByteLength } = markdownSearchLineWithoutComments(
+      source,
+      utf16Offset,
+      lineEnd,
+      commentRanges
+    )
 
     if (lineNumber >= firstBodyLine) {
       const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/)
@@ -201,11 +219,11 @@ function forEachMarkdownSearchHeading(
         if (!fence) fence = { character: run[0] ?? "", length: run.length }
         else if (run[0] === fence.character && run.length >= fence.length && !rest.trim()) fence = null
       } else if (!fence && /^\s{0,3}#{1,6}\s+/.test(line)) {
-        visit(line, byteOffset)
+        visit(line, byteOffset, utf16Offset, lineEnd)
       }
     }
 
-    byteOffset += utf8ByteLength(line) + newlineLength
+    byteOffset += sourceByteLength + newlineLength
     utf16Offset = lineEnd + newlineLength
     lineNumber += 1
     if (!newlineLength) break
@@ -282,7 +300,7 @@ function markdownSearchLineWithoutComments(
   from: number,
   to: number,
   ranges: readonly { readonly from: number; readonly to: number }[]
-): string {
+): { markdown: string; sourceByteLength: number } {
   let left = 0
   let right = ranges.length
   while (left < right) {
@@ -292,7 +310,10 @@ function markdownSearchLineWithoutComments(
   }
   let rangeIndex = left
   const line = source.slice(from, to)
-  if (rangeIndex >= ranges.length || ranges[rangeIndex]!.from >= to) return line
+  const sourceByteLength = utf8ByteLength(line)
+  if (rangeIndex >= ranges.length || ranges[rangeIndex]!.from >= to) {
+    return { markdown: line, sourceByteLength }
+  }
   let cursor = from
   const parts: string[] = []
   while (rangeIndex < ranges.length) {
@@ -308,7 +329,10 @@ function markdownSearchLineWithoutComments(
     rangeIndex += 1
   }
   if (cursor < to) parts.push(source.slice(cursor, to))
-  return parts.length === 0 ? line : parts.join("")
+  return {
+    markdown: parts.length === 0 ? line : parts.join(""),
+    sourceByteLength
+  }
 }
 
 function frontMatterBodyLine(source: string): number {
@@ -352,9 +376,13 @@ function utf8ByteLength(value: string): number {
   let bytes = 0
   for (const character of value) {
     const codePoint = character.codePointAt(0) ?? 0
-    bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4
+    bytes += utf8CodePointByteLength(codePoint)
   }
   return bytes
+}
+
+function utf8CodePointByteLength(codePoint: number): number {
+  return codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4
 }
 
 function searchHeadingLinesFromStructure(
