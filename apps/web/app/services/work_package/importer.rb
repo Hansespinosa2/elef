@@ -738,6 +738,7 @@ module WorkPackage
     def import_aliases(work, metadata)
       return unless work.document?
 
+      Work.authorize_derived_metadata_writer!
       work.document_aliases.delete_all
       alias_names = metadata.dig("document", "aliases").to_a
       unless alias_names.empty?

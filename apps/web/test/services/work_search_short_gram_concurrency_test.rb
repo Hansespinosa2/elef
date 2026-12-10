@@ -13,13 +13,16 @@ class WorkSearchShortGramConcurrencyTest < ActiveSupport::TestCase
       title: "Short gram concurrency #{SecureRandom.hex(4)}",
       source: "# Original"
     )
-    DocumentAlias.insert_all!([{
-      work_id: document.id,
-      workspace_id: workspace.id,
-      alias_name: "Concurrent alias",
-      created_at: Time.current,
-      updated_at: Time.current
-    }])
+    DocumentAlias.transaction do
+      Work.authorize_derived_metadata_writer!
+      DocumentAlias.insert_all!([{
+        work_id: document.id,
+        workspace_id: workspace.id,
+        alias_name: "Concurrent alias",
+        created_at: Time.current,
+        updated_at: Time.current
+      }])
+    end
     document = Work.find(document.id)
 
     alias_refresh_entered = Queue.new

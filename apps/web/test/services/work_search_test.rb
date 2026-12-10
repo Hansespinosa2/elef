@@ -9,6 +9,8 @@ class WorkSearchTest < ActiveSupport::TestCase
   def replace_postgresql_overflow_chunks(work, source:, mask:, headings: "")
     return unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
 
+    replace_postgresql_short_gram_field(work, "search_content", source) if (mask.to_i & 8).positive?
+    replace_postgresql_short_gram_field(work, "search_headings", headings) if (mask.to_i & 4).positive?
     WorkSearchOverflowChunk.replace_for_work!(
       work_id: work.id,
       lock_version: work.reload.lock_version,
@@ -16,6 +18,30 @@ class WorkSearchTest < ActiveSupport::TestCase
       source: source,
       headings: headings
     )
+  end
+
+  def replace_postgresql_short_gram_field(work, field, full_value)
+    return unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    work.reload
+    WorkSearchShortGram.where(work_id: work.id, field: field).delete_all
+    overflow_mask = WorkSearchShortGrams.insert_for_work!(
+      work_id: work.id,
+      workspace_id: work.workspace_id,
+      fields: { field => work[field].to_s },
+      full_overflow_fields: { field => full_value.to_s }
+    )
+    bit = 1 << WorkSearchShortGrams::FIELDS.fetch(field)
+    current_mask = work.search_short_gram_overflow_mask.to_i
+    Work.where(id: work.id).update_all(
+      search_short_gram_overflow_mask: (current_mask & ~bit) | (overflow_mask & bit)
+    )
+  end
+
+  def replace_postgresql_alias_short_grams(work)
+    raw_aliases = JSON.parse(work.reload.search_aliases_raw.presence || "[]")
+    full_aliases = ([work.search_title_display] + Array(raw_aliases)).join(" ")
+    replace_postgresql_short_gram_field(work, "search_aliases", full_aliases)
   end
 
   test "returns empty array for blank or whitespace query" do
@@ -784,6 +810,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_source_bytes: source.bytesize,
       search_overflow_mask: 8
     )
+    replace_postgresql_short_gram_field(document, "search_content", source)
     WorkSearchOverflowChunk.insert_all!([{
       work_id: document.id,
       lock_version: document.reload.lock_version,
@@ -843,6 +870,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_source_bytes: current_source.bytesize,
       lock_version: old_lock_version + 1
     )
+    replace_postgresql_short_gram_field(document, "search_content", current_source)
 
     document.reload.update!(title: "Stale chunk generation renamed")
 
@@ -1016,6 +1044,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_aliases_raw: '["AliasNeedle"]',
       search_overflow_mask: 2
     )
+    replace_postgresql_alias_short_grams(document)
     statements = []
     subscriber = ->(_name, _start, _finish, _id, payload) { statements << payload[:sql] if payload[:sql].to_s.match?(/SELECT/i) }
 
@@ -1040,6 +1069,7 @@ class WorkSearchTest < ActiveSupport::TestCase
       search_aliases_raw: '["AliasOverflow"]',
       search_overflow_mask: 2
     )
+    replace_postgresql_alias_short_grams(document)
     statements = []
     subscriber = ->(_name, _start, _finish, _id, payload) { statements << payload[:sql] if payload[:sql].to_s.match?(/SELECT/i) }
 
@@ -1138,7 +1168,7 @@ class WorkSearchTest < ActiveSupport::TestCase
   test "source saves refresh full overflow alias grams when the normalized prefix is unchanged" do
     skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
 
-    alias_source = ->(tail) { "---\nelef_aliases: [\"#{'a' * 96} #{tail}\"]\n---\n# Short body" }
+    alias_source = ->(tail) { "---\nelef_aliases: [\"#{'a' * 96} #{tail}\"]\n---\n# Portable alias" }
     stub_const(WorkSearchText, :MAX_NORMALIZED_SEARCH_BYTES, 16) do
       document = Document.create!(workspace: @workspace, title: "Portable alias", source: alias_source.call("InitialAlias"))
       normalized_prefix = document.search_aliases
@@ -1172,6 +1202,7 @@ class WorkSearchTest < ActiveSupport::TestCase
         updated_at: now
       }
     end
+    Work.authorize_derived_metadata_writer!
     ids = Work.insert_all!(rows, returning: ["id"]).rows.flatten
     postings = ids.map do |id|
       { work_id: id, workspace_id: @workspace.id, field: "search_content", gram: "xy" }

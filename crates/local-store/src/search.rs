@@ -506,6 +506,16 @@ impl Library {
                             scan_cursor = position + 1;
                             continue;
                         }
+                        Err(CoreError::TooLarge) => {
+                            // A source can grow past the search ceiling after
+                            // its metadata key was sampled. Treat that race
+                            // like a source already beyond the ceiling and
+                            // keep searching the rest of the library.
+                            index.remove_work_for_fallback(&summary.id);
+                            unindexed.insert(summary.id.clone());
+                            scan_cursor = position + 1;
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     }
                 } else {
@@ -1340,6 +1350,13 @@ fn read_search_source(
 ) -> Result<SearchWorkSource, CoreError> {
     for _ in 0..2 {
         let key = crate::derived_index::FileMetadataKey::read(path)?;
+        if key.size > MAX_SEARCH_SOURCE_BYTES {
+            let current_key = crate::derived_index::FileMetadataKey::read(path)?;
+            if key == current_key {
+                return Err(CoreError::TooLarge);
+            }
+            continue;
+        }
         if key.size > MAX_SEARCH_SOURCE_BATCH_BYTES as u64 {
             let current_key = crate::derived_index::FileMetadataKey::read(path)?;
             if key == current_key {
@@ -2173,10 +2190,21 @@ mod tests {
             .create_work_folder("Quarterly Review", "document")
             .unwrap();
         let source_path = library.record(&work.id).unwrap().source_path;
+        let previous_key = crate::derived_index::FileMetadataKey::read(&source_path).unwrap();
         File::create(&source_path)
             .unwrap()
             .set_len(MAX_SEARCH_SOURCE_BYTES + 1)
             .unwrap();
+        let summary = library
+            .list_work_folders()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.id == work.id)
+            .unwrap();
+        assert!(matches!(
+            read_search_source(&summary, &source_path, &previous_key),
+            Err(CoreError::TooLarge)
+        ));
 
         let results = library.search_work_folders("Quarterly Review", 30).unwrap();
 
