@@ -116,6 +116,7 @@ def run_owned_process(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 
 D_E2E = DESKTOP_PATH_PREFIX + "e2e"
+LOCAL_STORE_TEST_COMMAND = "cargo test --manifest-path Cargo.toml -p local-store --locked"
 
 def run_rails_adapter_conformance() -> float:
     import socket
@@ -287,7 +288,7 @@ QUICK_COMMANDS_1 = (
     "python3 tooling/check_spec.py",
     "python3 tooling/ci_affected.py --self-test",
     "python3 tooling/ci_report.py --self-test",
-    "cargo test --manifest-path Cargo.toml -p local-store --locked",
+    LOCAL_STORE_TEST_COMMAND,
     "npm test --prefix apps/cli",
 )
 
@@ -304,8 +305,14 @@ AFFECTED_RAILS_TESTS = (
     "apps/web/test/services/presentations/pptx_export_test.rb "
     "apps/web/test/controllers/host_api_controller_test.rb"
 )
+# The workspace test at the end of the affected tier includes local-store.
+# Keep the standalone local-store check in `quick`, but avoid running the same
+# crate suite a second time inside `affected`.
+AFFECTED_QUICK_COMMANDS_1 = tuple(
+    command for command in QUICK_COMMANDS_1 if command != LOCAL_STORE_TEST_COMMAND
+)
 AFFECTED_COMMANDS_1 = (
-    *QUICK_COMMANDS_1,
+    *AFFECTED_QUICK_COMMANDS_1,
     "apps/web/bin/rails tailwindcss:build",
     "git diff --exit-code -- apps/web/app/assets/builds/tailwind.css",
     "apps/web/bin/rails db:test:prepare",
@@ -410,6 +417,10 @@ def run_tier(commands: tuple, ceiling: float, quiet: bool) -> dict:
         durations[entry] = run_step(entry)
     total = sum(durations.values())
     if total > ceiling:
+        if not quiet:
+            for command, elapsed in durations.items():
+                print(f"{elapsed:8.1f}s  {command}", flush=True)
+            print(f"{total:8.1f}s  total (ceiling {ceiling:.0f}s)", flush=True)
         fail(f"tier total {total:.1f}s exceeds the {ceiling:.0f}s ceiling")
     if not quiet:
         for command, elapsed in durations.items():
