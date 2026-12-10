@@ -1196,6 +1196,13 @@ export class PresentationEditor extends ProjectionEditorCore {
         event.preventDefault()
         return true
       }
+      // In visual presentation mode Alt+Arrow is a block action. Without a
+      // single projection caret to identify that block, consume the chord
+      // instead of letting the shared source keymap move Markdown lines.
+      if (this.element.dataset.editorMode !== "source") {
+        event.preventDefault()
+        return true
+      }
       return false
     }
     this.syncEngineSelectionFromCaret()

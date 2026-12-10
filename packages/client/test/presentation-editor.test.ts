@@ -940,6 +940,25 @@ test("presentation multi-cursors in an ordered list consume Alt before caret syn
   mount.destroy();
 });
 
+test("visual presentation multi-cursors outside ordered lists consume Alt instead of moving source lines", () => {
+  const { mount, editor, block } = syncFixture();
+  editor.selectionRangeCount = 2;
+  (editor as unknown as { hasOrderedListMoveContext: () => boolean }).hasOrderedListMoveContext = () => false;
+  let syncs = 0;
+  mount.editor.syncEngineSelectionFromCaret = () => { syncs += 1; };
+  const moved: number[] = [];
+  mount.editor.moveCaretBlock = (direction) => { moved.push(direction); return true; };
+  const event = vimKeyEvent(block as unknown as Element, "ArrowDown", { altKey: true });
+
+  mount.editor.blockKeydown(event);
+
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(syncs, 0);
+  assert.deepEqual(moved, []);
+  assert.deepEqual(editor.keymapCalls, []);
+  mount.destroy();
+});
+
 test("a native text range outside an ordered list still moves its presentation block", () => {
   const { mount, editor, block } = syncFixture({ collapsed: false });
   editor.vimEnabled = true;
