@@ -67,6 +67,7 @@ interface MemoryBacking {
   snippets: SnippetEntry[];
   math: MathShortcutEntry[];
   hashes: { snippets: string | null; math_shortcuts: string | null };
+  libraryGeneration?: number;
 }
 
 type WritePayload = Parameters<AuthoringRegistryTransport["writeRegistry"]>[0];
@@ -85,6 +86,7 @@ function memoryTransport(
       snippets: [...backing.snippets],
       math_shortcuts: [...backing.math],
       hashes: { ...backing.hashes },
+      ...(backing.libraryGeneration === undefined ? {} : { libraryGeneration: backing.libraryGeneration }),
     }),
     writeRegistry: async (payload) => {
       const extra = hooks.onWrite ? await hooks.onWrite(payload) : undefined;
@@ -219,6 +221,7 @@ describe("authoring dialog", () => {
           ],
           math: [{ id: "math-1", name: "Lambda", prefix: "@", aliases: ["lam"], expansion: "\\lambda", built_in: false }],
           hashes: { snippets: "snippets-hash", math_shortcuts: "math-hash" },
+          libraryGeneration: 7,
         },
         {
           onWrite: (payload) => {
@@ -247,6 +250,7 @@ describe("authoring dialog", () => {
     assert.notEqual(firstWrite, undefined);
     assert.equal(firstWrite?.registry, "math_shortcuts");
     assert.equal(firstWrite?.baseHash, "math-hash");
+    assert.equal((firstWrite as unknown as { libraryGeneration?: number })?.libraryGeneration, 7);
     assert.equal(firstWrite?.entries.length, 1);
     assert.deepEqual(firstWrite?.entries[0]?.aliases, ["lambda", "l"]);
     assert.equal(reloads, 1);

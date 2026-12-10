@@ -6,6 +6,7 @@ import { parseHTML } from "linkedom";
 import type { ElefHost, WorkId, WorkSummary } from "@elef/contracts";
 import { CREATE_WORK_EVENT } from "../src/features/library/LibraryApp.js";
 import { LibraryCard } from "../src/features/library/LibraryCard.js";
+import { sanitizePreview } from "../src/ui/sanitize.js";
 import type { ElefMountOptions } from "../src/index.js";
 import {
   click,
@@ -263,9 +264,15 @@ test("rename form renames through the port and refreshes the card", async () => 
   };
   const { element, shell } = await mountInto(host, options);
   try {
+    const cardMenu = element.querySelector("details.library-card-menu");
+    const renameMenu = element.querySelector("details.rename-menu");
+    cardMenu?.setAttribute("open", "");
+    renameMenu?.setAttribute("open", "");
     await setInputValue(element.querySelector(".library-rename input"), "Renamed doc");
     await submitForm(element.querySelector(".library-rename"));
     assert.deepEqual(titles(element), ["Renamed doc", "Beta work"]);
+    assert.equal(cardMenu?.hasAttribute("open"), false, "successful rename closes the card action menu");
+    assert.equal(renameMenu?.hasAttribute("open"), false, "successful rename closes its submenu");
     const works = await host.library.listWorks(ws("ws-1"));
     assert.ok(works.some((work) => work.title === "Renamed doc"));
     assert.equal(
@@ -279,6 +286,31 @@ test("rename form renames through the port and refreshes the card", async () => 
       /^document_/,
       "card keeps the kind-prefixed DOM id",
     );
+  } finally {
+    shell.unmount();
+  }
+});
+
+test("rename form follows a refreshed title when a card keeps its stable identity", async () => {
+  const host = typedHost();
+  await seed(host);
+  const { element, shell } = await mountInto(host);
+  try {
+    const work = (await host.library.listWorks(ws("ws-1"))).find((candidate) => candidate.title === "Alpha doc");
+    assert.ok(work);
+    const renameMenu = element.querySelector("article.library-card .rename-menu");
+    const summary = renameMenu?.querySelector("summary");
+    await click(summary);
+
+    await host.library.renameWork(work.id, "External rename");
+    await shell.refresh();
+    await click(summary);
+    await click(summary);
+
+    const input = renameMenu?.querySelector("input") as unknown as { value: string } | null;
+    assert.equal(input?.value, "External rename");
+    await submitForm(renameMenu?.querySelector("form"));
+    assert.ok((await host.library.listWorks(ws("ws-1"))).some((candidate) => candidate.title === "External rename"));
   } finally {
     shell.unmount();
   }
@@ -438,6 +470,153 @@ test("card previews render sanitized renderer output", async () => {
   }
 });
 
+test("presentation card previews render only the first slide", async () => {
+  const host = typedHost();
+  await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Many slides",
+    kind: "presentation",
+    text: "# First slide\n\nVisible card preview.\n\n---\n\n# Second slide\n\nThis slide stays out of the card preview.\n",
+  });
+  const { element, shell } = await mountInto(host);
+  try {
+    await settled();
+    const preview = element.querySelector(".library-card-preview");
+    assert.match(preview?.textContent ?? "", /First slide/);
+    assert.doesNotMatch(preview?.textContent ?? "", /Second slide/);
+    assert.equal(preview?.querySelectorAll(".slide").length, 1);
+  } finally {
+    shell.unmount();
+  }
+});
+
+test("body-only refresh preserves document-node identity for unchanged card previews", async () => {
+  const host = typedHost();
+  const revised = await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Revised body",
+    kind: "document",
+    text: "# Revised body\n\nBefore.\n",
+  });
+  const stable = await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Stable body",
+    kind: "document",
+    text: "# Stable body\n\nUnchanged.\n",
+  });
+  const previewReads = new Map<string, number>();
+  const works = host.works as unknown as { getWorkPreview: (id: string) => Promise<{ text: string }> };
+  const originalGetWorkPreview = works.getWorkPreview.bind(host.works);
+  works.getWorkPreview = async (id: string) => {
+    previewReads.set(id, (previewReads.get(id) ?? 0) + 1);
+    return originalGetWorkPreview(id);
+  };
+  const { shell } = await mountInto(host);
+  try {
+    await settled();
+    const beforeStableReads = previewReads.get(stable.id) ?? 0;
+    const beforeRevisedReads = previewReads.get(revised.id) ?? 0;
+    assert.ok(beforeStableReads > 0);
+    assert.ok(beforeRevisedReads > 0);
+
+    const snapshot = await host.works.getWork(revised.id);
+    await host.works.saveWork(revised.id, "# Revised body\n\nAfter.\n", snapshot.baseline);
+    await shell.refresh();
+    await settled();
+
+    assert.equal(previewReads.get(stable.id), beforeStableReads);
+    assert.equal(previewReads.get(revised.id), beforeRevisedReads + 1);
+  } finally {
+    shell.unmount();
+  }
+});
+
+test("preview sanitizer accepts media only with the active library generation", () => {
+  const { document } = parseHTML('<html><body><div id="preview"></div></body></html>');
+  const preview = document.querySelector("#preview") as Element;
+  const base = "elefasset://localhost/work-1?library_generation=7";
+  sanitizePreview(preview, [
+    '<img src="elefasset://localhost/work-1/asset?library_generation=7">',
+    '<img src="elefasset://localhost/work-1/asset?library_generation=6">',
+    '<img src="elefasset://localhost/work-1/asset">',
+  ].join(""), { mediaBaseUrl: base });
+
+  assert.equal(preview.querySelectorAll("img[src]").length, 1);
+  assert.equal(preview.querySelector("img")?.getAttribute("src"), "elefasset://localhost/work-1/asset?library_generation=7");
+});
+
+test("card previews refresh wiki links when the library target set changes", async () => {
+  const host = typedHost();
+  const source = await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Link source",
+    kind: "document",
+    text: "# Link source\n\n[[Later target]]\n",
+  });
+  const { element, shell } = await mountInto(host);
+  try {
+    await settled();
+    const card = (): Element | null => element.querySelector(`#document_${source.id}`);
+    assert.ok(card()?.querySelector(".document-link.unresolved"));
+
+    const target = await host.library.createWork({
+      workspaceId: ws("ws-1"),
+      title: "Later target",
+      kind: "document",
+      text: "# Later target\n",
+    });
+    await shell.refresh();
+    await settled();
+
+    assert.ok(
+      card()?.querySelector(`a.document-link[href="#work/${target.id}"]`),
+      "existing card previews resolve links against the refreshed document set",
+    );
+  } finally {
+    shell.unmount();
+  }
+});
+
+test("card previews use bounded preview reads and refresh on revision changes within one timestamp", async () => {
+  const host = typedHost();
+  const largeSource = `# Large preview\n\n${"early text ".repeat(7_000)}\n\nLateMarker`;
+  await host.library.createWork({
+    workspaceId: ws("ws-1"),
+    title: "Large preview",
+    kind: "document",
+    text: largeSource,
+  });
+  const initial = (await host.library.listWorks(ws("ws-1"))).find((work) => work.title === "Large preview");
+  assert.ok(initial);
+  const snapshot = await host.works.getWork(initial.id);
+  let fullSnapshotReads = 0;
+  const works = host.works as unknown as { getWork: (id: string) => Promise<typeof snapshot> };
+  const originalGetWork = works.getWork.bind(works);
+  works.getWork = async (id: string) => {
+    fullSnapshotReads += 1;
+    return originalGetWork(id);
+  };
+
+  const { element, shell } = await mountInto(host);
+  try {
+    await settled();
+    const preview = element.querySelector(".library-card-preview");
+    assert.match(preview?.textContent ?? "", /Large preview/);
+    assert.doesNotMatch(preview?.textContent ?? "", /LateMarker/, "preview source is truncated at the host preview bound");
+    assert.equal(fullSnapshotReads, 0, "card rendering never fetches a full work snapshot");
+
+    const timestamp = initial.updatedAt;
+    await host.works.saveWork(initial.id, "# Revised preview\n", snapshot.baseline);
+    assert.equal((await host.library.listWorks(ws("ws-1"))).find((work) => work.id === initial.id)?.updatedAt, timestamp);
+    await shell.refresh();
+    await settled();
+    assert.match(element.querySelector(".library-card-preview")?.textContent ?? "", /Revised preview/);
+    assert.equal(fullSnapshotReads, 0, "same-timestamp revision refresh still uses the bounded preview port");
+  } finally {
+    shell.unmount();
+  }
+});
+
 test("list renders in batches of 48 with a load-more control", async () => {
   const host = typedHost();
   for (let i = 0; i < 50; i += 1) {
@@ -581,11 +760,11 @@ test("card previews wait for two frames before loading when a scheduler exists",
   const host = typedHost();
   await seed(host);
   const seen: string[] = [];
-  const works = host.works as unknown as { getWork: (id: string) => Promise<unknown> };
-  const originalGetWork = works.getWork.bind(works);
-  works.getWork = async (id: string): Promise<unknown> => {
+  const works = host.works as unknown as { getWorkPreview: (id: string) => Promise<unknown> };
+  const originalGetWorkPreview = works.getWorkPreview.bind(works);
+  works.getWorkPreview = async (id: string): Promise<unknown> => {
     seen.push(id);
-    return originalGetWork(id);
+    return originalGetWorkPreview(id);
   };
   try {
     const { shell } = await mountInto(host);
@@ -622,11 +801,11 @@ test("card previews wait for an idle turn when a scheduler exists", async () => 
   const host = typedHost();
   await seed(host);
   const seen: string[] = [];
-  const works = host.works as unknown as { getWork: (id: string) => Promise<unknown> };
-  const originalGetWork = works.getWork.bind(works);
-  works.getWork = async (id: string): Promise<unknown> => {
+  const works = host.works as unknown as { getWorkPreview: (id: string) => Promise<unknown> };
+  const originalGetWorkPreview = works.getWorkPreview.bind(works);
+  works.getWorkPreview = async (id: string): Promise<unknown> => {
     seen.push(id);
-    return originalGetWork(id);
+    return originalGetWorkPreview(id);
   };
   try {
     const { shell } = await mountInto(host);
@@ -681,11 +860,11 @@ test("card previews stand down while hidden and resume on return", async () => {
   const host = typedHost();
   await seed(host);
   const seen: string[] = [];
-  const works = host.works as unknown as { getWork: (id: string) => Promise<unknown> };
-  const originalGetWork = works.getWork.bind(works);
-  works.getWork = async (id: string): Promise<unknown> => {
+  const works = host.works as unknown as { getWorkPreview: (id: string) => Promise<unknown> };
+  const originalGetWorkPreview = works.getWorkPreview.bind(works);
+  works.getWorkPreview = async (id: string): Promise<unknown> => {
     seen.push(id);
-    return originalGetWork(id);
+    return originalGetWorkPreview(id);
   };
   try {
     const { element, shell } = await mountInto(host);
@@ -721,7 +900,78 @@ test("card previews stand down while hidden and resume on return", async () => {
   }
 });
 
-test("the keyboard preview closes when opening a work and Cmd+B toggles the rail", async () => {
+test("shared preview loads still render for a consumer that remains active", async () => {
+  const host = typedHost();
+  let resolvePreview: ((value: { text: string }) => void) | undefined;
+  const works = host.works as unknown as {
+    getWorkPreview: (id: string) => Promise<{ text: string }>;
+  };
+  works.getWorkPreview = () => new Promise((resolve) => { resolvePreview = resolve; });
+  const work: WorkSummary = {
+    id: "shared-preview" as WorkId,
+    workspaceId: ws("ws-1"),
+    title: "Shared preview",
+    kind: "document",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const nodes: readonly unknown[] = [];
+  const { document } = parseHTML('<html><body><main id="root"><section id="first"></section><section id="second"></section></main></body></html>');
+  const view = (document as unknown as { defaultView?: unknown }).defaultView;
+  (globalThis as Record<string, unknown>)["window"] = view ?? { document };
+  (globalThis as Record<string, unknown>)["document"] = document;
+  const element = document.getElementById("root") as unknown as HTMLElement;
+  const root = createRoot(element);
+  const card = () => <LibraryCard host={host} work={work} documentNodes={nodes} options={{}} onChanged={() => {}} />;
+
+  try {
+    await act(async () => { root.render(<><section id="first">{card()}</section><section id="second" /></>); });
+    await settled();
+    assert.ok(resolvePreview, "the first card started its preview request");
+
+    // Move the initiating card into a hidden subtree after the request starts,
+    // then mount a second card for the same preview key.
+    await act(async () => {
+      root.render(<><section id="first" hidden>{card()}</section><section id="second">{card()}</section></>);
+    });
+    await settled();
+    resolvePreview({ text: "# Shared preview\n\nVisible consumer." });
+    await settled();
+
+    assert.ok(
+      element.querySelector('#second [data-preview-state="ready"]'),
+      "the active consumer receives the shared rendered preview",
+    );
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
+test("card preview never falls back to fetching the full work", async () => {
+  const host = typedHost();
+  await seed(host);
+  let fullWorkReads = 0;
+  const works = host.works as unknown as {
+    getWork: (id: string) => Promise<{ text: string }>;
+    getWorkPreview?: (id: string) => Promise<{ text: string }>;
+  };
+  const originalGetWork = works.getWork.bind(host.works);
+  works.getWork = async (id) => {
+    fullWorkReads += 1;
+    return originalGetWork(id);
+  };
+  delete works.getWorkPreview;
+
+  const { element, shell } = await mountInto(host);
+  try {
+    await settled();
+    assert.equal(fullWorkReads, 0);
+    assert.ok(element.querySelector('[data-preview-state="unavailable"]'));
+  } finally {
+    shell.unmount();
+  }
+});
+
+test("the keyboard preview closes on navigation and Cmd+B toggles the rail", async () => {
   const host = typedHost();
   await seed(host);
   const seen: unknown[] = [];
@@ -754,6 +1004,11 @@ test("the keyboard preview closes when opening a work and Cmd+B toggles the rail
     };
     await press("ArrowDown");
     assert.equal(element.querySelector(".library-hover-popover .library-stage-title")?.textContent, "Beta work");
+    assert.equal(
+      element.querySelector(".library-hover-popover .library-stage-preview-frame")?.getAttribute("data-preview-state"),
+      "ready",
+      "the popover reads the same resolver-aware cache entry as its card",
+    );
     await press("k");
     assert.equal(element.querySelector(".library-hover-popover .library-stage-title")?.textContent, "Alpha doc");
     await press("j");

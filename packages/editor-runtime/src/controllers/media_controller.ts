@@ -546,11 +546,13 @@ export default class extends Controller<HTMLElement> {
 
   async upload(file: File, range: SourceRange | null, { rangeId = null }: { rangeId?: number | null } = {}): Promise<void> {
     const fileName = file.name || "pasted-image"
+    let uploadUrl = ""
     this.setStatus(`${this.enabledValue && this.uploadUrlValue ? "Uploading" : "Preparing"} ${fileName}…`, true)
     try {
       if (!this.enabledValue || !this.uploadUrlValue) {
         await this.ensurePersisted()
       }
+      uploadUrl = this.uploadUrlValue
       this.setStatus(`Uploading ${fileName}…`, true)
       const body = new FormData()
       body.append("file", file, file.name)
@@ -566,6 +568,9 @@ export default class extends Controller<HTMLElement> {
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || "Media could not be uploaded.")
+      if (!this.enabledValue || this.uploadUrlValue !== uploadUrl) {
+        throw new Error("The selected Work changed before the image finished uploading.")
+      }
 
       const autosaveController = this.application.getControllerForElementAndIdentifier(this.element, "autosave") as (Controller & AutosaveControllerHandle) | null
       autosaveController?.updateRevisionTokens(result)

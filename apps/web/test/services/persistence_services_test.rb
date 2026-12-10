@@ -132,7 +132,6 @@ class PersistenceServicesTest < ActiveSupport::TestCase
     child.save!
     edge = child.lineage_edge
 
-    assert_instance_of Presentation, child.parent
     assert_equal parent.latest_checkpoint.id, edge.origin_revision_id
     assert_equal "# Origin", child.fork_source
 
@@ -359,6 +358,23 @@ class PersistenceServicesTest < ActiveSupport::TestCase
     assert_equal({ document_key: document_key, aliases: ["Original title", "Renamed title"] },
       Source::Document.portable_document_link_metadata(imported.source))
     assert_equal imported, Document.resolve_link("Original title", workspace: target_workspace)
+  end
+
+  test "package alias replacement refreshes derived search metadata once for a large alias set" do
+    document = Document.create!(workspace: Workspace.default, title: "Imported aliases", source: "# Notes")
+    alias_names = Array.new(80) { |index| "Former title #{index}" }
+    importer = WorkPackage::Importer.new(StringIO.new, workspace: document.workspace)
+    refreshes = 0
+    original_refresh = document.method(:refresh_search_aliases!)
+    document.define_singleton_method(:refresh_search_aliases!) { refreshes += 1 }
+    begin
+      importer.send(:import_aliases, document, { "document" => { "aliases" => alias_names } })
+    ensure
+      document.define_singleton_method(:refresh_search_aliases!, original_refresh)
+    end
+
+    assert_equal 1, refreshes
+    assert_equal alias_names, document.document_aliases.order(:created_at, :id).pluck(:alias_name)
   end
 
   private

@@ -17,15 +17,15 @@ test("the file library transport keeps native command names and payloads at the 
   await transport.getLibraryStatus()
   await transport.listWorkFolders()
   await transport.chooseLibraryRoot()
-  await transport.createWorkFolder("Notes", "document")
-  await transport.renameWorkFolder("work-id", "Renamed")
+  await transport.createWorkFolder("Notes", "document", 4)
+  await transport.renameWorkFolder("work-id", "Renamed", 4)
   await transport.deleteWorkFolder("work-id")
-  await transport.readSourcePreview("work-id")
+  await transport.readSourcePreview("work-id", 4)
   await transport.readDocumentGraph()
   await transport.readAuthoringRegistries()
-  await transport.writeAuthoringRegistry({ registry: "snippets", entries: [] })
-  await transport.readLibraryConfig()
-  await transport.writeLibraryConfig({ theme: "light" })
+  await transport.writeAuthoringRegistry({ registry: "snippets", entries: [], libraryGeneration: 4 })
+  await transport.readLibraryConfig(4)
+  await transport.writeLibraryConfig({ theme: "light" }, 4)
   await transport.exportElef("work-id")
   await transport.importElef()
   await transport.importOpenedElef()
@@ -40,15 +40,15 @@ test("the file library transport keeps native command names and payloads at the 
     ["get_library_status", undefined],
     ["list_work_folders", undefined],
     ["choose_library_root", undefined],
-    ["create_work_folder", { name: "Notes", kind: "document" }],
-    ["rename_work_folder", { id: "work-id", name: "Renamed" }],
+    ["create_work_folder", { name: "Notes", kind: "document", libraryGeneration: 4 }],
+    ["rename_work_folder", { id: "work-id", name: "Renamed", libraryGeneration: 4 }],
     ["delete_work_folder", { id: "work-id" }],
-    ["read_work_folder_preview", { id: "work-id" }],
+    ["read_work_folder_preview", { id: "work-id", libraryGeneration: 4 }],
     ["document_graph", undefined],
     ["read_authoring_registries", undefined],
-    ["write_authoring_registry", { registry: "snippets", entries: [] }],
-    ["read_library_config", undefined],
-    ["write_library_config", { config: { theme: "light" } }],
+    ["write_authoring_registry", { registry: "snippets", entries: [], libraryGeneration: 4 }],
+    ["read_library_config", { libraryGeneration: 4 }],
+    ["write_library_config", { config: { theme: "light" }, libraryGeneration: 4 }],
     ["export_elef", { id: "work-id" }],
     ["import_elef", undefined],
     ["import_opened_elef", undefined],
@@ -72,13 +72,13 @@ test("the stable file library transport keeps the base commands and omits the do
 
   assert.equal(typeof transport.readDocumentGraph, "undefined")
   await transport.listWorkFolders()
-  await transport.readSourcePreview("work-id")
+  await transport.readSourcePreview("work-id", 4)
   await transport.exportDiagnostics()
   await transport.printWork()
 
   assert.deepEqual(calls, [
     ["list_work_folders", undefined],
-    ["read_work_folder_preview", { id: "work-id" }],
+    ["read_work_folder_preview", { id: "work-id", libraryGeneration: 4 }],
     ["export_diagnostics", undefined],
     ["print_work", undefined]
   ])

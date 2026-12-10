@@ -158,6 +158,31 @@ function setup(): Harness {
   };
 }
 
+test("an unavailable external source cannot be discarded or merged, but explicit keep-local remains safe", async () => {
+  const h = setup();
+  try {
+    h.flow.activate(h.work);
+    h.setEditor(AFTER);
+    h.flow.noteChange();
+    h.disk.source = EXTERNAL;
+    assert.equal(h.flow.handleConflict({
+      id: "work-1",
+      details: { disk_hash: sha(EXTERNAL), current: { source: null } }
+    }), true);
+
+    assert.equal(h.flow.conflict?.diskSourceAvailable, false);
+    assert.equal(await h.flow.useDiskVersion(), false);
+    assert.equal(await h.flow.saveMergedVersion("merged"), false);
+    assert.equal(h.flow.keepLocalVersion(), true);
+    await waitFor(() => h.saves.length === 1, "the explicit keep-local action should retry against the reported disk hash");
+    assert.deepEqual(h.saves, [{ source: AFTER, base: sha(EXTERNAL) }]);
+    assert.equal(h.disk.source, AFTER);
+    assert.equal(h.flow.conflict, null);
+  } finally {
+    h.flow.deactivate();
+  }
+});
+
 test("a watcher echo matching the active baseline hash returns current without merging or saving while dirty", async () => {
   const h = setup();
   try {

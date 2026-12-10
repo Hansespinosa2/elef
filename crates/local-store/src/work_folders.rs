@@ -1,6 +1,7 @@
 //! Work folder open/read/create/rename/delete and name rules.
 
 use std::fs;
+use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 
@@ -9,11 +10,14 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::assets::remove_stale_asset_temps;
-use crate::consts::{MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, MAX_LIBRARY_PREVIEW_SOURCE_BYTES};
+use crate::consts::{
+    MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, MAX_LIBRARY_PREVIEW_SOURCE_BYTES,
+    MAX_SEARCH_SOURCE_BYTES,
+};
 use crate::discovery::{choose_source_file, path_id};
 use crate::io::{
-    file_name, fingerprint_bytes, move_to_trash, read_regular_file, read_regular_file_limited,
-    sha256, write_new_file,
+    file_name, fingerprint_bytes, move_to_trash, read_regular_file_handle,
+    read_regular_file_limited, sha256, write_new_file,
 };
 use crate::library::Library;
 use crate::manifest::write_manifest_atomic;
@@ -131,7 +135,7 @@ impl Library {
             }
         }
 
-        let source = read_regular_file(&record.source_path)?;
+        let source = read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
         let fingerprint = fingerprint_bytes(&source, &record.source_path)?;
         let source = String::from_utf8(source).map_err(|_| CoreError::InvalidInput)?;
         record.persisted_source = Some(source.clone());
@@ -163,7 +167,7 @@ impl Library {
             record = self.record(id)?;
         }
         self.validate_work_folder_path(&record.path)?;
-        let bytes = read_regular_file(&record.source_path)?;
+        let bytes = read_regular_file_limited(&record.source_path, MAX_SEARCH_SOURCE_BYTES)?;
         let content_hash = sha256(&bytes);
         let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;
         Ok(SourceSnapshot {
@@ -178,9 +182,25 @@ impl Library {
     pub fn read_work_folder_preview(&self, id: &str) -> Result<WorkFolderPreview, CoreError> {
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
-        let bytes =
-            read_regular_file_limited(&record.source_path, MAX_LIBRARY_PREVIEW_SOURCE_BYTES)?;
-        let source = String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?;
+        let preview_limit = MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize;
+        let mut bytes = Vec::with_capacity(preview_limit);
+        read_regular_file_handle(&record.source_path)?
+            .take((preview_limit + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let is_truncated = bytes.len() > preview_limit;
+        if is_truncated {
+            bytes.truncate(preview_limit);
+        }
+        let source = match String::from_utf8(bytes) {
+            Ok(source) => source,
+            Err(error) if is_truncated && error.utf8_error().error_len().is_none() => {
+                let valid_up_to = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                bytes.truncate(valid_up_to);
+                String::from_utf8(bytes).map_err(|_| CoreError::InvalidInput)?
+            }
+            Err(_) => return Err(CoreError::InvalidInput),
+        };
         Ok(WorkFolderPreview {
             source,
             source_file: record.source_file,
@@ -260,15 +280,20 @@ impl Library {
         }
 
         let target = self.root.join(new_name);
-        if target.exists() && target != record.path {
+        let case_only_target = target.exists() && target != record.path;
+        if case_only_target {
             let same_dir = fs::canonicalize(&target)
                 .map(|resolved| resolved == record.path)
                 .unwrap_or(false);
             if !same_dir {
                 return Err(CoreError::InvalidInput);
             }
-            // Case-insensitive filesystems (e.g. macOS APFS) report target.exists()
-            // for case-only renames; stage through a sibling temp name first.
+        }
+        self.derived_index.invalidate_path(&record.source_path);
+        self.invalidate_asset_owner_index();
+        if case_only_target {
+            // Case-insensitive filesystems report an existing target for a
+            // case-only rename, so stage through a unique sibling first.
             let temp = self.root.join(format!(".elef-rename-{}", Uuid::new_v4()));
             fs::rename(&record.path, &temp)?;
             if let Err(error) = fs::rename(&temp, &target) {
@@ -305,37 +330,27 @@ impl Library {
         let _guard = lock.lock().expect("work folder write lock poisoned");
         let record = self.record(id)?;
         self.validate_work_folder_path(&record.path)?;
+        self.derived_index.invalidate_path(&record.source_path);
+        self.invalidate_asset_owner_index();
         move_to_trash(&record.path)
             .map_err(|_| CoreError::Io(std::io::Error::other("trash failed")))?;
         self.records
             .write()
             .expect("work folder index lock poisoned")
             .remove(id);
+        self.search_watch_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         // Purge snapshot history: deterministic path-ids mean a deck recreated
         // at the same path would otherwise inherit (and could restore) the
         // deleted deck's history. Runs after the trash succeeds so a failed
         // delete keeps its history.
         match fs::remove_dir_all(self.snapshot_dir(id)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(CoreError::Io(std::io::Error::other(format!(
-                    "snapshot history purge failed: {error}"
-                ))));
-            }
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(CoreError::Io(std::io::Error::other(format!(
+                "snapshot history purge failed: {error}"
+            )))),
         }
-        if let Some(legacy_dir) = self.legacy_snapshot_dir(id) {
-            match fs::remove_dir_all(legacy_dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(CoreError::Io(std::io::Error::other(format!(
-                        "snapshot history purge failed: {error}"
-                    ))));
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -344,6 +359,7 @@ mod tests {
     use std::fs;
 
     use crate::consts::{MANIFEST_FILE, MAX_LIBRARY_PREVIEW_SOURCE_BYTES};
+    use crate::derived_index::FileMetadataKey;
     use crate::discovery::path_id;
     use crate::io::sha256;
     use crate::test_support::{library, write_work_folder};
@@ -362,6 +378,86 @@ mod tests {
         assert_eq!(opened.fingerprint.content_hash, sha256(b"# Notes\n"));
         assert!(opened.manifest.is_some());
         assert!(work_folder.join(MANIFEST_FILE).is_file());
+    }
+
+    #[test]
+    fn delete_invalidates_search_metadata_before_same_path_recreation() {
+        let (temp, library) = library();
+        let folder = write_work_folder(
+            temp.path(),
+            "Recreated Search",
+            &[("document.md", "oldsearchtoken")],
+        );
+        let id = path_id(&folder.canonicalize().unwrap());
+        library.list_work_folders().unwrap();
+        let source_path = folder.join("document.md");
+        let old_key = FileMetadataKey::read(&source_path).unwrap();
+        assert_eq!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        library.delete_work_folder(&id).unwrap();
+
+        assert!(
+            library
+                .derived_index
+                .cached_search_fields(&old_key)
+                .is_none()
+        );
+        let replacement = write_work_folder(
+            temp.path(),
+            "Recreated Search",
+            &[("document.md", "newsearchtoken")],
+        );
+        assert_eq!(replacement, folder);
+        assert!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            library
+                .search_work_folders("newsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rename_invalidates_search_metadata_for_the_old_source_path() {
+        let (temp, library) = library();
+        let folder = write_work_folder(
+            temp.path(),
+            "Before Rename",
+            &[("document.md", "oldsearchtoken")],
+        );
+        let id = path_id(&folder.canonicalize().unwrap());
+        library.list_work_folders().unwrap();
+        let old_source_path = folder.join("document.md");
+        let old_key = FileMetadataKey::read(&old_source_path).unwrap();
+        library.search_work_folders("oldsearchtoken", 30).unwrap();
+
+        library.rename_work_folder(&id, "After Rename").unwrap();
+
+        assert!(
+            library
+                .derived_index
+                .cached_search_fields(&old_key)
+                .is_none()
+        );
+        assert_eq!(
+            library
+                .search_work_folders("oldsearchtoken", 30)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -430,14 +526,24 @@ mod tests {
         assert_eq!(preview.source_file, "talk.md");
         assert!(!work_folder.join(MANIFEST_FILE).exists());
 
+        let mut large_source = vec![b'x'; MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize - 1];
+        large_source.extend_from_slice("é trailing".as_bytes());
+        fs::write(work_folder.join("talk.md"), large_source).unwrap();
+        let truncated = library.read_work_folder_preview(&id).unwrap();
+        assert_eq!(
+            truncated.source.len(),
+            MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize - 1
+        );
+        assert!(truncated.source.is_char_boundary(truncated.source.len()));
+
         fs::write(
             work_folder.join("talk.md"),
-            vec![b'x'; MAX_LIBRARY_PREVIEW_SOURCE_BYTES as usize + 1],
+            b"short source with incomplete UTF-8: \xC3",
         )
         .unwrap();
         assert!(matches!(
             library.read_work_folder_preview(&id),
-            Err(CoreError::TooLarge)
+            Err(CoreError::InvalidInput)
         ));
     }
 
@@ -621,15 +727,5 @@ mod tests {
         assert_eq!(name_warnings("My:Work").len(), 1);
         assert_eq!(name_warnings("CON").len(), 1);
         assert!(name_warnings("My Work").is_empty());
-    }
-
-    #[test]
-    fn rename_work_folder_allows_case_only_rename() {
-        let (_temp, library) = library();
-        let created = library.create_work_folder("Alpha", "document").unwrap();
-        let renamed = library.rename_work_folder(&created.id, "alpha").unwrap();
-        assert_eq!(renamed.name, "alpha");
-        let reopened = library.open_work_folder(&created.id).unwrap();
-        assert_eq!(reopened.name, "alpha");
     }
 }

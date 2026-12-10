@@ -8,6 +8,7 @@ import {
   PYTHON_ERROR_CLASS,
   clearPythonExecutionCache,
   getPythonWorkerMessageCount,
+  getPythonExecutionCacheStatsForTests,
   mountPythonExecutionResult,
   pythonWorkerUrl,
   renderPythonBlocks,
@@ -132,6 +133,105 @@ test("each executable python block runs in an isolated variable namespace", asyn
   const second = await runPythonCode("print(secret_val)", root);
   assert.equal(second.ok, false);
   assert.match(second.error ?? "", /NameError: name 'secret_val' is not defined/);
+});
+
+test("Python output over the display limit is rejected before caching", async () => {
+  clearPythonExecutionCache();
+  const { root } = setupDom("");
+  let executions = 0;
+  setPythonExecutorForTests(async () => {
+    executions += 1;
+    return {
+      ok: true,
+      frames: [{ value: null, stdout: "x".repeat(5 * 1024 * 1024), figuresSvg: [], dataframeHtml: null }],
+      slider: null,
+      error: null,
+    };
+  });
+
+  const first = await runPythonCode("print('large')", root);
+  const second = await runPythonCode("print('large')", root);
+
+  assert.equal(first.ok, false);
+  assert.match(first.error ?? "", /display limit/);
+  assert.equal(second.error, first.error);
+  assert.equal(executions, 1);
+  setPythonExecutorForTests(null);
+});
+
+test("Python execution results evict least-recently-used entries within the byte budget", async () => {
+  clearPythonExecutionCache();
+  const { root } = setupDom("");
+  let executions = 0;
+  setPythonExecutorForTests(async () => {
+    executions += 1;
+    return {
+      ok: true,
+      frames: [{ value: null, stdout: "x".repeat(500_000), figuresSvg: [], dataframeHtml: null }],
+      slider: null,
+      error: null,
+    };
+  });
+
+  try {
+    for (let index = 0; index < 40; index += 1) await runPythonCode(`print(${index})`, root);
+    const stats = getPythonExecutionCacheStatsForTests();
+    assert.ok(stats.entries < 40);
+    assert.ok(stats.totalBytes <= 32 * 1024 * 1024);
+    await runPythonCode("print(0)", root);
+    assert.equal(executions, 41);
+  } finally {
+    setPythonExecutorForTests(null);
+  }
+});
+
+test("large Python source does not become an unbounded execution-cache key", async () => {
+  clearPythonExecutionCache();
+  const { root } = setupDom("");
+  setPythonExecutorForTests(async () => ({
+    ok: true,
+      frames: [{ value: null, stdout: "ok\n", figuresSvg: [], dataframeHtml: null }],
+    slider: null,
+    error: null,
+  }));
+
+  try {
+    for (let index = 0; index < 10; index += 1) {
+      await runPythonCode(`# ${index}\n${"x".repeat(900_000)}`, root);
+    }
+    const stats = getPythonExecutionCacheStatsForTests();
+    assert.equal(stats.entries, 10);
+    assert.ok(stats.keyBytes < 10 * 1024, `expected small hashed keys, got ${stats.keyBytes} bytes`);
+    assert.ok(stats.totalBytes <= 32 * 1024 * 1024);
+    assert.ok(stats.resultBytes < 64 * 1024);
+  } finally {
+    setPythonExecutorForTests(null);
+  }
+});
+
+test("Python execution still runs when digest-based cache key generation fails", async () => {
+  clearPythonExecutionCache();
+  const { root } = setupDom("");
+  const originalCrypto = globalThis.crypto;
+  let executions = 0;
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    value: { subtle: { digest: async () => { throw new Error("digest unavailable"); } } },
+  });
+  setPythonExecutorForTests(async () => {
+    executions += 1;
+    return { ok: true, frames: [], slider: null, error: null };
+  });
+
+  try {
+    const result = await runPythonCode("print('still runs')", root);
+    assert.equal(result.ok, true);
+    assert.equal(executions, 1);
+    assert.equal(getPythonExecutionCacheStatsForTests().entries, 0);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: originalCrypto });
+    setPythonExecutorForTests(null);
+  }
 });
 
 test("matplotlib plots and pandas dataframes are captured with theme colors", async () => {

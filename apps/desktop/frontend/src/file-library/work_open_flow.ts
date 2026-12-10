@@ -1,11 +1,27 @@
 // Serialize navigation so two reads cannot activate works in the wrong order.
-export function createWorkOpenFlow<Id>(open: (id: Id) => unknown): (id: Id) => Promise<unknown> {
+export type WorkOpenGuard = () => boolean
+
+export type WorkOpenFlow<Id> = ((id: Id) => Promise<unknown>) & {
+  invalidate(): Promise<void>;
+}
+
+export function createWorkOpenFlow<Id>(open: (id: Id, isCurrent: WorkOpenGuard) => unknown): WorkOpenFlow<Id> {
   let previous: Promise<unknown> = Promise.resolve()
-  return (id: Id) => {
-    const request = previous.then(() => open(id))
+  let generation = 0
+  const flow = ((id: Id) => {
+    const requestGeneration = generation
+    const request = previous.then(() => {
+      if (requestGeneration !== generation) return false
+      return open(id, () => requestGeneration === generation)
+    })
     previous = request.catch(() => {})
     return request
+  }) as WorkOpenFlow<Id>
+  flow.invalidate = async () => {
+    generation += 1
+    await previous
   }
+  return flow
 }
 
 // Reads and graph/controller preparation keep the current work's save owner

@@ -876,6 +876,8 @@ desktop_source_reasons = {
     "preview-transport.js": "adapts the shared renderer to the desktop preview endpoint",
     "quiet-save-policy.js": "declares desktop quiet-save timing injected into the shared session factory",
     "renderer-worker.js": "starts the packaged renderer bundle in a Web Worker",
+    "search-heading-worker-client.js": "coordinates desktop Web Worker requests for local-library search metadata",
+    "search-heading-worker.js": "runs shared work-model heading and alias extraction off the desktop UI thread",
     "tauri-authoring-transport.js": "implements the shared authoring-registry seam over native registry commands",
     "tauri-adapters.js": "composes desktop Tauri services around one shared command client",
     "tauri-command-client.js": "normalizes Tauri results and restores WebDriver command errors for every adapter",

@@ -101,8 +101,33 @@ ops/deploy-origin-branches retry main
 Deployments replace one web container, so a brief interruption is expected.
 Rails runs `db:prepare` when the new container starts; that task applies
 pending migrations. Keep schema changes compatible with the previous app
-version when possible. The production backup is on the Mac mini, so copy
-timestamped backups to another device regularly.
+version when possible. Do not change this deployment to an overlapping or
+rolling web release without revisiting migrations that materialize derived
+Work metadata. The large-library search migration rebuilds search, preview,
+and backlink data while all older web and job writers are stopped. PostgreSQL
+takes a brief table lock to install a database guard, commits that guard, then
+backfills one Work per transaction without holding a library-wide write lock.
+The guard rejects legacy Work source/title/kind/workspace and alias writes;
+current Rails callbacks declare their writer version. Keep old web and job
+writers stopped until the migration completes and callback-capable workers
+serve traffic; the guard is a last line of defense, not a maintenance mode.
+Do not resume writes from an older app version. An application-only rollback to a version
+that does not maintain these projections requires a quiesced rebuild before
+returning to the indexed version. Follow the [backup and recovery
+procedure](#backups-and-recovery) before this migration; copies must be kept
+off the Mac mini.
+
+If an application-only rollback allowed old processes to write Works, stop all
+web and job writers again after restoring the indexed application version. Run
+the projection rebuild before reopening writes:
+
+```sh
+cd apps/web
+RAILS_ENV=production bin/rails elef:work:rebuild_derived_metadata
+```
+
+The command reuses the migration's bounded, lock-version-checked Markdown
+backfill for search, preview, and backlink data. It does not alter source files.
 
 ## One-time setup
 

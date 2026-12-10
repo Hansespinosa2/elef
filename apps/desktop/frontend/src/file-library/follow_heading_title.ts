@@ -22,7 +22,8 @@ export async function followHeadingTitleAfterSave(
   host: unknown,
   workFolderId: string,
   source: string,
-  shell: HeadingTitleShell
+  shell: HeadingTitleShell,
+  libraryGeneration?: number
 ): Promise<string | null> {
   const folder = shell.folders.find(workFolder => workFolder.id === workFolderId)
   const current = folder?.name ?? (shell.active && shell.active.id === workFolderId ? shell.active.name : null)
@@ -31,7 +32,9 @@ export async function followHeadingTitleAfterSave(
   let name: string | null = null
   try {
     const follow = (host as { followHeadingTitle?: unknown } | null | undefined)?.followHeadingTitle
-    if (typeof follow === "function") name = (await follow.call(host, workFolderId, source)) ?? null
+    if (typeof follow === "function") {
+      name = (await follow.call(host, workFolderId, source, libraryGeneration)) ?? null
+    }
   } catch {
     name = null
   }

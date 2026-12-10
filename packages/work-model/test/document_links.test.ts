@@ -171,6 +171,21 @@ test("web and desktop graph inputs use one resolver for titles, aliases, and sta
   assert.deepEqual(graph.nodes[1]?.aliases, ["Alias"])
 })
 
+test("graph uses materialized outgoing links when hosts omit large Markdown sources", () => {
+  const graph = buildDocumentGraph([
+    {
+      id: "source",
+      title: "Source",
+      source: "[[Ignored source link]]",
+      outgoingLinks: ["document:target-key", "document:target-key"]
+    },
+    { id: "target", title: "Target", documentKey: "target-key", source: "" },
+    { id: "ignored", title: "Ignored source link", source: "" }
+  ])
+
+  assert.deepEqual(graph.edges, [{ source: "source", target: "target" }])
+})
+
 test("graph labels come from shared Markdown heading rules with folder-name fallback", () => {
   const source = "\uFEFF---\r\ntheme: dark\r\n---\r\n\r\n```md\r\n# Fenced heading\r\n```\r\n\t# Actual title ##\r\n    # Indented code"
   assert.equal(extractFirstMarkdownHeading(source), "Actual title")

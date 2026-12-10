@@ -23,13 +23,19 @@ export function createTransportAdapter({ invoke, onConflict = () => {} }) {
 
     activateWorkFolder(workFolder, requestedId = workFolder.id) {
       if (workFolder.id !== requestedId) baseHashes.delete(requestedId)
-      baseHashes.set(workFolder.id, workFolder.content_hash)
+      baseHashes.set(workFolder.id, {
+        baseHash: workFolder.content_hash,
+        libraryGeneration: workFolder.library_generation
+      })
     },
 
     async openWorkFolder(id) {
       const workFolder = await invoke("open_work_folder", { id })
       if (workFolder.id !== id) baseHashes.delete(id)
-      baseHashes.set(workFolder.id, workFolder.content_hash)
+      baseHashes.set(workFolder.id, {
+        baseHash: workFolder.content_hash,
+        libraryGeneration: workFolder.library_generation
+      })
       return workFolder
     },
 
@@ -42,7 +48,20 @@ export function createTransportAdapter({ invoke, onConflict = () => {} }) {
     },
 
     takeSnapshot(id, reason, source) {
-      return invoke("take_snapshot", { id, reason, source: source ?? null })
+      const binding = baseHashes.get(id)
+      if (!Number.isSafeInteger(binding?.libraryGeneration)) {
+        return Promise.reject({
+          code: "not_found",
+          message: "Open this Work again before creating a snapshot.",
+          retryable: false
+        })
+      }
+      return invoke("take_snapshot", {
+        id,
+        reason,
+        source: source ?? null,
+        libraryGeneration: binding.libraryGeneration
+      })
     },
 
     async mergeExternalChange(id, localSource) {
@@ -60,8 +79,8 @@ export function createTransportAdapter({ invoke, onConflict = () => {} }) {
     },
 
     async saveSource(id, source) {
-      const baseHash = baseHashes.get(id)
-      if (!baseHash) {
+      const binding = baseHashes.get(id)
+      if (!binding?.baseHash || !Number.isSafeInteger(binding.libraryGeneration)) {
         throw {
           code: "not_found",
           message: "Open this Work again before saving.",
@@ -70,11 +89,18 @@ export function createTransportAdapter({ invoke, onConflict = () => {} }) {
       }
 
       try {
-        const result = await invoke("save_source", { id, source, baseHash })
-        baseHashes.set(id, result.content_hash)
+        const result = await invoke("save_source", {
+          id,
+          source,
+          baseHash: binding.baseHash,
+          libraryGeneration: binding.libraryGeneration
+        })
+        if (baseHashes.get(id) === binding) {
+          baseHashes.set(id, { ...binding, baseHash: result.content_hash })
+        }
         return result
       } catch (error) {
-        if (error?.code === "conflict") {
+        if (error?.code === "conflict" && baseHashes.get(id) === binding) {
           onConflict({ id, source, details: error.details || {} })
         }
         throw error
@@ -85,7 +111,15 @@ export function createTransportAdapter({ invoke, onConflict = () => {} }) {
       if (typeof contentHash !== "string" || !/^[a-f\d]{64}$/i.test(contentHash)) {
         throw new TypeError("A valid disk content hash is required.")
       }
-      baseHashes.set(id, contentHash)
+      const binding = baseHashes.get(id)
+      if (!binding) {
+        throw {
+          code: "not_found",
+          message: "Open this Work again before saving.",
+          retryable: false
+        }
+      }
+      baseHashes.set(id, { ...binding, baseHash: contentHash })
     }
   }
 }

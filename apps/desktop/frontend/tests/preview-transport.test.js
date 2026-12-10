@@ -18,13 +18,13 @@ test("preview transport awaits source-aware document context before rendering", 
     async getContext(renderedSource) {
       contextSource = renderedSource
       await Promise.resolve()
-      return { documentNodes }
+      return { documentNodes, workId: "work-id", libraryGeneration: 3 }
     }
   })
   const body = new FormData()
   body.set("presentation[source]", source)
 
-  const response = await previewFetch("elef-preview://localhost/work-id", { method: "POST", body })
+  const response = await previewFetch("elef-preview://localhost/work-id?library_generation=3", { method: "POST", body })
 
   assert.equal(response.status, 200)
   assert.ok(response instanceof Response)
@@ -41,12 +41,13 @@ test("preview transport reports render failures without changing the error respo
         throw new Error("renderer exploded")
       }
     },
+    getContext: async () => ({ workId: "work-id", libraryGeneration: 3 }),
     onFailure: () => { failures += 1 }
   })
   const body = new FormData()
   body.set("presentation[source]", "# Failing")
 
-  const response = await previewFetch("elef-preview://localhost/work-id", { method: "POST", body })
+  const response = await previewFetch("elef-preview://localhost/work-id?library_generation=3", { method: "POST", body })
 
   assert.equal(failures, 1)
   assert.equal(response.status, 422)
@@ -60,13 +61,29 @@ test("preview transport survives a throwing failure callback", async () => {
         throw new Error("renderer exploded")
       }
     },
+    getContext: async () => ({ workId: "work-id", libraryGeneration: 3 }),
     onFailure: () => { throw new Error("diagnostics exploded") }
   })
   const body = new FormData()
   body.set("presentation[source]", "# Failing")
 
-  const response = await previewFetch("elef-preview://localhost/work-id", { method: "POST", body })
+  const response = await previewFetch("elef-preview://localhost/work-id?library_generation=3", { method: "POST", body })
 
   assert.equal(response.status, 422)
   assert.deepEqual(await response.json(), { html: null, warnings: ["renderer exploded"], editor_map: null })
+})
+
+test("preview transport refuses a request after its library binding changes", async () => {
+  let renders = 0
+  const previewFetch = createPreviewFetch({
+    renderer: { async render() { renders += 1; return { html: "<p>stale</p>" } } },
+    async getContext() { return { workId: "work-id", libraryGeneration: 4 } }
+  })
+  const body = new FormData()
+  body.set("presentation[source]", "# Stale")
+
+  const response = await previewFetch("elef-preview://localhost/work-id?library_generation=3", { method: "POST", body })
+
+  assert.equal(response.status, 422)
+  assert.equal(renders, 0)
 })

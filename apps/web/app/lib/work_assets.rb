@@ -1,6 +1,9 @@
 require "digest"
 
 module WorkAssets
+  PREVIEW_WORK_ID_PLACEHOLDER = "__elef_work_id__".freeze
+  PREVIEW_DIGEST_PLACEHOLDER = "__elef_asset_digest__".freeze
+
   module_function
 
   SAFE_IMAGE_CONTENT_TYPES = %w[
@@ -91,6 +94,17 @@ module WorkAssets
     Rails.application.routes.url_helpers.public_send(
       helper, work, sha, script_name: Rails.application.config.relative_url_root
     )
+  end
+
+  def asset_base_path(work)
+    helper = work.document? ? :media_asset_document_path : :media_asset_presentation_path
+    path = Rails.application.routes.url_helpers.public_send(
+      helper,
+      PREVIEW_WORK_ID_PLACEHOLDER,
+      PREVIEW_DIGEST_PLACEHOLDER,
+      script_name: Rails.application.config.relative_url_root
+    )
+    path.delete_suffix("/#{PREVIEW_DIGEST_PLACEHOLDER}")
   end
 
   def attach_upload(work, upload, content_type:, allowed_content_types: SAFE_IMAGE_CONTENT_TYPES)

@@ -14,7 +14,7 @@
   source: work.source.to_s.gsub(/\r\n?/, "\n"),
   title: work.title.presence || work.default_title
 ) %>
-<% visual_mode = params[:editor_mode] == "visual" %>
+<% visual_mode = params[:editor_mode] == "visual" && !work.reader_preview_limited? %>
 <% controllers = %w[dirty preview autosave visual-editor media] %>
 <% controllers << "presentation-host" if work.presentation? %>
 <% controllers << "slide-overview" if work.presentation? %>
@@ -48,6 +48,9 @@
       <ul><% work.errors.full_messages.each do |message| %><li><%= message %></li><% end %></ul>
     </section>
   <% end %>
+  <% if work.reader_preview_limited? %>
+    <p class="mb-4 rounded-xl border border-[#e7c56d] bg-[#fff8df] p-3 text-[#765700]" role="status">This legacy Work exceeds the 50 MiB source limit. It opens in source mode; reduce it below the limit before saving source changes. Metadata-only edits remain available.</p>
+  <% end %>
 
   <% if persisted %>
     <%= form.hidden_field :lock_version, value: work.lock_version %>
@@ -57,6 +60,11 @@
   <%= hidden_field_tag :editor_mode, editor_mode %>
 
   <% workspace = work.workspace || Workspace.default %>
+  <% release_status = work.presentation? ? work.published_release_status : nil %>
+  <% release_state = case release_status
+    when "stale" then "Published release is stale — republish to present the latest draft."
+    when "current" then "Published release is current."
+    end %>
   <% editor_host_config = {
     kind: work.document? ? "document" : "presentation",
     persisted: persisted,
@@ -70,16 +78,16 @@
     typographyName: form.field_name(:typography),
     theme: work.theme_override,
     typography: work.typography_override,
-    mode: editor_mode,
+    mode: work.reader_preview_limited? ? "source" : editor_mode,
     previewUrl: persisted ? work_show_path(work) : nil,
     previewHtml: editor_projection[:html],
     editorMap: editor_projection[:editor_map],
     warnings: editor_projection[:warnings],
-    slideCount: work.presentation? ? work.slides.length : 0,
+    slideCount: work.presentation? ? work.reader_preview_document.slides.length : 0,
     authoringRegistry: AuthoringRegistry.for_editor(workspace: workspace),
     documentTitles: work.document? ? document_link_titles(workspace: work.workspace) : [],
-    releaseStatus: work.presentation? ? work.published_release_status : nil,
-    releaseState: work.presentation? ? (work.published_release_status == "stale" ? "Published release is stale — republish to present the latest draft." : work.published_release_status == "current" ? "Published release is current." : nil) : nil,
+    releaseStatus: release_status,
+    releaseState: release_state,
     ids: {
       title: form.field_id(:title),
       source: form.field_id(:source),

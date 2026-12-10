@@ -14,6 +14,12 @@ export interface WorkSummary {
   // the type for backward compatibility; every adapter populates it and the
   // conformance suite asserts its presence.
   updatedAt?: string;
+  // Host-provided source revision for derived previews. It must change when
+  // saved content changes, even when two writes share one timestamp tick.
+  previewVersion?: string;
+  // Optional native-library binding. Switchable local roots use this to
+  // reject reads that outlive the Work summary that initiated them.
+  libraryGeneration?: number;
   // Non-blocking library notices for the card (name/path notices). Optional
   // in the type; every adapter populates it (possibly empty) and the
   // conformance suite asserts its presence.
@@ -23,6 +29,9 @@ export interface WorkSummary {
 export interface WorkSnapshot extends WorkSummary {
   text: string;
   baseline: PersistenceBaseline;
+  // False only when a host can identify the current source revision but must
+  // not load its content (for example, an oversized external edit).
+  textAvailable?: boolean;
   // Host sessions may report the disk filename for file-backed work and mark
   // a snapshot as removed when its source file disappears.
   sourceFile?: string;

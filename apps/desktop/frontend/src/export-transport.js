@@ -22,24 +22,34 @@ const MAX_REMOTE_IMAGES_BYTES = 30 * 1024 * 1024
 export function createExportTransport({ invoke, libraryUrl = PPTX_LIBRARY_URL, engine = exportPptxModel, modelBuilder = buildPptxModel } = {}) {
   if (typeof invoke !== "function") throw new TypeError("createExportTransport requires an invoke transport.")
   return {
-    async exportPresentationPptx(workId, { title, source } = {}) {
+    async exportPresentationPptx(workId, { title, source, libraryGeneration } = {}) {
       if (!workId) throw new Error("Open a Work before exporting it.")
       if (typeof source !== "string") throw new Error("The Work source is unavailable for export.")
-      const media = await invoke("list_media", { id: workId })
+      if (!Number.isSafeInteger(libraryGeneration) || libraryGeneration < 0) {
+        throw new Error("Reopen this Work before exporting it.")
+      }
+      const generationQuery = `?library_generation=${libraryGeneration}`
+      const media = await invoke("list_media", { id: workId, libraryGeneration })
       const mediaMap = {}
       for (const item of media ?? []) {
         const digest = String(item?.digest ?? "")
         if (!ASSET_DIGEST.test(digest)) continue
         mediaMap[`elef-asset:${digest}`] = {
-          src: `elefasset://localhost/${encodeURIComponent(String(workId))}/${encodeURIComponent(digest)}`,
+          src: `elefasset://localhost/${encodeURIComponent(String(workId))}/${encodeURIComponent(digest)}${generationQuery}`,
           contentType: item?.content_type ?? ""
         }
       }
       const model = await modelBuilder({ source, title, mediaMap })
-      const mediaBaseUrl = `elefasset://localhost/${encodeURIComponent(String(workId))}`
-      const blob = await engine(model, { libraryUrl, mediaBaseUrl, prepareMedia: createDesktopPrepareMedia({ invoke, workId }) })
-      const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()))
-      return invoke("save_pptx_bytes", { filename: model.filename, bytes })
+      const mediaBaseUrl = `elefasset://localhost/${encodeURIComponent(String(workId))}${generationQuery}`
+      const blob = await engine(model, {
+        libraryUrl,
+        mediaBaseUrl,
+        prepareMedia: createDesktopPrepareMedia({ invoke, workId, libraryGeneration })
+      })
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      return invoke("save_pptx_bytes", bytes, {
+        headers: { "x-elef-filename": model.filename }
+      })
     }
   }
 }
@@ -53,8 +63,11 @@ export function createExportTransport({ invoke, libraryUrl = PPTX_LIBRARY_URL, e
 // images resolve through the strict server-ported policy command, whose
 // per-image caps the command enforces. The 30 MB per-export remote total
 // accumulates here with the server's message.
-export function createDesktopPrepareMedia({ invoke, workId, remoteImagesCap = MAX_REMOTE_IMAGES_BYTES } = {}) {
+export function createDesktopPrepareMedia({ invoke, workId, libraryGeneration, remoteImagesCap = MAX_REMOTE_IMAGES_BYTES } = {}) {
   if (typeof invoke !== "function") throw new TypeError("createDesktopPrepareMedia requires an invoke transport.")
+  if (!Number.isSafeInteger(libraryGeneration) || libraryGeneration < 0) {
+    throw new TypeError("createDesktopPrepareMedia requires a library generation.")
+  }
   return async function desktopPrepareMedia(stage) {
     const media = new Map()
     const objectUrls = []
@@ -66,7 +79,7 @@ export function createDesktopPrepareMedia({ invoke, workId, remoteImagesCap = MA
         const source = element.getAttribute("src")
         let pending = fetchedMedia.get(source)
         if (!pending) {
-          pending = resolveDesktopMediaSource(source, { invoke, workId })
+          pending = resolveDesktopMediaSource(source, { invoke, workId, libraryGeneration })
           fetchedMedia.set(source, pending)
         }
         const data = await pending
@@ -90,10 +103,10 @@ export function createDesktopPrepareMedia({ invoke, workId, remoteImagesCap = MA
   }
 }
 
-function resolveDesktopMediaSource(source, { invoke, workId }) {
+function resolveDesktopMediaSource(source, { invoke, workId, libraryGeneration }) {
   if (source.startsWith("data:")) return Promise.resolve(source)
   const digest = elefAssetDigest(source)
-  if (digest) return invoke("read_pptx_asset", { id: workId, digest })
+  if (digest) return invoke("read_pptx_asset", { id: workId, digest, libraryGeneration })
   const remoteUrl = canonicalRemoteImageUrl(source)
   if (remoteUrl) return invoke("fetch_remote_image", { url: remoteUrl })
   return Promise.reject(new Error("A presentation image or video could not be loaded."))

@@ -109,7 +109,7 @@ class SourceLanguageBoundariesTest < ActiveSupport::TestCase
     bundle = read("../../packages/editor-runtime/src/composed_renderer.ts")
 
     assert_includes graph, "Source::JavascriptRenderer.document_graph"
-    assert_includes renderer, 'context.call("ElefRenderer.buildDocumentGraph"'
+    assert_includes renderer, 'call_renderer("ElefRenderer.buildDocumentGraph"'
     assert_includes bundle, "buildDocumentGraph"
   end
 

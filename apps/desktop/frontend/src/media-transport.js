@@ -1,12 +1,16 @@
 const MAX_MEDIA_BYTES = 50 * 1024 * 1024
 
 export function mediaUrlsForWorkFolder(workFolder) {
-  const id = encodeURIComponent(typeof workFolder === "string" ? workFolder : workFolder?.id || "")
+  const id = encodeURIComponent(workFolder?.id || "")
   if (!id) throw new TypeError("A work folder id is required to build media URLs.")
+  const generation = workFolder.library_generation
+  if (!Number.isSafeInteger(generation) || generation < 0) {
+    throw new TypeError("A library generation is required to build media URLs.")
+  }
   return {
-    previewUrl: `elef-preview://localhost/${id}`,
-    uploadUrl: `elef-upload://localhost/${id}`,
-    assetBaseUrl: `elefasset://localhost/${id}`
+    previewUrl: `elef-preview://localhost/${id}?library_generation=${generation}`,
+    uploadUrl: `elef-upload://localhost/${id}?libraryGeneration=${generation}`,
+    assetBaseUrl: `elefasset://localhost/${id}?library_generation=${generation}`
   }
 }
 
@@ -38,6 +42,10 @@ export function createMediaFetch({ invoke, fetchImpl = globalThis.fetch.bind(glo
     if (url.hostname !== "localhost" || workFolderPath.length !== 1 || !workFolderId || workFolderId.includes("/")) {
       return jsonResponse({ error: "The media upload destination is invalid." }, 400)
     }
+    const libraryGeneration = Number(url.searchParams.get("libraryGeneration"))
+    if (!Number.isSafeInteger(libraryGeneration) || libraryGeneration < 0) {
+      return jsonResponse({ error: "Reopen this Work before adding media." }, 409)
+    }
 
     try {
       const rawBytes = new Uint8Array(await file.arrayBuffer())
@@ -47,6 +55,7 @@ export function createMediaFetch({ invoke, fetchImpl = globalThis.fetch.bind(glo
           // hint separately and let Rust verify it against the file signature.
           "x-elef-declared-media-type": file.type || "application/octet-stream",
           "x-elef-work-id": workFolderId,
+          "x-elef-library-generation": String(libraryGeneration),
           "x-elef-filename": encodeURIComponent(file.name || "image"),
           "x-elef-fit": init.body.get("fit") || "contain"
         }

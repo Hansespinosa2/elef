@@ -4,7 +4,15 @@ import { parseHTML } from "linkedom";
 import { EditorState } from "@codemirror/state";
 import { history, undo } from "@codemirror/commands";
 import { projectMarkdownComments } from "@elef/work-model/document-map";
-import { canSkipCommentProjectionForPlainTextEdit, expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
+import { canSkipCommentProjectionForPlainTextChange, canSkipCommentProjectionForPlainTextEdit, expandProjectionRangeToComments, preserveProjectionComments, projectionRangeCrossesHiddenComment, projectionRangeEdit, projectionWrapSelection } from "../src/session/projection_range.js";
+
+test("ordinary visual text changes can skip the document-wide comment projection", () => {
+  const source = "This is ordinary editable text.";
+  assert.equal(canSkipCommentProjectionForPlainTextEdit(source, { from: 16, to: 16, insert: "X" }), true);
+  assert.equal(canSkipCommentProjectionForPlainTextChange(source, { from: 16, to: 17, insert: "" }), true);
+  assert.equal(canSkipCommentProjectionForPlainTextChange("left<! --right", { from: 7, to: 8, insert: "" }), false);
+  assert.equal(canSkipCommentProjectionForPlainTextChange(source, { from: 1, to: 2, insert: "" }), false);
+});
 
 function fixture(reversed = false, sameBlock = false) {
   const { document } = parseHTML(`<main><div data-editor-block-id="a" contenteditable="true">First</div><div data-editor-block-id="${sameBlock ? "a" : "b"}" contenteditable="true">Last</div></main>`);

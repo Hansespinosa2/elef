@@ -1,5 +1,6 @@
 import { projectMarkdownComments } from "./markdown_comments.js"
-import { initialFrontMatter } from "./style_vocab.js"
+import { parsePortableDocumentLinks } from "./portable_metadata.js"
+import type { PortableDocumentLinks } from "./portable_metadata.js"
 
 // V2 markers contain `]`, which the link-title grammar excludes. They are reserved
 // transport syntax; the encoder doubles literal marker text before writing it.
@@ -23,6 +24,7 @@ export interface LinkableDocument {
   aliases?: unknown;
   documentKey?: unknown;
   document_key?: unknown;
+  outgoingLinks?: unknown;
 }
 
 export interface ResolvedDocument extends LinkableDocument {
@@ -48,11 +50,6 @@ export interface DocumentGraphEdge {
 export interface DocumentGraph {
   nodes: DocumentGraphNode[];
   edges: DocumentGraphEdge[];
-}
-
-export interface PortableDocumentLinks {
-  documentKey: string | null;
-  aliases: string[];
 }
 
 export function parseDocumentLinkAt(source: string, start = 0): DocumentLinkToken | null {
@@ -185,21 +182,22 @@ interface CodeFence {
   length: number;
 }
 
-export function extractDocumentLinkTokens(rawSource: string = ""): DocumentLinkToken[] {
+export function extractDocumentLinkTokens(rawSource: string = "", maxTokens = Number.POSITIVE_INFINITY): DocumentLinkToken[] {
   if (typeof rawSource !== "string") return []
-  return extractDocumentLinkTokensFromProjection(rawSource, projectMarkdownComments(rawSource))
+  return extractDocumentLinkTokensFromProjection(rawSource, projectMarkdownComments(rawSource), maxTokens)
 }
 
 function extractDocumentLinkTokensFromProjection(
   rawSource: string,
-  projection: ReturnType<typeof projectMarkdownComments>
+  projection: ReturnType<typeof projectMarkdownComments>,
+  maxTokens = Number.POSITIVE_INFINITY
 ): DocumentLinkToken[] {
   const { text: source, originalOffset } = projection
   const links: DocumentLinkToken[] = []
   let fence: CodeFence | null = null
   let lineStart = 0
 
-  while (lineStart <= source.length) {
+  while (lineStart <= source.length && links.length < maxTokens) {
     const newline = source.indexOf("\n", lineStart)
     let lineEnd = newline < 0 ? source.length : newline
     if (lineEnd > lineStart && source[lineEnd - 1] === "\r") lineEnd -= 1
@@ -277,38 +275,8 @@ export function extractDocumentLinkTitles(source: string = ""): string[] {
 import { extractFirstMarkdownHeading } from "./heading.js"
 export { extractFirstMarkdownHeading }
 
-export function parsePortableDocumentLinks(source: string = ""): PortableDocumentLinks {
-  if (typeof source !== "string") return { documentKey: null, aliases: [] }
-  const front = initialFrontMatter(source)
-  if (!front) return { documentKey: null, aliases: [] }
-  const values = new Map<string, string>()
-  for (const line of front.lines.slice(1, front.closingLine)) {
-    const match = /^(elef_document_key|elef_aliases)\s*:\s*(.*)$/.exec(line.text)
-    const key = match?.[1]
-    if (key && !values.has(key)) values.set(key, (match?.[2] ?? "").trim())
-  }
-
-  let documentKey: string | null = null
-  try {
-    const value = values.get("elef_document_key")
-    if (value) {
-      const parsed: unknown = JSON.parse(value)
-      if (typeof parsed === "string" && parsed.trim()) documentKey = parsed
-    }
-  } catch (_error) {
-    // Invalid optional portable metadata behaves like an absent value.
-  }
-
-  let aliases: string[] = []
-  try {
-    const parsed: unknown = JSON.parse(values.get("elef_aliases") || "null")
-    if (Array.isArray(parsed)) aliases = [...new Set(parsed.filter(value => typeof value === "string" && value.trim()).map(value => (value as string).trim()))]
-  } catch (_error) {
-    // Invalid optional portable metadata behaves like an absent value.
-  }
-
-  return { documentKey, aliases }
-}
+export { parsePortableDocumentLinks }
+export type { PortableDocumentLinks }
 
 export function createDocumentLinkResolver(documents: readonly LinkableDocument[] = []): (value: unknown) => ResolvedDocument | null {
   const byTitle = new Map<string, ResolvedDocument>()
@@ -369,7 +337,10 @@ export function buildDocumentGraph(documents: readonly LinkableDocument[] = []):
   const seen = new Set<string>()
 
   for (const doc of entries) {
-    for (const title of extractDocumentLinkTitles(typeof doc.source === "string" ? doc.source : "")) {
+    const titles = Array.isArray(doc.outgoingLinks)
+      ? doc.outgoingLinks.filter((title): title is string => typeof title === "string")
+      : extractDocumentLinkTitles(typeof doc.source === "string" ? doc.source : "")
+    for (const title of titles) {
       const target = resolve(title)
       if (!target) continue
       const key = JSON.stringify([String(doc.id), String(target.id)])

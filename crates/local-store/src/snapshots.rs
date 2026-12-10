@@ -142,13 +142,13 @@ impl Library {
             if validate_snapshot_reason(reason).is_err() {
                 continue;
             }
-            let bytes = fs::read(entry.path())?;
+            let (byte_len, content_hash) = self.cached_file_hash(&entry.path())?;
             snapshots.push(SnapshotInfo {
                 id: stem.to_owned(),
                 taken_at_ms,
                 reason: reason.to_owned(),
-                byte_len: bytes.len(),
-                content_hash: sha256(&bytes),
+                byte_len: byte_len as usize,
+                content_hash,
             });
         }
         snapshots.sort_by(|a, b| {
@@ -156,6 +156,7 @@ impl Library {
                 .cmp(&a.taken_at_ms)
                 .then_with(|| a.id.cmp(&b.id))
         });
+        self.persist_derived_index();
         Ok(snapshots)
     }
 
@@ -208,6 +209,7 @@ impl Library {
         staged
             .persist(&record.source_path)
             .map_err(|error| CoreError::Io(error.error))?;
+        self.derived_index.invalidate_path(&record.source_path);
         sync_directory(&record.path)?;
         let fingerprint = fingerprint_bytes(&bytes, &record.source_path)?;
         record.persisted_source = String::from_utf8(bytes).ok();
