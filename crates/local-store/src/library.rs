@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::asset_hash_index::AssetHashIndex;
@@ -29,6 +29,7 @@ pub struct Library {
     pub(crate) asset_hash_index: Mutex<AssetHashIndex>,
     pub(crate) search_index: Mutex<SearchIndex>,
     pub(crate) search_watch_epoch: Arc<AtomicU64>,
+    pub(crate) watcher_degraded: Arc<AtomicBool>,
     search_snapshot: RwLock<Option<Arc<SearchSnapshot>>>,
     #[cfg(test)]
     pub(crate) search_full_scan_count: AtomicU64,
@@ -98,6 +99,7 @@ impl Library {
             asset_hash_index: Mutex::new(asset_hash_index),
             search_index: Mutex::new(search_index),
             search_watch_epoch: Arc::new(AtomicU64::new(0)),
+            watcher_degraded: Arc::new(AtomicBool::new(false)),
             search_snapshot: RwLock::new(None),
             #[cfg(test)]
             search_full_scan_count: AtomicU64::new(0),
@@ -267,10 +269,18 @@ impl Library {
     }
 
     pub(crate) fn cached_search_snapshot(&self) -> Option<Arc<SearchSnapshot>> {
+        if self.is_watcher_degraded() {
+            self.clear_search_snapshot();
+            return None;
+        }
         self.cached_search_state().filter(|snapshot| snapshot.ready)
     }
 
     pub(crate) fn cached_search_progress(&self) -> Option<Arc<SearchSnapshot>> {
+        if self.is_watcher_degraded() {
+            self.clear_search_snapshot();
+            return None;
+        }
         let snapshot = self
             .search_snapshot
             .read()
@@ -284,18 +294,21 @@ impl Library {
     }
 
     pub(crate) fn search_watcher_enabled(&self) -> bool {
-        self.file_watcher
-            .lock()
-            .expect("watcher lock poisoned")
-            .is_some()
+        !self.is_watcher_degraded()
+            && self
+                .file_watcher
+                .lock()
+                .expect("watcher lock poisoned")
+                .is_some()
     }
 
     fn cached_search_state(&self) -> Option<Arc<SearchSnapshot>> {
-        if self
-            .file_watcher
-            .lock()
-            .expect("watcher lock poisoned")
-            .is_none()
+        if self.is_watcher_degraded()
+            || self
+                .file_watcher
+                .lock()
+                .expect("watcher lock poisoned")
+                .is_none()
         {
             return None;
         }
@@ -315,7 +328,7 @@ impl Library {
         unindexed: std::collections::HashSet<String>,
         epoch: u64,
     ) {
-        if self.search_watch_epoch.load(Ordering::Acquire) != epoch {
+        if self.is_watcher_degraded() || self.search_watch_epoch.load(Ordering::Acquire) != epoch {
             return;
         }
         *self
@@ -337,7 +350,7 @@ impl Library {
         unindexed: std::collections::HashSet<String>,
         epoch: u64,
     ) {
-        if self.search_watch_epoch.load(Ordering::Acquire) != epoch {
+        if self.is_watcher_degraded() || self.search_watch_epoch.load(Ordering::Acquire) != epoch {
             return;
         }
         let summary_by_id = summaries
@@ -356,6 +369,17 @@ impl Library {
             summary_by_id: Some(Arc::new(summary_by_id)),
             unindexed,
         }));
+    }
+
+    pub(crate) fn is_watcher_degraded(&self) -> bool {
+        self.watcher_degraded.load(Ordering::Acquire)
+    }
+
+    fn clear_search_snapshot(&self) {
+        *self
+            .search_snapshot
+            .write()
+            .expect("search snapshot lock poisoned") = None;
     }
 
     pub(crate) fn summary(&self, record: &WorkFolderRecord) -> WorkFolderSummary {

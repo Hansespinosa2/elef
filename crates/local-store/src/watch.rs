@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use notify::RecursiveMode;
 use notify::Watcher as NotifyWatcher;
@@ -54,7 +55,26 @@ fn is_mutating_event(kind: &notify::EventKind) -> bool {
     !matches!(kind, notify::EventKind::Access(_))
 }
 
+fn mark_watcher_degraded(
+    degraded: &AtomicBool,
+    asset_owner_index_epoch: &AtomicU64,
+    search_watch_epoch: &AtomicU64,
+) {
+    if !degraded.swap(true, Ordering::AcqRel) {
+        asset_owner_index_epoch.fetch_add(1, Ordering::AcqRel);
+        search_watch_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 impl Library {
+    pub(crate) fn mark_watcher_degraded(&self) {
+        mark_watcher_degraded(
+            &self.watcher_degraded,
+            &self.asset_owner_index_epoch,
+            &self.search_watch_epoch,
+        );
+    }
+
     /// Starts recursive filesystem watching of the library root. Idempotent.
     /// Events are coalesced per path and drained with
     /// [`Library::poll_file_events`]; nothing is delivered before then.
@@ -67,8 +87,16 @@ impl Library {
         let root = self.root.clone();
         let asset_owner_index_epoch = self.asset_owner_index_epoch.clone();
         let search_watch_epoch = self.search_watch_epoch.clone();
+        let watcher_degraded = self.watcher_degraded.clone();
         let mut watcher = notify::RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
+                if event.is_err() {
+                    mark_watcher_degraded(
+                        &watcher_degraded,
+                        &asset_owner_index_epoch,
+                        &search_watch_epoch,
+                    );
+                }
                 if let Ok(event) = &event
                     && is_mutating_event(&event.kind)
                     && event
@@ -118,7 +146,10 @@ impl Library {
             return Vec::new();
         };
         while let Ok(result) = state.events.try_recv() {
-            let Ok(event) = result else { continue };
+            let Ok(event) = result else {
+                self.mark_watcher_degraded();
+                continue;
+            };
             if !is_mutating_event(&event.kind) {
                 continue;
             }

@@ -368,10 +368,7 @@ class AddLargeLibrarySearchMetadataUpTest < ActiveSupport::TestCase
       if candidate.id == work.id
         attempts += 1
         if attempts == 1
-          Work.where(id: candidate.id).update_all(
-            source: current_source,
-            lock_version: candidate.lock_version + 1
-          )
+          Work.find(candidate.id).update!(source: current_source)
         end
       end
       original_writer.call(candidate, *arguments, **keywords)
@@ -391,5 +388,39 @@ class AddLargeLibrarySearchMetadataUpTest < ActiveSupport::TestCase
     DocumentLink.where(source_work_id: work.id).delete_all if work&.id && ActiveRecord::Base.connection.data_source_exists?("document_links")
     work&.destroy! if work&.persisted?
     target&.destroy! if target&.persisted?
+  end
+
+  test "PostgreSQL releases the writer guard lock before scanning Works" do
+    skip unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
+
+    migration = AddLargeLibrarySearchMetadata.new
+    work = Document.create!(workspace: Workspace.default, title: "Migration unlocked backfill", source: "# Original")
+    original_backfill_work_by_id = migration.method(:backfill_work_by_id)
+    writer_probe = Queue.new
+    migration.define_singleton_method(:backfill_work_by_id) do |id|
+      if id == work.id && writer_probe.empty?
+        writer = Thread.new do
+          ActiveRecord::Base.connection_pool.with_connection do |connection|
+            connection.execute("SET lock_timeout = '2s'")
+            begin
+              Work.find(id).update!(title: "Migration concurrent writer")
+            ensure
+              connection.execute("RESET lock_timeout")
+            end
+          end
+        end
+        writer.value
+        writer_probe << true
+      end
+      original_backfill_work_by_id.call(id)
+    end
+
+    migration.up
+
+    assert writer_probe.pop
+    assert_equal "Migration concurrent writer", work.reload.title
+    assert_equal 1, work.derived_metadata_version
+  ensure
+    work&.destroy! if work&.persisted?
   end
 end

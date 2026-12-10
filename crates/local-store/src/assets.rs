@@ -697,6 +697,10 @@ impl Library {
             .asset_owner_index
             .lock()
             .expect("asset owner index poisoned");
+        if self.is_watcher_degraded() {
+            *index = None;
+            return Ok(None);
+        }
         let epoch = self.asset_owner_index_epoch.load(Ordering::Acquire);
         if index.as_ref().is_none_or(|cached| cached.epoch != epoch) {
             *index = Some(self.build_asset_owner_index()?);
@@ -1136,6 +1140,63 @@ mod tests {
                 result => panic!("external asset was not discovered without polling: {result:?}"),
             }
         }
+    }
+
+    #[test]
+    fn watcher_failure_disables_stale_asset_and_search_snapshots() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let (temp, library) = library();
+        let owner_path = write_work_folder(
+            temp.path(),
+            "Degraded watcher owner",
+            &[("document.md", "# Owner")],
+        );
+        fs::create_dir(owner_path.join("images")).unwrap();
+        library.enable_watching().unwrap();
+
+        let bytes = b"\x89PNG\r\n\x1a\nadded after watcher failure";
+        let digest = sha256(bytes);
+        assert!(matches!(
+            library.find_asset_owner(&digest),
+            Err(CoreError::NotFound)
+        ));
+
+        let summary = library.list_work_folders().unwrap();
+        let search_epoch = library.search_watch_epoch.load(Ordering::Acquire);
+        library.remember_search_snapshot(Arc::new(summary), HashSet::new(), search_epoch);
+        assert!(library.cached_search_snapshot().is_some());
+
+        let asset_epoch = library.asset_owner_index_epoch.load(Ordering::Acquire);
+        let search_epoch = library.search_watch_epoch.load(Ordering::Acquire);
+        library.mark_watcher_degraded();
+
+        assert!(library.is_watcher_degraded());
+        assert_eq!(
+            library.asset_owner_index_epoch.load(Ordering::Acquire),
+            asset_epoch + 1
+        );
+        assert_eq!(
+            library.search_watch_epoch.load(Ordering::Acquire),
+            search_epoch + 1
+        );
+        assert!(!library.search_watcher_enabled());
+        assert!(library.cached_search_snapshot().is_none());
+        library.remember_search_snapshot(
+            Arc::new(library.list_work_folders().unwrap()),
+            HashSet::new(),
+            library.search_watch_epoch.load(Ordering::Acquire),
+        );
+        assert!(library.cached_search_snapshot().is_none());
+
+        fs::write(
+            owner_path.join("images").join(format!("{digest}.png")),
+            bytes,
+        )
+        .unwrap();
+        let owner = library.find_asset_owner(&digest).unwrap();
+        assert_eq!(owner.asset.digest, digest);
     }
 
     #[test]

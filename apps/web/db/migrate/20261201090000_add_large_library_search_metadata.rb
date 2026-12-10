@@ -54,8 +54,8 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
     enable_extension "pg_trgm" if postgresql? && !extension_enabled?("pg_trgm")
     SEARCH_VECTOR_FIELDS.each { |field| add_column_if_missing :works, field, :tsvector if postgresql? }
     create_derived_indexes
-    # The bounded per-Work backfill runs under the documented PostgreSQL write
-    # barrier so no older app process can leave a row behind the cursor.
+    # Install the PostgreSQL writer guard before the bounded per-Work backfill
+    # so legacy app processes cannot leave stale projections behind the cursor.
     backfill_derived_metadata
   end
 
@@ -242,36 +242,34 @@ class AddLargeLibrarySearchMetadata < ActiveRecord::Migration[8.1]
   end
 
   def backfill_derived_metadata
-    # One Work at a time keeps the migration's source and renderer structures
-    # bounded by the largest Markdown file. PostgreSQL takes a write barrier
-    # before the first batch read so no writer can create an id behind the
-    # cursor or mutate a row after its metadata was rebuilt.
-    # Install the writer guard under the table lock. New Rails transactions
-    # declare their writer version; legacy processes blocked on this lock are
-    # rejected after it is released instead of committing stale projections.
+    # Install the guard atomically with a brief table lock. The old writer
+    # cannot commit stale metadata after this transaction releases its lock.
+    # Keep the expensive Markdown/render/index work outside that lock and in
+    # one CAS-protected transaction per Work.
+    install_derived_metadata_writer_guard if postgresql?
+
+    # The same shared work-model result supplies search headings, previews,
+    # short-gram postings, and backlink metadata.
+    Work.unscoped.in_batches(of: 1) do |batch|
+      id = batch.pick(:id)
+      next unless id
+
+      attempts = 0
+      loop do
+        saved = backfill_work_by_id(id)
+        break if saved.nil?
+        break if saved
+
+        attempts += 1
+        raise "Work #{id} kept changing during derived metadata backfill" if attempts >= 5
+      end
+    end
+  end
+
+  def install_derived_metadata_writer_guard
     Work.transaction do
-      if postgresql?
-        execute "LOCK TABLE works, document_aliases, document_links IN SHARE ROW EXCLUSIVE MODE"
-        execute File.read(File.expand_path("../derived_metadata_writer_guard.sql", __dir__))
-        execute "SELECT set_config('elef.derived_metadata_writer', '1', true)"
-      end
-
-      # The same shared work-model result supplies search headings, previews,
-      # short-gram postings, and backlink metadata.
-      Work.unscoped.in_batches(of: 1) do |batch|
-        id = batch.pick(:id)
-        next unless id
-
-        attempts = 0
-        loop do
-          saved = backfill_work_by_id(id)
-          break if saved.nil?
-          break if saved
-
-          attempts += 1
-          raise "Work #{id} kept changing during derived metadata backfill" if attempts >= 5
-        end
-      end
+      execute "LOCK TABLE works, document_aliases, document_links IN SHARE ROW EXCLUSIVE MODE"
+      execute File.read(File.expand_path("../derived_metadata_writer_guard.sql", __dir__))
     end
   end
 
