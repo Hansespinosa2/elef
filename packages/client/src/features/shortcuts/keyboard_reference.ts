@@ -51,6 +51,9 @@ export function renderKeyboardReference(platform: "mac" | "other", options: { bl
   const blockRows = KEYBOARD_REFERENCE_BLOCKS.map((entry) =>
     `<li><span class="keyboard-reference-keys"><kbd>${entry.keys}</kbd></span><span class="keyboard-reference-description">${entry.description}</span></li>`,
   ).join("");
+  const orderedListMoveKeys = platform === "mac" ? "⌥+↑ / ⌥+↓" : "Alt+↑ / Alt+↓";
+  const orderedListSection =
+    `<h3>Ordered lists</h3><ul class="keyboard-reference-list"><li><span class="keyboard-reference-keys"><kbd>${orderedListMoveKeys}</kbd></span><span class="keyboard-reference-description">Move an item within its ordered list</span></li></ul>`;
   const blocksSection = options.blocks === true
     ? `<h3>Slide blocks</h3><ul class="keyboard-reference-list">${blockRows}</ul>`
     : "";
@@ -58,6 +61,7 @@ export function renderKeyboardReference(platform: "mac" | "other", options: { bl
     `<p class="keyboard-reference-lede">Visual and source modes share every shortcut. Global chords need ⌘/Ctrl, so Vim normal mode never collides with them.</p>` +
     `<h3>Global</h3><ul class="keyboard-reference-list">${globalRows}</ul>` +
     `<h3>Editor triggers</h3><ul class="keyboard-reference-list">${triggerRows}</ul>` +
+    orderedListSection +
     blocksSection +
     `<p class="keyboard-reference-lede">Vim motions, operators, and text objects work in both modes; toggle Vim mode from the command palette.</p>`;
 }

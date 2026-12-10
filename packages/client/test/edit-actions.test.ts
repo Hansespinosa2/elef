@@ -239,7 +239,10 @@ test("the reference renders every registry action plus the editor triggers", () 
   for (const trigger of ["[[", "@", "/diagram", "Enter / Tab"]) {
     assert.ok(html.includes(trigger), `missing ${trigger}`);
   }
+  assert.ok(html.includes("Alt+↑ / Alt+↓"));
+  assert.ok(html.includes("Move an item within its ordered list"));
   assert.ok(html.includes("Ctrl+S"));
+  assert.ok(renderKeyboardReference("mac").includes("⌥+↑ / ⌥+↓"));
 });
 
 test("block rows render only when the host owns block structure", () => {
