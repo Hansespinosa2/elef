@@ -778,7 +778,10 @@ mod tests {
         let opened = library
             .open_work_folder(&crate::discovery::path_id(&folder.canonicalize().unwrap()))
             .unwrap();
-        let source_path = folder.join("document.md");
+        // Use the canonical source path retained by the library. macOS commonly
+        // exposes temporary directories through /var while canonical paths use
+        // /private/var, and the derived cache key includes the path string.
+        let source_path = library.record(&opened.id).unwrap().source_path;
         let old_key = FileMetadataKey::read(&source_path).unwrap();
         assert_eq!(
             library

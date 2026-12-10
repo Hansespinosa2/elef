@@ -41,8 +41,14 @@ module WorkSearchText
       @pending_sigma_offset = nil
       @has_cased_before = false
       @removed_ranges = Array(removed_ranges).filter_map do |range|
-        from = range[:from] || range["from"] || range[0]
-        to = range[:to] || range["to"] || range[1]
+        from, to = case range
+        when Hash
+          [range[:from] || range["from"], range[:to] || range["to"]]
+        when Array
+          range
+        else
+          next
+        end
         next unless from && to && to.to_i > from.to_i
 
         [from.to_i, to.to_i]

@@ -537,6 +537,21 @@ class WorkSearchTest < ActiveSupport::TestCase
     assert_equal "VisibleTail", excerpt
   end
 
+  test "overflow scanning accepts persisted comment range pairs" do
+    source = "Visible<!-- private overflow needle -->Tail"
+    comment_start = source.index("<!--")
+    comment_end = source.index("-->") + 3
+    scanner = WorkSearchText::OverflowSearchScanner.new(
+      ["private overflow needle", "visibletail"],
+      removed_ranges: [[comment_start, comment_end]]
+    )
+    source.b.bytes.each_slice(5) { |bytes| scanner.feed_bytes(bytes.pack("C*")) }
+    offsets = scanner.finish
+
+    refute offsets.key?("private overflow needle")
+    assert offsets.key?("visibletail")
+  end
+
   test "SQLite and PostgreSQL overflow fallbacks ignore comments in authoritative source" do
     source = "Visible<!-- private needle -->Tail"
     doc = Document.create!(workspace: @workspace, title: "Projected overflow", source: source)
