@@ -59,6 +59,10 @@ actions ride the native menu and editor chrome.
 | Keyboard shortcuts | — (palette; opens the reference dialog) | — (Edit-actions menu, no chord) | yes |
 | New snippet, appearance, settings pages, library views, Vim settings | — (palette) | n/a or menu | yes |
 
+In presentations, `⌥` on Mac or `Alt` elsewhere plus ↑/↓ moves an ordered-list
+item before it moves the slide block. At list boundaries it does nothing; use
+Edit → Move slide block up/down to move the slide while the caret is in a list.
+
 Nothing is mouse-only: every on-screen control is reachable by direct chord,
 palette entry, native-menu accelerator, or plain Tab (`button`/`a`/`select`
 elements stay native). Browser-reserved chords (`⌘W/T/N/R/L/Q/F/...`) are

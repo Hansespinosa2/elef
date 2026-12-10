@@ -1057,7 +1057,7 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_selector ".slide-block.position-center.position-middle", text: "Positioned"
     refute_selector ".slide-block.position-center", text: "Plain"
 
-    visual_block_menu_action("Positioned", "Move block down")
+    visual_block_menu_action("Positioned", "Move slide block down")
     assert_field "Markdown source", with: "# Slide\n\nPlain\n\n:::align{middle center}\n\nPositioned", wait: 5
     wait_for_fresh_projection
     assert_selector ".slide-block.position-center.position-middle", text: "Positioned", wait: 5
@@ -1091,7 +1091,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
     visit edit_presentation_path(presentation, editor_mode: "visual")
 
-    visual_block_menu_action("First", "Move block down")
+    visual_block_menu_action("First", "Move slide block down")
     assert_field "Markdown source", with: "# Slide\n\nSecond\n\n:::align{center}\n\nFirst\n\nOutside", wait: 5
     wait_for_fresh_projection
     assert_selector ".slide-block.position-center", text: "First", wait: 5
@@ -1670,7 +1670,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
     visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".presentation-editor-projection [data-elef-art-root] .elef-art-list > li", count: 2
-    visual_block_menu_action("Alpha", "Move block up")
+    visual_block_menu_action("Alpha", "Move slide block up")
     assert_field "Markdown source", with: "# Keep\n\n:::art\n- Alpha\n- Beta\n\nBefore\n\nAfter\n\nTail", wait: 5
     wait_for_fresh_projection
     moved_source = find_field("Markdown source").value

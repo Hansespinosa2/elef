@@ -38,7 +38,7 @@ export interface KeyboardReferenceBlockKeys {
 export const KEYBOARD_REFERENCE_BLOCKS: readonly KeyboardReferenceBlockKeys[] = Object.freeze([
   Object.freeze({ keys: "Enter", description: "Split the block, or open a new block below at block end" }),
   Object.freeze({ keys: "Backspace", description: "Delete the empty block" }),
-  Object.freeze({ keys: "Alt+↑ / Alt+↓", description: "Move the block up or down" }),
+  Object.freeze({ keys: "Alt+↑ / Alt+↓", description: "Move the slide block when the caret is outside an ordered list" }),
 ]);
 
 export function renderKeyboardReference(platform: "mac" | "other", options: { blocks?: boolean } = {}): string {
@@ -53,8 +53,11 @@ export function renderKeyboardReference(platform: "mac" | "other", options: { bl
     return `<li><span class="keyboard-reference-keys"><kbd>${keys}</kbd></span><span class="keyboard-reference-description">${entry.description}</span></li>`;
   }).join("");
   const orderedListMoveKeys = platform === "mac" ? "⌥+↑ / ⌥+↓" : "Alt+↑ / Alt+↓";
+  const orderedListDescription = options.blocks === true
+    ? "Move an item within its ordered list. This takes priority over slide movement and does nothing at list boundaries. Use Edit → Move slide block to move the slide."
+    : "Move an item within its ordered list; it does nothing at list boundaries.";
   const orderedListSection =
-    `<h3>Ordered lists</h3><ul class="keyboard-reference-list"><li><span class="keyboard-reference-keys"><kbd>${orderedListMoveKeys}</kbd></span><span class="keyboard-reference-description">Move an item within its ordered list</span></li></ul>`;
+    `<h3>Ordered lists</h3><ul class="keyboard-reference-list"><li><span class="keyboard-reference-keys"><kbd>${orderedListMoveKeys}</kbd></span><span class="keyboard-reference-description">${orderedListDescription}</span></li></ul>`;
   const blocksSection = options.blocks === true
     ? `<h3>Slide blocks</h3><ul class="keyboard-reference-list">${blockRows}</ul>`
     : "";
