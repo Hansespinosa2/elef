@@ -104,6 +104,7 @@ test("the shared editor tracks ordered-list history across Source and Visual und
   const configured = engineConfiguredEditor(original, original.indexOf("Alpha"))
   let state = configured.state
   const { engine } = configured
+  engine.editingMode = "visual"
 
   const apply = (transaction: Transaction) => {
     state = transaction.state
@@ -118,16 +119,30 @@ test("the shared editor tracks ordered-list history across Source and Visual und
   }
   assert.equal(engine.orderedListMoveHistoryVersion, 3)
 
-  const dispatchHistory = (command: typeof undo | typeof redo) => {
+  engine.editingMode = "source"
+  const typed = state.update({
+    changes: { from: state.doc.length, insert: "!" },
+    userEvent: "input.type",
+  })
+  state = typed.state
+  recordEngineTransaction(engine, typed)
+  assert.equal(engine.orderedListMoveHistoryVersion, 3)
+
+  const dispatchHistory = (command: typeof undo | typeof redo, expectedMarker: boolean | null = command === redo) => {
     let transaction: Transaction | undefined
     assert.equal(command({ state, dispatch(value) { transaction = value; state = value.state } }), true)
     assert.ok(transaction)
-    assert.ok(transaction.effects.some(effect => effect.is(orderedListMoveHistoryEffect) && effect.value === (command === redo)))
+    const marker = transaction.effects.find(effect => effect.is(orderedListMoveHistoryEffect))
+    if (expectedMarker === null) assert.equal(marker, undefined)
+    else assert.equal(marker?.value, expectedMarker)
     apply(transaction)
   }
 
+  dispatchHistory(undo, null)
+  assert.equal(engine.orderedListMoveHistoryVersion, 3)
   dispatchHistory(undo)
   assert.equal(engine.orderedListMoveHistoryVersion, 4)
+  engine.editingMode = "visual"
   dispatchHistory(undo)
   assert.equal(engine.orderedListMoveHistoryVersion, 5)
   dispatchHistory(undo)
