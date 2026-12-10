@@ -6,7 +6,7 @@ Use the smallest check that covers a change, then run the shared web/desktop flo
 
 ## Environment
 
-The repository uses Ruby 3.4 (apps/web/.ruby-version), Rails 8.1, Node 22 in CI, and stable Rust for Tauri. apps/web/config/database.yml defaults Rails to PostgreSQL. CI also runs SQLite compatibility and desktop E2E database jobs with ELEF_USE_SQLITE=1; SQLite is never the desktop store.
+The repository uses Ruby 3.4 (apps/web/.ruby-version), Rails 8.1, Node 22 in CI, and stable Rust for Tauri. apps/web/config/database.yml defaults Rails to PostgreSQL. PR CI runs the full Rails suite on PostgreSQL and SQLite, plus desktop E2E database jobs with ELEF_USE_SQLITE=1; SQLite is never the desktop store.
 
 In Andres's Omarchy checkout, https://127.0.0.1:3000/ is the owner's interactive preview. Automated tests and browser harnesses use isolated test environments and disposable data; never target this server. Do not start a second Rails server, restart the owner's server or change its port. If the endpoint is down, diagnose the existing proxy, Rails, and database setup read-only. See [AGENTS.md](../AGENTS.md) for the agent-specific environment rules.
 
@@ -50,7 +50,7 @@ Tagging and publishing a release (draft → publish, Gate A, emergency block) is
 | affected | `bin/check affected` | quick + bundle rebuilds, Rails unit subset, adapter conformance, frontend build, Tauri arch checker, fmt/clippy, Rust workspace tests (7 min ceiling) |
 | all | `bin/check all` | affected + full Rails unit (PostgreSQL + SQLite) + Rails system + desktop e2e + web e2e + native benchmark (~18 min, ceiling 45 min) |
 
-In CI, the affected tier runs its Rails subset on SQLite; the required PostgreSQL test job runs the full Rails suite, including those same tests. This keeps both adapter paths covered without duplicating PostgreSQL work inside the 7-minute affected-tier budget.
+PR CI distributes the affected-tier coverage across its required lanes: `desktop-fast` runs `bin/check quick`; `test` runs the full PostgreSQL Rails suite; `sqlite-test` runs the full SQLite Rails suite and Rails-backed conformance; `system-test` runs Rails-backed conformance on PostgreSQL; and `desktop` runs frontend profile builds plus Rust formatting, lint, feature check, and workspace tests. The required `affected` job aggregates these lane results and fails unless every lane passes. This avoids replaying their work serially while preserving the full check set and both Rails adapters. Run `bin/check affected` locally before handoff; its seven-minute ceiling and command list remain unchanged.
 
 Rails suites need ambient `PGPASSWORD` for the local PostgreSQL test database (same as CI). Browser suites need a graphical harness (`dbus-run-session`, `xvfb-run`, `openbox`, all installed in dev/CI) and /tmp headroom: the client and browser suites stage tens of MB under `/tmp/elef-*`; package test runners remove those temporary bundles on normal exit. A force-killed process can still leave stale entries, so on `ENOSPC` clear stale `elef-*` entries and retry before concluding anything is broken. Keep browser automation headless and run suites one at a time on small machines.
 
