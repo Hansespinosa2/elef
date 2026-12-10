@@ -60,6 +60,7 @@ function orderedListItemAt(state: EditorState, tree: MarkdownTree, position: num
         return { kind: "blocked", consume: insideOrderedList(node) }
       }
     }
+    if (blankLineBetweenItems(state, tree, line)) return { kind: "blocked", consume: true }
     return { kind: "none" }
   }
   if (side > 0) {
@@ -84,6 +85,33 @@ function orderedListItemAt(state: EditorState, tree: MarkdownTree, position: num
     }
   }
   return { kind: "none" }
+}
+
+function blankLineBetweenItems(state: EditorState, tree: MarkdownTree, line: { from: number; to: number; number: number }): boolean {
+  let previous = line.number > 1 ? state.doc.line(line.number - 1) : null
+  while (previous && !previous.text.trim()) previous = previous.number > 1 ? state.doc.line(previous.number - 1) : null
+  let next = line.number < state.doc.lines ? state.doc.line(line.number + 1) : null
+  while (next && !next.text.trim()) next = next.number < state.doc.lines ? state.doc.line(next.number + 1) : null
+  if (!previous || !next) return false
+  const previousLists = orderedListsContaining(tree, previous.to, -1)
+  const nextLists = orderedListsContaining(tree, next.from, 1)
+  if (previousLists.some(previousList => nextLists.some(nextList =>
+    previousList.from === nextList.from && previousList.to === nextList.to
+  ))) return true
+  const previousItem = orderedListItemAtCaret(state, tree, previous.to)
+  const nextItem = orderedListItemAtCaret(state, tree, next.from)
+  return previousItem.kind === "item" && nextItem.kind === "item" &&
+    previousItem.item.parent?.name === "OrderedList" &&
+    previousItem.item.parent?.from === nextItem.item.parent?.from &&
+    previousItem.item.parent?.to === nextItem.item.parent?.to
+}
+
+function orderedListsContaining(tree: MarkdownTree, position: number, side: -1 | 1): MarkdownNode[] {
+  const lists: MarkdownNode[] = []
+  for (let node: MarkdownNode | null = tree.resolve(position, side); node; node = node.parent) {
+    if (node.name === "OrderedList") lists.push(node)
+  }
+  return lists
 }
 
 function orderedListItemAtCaret(state: EditorState, tree: MarkdownTree, position: number): ItemLookup {
@@ -198,19 +226,19 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       : null
   }
 
-  const before = direction < 0 ? siblingItem(first, -1) : first
-  const after = direction > 0 ? siblingItem(last, 1) : last
+  const neighbor = direction < 0 ? siblingItem(first, -1) : siblingItem(last, 1)
   // An ordered-list move stops at the edge of its list. Falling back to a
   // raw line move could split the item or change the list's starting marker.
-  if (!before || !after || (after.to === tree.length && tree.length < state.doc.length)) return state.update()
+  if (!neighbor || (neighbor.to === tree.length && tree.length < state.doc.length)) return state.update()
 
   let quoteDepth = 0
   for (let parent = first.parent?.parent; parent; parent = parent.parent) {
     if (parent.name === "Blockquote") quoteDepth++
   }
 
+  const list = first.parent
   const slots = []
-  for (let item: MarkdownNode | null = before; item; item = siblingItem(item, 1)) {
+  for (let item: MarkdownNode | null = list?.firstChild ?? null; item; item = siblingItem(item, 1)) {
     const marker = item.getChild("ListMark")
     if (!marker) return null
     const line = state.doc.lineAt(marker.from)
@@ -231,19 +259,35 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       if (quoteEnd !== null && !next.text.slice(quoteEnd).trim()) return state.update()
     }
     slots.push({ marker, item, line, end })
-    if (item.from === after.from) break
   }
-
-  const neighbor = direction < 0 ? slots.shift() : slots.pop()
-  if (!neighbor) return null
+  const firstIndex = slots.findIndex(slot => slot.item.from === first.from)
+  const lastIndex = slots.findIndex(slot => slot.item.from === last.from)
+  const neighborIndex = slots.findIndex(slot => slot.item.from === neighbor.from)
+  if (firstIndex < 0 || lastIndex < firstIndex || neighborIndex < 0) return state.update()
   const moved = slots.slice()
   if (direction < 0) {
-    slots.unshift(neighbor)
-    moved.push(neighbor)
+    const selected = moved.slice(firstIndex, lastIndex + 1)
+    const adjacent = moved[neighborIndex]
+    if (!adjacent) return state.update()
+    moved.splice(neighborIndex, selected.length + 1, ...selected, adjacent)
   } else {
-    slots.push(neighbor)
-    moved.unshift(neighbor)
+    const selected = moved.slice(firstIndex, lastIndex + 1)
+    const adjacent = moved[neighborIndex]
+    if (!adjacent) return state.update()
+    moved.splice(firstIndex, selected.length + 1, adjacent, ...selected)
   }
+
+  const firstMarker = /^(\d+)([.)])$/.exec(slots[0] ? state.doc.sliceString(slots[0].marker.from, slots[0].marker.to) : "")
+  if (!firstMarker) return state.update()
+  const listStart = Number(firstMarker[1])
+  if (!Number.isSafeInteger(listStart) || listStart < 0) return state.update()
+  const delimiter = firstMarker[2]
+  const numberedMarkers = slots.map((slot, index) => {
+    const marker = /^(\d+)([.)])$/.exec(state.doc.sliceString(slot.marker.from, slot.marker.to))
+    const number = listStart + index
+    return marker && marker[2] === delimiter && number <= 999_999_999 ? `${number}${delimiter}` : null
+  })
+  if (numberedMarkers.some(marker => marker === null)) return state.update()
 
   // Keep the marker and container prefix of each position. Reindent
   // continuation lines when moving to a marker with a different width.
@@ -253,14 +297,17 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
   let mappedHead = head
   for (const [index, slot] of slots.entries()) {
     const entry = moved[index]
-    if (!entry) return null
+    const numberedMarker = numberedMarkers[index]
+    if (!entry || !numberedMarker) return state.update()
     const entryMarkerEnd = entry.marker.to - entry.line.from
-    const markerEnd = slot.marker.to - slot.line.from
+    const slotMarkerStart = slot.marker.from - slot.line.from
+    const markerEnd = slotMarkerStart + numberedMarker.length
     const entryTail = entry.line.text.slice(entryMarkerEnd)
-    const slotPrefix = slot.line.text.slice(0, markerEnd)
+    const slotPrefix = slot.line.text.slice(0, slotMarkerStart) + numberedMarker
     const indentChanges = []
     const padding = leadingWhitespace(entryTail)
-    const slotPadding = leadingWhitespace(slot.line.text.slice(markerEnd))
+    const oldSlotMarkerEnd = slot.marker.to - slot.line.from
+    const slotPadding = leadingWhitespace(slot.line.text.slice(oldSlotMarkerEnd))
     const originColumn = countColumn(entry.line.text.slice(0, entryMarkerEnd), 4)
     const destinationColumn = countColumn(slotPrefix, 4)
     const paddingWidth = countColumn(entry.line.text.slice(0, entryMarkerEnd + padding.length), 4) - originColumn
@@ -368,7 +415,8 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
     const body = state.doc.slice(entry.marker.to, entry.end)
     const indentation = ChangeSet.of(indentChanges, body.length)
     const insert = indentation.apply(body)
-    const destination = slot.marker.to + shift
+    const markerDelta = numberedMarker.length - (slot.marker.to - slot.marker.from)
+    const destination = slot.marker.to + shift + markerDelta
     const mapPosition = (position: number) => {
       if (position < entry.marker.to) {
         const sourceMarkerStart = entry.marker.from - entry.line.from
@@ -377,7 +425,7 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
         if (relative < sourceMarkerStart) {
           return slot.line.from + shift + Math.min(relative, destinationMarkerStart)
         }
-        const destinationMarkerLength = slot.marker.to - slot.marker.from
+        const destinationMarkerLength = numberedMarker.length
         return slot.line.from + shift + destinationMarkerStart +
           Math.min(relative - sourceMarkerStart, destinationMarkerLength)
       }
@@ -392,8 +440,11 @@ export function moveOrderedListItems(state: EditorState, direction: -1 | 1): Tra
       if (anchor <= head) mappedHead = mapPosition(head)
       else mappedAnchor = mapPosition(anchor)
     }
+    if (numberedMarker !== state.doc.sliceString(slot.marker.from, slot.marker.to)) {
+      changes.push({ from: slot.marker.from, to: slot.marker.to, insert: numberedMarker })
+    }
     changes.push({ from: slot.marker.to, to: slot.end, insert })
-    shift += insert.length - (slot.end - slot.marker.to)
+    shift += markerDelta + insert.length - (slot.end - slot.marker.to)
 
     if (!siblingItem(slot.item, 1)) {
       let following = slot.item.parent?.nextSibling

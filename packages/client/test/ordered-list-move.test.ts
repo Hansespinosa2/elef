@@ -39,10 +39,10 @@ test("moving up keeps a custom starting marker and the delimiter", () => {
   assert.equal(moveOrderedListItems(state, -1)?.newDoc.toString(), "9) Bravo\n10) Alpha\n11) Charlie")
 })
 
-test("a caret at the start of an item stays before its destination marker", () => {
+test("a caret at the start of an item stays before its renumbered destination marker", () => {
   const doc = "9. Alpha\n100. Bravo\n101. Charlie"
   const move = moveOrderedListItems(editor(doc, 0), 1)
-  assert.equal(move?.newDoc.toString(), "9. Bravo\n100. Alpha\n101. Charlie")
+  assert.equal(move?.newDoc.toString(), "9. Bravo\n10. Alpha\n11. Charlie")
   assert.equal(move?.newSelection.main.head, "9. Bravo\n".length)
 })
 
@@ -167,10 +167,46 @@ test("an ordered item nested in an unordered list remains movable", () => {
   assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("> -")), 1)?.newDoc.toString(), expected)
 })
 
-test("repeated markers stay repeated, and the shortcut does not cross into a separate list", () => {
+test("moving an item renumbers repeated markers and does not cross into a separate list", () => {
   const doc = "1. Alpha\n1. Bravo\n\n1) Charlie"
-  assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(), "1. Bravo\n1. Alpha\n\n1) Charlie")
+  assert.equal(moveOrderedListItems(editor(doc, 4), 1)?.newDoc.toString(), "1. Bravo\n2. Alpha\n\n1) Charlie")
   assert.equal(moveOrderedListItems(editor(doc, 12), 1)?.docChanged, false)
+})
+
+test("moving an item normalizes skipped markers from the list's starting number", () => {
+  const doc = "9. Alpha\n100. Bravo\n101. Charlie"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString(),
+    "9. Bravo\n10. Alpha\n11. Charlie")
+})
+
+test("moving an item preserves a valid zero list start", () => {
+  const doc = "0. Alpha\n1. Bravo\n2. Charlie"
+  const moved = moveOrderedListItems(editor(doc, doc.indexOf("Alpha")), 1)?.newDoc.toString()
+  assert.equal(moved, "0. Bravo\n1. Alpha\n2. Charlie")
+  assert.match(renderMarkdownBlock(moved ?? ""), /<ol start="0">/)
+})
+
+test("a blank separator inside an ordered list consumes the shortcut", () => {
+  const doc = "1. Alpha\n\n       code\n2. Bravo"
+  const state = editor(doc, doc.indexOf("\n") + 1)
+  assert.equal(hasOrderedListItemContext(state), true)
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+})
+
+test("a blank separator between nested and outer ordered items stays with the outer list", () => {
+  const doc = "1. Parent\n   1. Nested\n\n2. Next"
+  const state = editor(doc, doc.indexOf("\n\n") + 1)
+  assert.equal(hasOrderedListItemContext(state), true)
+  const move = moveOrderedListItems(state, 1)
+  assert.ok(move)
+  assert.equal(move.docChanged, false)
+})
+
+test("blank lines outside ordered lists keep the native line-move behavior", () => {
+  const doc = "Before\n\nAfter"
+  assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("\n") + 1), 1), null)
 })
 
 test("code, unordered lists, and paragraphs keep their ordinary line-move behavior", () => {
@@ -347,6 +383,14 @@ test("nested indented code keeps its rendered payload when the outer marker widt
   assert.equal(code(move.newDoc.toString()), code(doc))
 })
 
+test("quoted fenced code keeps its rendered payload when the list marker width changes", () => {
+  const doc = "9. First\n   >  ```\n   >\tfoo\n   >  ```\n10. Second"
+  const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
+  assert.ok(move)
+  const code = (source: string) => renderMarkdownBlock(source).match(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/)?.[1]
+  assert.equal(code(move.newDoc.toString()), code(doc))
+})
+
 test("tabs contributing to fenced-code indentation do not change the rendered payload", () => {
   const doc = "9. First\n\n    ```\n   \ttext\n    ```\n10. Second"
   const move = moveOrderedListItems(editor(doc, doc.indexOf("First")), 1)
@@ -388,7 +432,7 @@ test("a following HTML block stays outside the reordered list", () => {
 test("trailing spaces on an empty marker do not count as structural padding", () => {
   const doc = "1.  \n   - child\n10. Bravo"
   assert.equal(moveOrderedListItems(editor(doc, doc.indexOf("Bravo")), -1)?.newDoc.toString(),
-    "1.  Bravo\n10.  \n    - child")
+    "1.  Bravo\n2.  \n   - child")
 })
 
 test("continuation indentation keeps its relative width across tab stops", () => {

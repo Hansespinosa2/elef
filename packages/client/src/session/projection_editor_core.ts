@@ -241,6 +241,47 @@ class ProjectionEditorCoreAlgorithms {
     }
   }
 
+  mapNativePointToSource(node: Node | null, offset: number): number | null {
+    if (!node) return null
+    const container = (node.nodeType === this.host.getElementNodeType() ? node : node.parentElement) as Element | null
+    const block = container?.closest?.("[data-editor-block-id]") as HTMLElement | null | undefined
+    const root = this.host.getRoot()
+    const blockId = block?.dataset.editorBlockId
+    if (!block || !blockId || !root?.contains(block)) return null
+    const visibleOffset = this.host.getVisibleOffsetInBlockGroup(block, node, offset)
+    const region = this.regionForBlock(blockId)
+    const editor = this.host.getEditor()
+    if (visibleOffset === null || !region || !editor) return null
+    const source = editor.value.slice(region.content_range.start, region.content_range.end)
+    const fragments = this.host.getBlockFragments(blockId, block)
+
+    const activeDisplayMath = container?.closest?.(".editor-math-active.editor-live-math-display")
+    if (activeDisplayMath && source === activeDisplayMath.textContent) {
+      const mathOffset = this.host.deps.visibleOffsetAtPoint(activeDisplayMath, node, offset)
+      if (mathOffset !== null) return region.content_range.start + mathOffset
+    }
+    const activeMath = container?.closest?.(".editor-math-active")
+    if (activeMath) {
+      const match = mathMatchForSpan(fragments, source, activeMath)
+      if (match) {
+        const mathOffset = this.host.deps.visibleOffsetAtPoint(activeMath, node, offset)
+        if (mathOffset !== null) return region.content_range.start + match.start + mathOffset
+      }
+    }
+    if (fragments.length > 1 && fragments.some((fragment) => fragment.querySelector?.("table"))) {
+      if (!fragments.includes(block)) return null
+      const point = fragmentedTableSourceOffset(source, fragments, node, offset)
+      return point.kind === "mapped" ? region.content_range.start + point.offset : null
+    }
+    for (const fragment of fragments) {
+      const tableRelative = tableRelativeForVisible(source, fragment, visibleOffset)
+      if (tableRelative !== null) return region.content_range.start + tableRelative
+    }
+    const visibleText = fragments.map((fragment) => visibleBlockText(fragment)).join("")
+    const aligned = fragments.length > 0 ? alignVisibleOffset(source, visibleText, visibleOffset) : null
+    return region.content_range.start + (aligned ?? this.host.deps.sourceOffsetForVisibleOffset(source, visibleOffset))
+  }
+
   selectionPointForSourceOffset(sourceOffset: number, preferredBlockId: string | null = null): ProjectionSelectionPoint | null {
     const root = this.host.getRoot()
     const editor = this.host.getEditor()
@@ -510,6 +551,7 @@ export class ProjectionEditorCore {
   regionRangeForBlock(blockId: string | null): ProjectionEditorRange | null { return this.core.regionRangeForBlock(blockId) }
   shiftMapAfterEdit(from: number, to: number, replacementLength: number, editedBlockId: string | null = null): void { this.core.shiftMapAfterEdit(from, to, replacementLength, editedBlockId) }
   captureCaret(): { blockId: string; sourceOffset: number } | null { return this.core.captureCaret() }
+  mapNativePointToSource(node: Node | null, offset: number): number | null { return this.core.mapNativePointToSource(node, offset) }
   selectionPointForSourceOffset(sourceOffset: number, preferredBlockId: string | null = null): ProjectionSelectionPoint | null { return this.core.selectionPointForSourceOffset(sourceOffset, preferredBlockId) }
   restoreCaret(sourceOffset: number, preferredBlockId: string | null = null): boolean { return this.core.restoreCaret(sourceOffset, preferredBlockId) }
   restoreSelection(anchorSourceOffset: number, headSourceOffset: number, preferredBlockId: string | null = null): boolean { return this.core.restoreSelection(anchorSourceOffset, headSourceOffset, preferredBlockId) }

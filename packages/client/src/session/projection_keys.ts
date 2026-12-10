@@ -29,6 +29,8 @@ export interface PendingProjectionCaretRestore {
 
 const invalidatedCaretRestores = new WeakSet<PendingProjectionCaretRestore>()
 const caretRestoreFocusCleanups = new WeakMap<PendingProjectionCaretRestore, () => void>()
+type OrderedListMoveHistoryEntry = { before: string; after: string; phase: "applied" | "undone" }
+const orderedListMoveHistory = new WeakMap<object, OrderedListMoveHistoryEntry[]>()
 
 type ProjectionCaretRestoreOwner<T extends PendingProjectionCaretRestore> = {
   pendingCaretRestore: T | null | undefined
@@ -103,6 +105,7 @@ export interface ProjectionKeyHost {
   refreshVimNormalCaret?(): void
   restoreSelections?(): void
   syncEngineSelectionFromCaret?(): void
+  syncEngineSelectionFromProjectionRange?(): boolean
   hasProjectionRangeSelection?(): boolean
   hasProjectionOrderedListMoveContext?(): boolean
   projectionSelectionMatchesEngine?(): boolean
@@ -116,6 +119,51 @@ function hasModifier(event: ProjectionKeyEventLike): boolean {
 function isOrderedListMove(event: ProjectionKeyEventLike): boolean {
   return event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
     (event.key === "ArrowUp" || event.key === "ArrowDown")
+}
+
+function projectionHistoryAction(event: ProjectionKeyEventLike): "undo" | "redo" | null {
+  if (event.altKey) return null
+  const key = event.key.toLowerCase()
+  if (Number(event.ctrlKey) + Number(event.metaKey) === 1 && key === "z") return event.shiftKey ? "redo" : "undo"
+  if (event.ctrlKey && !event.metaKey && key === "y") return "redo"
+  if (!event.ctrlKey && !event.metaKey && !event.shiftKey && key === "u") return "undo"
+  if (event.ctrlKey && !event.metaKey && key === "r") return "redo"
+  return null
+}
+
+function releasesProjectionForListHistory(
+  host: ProjectionKeyHost,
+  before: string,
+  after: string,
+  listMove: boolean,
+  action: "undo" | "redo" | null
+): boolean {
+  if (before === after) return false
+  const history = orderedListMoveHistory.get(host) ?? []
+  if (listMove) {
+    const activeHistory = history.filter((entry) => entry.phase === "applied")
+    activeHistory.push({ before, after, phase: "applied" })
+    orderedListMoveHistory.set(host, activeHistory.slice(-4))
+    return true
+  }
+  if (action === "undo") {
+    for (let index = history.length - 1; index >= 0; index--) {
+      const entry = history[index]
+      if (entry?.phase === "applied" && entry.after === before && entry.before === after) {
+        entry.phase = "undone"
+        return true
+      }
+    }
+  } else if (action === "redo") {
+    for (let index = history.length - 1; index >= 0; index--) {
+      const entry = history[index]
+      if (entry?.phase === "undone" && entry.before === before && entry.after === after) {
+        entry.phase = "applied"
+        return true
+      }
+    }
+  }
+  return false
 }
 
 // Ctrl/Command-C must reach the browser even when the Vim layer would
@@ -148,6 +196,7 @@ function afterProjectionEngineKey(
   // the engine range directly.
   freeRange: boolean,
   releaseProjectionFocusForListMove = false,
+  historyAction: "undo" | "redo" | null = null,
 ): void {
   let head = editor.selectionHead
   const blockId = (blockElement as HTMLElement).dataset.editorBlockId ?? null
@@ -181,7 +230,9 @@ function afterProjectionEngineKey(
       head = adjusted
     }
   }
-  const changedOrderedList = releaseProjectionFocusForListMove && editor.value !== valueBefore
+  const changedOrderedList = releasesProjectionForListHistory(
+    host, valueBefore, editor.value, releaseProjectionFocusForListMove, historyAction
+  )
   if (changedOrderedList) {
     const pending: NonNullable<ProjectionKeyHost["pendingCaretRestore"]> = { sourceOffset: head, preferredBlockId }
     if (editor.selectionStart !== editor.selectionEnd) {
@@ -303,7 +354,10 @@ export function routeProjectionVimKey(
     return true
   }
   event.preventDefault()
-  afterProjectionEngineKey(host, editor, blockElement, valueBefore, headBefore, !modified && VERTICAL_PROJECTION_KEYS.has(event.key), true)
+  afterProjectionEngineKey(
+    host, editor, blockElement, valueBefore, headBefore,
+    !modified && VERTICAL_PROJECTION_KEYS.has(event.key), true, false, projectionHistoryAction(event)
+  )
   return true
 }
 
@@ -328,10 +382,15 @@ export function routeProjectionKeymapKey(
   if (!modified && event.key !== "Tab" && !multipleEdit) return false
   if (host.pendingProjectionEdits?.size) host.flushPendingProjectionEdits()
   let orderedListMoveWithContext = false
+  let projectionRangeSynced = false
   if (isOrderedListMove(event)) {
     if (host.hasProjectionRangeSelection?.()) {
-      event.preventDefault()
-      return true
+      if (host.hasProjectionOrderedListMoveContext?.() !== false ||
+          !host.syncEngineSelectionFromProjectionRange?.()) {
+        event.preventDefault()
+        return true
+      }
+      projectionRangeSynced = true
     }
     if (editor.selectionRangeCount > 1) {
       orderedListMoveWithContext = Boolean(editor.hasOrderedListMoveContext?.())
@@ -339,7 +398,7 @@ export function routeProjectionKeymapKey(
         event.preventDefault()
         return true
       }
-    } else {
+    } else if (!projectionRangeSynced) {
       host.syncEngineSelectionFromCaret?.()
       if (host.projectionSelectionMatchesEngine?.() === false) {
         event.preventDefault()
@@ -354,7 +413,7 @@ export function routeProjectionKeymapKey(
   event.preventDefault()
   afterProjectionEngineKey(
     host, editor, blockElement, valueBefore, headBefore,
-    !modified && VERTICAL_PROJECTION_KEYS.has(event.key), false, orderedListMoveWithContext
+    !modified && VERTICAL_PROJECTION_KEYS.has(event.key), false, orderedListMoveWithContext, projectionHistoryAction(event)
   )
   return true
 }

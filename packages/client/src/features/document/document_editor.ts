@@ -102,6 +102,7 @@ export interface DocumentEditorSeam {
   setSelectionRange(anchor: number, head?: number): void
   handleVimKey(event: DocumentProjectionKeyEvent): boolean
   runKeymap(event: DocumentProjectionKeyEvent): boolean
+  hasOrderedListMoveContextInRange?(from: number, to: number): boolean
 }
 
 export interface DocumentProjectionEvent {
@@ -898,6 +899,25 @@ export class DocumentEditor extends ProjectionEditorCore {
           selection.anchorNode === engineAnchor.node && selection.anchorOffset === engineAnchor.offset &&
           selection.focusNode === engineHead.node && selection.focusOffset === engineHead.offset) return false
     }
+    return true
+  }
+
+  hasProjectionOrderedListMoveContext(): boolean {
+    const editor = this.editorController
+    const selection = window.getSelection()
+    const anchor = this.mapNativePointToSource(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0)
+    const focus = this.mapNativePointToSource(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
+    if (anchor === null || focus === null || !editor?.hasOrderedListMoveContextInRange) return true
+    return editor.hasOrderedListMoveContextInRange(anchor, focus)
+  }
+
+  syncEngineSelectionFromProjectionRange(): boolean {
+    const editor = this.editorController
+    const selection = window.getSelection()
+    const anchor = this.mapNativePointToSource(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0)
+    const focus = this.mapNativePointToSource(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
+    if (anchor === null || focus === null || !editor) return false
+    editor.setSelectionRange(anchor, focus)
     return true
   }
 

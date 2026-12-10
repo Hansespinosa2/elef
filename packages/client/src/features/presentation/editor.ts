@@ -793,6 +793,16 @@ export class PresentationEditor extends ProjectionEditorCore {
     return editor.hasOrderedListMoveContextInRange(positions[0]!, positions[1]!)
   }
 
+  syncEngineSelectionFromProjectionRange(): boolean {
+    const editor = this.editorController
+    const selection = this.getSelection()
+    const anchor = this.sourceOffsetForNativePoint(selection?.anchorNode ?? null, selection?.anchorOffset ?? 0)
+    const focus = this.sourceOffsetForNativePoint(selection?.focusNode ?? null, selection?.focusOffset ?? 0)
+    if (anchor === null || focus === null || !editor) return false
+    editor.setSelectionRange(anchor, focus)
+    return true
+  }
+
   projectionSelectionMatchesEngine(): boolean {
     const editor = this.editorController
     if (!editor) return false

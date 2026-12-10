@@ -309,6 +309,36 @@ test("ordered-list moves consume an unmapped native projection range without run
   assert.deepEqual(editor.keymapCalls, []);
 });
 
+test("ordered-list moves let a mapped native range outside lists reach the shared keymap", () => {
+  const editor = stubEditor();
+  editor.runKeymap = (event) => { editor.keymapCalls.push(event.key); return true; };
+  const host = stubHost(editor);
+  host.hasProjectionRangeSelection = () => true;
+  host.hasProjectionOrderedListMoveContext = () => false;
+  let synced = 0;
+  host.syncEngineSelectionFromProjectionRange = () => { synced += 1; return true; };
+  host.projectionSelectionMatchesEngine = () => false;
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionKeymapKey(host, event, host.block), true);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(synced, 1);
+  assert.deepEqual(editor.keymapCalls, ["ArrowDown"]);
+});
+
+test("a mapped non-list native range is consumed when it cannot sync to source", () => {
+  const editor = stubEditor();
+  const host = stubHost(editor);
+  host.hasProjectionRangeSelection = () => true;
+  host.hasProjectionOrderedListMoveContext = () => false;
+  host.syncEngineSelectionFromProjectionRange = () => false;
+  const event = keyEvent("ArrowDown", { altKey: true });
+
+  assert.equal(routeProjectionKeymapKey(host, event, host.block), true);
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(editor.keymapCalls, []);
+});
+
 test("ordered-list moves consume a collapsed caret that cannot be synced to engine source", () => {
   const editor = stubEditor();
   const host = stubHost(editor);
@@ -514,6 +544,81 @@ test("a source-changing ordered-list move releases projection focus before reque
   activeElement = afterBlur;
   assert.equal(projectionCaretRestoreFocusMatches(host.pendingCaretRestore!, afterBlur), false);
   assert.equal(focusListenerRemoved, true);
+});
+
+test("undoing an ordered-list move releases projection focus for the stale preview", () => {
+  const original = "1. Alpha\n2. Bravo";
+  const moved = "1. Bravo\n2. Alpha";
+  const editor = stubEditor({
+    value: original,
+    selectionStart: 3,
+    selectionEnd: 3,
+    selectionHead: 3,
+    hasOrderedListMoveContext: () => true,
+  });
+  const mutable = editor as unknown as { value: string; selectionStart: number; selectionEnd: number; selectionHead: number };
+  let blurCount = 0;
+  let activeElement: object;
+  const afterBlur = {} as Element;
+  const active = { blur: () => { blurCount += 1; activeElement = afterBlur; } };
+  activeElement = active;
+  const host = stubHost(editor);
+  const block = host.block as unknown as {
+    ownerDocument: Document;
+    contains(value: unknown): boolean;
+    dispatchEvent(event: { type: string }): boolean;
+  };
+  block.ownerDocument = {
+    get activeElement() { return activeElement as Element; },
+    addEventListener() {},
+    removeEventListener() {},
+  } as unknown as Document;
+  block.contains = (value) => value === active;
+  block.dispatchEvent = (event) => { host.dispatched.push(event.type); return true; };
+  editor.runKeymap = (event) => {
+    if (event.key === "ArrowDown" || event.shiftKey) {
+      mutable.value = moved;
+      mutable.selectionStart = 12;
+      mutable.selectionEnd = 12;
+      mutable.selectionHead = 12;
+    } else {
+      mutable.value = original;
+      mutable.selectionStart = 3;
+      mutable.selectionEnd = 3;
+      mutable.selectionHead = 3;
+    }
+    return true;
+  };
+
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("ArrowDown", { altKey: true }), host.block), true);
+  assert.equal(blurCount, 1);
+  activeElement = active;
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("z", { metaKey: true }), host.block), true);
+  assert.equal(blurCount, 2);
+  assert.equal(host.pendingCaretRestore?.sourceOffset, 3);
+  activeElement = active;
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("z", { metaKey: true, shiftKey: true }), host.block), true);
+  assert.equal(blurCount, 3);
+  assert.equal(host.pendingCaretRestore?.sourceOffset, 12);
+  assert.deepEqual(host.dispatched, ["input", "input", "input"]);
+});
+
+test("undoing ordinary typing does not release projection focus", () => {
+  const editor = stubEditor({ value: "typed" });
+  editor.runKeymap = () => {
+    (editor as unknown as { value: string }).value = "type";
+    return true;
+  };
+  const host = stubHost(editor);
+  let blurred = false;
+  const active = { blur: () => { blurred = true; } };
+  const block = host.block as unknown as { ownerDocument: { activeElement: object }; contains(value: unknown): boolean };
+  block.ownerDocument = { activeElement: active };
+  block.contains = (value) => value === active;
+
+  assert.equal(routeProjectionKeymapKey(host, keyEvent("z", { metaKey: true }), host.block), true);
+  assert.equal(blurred, false);
+  assert.deepEqual(host.dispatched, ["input"]);
 });
 
 test("a consumed ordered-list boundary no-op keeps projection focus", () => {
