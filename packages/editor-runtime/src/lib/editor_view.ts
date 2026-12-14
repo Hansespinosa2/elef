@@ -26,7 +26,7 @@ const EDITOR_VIEW = `
         </div>
       </div>
       <div class="slide-overview-grid" data-slide-overview-target="grid" role="group" aria-label="Slides"></div>
-      <section class="slide-overflow-warnings" data-slide-overview-target="warnings" aria-label="Slide overflow warnings" role="status" hidden><h4>Overflow warnings</h4><ul></ul></section>
+      <section class="slide-overflow-warnings" data-slide-overview-target="warnings" aria-label="Slide layout warnings" role="status" hidden><h4>Slide layout warnings</h4><ul></ul></section>
     </section>
 
     <div class="editor-layout">
@@ -64,9 +64,6 @@ const EDITOR_VIEW = `
 
           <div class="media-editor-controls mb-3 flex flex-wrap items-center gap-2" aria-label="Media controls">
             <button type="button" class="button secondary" data-action="media#choose" data-editor-view-target="mediaButton">Add image</button>
-            <label class="media-fit-control">Fit
-              <select data-media-target="fit"><option value="contain">Contain</option><option value="cover">Cover</option></select>
-            </label>
             <input type="file" hidden data-media-target="input" data-action="change->media#selected" data-editor-view-target="mediaInput">
             <span class="media-upload-status" data-media-target="status" role="status" aria-live="polite" aria-busy="false"></span>
           </div>
