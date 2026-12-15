@@ -1,6 +1,6 @@
 FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node
 
-FROM ruby:3.4-trixie@sha256:4a8ce6f3fffaabf9ef030f091c8e9d0560b6381aa64949a043c83dc123a08433 AS build
+FROM ruby:4.0-trixie@sha256:d5115d88dd8b35eaea515d02f12c29aba5d2c4db287016914201b2f008a76476 AS build
 
 ENV APP_HOME=/rails \
     BUNDLE_DEPLOYMENT=1 \
@@ -32,7 +32,7 @@ RUN SECRET_KEY_BASE=dummy-secret-for-image-build \
     DATABASE_URL=postgresql://build:build@127.0.0.1:5432/elef \
     sh -c 'cd apps/web && bundle exec rails tailwindcss:build && bundle exec rails assets:precompile'
 
-FROM ruby:3.4-slim-trixie@sha256:d1495ff8630c2f86d61f9bda1b8951851f90274aa840c7e62e97876f7c4b3130 AS runtime
+FROM ruby:4.0-slim-trixie@sha256:ccc3afdcf3fdf474e7faea6b82ee071e5744c1c045bbf126cc9ecd407f8ce0df AS runtime
 
 ENV APP_HOME=/rails \
     BUNDLE_DEPLOYMENT=1 \
