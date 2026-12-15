@@ -9,7 +9,8 @@
   <%= preload_link_tag "katex/fonts/KaTeX_Main-Regular.woff2", as: "font", type: "font/woff2", crossorigin: "anonymous" %>
   <%= preload_link_tag "katex/fonts/KaTeX_Size1-Regular.woff2", as: "font", type: "font/woff2", crossorigin: "anonymous" %>
 <% end %>
-<% editor_projection = shared_editor_projection(
+<% canvas = params[:canvas] == "1" && params[:editor_mode] == "visual" && !work.reader_preview_limited? %>
+<% editor_projection = canvas && work.document? ? { html: "", editor_map: nil, warnings: [] } : shared_editor_projection(
   work,
   source: work.source.to_s.gsub(/\r\n?/, "\n"),
   title: work.title.presence || work.default_title
@@ -25,6 +26,7 @@
 <% actions += ["input->slide-overview#sourceChanged", "change->slide-overview#sourceChanged", "preview:updated->slide-overview#previewUpdated"] if work.presentation? %>
 <% editor_mode = visual_mode ? "visual" : "source" %>
 <% form_data = { action: actions.join(" "), editor_mode: editor_mode, dirty_unsaved_message_value: "You have unsaved #{type_label.downcase} changes. Leave without saving?", "bug-report-ignore": true } %>
+<% form_data[:editor_canvas] = "true" if canvas %>
 <% form_data[:preview_url_value] = persisted ? work_preview_path(work) : work_preview_collection_path(work) %>
 <% form_data[:visual_editor_kind_value] = work.kind %>
 <% form_data[:media_work_kind_value] = work.kind %>

@@ -22,7 +22,7 @@ export interface TableCellPosition {
   cellLength: number
 }
 
-function splitRowCells(rowText: string, rowStart: number): TableCell[] {
+export function splitRowCells(rowText: string, rowStart: number): TableCell[] {
   const cells: TableCell[] = []
   let cellStart = -1
   let index = 0
@@ -47,7 +47,7 @@ export function isTableRow(text: string): boolean {
   return /^\s*\|/.test(text) && text.indexOf("|", 1) >= 0
 }
 
-function isDelimiterRow(text: string): boolean {
+export function isDelimiterRow(text: string): boolean {
   const trimmed = text.trim()
   if (!/^\|/.test(trimmed)) return false
   const cells = splitRowCells(text, 0)

@@ -317,6 +317,7 @@ export function renderEditorView(container: Element | null, config: EditorViewCo
   const mode = config.mode === "source" ? "source" : "visual"
   setPressed(visualButton, mode === "visual")
   setPressed(sourceButton, mode === "source")
+  visualButton.title = "Shift-click to try the continuous canvas"
   visualButton.disabled = Boolean(config.visualDisabled)
   if (config.visualDisabled) visualButton.title = config.visualDisabledMessage || "Visual preview is not ready"
   get("editingMode").textContent = mode === "visual" ? "Visual" : "Source"

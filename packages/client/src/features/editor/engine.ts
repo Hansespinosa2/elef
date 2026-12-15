@@ -1,4 +1,8 @@
 /// <reference path="./vendor.d.ts" />
+import { slideFrames, slidePlacement } from "./paper_slides.js"
+import { tableNavigation } from "./paper_tables.js"
+import { paperLayout } from "./paper_layout.js"
+import { paper, paperAppearance } from "./paper.js"
 import { createDocumentState } from "./document_state.js"
 import { Compartment, EditorState } from "@codemirror/state"
 import type { ChangeSet, Extension } from "@codemirror/state"
@@ -185,6 +189,7 @@ export class EditorEngine {
   declare handleExternalChange: () => void;
   declare handleProxyClick: () => void;
   declare handleSurfaceClick: (event: MouseEvent) => void;
+  private readonly canvasLayout = new Compartment()
   declare documentExtensions: Extension[];
   declare handleFocusIn: () => void;
   declare changedSinceFocusOut: boolean;
@@ -264,6 +269,7 @@ export class EditorEngine {
 
     this.documentExtensions = [
       this.panelCompartment.of(panels()),
+      this.canvasLayout.of(livePreviewViewExtension),
       this.vimCompartment.of(this.vimEnabled ? vim() : []),
       this.lineNumbersCompartment.of(editorLineNumbers(this.lineNumberMode)),
       ...basicSetup.slice(1),
@@ -272,7 +278,6 @@ export class EditorEngine {
       markdown({ extensions: [elefMetadata, elefMath] }),
       elefSourceHighlighting,
       livePreviewField,
-      livePreviewViewExtension,
       snippetStopsField,
       theme,
       EditorView.updateListener.of((update: ViewUpdate) => this.handleUpdate(update))
@@ -456,6 +461,9 @@ export class EditorEngine {
 
   showVisual(event?: Event): void {
     event?.preventDefault()
+    if (this.form && this.editingMode === "source" && event && "shiftKey" in event && event.shiftKey) {
+      this.form.dataset.editorCanvas = "true"
+    }
     this.setEditingMode("visual")
   }
 
@@ -481,13 +489,21 @@ export class EditorEngine {
     const preferredBlockId = visualCaret?.blockId ?? null
 
     this.editingMode = nextMode
-    this.view.dispatch({ effects: this.panelCompartment.reconfigure(panels(nextMode === "visual"
-      ? { topContainer: this.visualPanels, bottomContainer: this.visualPanels } : {})) })
+    const canvas = this.form?.dataset?.editorCanvas === "true" && nextMode === "visual"
+    const slides = this.form?.dataset?.visualEditorKindValue === "presentation"
+    const layout = canvas
+      ? [paper, EditorView.lineWrapping, paperLayout, paperAppearance, tableNavigation, slides ? [slideFrames, slidePlacement] : []]
+      : livePreviewViewExtension
+    this.view.dispatch({ effects: [
+      livePreviewMode.of(nextMode === "visual"),
+      this.canvasLayout.reconfigure(layout),
+      this.panelCompartment.reconfigure(panels(!canvas && nextMode === "visual"
+        ? { topContainer: this.visualPanels, bottomContainer: this.visualPanels } : {}))
+    ] })
     if (nextMode === "visual" && previousMode !== "visual") {
       this.projectionNavigationOccurred = false
       this.pendingProjectionInteraction = null
     }
-    this.view?.dispatch({ effects: livePreviewMode.of(this.editingMode === "visual") })
     this.element.dataset.editorEditingMode = this.editingMode
     this.form?.setAttribute("data-editor-mode", this.editingMode)
     const modeInput = this.form?.querySelector<HTMLInputElement>('[name="editor_mode"]')
@@ -506,7 +522,7 @@ export class EditorEngine {
 
       requestAnimationFrame(() => {
         if (this.destroyed || this.editingMode !== nextMode) return
-        if (nextMode === "source") {
+        if (canvas || nextMode === "source") {
           if (this.view.dom.contains(document.activeElement)) return
           // A toolbar action or file picker may set a new insertion range
           // before this frame runs. Preserve that deliberate selection.
@@ -527,6 +543,7 @@ export class EditorEngine {
   }
 
   projectionController(): ProjectionControllerHandle | null {
+    if (this.form?.dataset?.editorCanvas === "true") return null
     return this.form?.presentationEditorController || this.form?.visualEditorController || null
   }
 
@@ -615,8 +632,12 @@ export class EditorEngine {
     }
   }
 
+  private snapshot?: { doc: EditorState["doc"]; text: string }
+
   get value() {
-    return this.view.state.doc.sliceString(0, this.view.state.doc.length, "\n")
+    const doc = this.view.state.doc
+    if (this.snapshot?.doc !== doc) this.snapshot = { doc, text: doc.sliceString(0, doc.length, "\n") }
+    return this.snapshot.text
   }
 
   readRange(from: number, to: number): string {
@@ -624,7 +645,7 @@ export class EditorEngine {
   }
 
   get sourceValue() {
-    return this.view.state.sliceDoc()
+    return this.lineSeparator === "\n" ? this.value : this.view.state.sliceDoc()
   }
 
   get selectionStart() {
@@ -855,7 +876,6 @@ export class EditorEngine {
     if (update.docChanged) {
       this.mapPendingMediaRanges(update.changes)
       this.changedSinceFocusOut = true
-      this.syncInput()
       this.refreshFrontmatterRange()
       this.syncFrontmatterVisibility()
       this.dispatchFieldEvent("input")
@@ -932,8 +952,9 @@ export class EditorEngine {
   }
 
   handleExternalInputEvent(): void {
-    const source = this.normalizeLineEndings(this.inputTarget.value)
-    if (this.syncingInput || source === this.value) return
+    if (this.syncingInput) return
+    const source = this.inputTarget.value
+    if (source === this.value) return
 
     const selection = {
       anchor: this.inputTarget.selectionStart ?? source.length,
@@ -974,7 +995,7 @@ export class EditorEngine {
   syncInput(): void {
     const value = this.value
     this.syncingInput = true
-    if (this.normalizeLineEndings(this.inputTarget.value) !== this.normalizeLineEndings(value)) this.inputTarget.value = value
+    if (this.inputTarget.value !== value) this.inputTarget.value = value
     this.inputTarget.setSelectionRange(this.selectionStart, this.selectionEnd)
     this.syncingInput = false
   }
@@ -999,7 +1020,12 @@ export class EditorEngine {
 
   dispatchFieldEvent(type: string): void {
     this.syncInput()
-    this.inputTarget.dispatchEvent(new Event(type, { bubbles: true }))
+    this.syncingInput = true
+    try {
+      this.inputTarget.dispatchEvent(new Event(type, { bubbles: true }))
+    } finally {
+      this.syncingInput = false
+    }
   }
 
   focusFromSurface(event: MouseEvent): void {

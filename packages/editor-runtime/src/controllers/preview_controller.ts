@@ -135,6 +135,7 @@ export default class extends Controller<HTMLElement> {
     }
     this.modeChangeScrollHandler = (event: any) => {
       if (event.detail?.mode !== "source") this.pendingSourceEditScroll = null
+      if (this.element.dataset?.editorCanvas === "true" && event.detail?.mode === "source") this.refreshNow()
     }
     this.previewUserScrollHandler = () => {
       if (this.pendingSourceEditScroll) this.pendingSourceEditScroll.cancelled = true
@@ -224,6 +225,13 @@ export default class extends Controller<HTMLElement> {
   }
 
   schedule() {
+    if (this.element.dataset?.editorCanvas === "true" && this.element.dataset.editorMode === "visual") {
+      this.requestId++
+      this.pendingProjection = null
+      if (this.timer !== null) clearTimeout(this.timer)
+      this.timer = null
+      return
+    }
     if (this.frozenForPrint) {
       this.pendingRefreshWhileFrozen = true
       this.projectionFresh = false

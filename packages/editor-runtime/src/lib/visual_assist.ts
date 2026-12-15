@@ -21,9 +21,11 @@ export interface VisualAssistHost {
 // the assist pipeline methods.
 export function projectionHostFor(element: Element): VisualAssistHost | null {
   const form = element.closest("form") as unknown as {
+    dataset?: DOMStringMap;
     presentationEditorController?: VisualAssistHost;
     visualEditorController?: VisualAssistHost;
   } | null;
+  if (form?.dataset?.editorCanvas === "true") return null
   return form?.presentationEditorController || form?.visualEditorController || null;
 }
 
