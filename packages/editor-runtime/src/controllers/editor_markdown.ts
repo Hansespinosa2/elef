@@ -65,7 +65,10 @@ export function markdownForVisibleText(markdown: string, text: string, kind: str
   const actives: RevealActives = revealActives ?? new Map()
   const structured = kind === "list" || kind === "quote"
   const sourceText = documentMode && structured ? String(text || "") : rawValue
-  const atomText = protectedElements.length ? visibleTextWithProtectedAtoms(element as Element, protectedElements.length) : sourceText
+  const art = kind === "list" && element?.querySelector?.(".elef-art-list .elef-art-description")
+  const atomText = protectedElements.length || art
+    ? visibleTextWithProtectedAtoms(element as Element, protectedElements.length, art ? source : undefined)
+    : sourceText
   // Collapse ASCII-only runs: NBSP breaks runs, preserving the width of
   // just-typed whitespace (see rawVisibleText). Pure-ASCII runs can only
   // be layout/textContent artifacts (innerText already collapsed them).
@@ -1514,18 +1517,44 @@ function atomMarker(index: number): string {
   return `\uE000${index.toString(36)}\uE001`
 }
 
-function visibleTextWithProtectedAtoms(element: Element, count: number): string {
+function visibleTextWithProtectedAtoms(element: Element, count: number, artSource?: string): string {
   const clone = element.cloneNode(true) as HTMLElement
   const nodes = protectedElementsFor(clone)
   if (nodes.length !== count) return (element as HTMLElement).innerText || element.textContent || ""
 
   nodes.forEach((node, index) => node.replaceWith(document.createTextNode(atomMarker(index))))
+  // Art columns and rows create visual line breaks inside a single source
+  // item. Restore the inline separator on this detached copy only.
+  const list = clone.querySelector(".elef-art-list")
+  if (list) {
+    list.classList.remove("elef-art-list")
+    for (const description of list.querySelectorAll(".elef-art-description")) {
+      description.classList.remove("elef-art-description")
+      description.before("- ")
+    }
+    for (const paragraph of list.querySelectorAll(":scope > li > p:only-child, :scope > li > p:first-child:has(+ ul, + ol)")) {
+      paragraph.replaceWith(...paragraph.childNodes)
+    }
+  }
   clone.setAttribute("aria-hidden", "true")
   clone.contentEditable = "false"
   clone.style.cssText += ";position:fixed!important;left:-100000px!important;top:0!important;pointer-events:none!important;z-index:-1!important"
   const parent = element.parentElement || document.body
   parent.append(clone)
   try {
+    if (list && artSource) {
+      const gaps = artSource.split(/\n(?=[-*+][ \t]|\d+[.)][ \t])/)
+      const items = [...list.children] as HTMLElement[]
+      if (gaps.length === items.length) {
+        return items.map((item, index) => {
+          const text = (item.innerText || item.textContent || "").replace(/\n+$/, "")
+          const lines = gaps[index]?.split(/\r?\n/) ?? []
+          let blankCount = 0
+          while (lines.length > 1 && lines.at(-1)?.trim() === "") { lines.pop(); blankCount += 1 }
+          return index < items.length - 1 ? text + "\n".repeat(blankCount) : text
+        }).join("\n")
+      }
+    }
     return clone.innerText || clone.textContent || ""
   } finally {
     clone.remove()

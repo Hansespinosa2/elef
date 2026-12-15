@@ -16,7 +16,7 @@ import { buildEditorStructure, collectMediaReferences, staticPythonFenceLinesFor
 import { projectMarkdownComments } from "@elef/work-model/document-map"
 import type { ParsedBlock } from "@elef/work-model/document-map"
 import type { MediaMap } from "@elef/renderer"
-import { renderProjectedMarkdownBlock } from "@elef/renderer/projection"
+import { renderProjectedArtBlock, renderProjectedMarkdownBlock } from "@elef/renderer/projection"
 import type { PptxModel, PptxRegionBlock } from "./pptx.js"
 
 // Presentation font stacks, ported from Presentations::PptxExport::FONTS.
@@ -64,16 +64,19 @@ export function buildPptxModel(input: PptxModelInput): PptxExportModel {
   const mediaBaseUrl = input.mediaBaseUrl ?? ""
   const documentNodes = input.documentNodes ?? []
   assertAssetsResolvable(input.source, mediaMap, mediaBaseUrl)
-  const render = (markdown: string, sourceRangeStart?: number): string => {
+  const render = (markdown: string, sourceRangeStart?: number, art?: ParsedBlock["art"]): string => {
     const staticPythonFenceLines = staticPythonFenceLinesForBlock(input.source, markdown, sourceRangeStart, projection)
-    return renderProjectedMarkdownBlock(markdown, {
+    const options = {
       mediaMap,
       mediaBaseUrl,
       allowRemoteMedia: true,
       documentNodes,
       staticPythonFenceLines,
-      isCommentSplicedPythonFenceLine: line => staticPythonFenceLines.includes(line)
-    })
+      isCommentSplicedPythonFenceLine: (line: number) => staticPythonFenceLines.includes(line)
+    }
+    return art
+      ? renderProjectedArtBlock(markdown, { ...options, artHorizontal: !!art.horizontal }, "fixed")
+      : renderProjectedMarkdownBlock(markdown, options)
   }
   return {
     filename: `${normalizeExportFilename(title)}.pptx`,
@@ -100,7 +103,7 @@ export function buildPptxModel(input: PptxModelInput): PptxExportModel {
         return projectedMarkdown === block.markdown ? mapped.range.start : undefined
       }
       const renderBlock = (block: ParsedBlock, blockIndex: number, markdown = block.markdown): string =>
-        render(markdown, sourceRangeStartForBlock(block, blockIndex))
+        render(markdown, sourceRangeStartForBlock(block, blockIndex), block.art)
       return {
         index,
         layout: slide.layout,

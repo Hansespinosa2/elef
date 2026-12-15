@@ -431,3 +431,12 @@ test("createRenderStage sanitizes untrusted slide markup while keeping frame geo
   assert.equal(frame?.style.height, "720px");
   assert.equal(frame?.style.width, "1280px");
 });
+
+test("PPTX Art blocks and regions retain direction, descriptions and native starts", () => {
+  const slide = buildPptxModel({ source: "# Tour\n\n:::art horizontal\n4. Check in - At the desk\n5. Explore" }).slides[0]!;
+  const art = slide.blocks[1]!.html;
+  assert.match(art, /data-art-direction="horizontal"/);
+  assert.match(art, /<ol class="elef-art-list" start="4">/);
+  assert.match(art, /class="elef-art-description">At the desk/);
+  assert.equal(slide.regions.flat()[1]?.html, art);
+});

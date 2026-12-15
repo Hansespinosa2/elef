@@ -9,6 +9,7 @@
 // narrowed back at the call site.
 declare module "markdown-it" {
   export interface MarkdownItToken {
+    hidden: boolean
     type: string
     content: string
     info?: string
@@ -42,6 +43,7 @@ declare module "markdown-it" {
   }
 
   export interface MarkdownItCoreState {
+    Token: new (type: string, tag: string, nesting: number) => MarkdownItToken
     tokens: MarkdownItToken[]
     env?: unknown
   }

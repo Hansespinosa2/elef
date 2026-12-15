@@ -86,6 +86,7 @@ export interface RendererChrome {
 }
 
 export interface MarkdownBlockOptions {
+  readonly artHorizontal?: boolean
   readonly mediaBaseUrl?: string
   readonly mediaMap?: MediaMap
   readonly allowRemoteMedia?: boolean
@@ -154,6 +155,8 @@ export interface ClientPreviewInput {
 }
 
 interface RenderEnv {
+  artDescriptions?: boolean
+  readonly artHorizontal?: boolean
   mediaBaseUrl: string
   mediaMap: MediaMap
   allowRemoteMedia: boolean
@@ -366,6 +369,48 @@ markdown.core.ruler.after("inline", "elef_strip_unsafe_link_text", (state) => {
     if (token.type !== "inline") continue
     for (const child of token.children || []) {
       if (child.type === "text") child.content = stripUnsafeMarkdownLinks(child.content)
+    }
+  }
+})
+
+// Work on parsed text, before markdown-it merges escaped punctuation into it.
+// Only the opening paragraph of a root item can introduce a description.
+markdown.core.ruler.after("inline", "elef_art_descriptions", (state) => {
+  if (!(state.env as RenderEnv | undefined)?.artDescriptions) return
+  for (const [index, token] of state.tokens.entries()) {
+    // Give mixed inline labels a single layout box above nested details.
+    // Horizontal milestones also need a block after their native marker.
+    if (token.type === "paragraph_open" && token.level === 2) {
+      const next = state.tokens[index + 3]?.type
+      const close = state.tokens[index + 2]
+      if (close?.type === "paragraph_close" &&
+          (asRenderEnv(state.env).artHorizontal || next === "bullet_list_open" || next === "ordered_list_open")) {
+        token.hidden = close.hidden = false
+      }
+    }
+    if (token.type !== "inline" || token.level !== 3 || state.tokens[index - 2]?.type !== "list_item_open") continue
+    const children = token.children ?? []
+    for (const [i, child] of children.entries()) {
+      if (child.type === "softbreak" || child.type === "hardbreak") break
+      if (child.type !== "text" || child.level !== 0) continue
+      const match = /[ \t]-[ \t]/.exec(child.content)
+      if (!match) continue
+      const lead = child.content.slice(0, match.index)
+      const rest = child.content.slice(match.index + match[0].length)
+      if ((!lead && !i) || (!rest && i === children.length - 1)) break
+      const label = new state.Token("span_open", "span", 1)
+      label.attrSet("class", "elef-art-label")
+      const description = new state.Token("span_open", "span", 1)
+      description.attrSet("class", "elef-art-description")
+      const body = new state.Token("text", "", 0)
+      body.content = rest
+      child.content = lead
+      const space = new state.Token("text", "", 0)
+      space.content = " "
+      children.splice(i + 1, 0, new state.Token("span_close", "span", -1), space, description, body)
+      children.unshift(label)
+      children.push(new state.Token("span_close", "span", -1))
+      break
     }
   }
 })
@@ -624,7 +669,7 @@ export function renderProjectedMarkdownBlock(source: string, options: MarkdownBl
 
 function renderProjectedMarkdown(
   source: string,
-  options: MarkdownBlockOptions,
+  options: MarkdownBlockOptions & { artDescriptions?: boolean },
   isCommentSplicedPythonFenceLine: (line: number) => boolean
 ): string {
   const documentNodes = options.documentNodes || []
@@ -635,6 +680,8 @@ function renderProjectedMarkdown(
     documentNodes,
     resolveDocumentLink: options.resolveDocumentLink || createDocumentLinkResolver(documentNodes as readonly LinkableDocument[]),
     chrome: options.chrome ?? bareChrome,
+    artDescriptions: options.artDescriptions === true,
+    artHorizontal: options.artHorizontal === true,
     isCommentSplicedPythonFenceLine
   })
 }
@@ -662,9 +709,12 @@ function renderArtBlockWithRenderer(
   hostMode: string,
   renderContent: (source: string, options: MarkdownBlockOptions) => string
 ): string {
+  const horizontal = env.artHorizontal === true
   const analysis = analyzeArtList(source)
   let status = hostMode === "fixed" ? "pending" : "ready"
-  let layout = analysis?.mode === "sequence" ? "sequence-vertical" : "peers-wrap"
+  let layout = analysis?.mode === "sequence"
+    ? (horizontal && analysis.itemCount > 1 ? "sequence-horizontal" : "sequence-vertical")
+    : (horizontal ? "peers-wrap" : "peers-vertical")
   let diagnostic = ""
   if (!analysis) {
     status = "error"
@@ -676,7 +726,8 @@ function renderArtBlockWithRenderer(
     diagnostic = ART_DIAGNOSTICS.UNSUPPORTED_CONTENT
   }
 
-  let content = renderContent(source, env)
+  const options = { ...env, artDescriptions: analysis?.supported === true }
+  let content = renderContent(source, options)
   content = content.replace(/<(ul|ol)(?=\s|>)/, (opening: string, tag: string) => {
     let decorated = /\bclass=/.test(opening)
       ? opening.replace(/\bclass=(['"])(.*?)\1/, (_match: string, quote: string, value: string) => `class=${quote}${value} elef-art-list${quote}`)
@@ -687,11 +738,12 @@ function renderArtBlockWithRenderer(
     }
     return decorated
   })
+  const direction = horizontal ? ' data-art-direction="horizontal"' : ""
   const modeAttribute = analysis ? ` data-art-mode="${analysis.mode}"` : ""
   const densityAttribute = analysis ? ` data-art-density="${analysis.density}"` : ""
   const diagnosticAttribute = diagnostic ? ` data-art-diagnostic="${diagnostic}"` : ""
   const settled = status === "pending" ? "false" : "true"
-  return `<section class="elef-art" data-elef-art-root data-art-status="${status}" data-art-layout="${layout}" data-art-settled="${settled}"${modeAttribute}${densityAttribute}${diagnosticAttribute}>${content}</section>`
+  return `<section class="elef-art" data-elef-art-root data-art-status="${status}" data-art-layout="${layout}" data-art-settled="${settled}"${modeAttribute}${densityAttribute}${direction}${diagnosticAttribute}>${content}</section>`
 }
 
 function equivalentMarkdown(left: string, right: string): boolean {
@@ -795,7 +847,7 @@ function renderDocument(
     let rendered = region?.empty_heading
       ? "<h1><br></h1>"
       : mapped?.art
-        ? renderProjectedArtBlock(block.markdown, blockEnv, "flowing")
+        ? renderProjectedArtBlock(block.markdown, { ...blockEnv, artHorizontal: !!mapped.art.horizontal }, "flowing")
         : renderAlreadyProjectedMarkdownBlock(structured.source, blockEnv)
     if (mapped !== undefined && valid && structured.caretToken) {
       rendered = emptyStructuredLine(rendered, structured.caretToken, mapped.kind)
@@ -900,7 +952,7 @@ function renderPresentation(
       const attributes = chrome.presentationBlockAttributes({ valid, mapped, region, label })
       const blockEnv = markdownOptionsForParsedBlock(env, sourceContext, block.markdown, mapped)
       const rendered = mapped?.art
-        ? renderProjectedArtBlock(block.markdown, blockEnv, "fixed")
+        ? renderProjectedArtBlock(block.markdown, { ...blockEnv, artHorizontal: !!mapped.art.horizontal }, "fixed")
         : renderAlreadyProjectedMarkdownBlock(block.markdown, blockEnv)
       const content = valid && mapped !== undefined && mapped.kind === "image"
         ? chrome.mediaFigure({ rendered, alt: /^\s*!\[([^\]]*)\]/.exec(block.markdown)?.[1] || "" })

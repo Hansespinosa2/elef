@@ -90,13 +90,14 @@ module Source
       )
     end
 
-    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true, static_python_fence_lines: [], projected: false)
+    def render_art_block(markdown, horizontal: false, host_mode: "flowing", media_resolver: nil, document_nodes: [], allow_remote_media: true, static_python_fence_lines: [], projected: false)
       source = checked_source(markdown)
       media_map = resolved_media(source, media_resolver, projected: projected)
       call_renderer(
         projected ? "ElefRenderer.renderProjectedArtBlockBare" : "ElefRenderer.renderArtBlock",
         source,
         {
+          artHorizontal: !!horizontal,
           mediaMap: media_map,
           allowRemoteMedia: allow_remote_media,
           documentNodes: document_nodes,

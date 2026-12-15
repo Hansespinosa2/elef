@@ -1,4 +1,4 @@
-export { renderMarkdownBlock, renderProjectedMarkdownBlock } from "./renderer.js"
+export { renderMarkdownBlock, renderProjectedArtBlock, renderProjectedMarkdownBlock } from "./renderer.js"
 
 // The bare block render the shipped ESM entries expose: plain structural
 // wrappers with no editor controls (bareChrome default in renderer.js).

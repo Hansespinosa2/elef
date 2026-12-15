@@ -1315,7 +1315,7 @@
     "id": "default-art",
     "name": "Art list",
     "trigger": "art",
-    "description": "Render a Markdown list as semantic Art",
+    "description": "Style a list vertically or add horizontal. Use Label - description",
     "category": "Elef DSL",
     "body": ":::art",
     "built_in": true,
@@ -1324,7 +1324,7 @@
     "search_terms": [
       "art",
       "Art list",
-      "Render a Markdown list as semantic Art"
+      "Style a list vertically or add horizontal. Use Label - description"
     ],
     "contexts": [
       "source"

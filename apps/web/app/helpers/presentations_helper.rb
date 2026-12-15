@@ -8,6 +8,7 @@ module PresentationsHelper
       return Source::Renderer.render_art_block(
         markdown,
         host_mode: host_mode,
+        horizontal: art[:horizontal],
         media_resolver: presentation_media_resolver(work),
         static_python_fence_lines: static_python_fence_lines,
         projected: projected
@@ -37,7 +38,7 @@ module PresentationsHelper
     rendered = render_markdown(
       markdown,
       work: work,
-      art: !!editor_block&.dig(:art),
+      art: editor_block&.dig(:art),
       bare: false,
       static_python_fence_lines: static_python_fence_lines,
       projected: true
