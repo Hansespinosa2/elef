@@ -6,11 +6,11 @@ Reach for when: touching slide overview, media insertion, or print/PDF output.
 
 The slide overview appears beside the live preview in the presentation editor. Select a thumbnail, then use Add, Duplicate, Delete, or the arrow buttons to edit slide order. These actions update Markdown in one editor operation, so Undo restores the preceding source. Separators inside fenced code and initial front matter are left alone.
 
-Overflow warnings appear below the overview when rendered content extends beyond a slide frame. They identify the slide and suggest shortening, reflowing, or splitting its content; they do not alter the source or shrink its text.
+Elef uses denser typography for content-heavy slides and automatically shares slide space between text, tables, and media. The editor lists layout warnings below the overview when content extends beyond its available space, when text or media may be hard to read, or when media fails to load. Media warnings use the displayed size and image resolution. Edit or split the content to resolve warnings.
 
 ## Images and video
 
-Use **Add image or MP4**, paste an image or MP4 file, or drop a file onto the preview. Choose **Contain** to keep the whole image visible or **Cover** to fill the slide and crop the edges. The generated Markdown uses a content digest, for example:
+Use **Add image or MP4**, paste an image or MP4 file, or drop a file onto the preview. Elef keeps the whole asset visible and sizes it for the slide. Existing Markdown with an explicit cover option continues to crop its asset. The generated Markdown uses a content digest, for example:
 
 ```markdown
 ![Architecture diagram](elef-asset:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef "fit:contain")

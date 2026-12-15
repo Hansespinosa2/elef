@@ -1781,7 +1781,7 @@ class PresentationsTest < ApplicationSystemTestCase
     presentation = Presentation.create!(title: "Overflow and media", source: dense)
     visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".slide-overflow-warnings", visible: true, wait: 8
-    assert_text "Slide 1 extends beyond its 16:9 frame."
+    assert_text(/Slide 1 · “A sentence.*” extends beyond its available space\./)
     assert_selector ".slide-overview-card .is-overflowing"
 
     fill_in "Markdown source", with: "# Clear slide"
@@ -1793,6 +1793,7 @@ class PresentationsTest < ApplicationSystemTestCase
     media_file.flush
     page.execute_script("document.querySelector('.source-field').editorController.setSelectionRange(document.querySelector('.source-field').editorController.value.length)")
     click_on "Add image or MP4"
+    assert_no_selector '[data-media-target="fit"]', visible: :all
     page.execute_script("document.querySelector('[data-media-target=input]').hidden = false")
     find('[data-media-target="input"]').set(media_file.path)
 
@@ -1800,11 +1801,52 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_includes page.evaluate_script("document.querySelector('.source-field').editorController.value"), "elef-asset:"
     assert_selector ".preview-pane .presentation-media-contain", wait: 8
     assert_operator page.evaluate_script("document.querySelector('.preview-pane img.presentation-media').naturalWidth"), :>, 0
+    assert_selector ".slide-overflow-warnings", text: /Slide 1 · “pixel[^”]*” may be too small to read comfortably/, wait: 8
     assert_equal "image/png", presentation.reload.assets.blobs.last.content_type
     assert_selector '[data-autosave-target="status"]', exact_text: "Saved", wait: 8
     assert_includes presentation.reload.source, "elef-asset:"
   ensure
     media_file&.close!
+  end
+
+  test "a chart yields space to the table in the editor and print projection" do
+    chart = Rails.root.join("test/fixtures/performance/assets/perf-1.png")
+    digest = Digest::SHA256.file(chart).hexdigest
+    table = "| Instance | Result |\n| --- | ---: |\n" + (1..7).map { |i| "| Instance #{i} | #{i} |\n" }.join
+    source = "# Per-instance results\n\n![Runtime chart](elef-asset:#{digest})\n\n#{table}"
+    presentation = Presentation.create!(title: "Runtime comparisons", source: source)
+    presentation.assets.attach(io: StringIO.new(chart.binread), filename: "chart.png", content_type: "image/png")
+    blob = presentation.assets.blobs.last
+    blob.update!(metadata: blob.metadata.merge("elef_sha256" => digest))
+
+    [edit_presentation_path(presentation, editor_mode: "visual"), print_presentation_path(presentation)].each do |path|
+      visit path
+      assert_selector ".slide img[alt='Runtime chart']"
+      assert_selector ".slide td", text: "Instance 7"
+      geometry = page.evaluate_async_script(<<~JAVASCRIPT)
+        const done = arguments[arguments.length - 1];
+        const img = document.querySelector(".slide img");
+        Promise.all([img.decode(), document.fonts.ready]).then(() => requestAnimationFrame(() => {
+          const slide = img.closest(".slide");
+          const scale = slide.getBoundingClientRect().width / slide.offsetWidth;
+          const image = img.getBoundingClientRect();
+          const table = slide.querySelector("table").getBoundingClientRect();
+          done({
+            imageHeight: image.height / scale,
+            imageNaturalHeight: img.naturalHeight,
+            gap: (table.top - image.bottom) / scale,
+            tableBottom: (table.bottom - slide.querySelector(".slide-content").getBoundingClientRect().bottom) / scale,
+            objectFit: getComputedStyle(img).objectFit
+          });
+        }), () => done(null));
+      JAVASCRIPT
+      assert geometry, "chart should load at #{path}"
+      assert_operator geometry.fetch("imageHeight"), :>, 96, path
+      assert_operator geometry.fetch("imageHeight"), :<, geometry.fetch("imageNaturalHeight"), path
+      assert_operator geometry.fetch("gap"), :>=, 0, path
+      assert_operator geometry.fetch("tableBottom"), :<=, 4, path
+      assert_equal "contain", geometry.fetch("objectFit"), path
+    end
   end
 
   test "a new presentation uploads and saves an image through Add image" do
