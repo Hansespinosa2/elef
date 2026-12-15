@@ -2,36 +2,77 @@ version: 2
 updates:
 - package-ecosystem: bundler
   directory: "/apps/web"
+  target-branch: "dev"
   schedule:
     interval: weekly
-  open-pull-requests-limit: 10
+  open-pull-requests-limit: 5
+  groups:
+    bundler-minor-patch:
+      update-types:
+        - "minor"
+        - "patch"
 - package-ecosystem: npm
   directory: "/"
+  target-branch: "dev"
   schedule:
     interval: weekly
-  open-pull-requests-limit: 10
+  open-pull-requests-limit: 5
+  groups:
+    npm-root-minor-patch:
+      update-types:
+        - "minor"
+        - "patch"
 - package-ecosystem: npm
   directory: "/apps/desktop/frontend"
+  target-branch: "dev"
   schedule:
     interval: weekly
-  open-pull-requests-limit: 10
+  open-pull-requests-limit: 5
+  groups:
+    npm-desktop-frontend-minor-patch:
+      update-types:
+        - "minor"
+        - "patch"
 - package-ecosystem: npm
   directory: "/apps/desktop/e2e"
+  target-branch: "dev"
   schedule:
     interval: weekly
-  open-pull-requests-limit: 10
+  open-pull-requests-limit: 5
+  groups:
+    npm-desktop-e2e-minor-patch:
+      update-types:
+        - "minor"
+        - "patch"
 - package-ecosystem: cargo
   directory: "/"
+  target-branch: "dev"
   schedule:
     interval: weekly
-  open-pull-requests-limit: 10
+  open-pull-requests-limit: 5
+  groups:
+    cargo-minor-patch:
+      update-types:
+        - "minor"
+        - "patch"
 - package-ecosystem: docker
   directory: "/apps/web"
+  target-branch: "dev"
   schedule:
     interval: weekly
-  open-pull-requests-limit: 10
+  open-pull-requests-limit: 3
+  ignore:
+    - dependency-name: "*"
+      update-types:
+        - "version-update:semver-major"
 - package-ecosystem: github-actions
   directory: "/"
+  target-branch: "dev"
   schedule:
     interval: weekly
-  open-pull-requests-limit: 10
+  open-pull-requests-limit: 5
+  groups:
+    github-actions-minor-patch:
+      update-types:
+        - "minor"
+        - "patch"

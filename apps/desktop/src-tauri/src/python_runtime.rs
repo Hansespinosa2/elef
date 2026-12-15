@@ -193,9 +193,7 @@ fn write_verified_cache_file(
 }
 
 async fn download_pinned_artifact_bytes(filename: &str) -> Result<Vec<u8>, PythonRuntimeError> {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+    crate::ensure_tls_provider();
     let url = format!("{PYTHON_RUNTIME_CDN_BASE}{filename}");
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
