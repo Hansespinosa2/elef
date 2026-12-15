@@ -216,7 +216,7 @@ export function urlFromTransfer(transfer: MediaTransfer | null | undefined): str
 }
 
 export default class extends Controller<HTMLElement> {
-  static targets = ["input", "fit", "status"]
+  static targets = ["input", "status"]
   static values = { uploadUrl: String, enabled: Boolean, workKind: String }
 
   declare pendingRange: SourceRange | null
@@ -227,8 +227,6 @@ export default class extends Controller<HTMLElement> {
   declare uploadUrlValue: string
   declare hasWorkKindValue: boolean
   declare workKindValue: string
-  declare hasFitTarget: boolean
-  declare fitTarget: HTMLSelectElement
   declare hasStatusTarget: boolean
   declare statusTarget: HTMLElement
 
@@ -556,7 +554,7 @@ export default class extends Controller<HTMLElement> {
       this.setStatus(`Uploading ${fileName}…`, true)
       const body = new FormData()
       body.append("file", file, file.name)
-      body.append("fit", this.hasFitTarget ? this.fitTarget.value : "contain")
+      body.append("fit", "contain")
 
       const response = await runtimeFetch(this.application, this.uploadUrlValue, {
         method: "POST",

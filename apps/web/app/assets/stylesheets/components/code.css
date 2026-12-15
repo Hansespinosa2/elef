@@ -339,7 +339,6 @@
 .slide-overview-thumbnail { aspect-ratio: 16 / 9; background: var(--oradia-slate-900); border-radius: 0.35rem; display: block; overflow: hidden; position: relative; }
 .slide-overview-thumbnail > .slide-frame { width: 100%; }
 .slide-overview-thumbnail .slide { border-radius: 0; box-shadow: none; }
-.slide-overview-thumbnail .slide :is(h1, h2, h3, h4, h5, h6) { font-size: 7rem; }
 .slide-overview-thumbnail video { pointer-events: none; }
 .slide-overview-label { display: block; font-size: 0.72rem; margin-top: 0.3rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .slide-overview-card .is-overflowing::after { background: #8c352b; border-radius: 0 0 0 0.35rem; color: white; content: "Overflow"; font: 700 10px/1.2 var(--oradia-sans); padding: 0.2rem 0.35rem; position: absolute; right: 0; top: 0; z-index: 2; }
@@ -354,8 +353,6 @@
 .presentation-media-contain { object-fit: contain; }
 .presentation-media-cover { height: 100%; object-fit: cover; width: 100%; }
 .media-editor-controls { align-items: center; display: flex; }
-.media-fit-control { align-items: center; color: var(--oradia-ink); display: inline-flex; font-size: 0.78rem; gap: 0.35rem; }
-.media-fit-control select { background: var(--oradia-slate-950); border: 1px solid var(--oradia-slate-700); border-radius: 0.45rem; color: var(--oradia-ink); padding: 0.45rem; }
 .media-upload-status { color: var(--oradia-muted); font-size: 0.78rem; }
 .preview-pane.is-media-drop-target { outline: 3px dashed var(--oradia-green); outline-offset: -0.5rem; }
 .source-field .editor-surface.is-media-drop-target { outline: 3px dashed var(--oradia-green); outline-offset: -0.5rem; }
