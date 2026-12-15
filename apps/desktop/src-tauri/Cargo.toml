@@ -27,7 +27,7 @@ harness = false
 tauri-build = { version = "=2.7.1", features = ["config-json"] }
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 futures-util = "0.3"
 ipnet = "2"
 local-store = { path = "../../../crates/local-store" }
