@@ -52,7 +52,7 @@
     }
   },
   "dependencies": {
-    "@lezer/markdown": "1.8.0"
+    "@lezer/markdown": "1.8.3"
   },
   "devDependencies": {
     "markdown-it": "14.3.3"
