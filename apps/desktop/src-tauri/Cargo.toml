@@ -24,7 +24,7 @@ path = "tests/macos_pdf_export.rs"
 harness = false
 
 [build-dependencies]
-tauri-build = { version = "=2.7.1", features = ["config-json"] }
+tauri-build = { version = "=2.7.2", features = ["config-json"] }
 
 [dependencies]
 base64 = "0.22"
