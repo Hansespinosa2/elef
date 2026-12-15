@@ -34,9 +34,9 @@
     "@marijn/find-cluster-break": "1.0.3",
     "@replit/codemirror-vim": "6.4.0",
     "@replit/codemirror-vim-core": "0.1.0",
-    "@tauri-apps/api": "2.12.1",
+    "@tauri-apps/api": "2.13.0",
     "@tauri-apps/plugin-process": "2.3.1",
-    "@tauri-apps/plugin-updater": "2.13.1",
+    "@tauri-apps/plugin-updater": "2.14.1",
     "codemirror": "6.0.2",
     "crelt": "1.0.7",
     "katex": "0.18.7",
@@ -46,6 +46,6 @@
   "devDependencies": {
     "@tauri-apps/cli": "2.12.1",
     "esbuild": "0.25.11",
-    "linkedom": "0.18.13"
+    "linkedom": "0.18.15"
   }
 }

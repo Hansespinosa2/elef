@@ -149,17 +149,8 @@ async fn public_address_for(host: &str) -> Result<IpAddr, CommandError> {
     select_public_address(&resolved)
 }
 
-fn ensure_tls_provider() {
-    // reqwest builds on rustls-no-provider (shared with the updater); the
-    // ring provider ships in the tree, so install it exactly as the updater
-    // does instead of pulling a second TLS stack.
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-}
-
 fn pinned_client(host: &str, address: IpAddr) -> Result<reqwest::Client, CommandError> {
-    ensure_tls_provider();
+    crate::ensure_tls_provider();
     let mut builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .no_proxy()

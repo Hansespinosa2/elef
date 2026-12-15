@@ -328,6 +328,19 @@ fn queue_open_files(state: &DesktopState, paths: impl IntoIterator<Item = PathBu
     count
 }
 
+pub(crate) fn ensure_tls_provider() {
+    // reqwest builds on rustls-no-provider (shared with the updater); the
+    // ring provider ships in the tree, so install it exactly as the updater
+    // does instead of pulling a second TLS stack.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // rustls 0.23.48 deprecated ring::default_provider for lacking
+        // post-quantum key exchange, while tauri-plugin-updater still selects
+        // the ring provider. Keep sharing ring until the updater migrates.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
