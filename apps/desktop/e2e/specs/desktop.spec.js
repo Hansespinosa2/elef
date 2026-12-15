@@ -3691,6 +3691,34 @@ describe("desktop binary workflows and native boundaries", () => {
     const cancelled = await browser.execute(async () => await window.__elefExportDialog)
     if (cancelled !== false) throw new Error("Cancelling the native export dialog should leave the archive unwritten")
   })
+
+  it("edits a continuous paper document through the native WebView and returns to Source", async () => {
+    const ui = new DesktopEditorUi()
+    await ui.openWork("E2E document")
+    await ui.showSourceMode()
+    const original = await ui.readSource()
+    try {
+      await browser.execute(() => document.querySelector("#visual-mode").dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true })
+      ))
+      await $(".cm-editor[data-paper-ready=true] .cm-content").waitForDisplayed()
+      const source = "# Daylight\n\nThe **shadow** is $h$ metres.\n\n"
+      await ui.restoreSource(source)
+      await $(".cm-content .cm-live-strong").waitForDisplayed()
+      await $(".cm-content math").waitForExist()
+      await browser.execute(() => {
+        const editor = document.querySelector("#desktop-editor-field").editorController
+        const start = editor.value.indexOf("shadow")
+        editor.replaceRange("cedar", start, start + 6)
+      })
+      await ui.showSourceMode()
+      assert.equal(normalizeLineEndings(await ui.readSource()), source.replace("shadow", "cedar"))
+    } finally {
+      await ui.showSourceMode()
+      await ui.restoreSource(original)
+      await ui.waitForSaved(original)
+    }
+  })
 })
 
 describe("native updater verification", () => {
