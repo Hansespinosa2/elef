@@ -23,6 +23,6 @@
     "katex": "0.18.7",
     "linkedom": "0.18.15",
     "markdown-it": "14.3.3",
-    "typescript": "^5.9.3"
+    "typescript": "^7.0.2"
   }
 }
