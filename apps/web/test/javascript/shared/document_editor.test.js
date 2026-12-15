@@ -296,7 +296,7 @@ test("typing commits a precise source transaction without pending", (t) => {
 test("a precise commit suppresses only the following input event", (t) => {
   const { editor, engine, block, replaced } = stubSelectionBridge(t)
   engine.value = `${"x".repeat(9)}First${"x".repeat(6)}`
-  editor.map.slides = [{ blocks: [{ id: "b1" }] }]
+  editor.setMap({ ...editor.map, slides: [{ blocks: [{ id: "b1" }] }] })
   editor.canEditBlock = () => true
   editor.scheduleProjectionFlush = () => {}
 

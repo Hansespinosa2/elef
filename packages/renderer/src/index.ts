@@ -27,5 +27,6 @@ export type {
   PreviewStyleOverrides,
   RendererChrome,
   RenderPreviewInput,
+  RenderPreviewOptions,
   RenderPreviewOutput
 } from "./renderer.js"

@@ -18,6 +18,11 @@ test("presentation preview builds editable source ranges and ignores slide delim
   const secondSlide = preview.editor_map.slides[1]
   assert.ok(secondSlide)
   assert.equal(secondSlide.blocks[0]?.markdown, "# Two")
+
+  const firstSlideOnly = renderPreviewCore({ source, title: "Work", firstSlideOnly: true })
+  assert.equal(firstSlideOnly.editor_map.slides.length, 2)
+  assert.equal((firstSlideOnly.html.match(/<section class="slide slide-body">/g) || []).length, 1)
+  assert.doesNotMatch(firstSlideOnly.html, />Two</)
 })
 
 test("desktop presentation structure comes from the same source map exported to Rails", () => {
@@ -77,6 +82,16 @@ test("document preview renders basic Markdown with safe content-addressed local 
   assert.doesNotMatch(preview.html, /example\.com/)
   assert.doesNotMatch(preview.html, /<script>/)
   assert.match(preview.html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+})
+
+test("renderer preserves generation query parameters when appending local media paths", () => {
+  const digest = "a".repeat(64)
+  const html = renderMarkdownBlock(`![Digest](elef-asset:${digest}) ![Path](images/diagram.png)`, {
+    mediaBaseUrl: "elefasset://localhost/document-1?library_generation=9"
+  })
+
+  assert.match(html, new RegExp(`src="elefasset://localhost/document-1/${digest}\\?library_generation=9"`))
+  assert.match(html, /src="elefasset:\/\/localhost\/document-1\/path\/images\/diagram\.png\?library_generation=9"/)
 })
 
 test("document preview joins blocks without inserting punctuation between them", () => {
@@ -164,9 +179,21 @@ test("wiki links resolve through local document IDs and math stays inert", () =>
   assert.doesNotMatch(preview.html, /javascript:/i)
 })
 
+test("renderer handles many unmatched wiki openers without rescanning the source suffix", () => {
+  const source = "[[".repeat(20_000)
+  const html = renderMarkdownBlock(source)
+
+  assert.ok(html.includes(source))
+  assert.doesNotMatch(html, /document-link/)
+})
+
 test("preview rejects non-text and oversized source with typed errors", () => {
   assert.throws(() => renderPreviewCore({ source: 42 as unknown as string }), { code: "invalid_input", retryable: false })
   assert.throws(() => renderPreviewCore({ source: "x".repeat(50 * 1024 * 1024 + 1) }), { code: "too_large", retryable: false })
+  const unicodeSource = "😀".repeat(13_107_201)
+  assert.ok(unicodeSource.length < 50 * 1024 * 1024)
+  assert.throws(() => renderPreviewCore({ source: unicodeSource }), { code: "too_large", retryable: false })
+  assert.throws(() => renderMarkdownBlock(unicodeSource), { code: "too_large", retryable: false })
 })
 
 test("shared Markdown block renderer keeps media resolution explicit and supports web media", () => {

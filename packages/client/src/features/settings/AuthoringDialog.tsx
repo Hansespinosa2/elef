@@ -103,6 +103,7 @@ export function AuthoringDialog({
 }: AuthoringDialogProps): JSX.Element {
   const [registries, setRegistries] = useState<AuthoringRegistries>({ snippets: [], math_shortcuts: [] });
   const [hashes, setHashes] = useState<{ snippets?: string | null; math_shortcuts?: string | null }>({});
+  const [libraryGeneration, setLibraryGeneration] = useState<number | null>(null);
   const [activeRegistry, setActiveRegistry] = useState<AuthoringRegistryName>(initialRegistry);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
@@ -114,7 +115,7 @@ export function AuthoringDialog({
   const [pendingDeletion, setPendingDeletion] = useState<{ entry: AuthoringEntry; registry: AuthoringRegistryName } | null>(null);
   const [writeInProgress, setWriteInProgress] = useState(false);
   const writeRef = useRef(false);
-  const stateRef = useRef({ registries, hashes, activeRegistry });
+  const stateRef = useRef({ registries, hashes, activeRegistry, libraryGeneration });
   // The pre-migration dialog moved focus to the entry form on open so
   // keyboard flows start in the name field; keep that contract.
   const nameRef = useRef<HTMLInputElement | null>(null);
@@ -124,7 +125,7 @@ export function AuthoringDialog({
       else document.getElementById("authoring-math-name")?.focus();
     }
   }, [formOpen, activeRegistry]);
-  stateRef.current = { registries, hashes, activeRegistry };
+  stateRef.current = { registries, hashes, activeRegistry, libraryGeneration };
 
   const load = useCallback(async () => {
     setLoadStatus("loading");
@@ -135,10 +136,13 @@ export function AuthoringDialog({
         math_shortcuts: [...(result.math_shortcuts || [])],
       });
       setHashes(result.hashes || { snippets: null, math_shortcuts: null });
+      const generation = result.libraryGeneration;
+      setLibraryGeneration(typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : null);
       setLoadStatus("ready");
     } catch {
       setRegistries({ snippets: [], math_shortcuts: [] });
       setHashes({ snippets: null, math_shortcuts: null });
+      setLibraryGeneration(null);
       setLoadStatus("error");
     }
   }, [transport]);
@@ -205,6 +209,7 @@ export function AuthoringDialog({
         registry,
         entries: personal,
         baseHash: stateRef.current.hashes[registry] ?? null,
+        libraryGeneration: stateRef.current.libraryGeneration,
         writeRegistry: transport.writeRegistry.bind(transport),
         updateLocal: ({ entries: savedEntries, contentHash }) => {
           const current = stateRef.current.registries[registry] as readonly AuthoringEntry[];

@@ -551,6 +551,7 @@ export function createWorkSession({ transport: transportOption, policy: policyOp
           title,
           kind: kind as WorkKind,
           text: conflict.diskSource,
+          ...(conflict.diskSourceAvailable ? {} : { textAvailable: false }),
           ...(conflict.diskSourceFile !== undefined ? { sourceFile: conflict.diskSourceFile } : {}),
           baseline: { revision: conflict.diskHash }
         }

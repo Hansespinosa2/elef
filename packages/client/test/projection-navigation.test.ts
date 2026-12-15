@@ -33,6 +33,10 @@ function withHarness(run: (harness: Harness) => void) {
   engine.projectionNavigationOccurred = false;
   engine.pendingProjectionInteraction = null;
   Object.defineProperty(engine, "value", { value: "See docs now.", configurable: true });
+  Object.defineProperty(engine, "view", {
+    value: { state: { doc: {} } },
+    configurable: true,
+  });
 
   const selection = { anchorNode: text, anchorOffset: 0, focusNode: text, focusOffset: 0 };
   const rafs: FrameRequestCallback[] = [];
@@ -121,9 +125,26 @@ test("Tab marks navigation when the source changed under the snapshot", () => {
     // An edit landing before the rAF resolve leaves offsets pointing at
     // the old source; resolving to navigation forces caret re-derivation
     // at mode switch instead of trusting the stale snapshot.
-    Object.defineProperty(engine, "value", { value: "See docs now edited.", configurable: true });
+    (engine.view as unknown as { state: { doc: object } }).state.doc = {};
     flushRaf();
     assert.equal(engine.projectionNavigationOccurred, true);
+  });
+});
+
+test("projection navigation compares immutable document identity without serializing source", () => {
+  withHarness(({ engine, block, flushRaf }) => {
+    let valueReads = 0;
+    Object.defineProperty(engine, "value", {
+      configurable: true,
+      get() {
+        valueReads += 1;
+        throw new Error("navigation must not serialize the full document");
+      },
+    });
+    engine.noteProjectionNavigation(keyEvent(block, "Tab"));
+    flushRaf();
+    assert.equal(valueReads, 0);
+    assert.equal(engine.projectionNavigationOccurred, false);
   });
 });
 

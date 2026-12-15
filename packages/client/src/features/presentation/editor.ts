@@ -94,6 +94,12 @@ export interface PresentationEditorMap {
   editable_regions?: Array<PresentationEditorRegion>
 }
 
+interface AlignmentPillPlacement {
+  controls: HTMLElement
+  placement: "" | "pill-left" | "pill-inside"
+  current: "" | "pill-left" | "pill-inside"
+}
+
 export interface PresentationEditorSeam {
   value: string
   selectionStart: number
@@ -1339,7 +1345,13 @@ export class PresentationEditor extends ProjectionEditorCore {
   placeAlignmentPills(): void {
     const canvas = this.canvas()
     if (!canvas) return
-    canvas.querySelectorAll(".slide-block-shell").forEach((shell) => this.placeAlignmentPill(shell))
+    const slideRects = new Map<Element, DOMRect>()
+    const placements = [...canvas.querySelectorAll(".slide-block-shell")]
+      .map((shell) => this.measureAlignmentPill(shell, slideRects))
+      .filter((placement): placement is AlignmentPillPlacement => placement !== null)
+    // Keep every geometry read above every class write. Toggling a pill can
+    // change layout, so interleaving the two forces a layout per block.
+    placements.forEach((placement) => this.applyAlignmentPillPlacement(placement))
   }
 
   placePillForEvent(event: ProjectionEvent): void {
@@ -1348,14 +1360,23 @@ export class PresentationEditor extends ProjectionEditorCore {
   }
 
   placeAlignmentPill(shell: Element): void {
+    const placement = this.measureAlignmentPill(shell)
+    if (placement) this.applyAlignmentPillPlacement(placement)
+  }
+
+  measureAlignmentPill(shell: Element, slideRects = new Map<Element, DOMRect>()): AlignmentPillPlacement | null {
     // Shells own exactly one pill by construction (chrome + ERB partials).
     const controls = shell.querySelector(".presentation-editor-block-controls") as HTMLElement | null
-    if (!controls) return
+    if (!controls) return null
     const slide = shell.closest(".slide") ?? this.canvas()
-    if (!slide || typeof shell.getBoundingClientRect !== "function") return
+    if (!slide || typeof shell.getBoundingClientRect !== "function") return null
     const shellRect = shell.getBoundingClientRect()
-    const slideRect = slide.getBoundingClientRect()
-    if (shellRect.width === 0 && shellRect.height === 0) return
+    let slideRect = slideRects.get(slide)
+    if (!slideRect) {
+      slideRect = slide.getBoundingClientRect()
+      slideRects.set(slide, slideRect)
+    }
+    if (shellRect.width === 0 && shellRect.height === 0) return null
     // Transparent pills still lay out, so the width measures exactly.
     const pillWidth = controls.offsetWidth || 190
     const gap = 6
@@ -1366,6 +1387,10 @@ export class PresentationEditor extends ProjectionEditorCore {
     const current = controls.classList.contains("pill-left")
       ? "pill-left"
       : controls.classList.contains("pill-inside") ? "pill-inside" : ""
+    return { controls, placement, current }
+  }
+
+  applyAlignmentPillPlacement({ controls, placement, current }: AlignmentPillPlacement): void {
     if (current === placement) return
     controls.classList.remove("pill-left", "pill-inside")
     if (placement) controls.classList.add(placement)

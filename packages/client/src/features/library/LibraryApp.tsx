@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, JSX, MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import type { ElefHost, WorkKind, WorkSummary } from "@elef/contracts";
@@ -10,7 +10,7 @@ import { LibraryCard, StagePreview, cardDomId } from "./LibraryCard.js";
 import type { PaletteMode } from "../../application/types.js";
 import { CommandPalette } from "./CommandPalette.js";
 import { buildNewWorkSource } from "@elef/work-model/style-vocab";
-import { readLibraryVimNav } from "../../ui/libraryVimNav.js";
+import { LIBRARY_VIM_NAV_CHANGE_EVENT, LIBRARY_VIM_NAV_STORAGE_KEY, readLibraryVimNav } from "../../ui/libraryVimNav.js";
 
 export interface LibraryControl {
   reload(): Promise<void>;
@@ -47,6 +47,16 @@ const KIND_LABELS: Record<LibraryFilter, string> = {
   presentations: "presentation",
 };
 
+function sameDocumentNodes(
+  current: readonly { id: string; title: string }[],
+  next: readonly { id: string; title: string }[],
+): boolean {
+  return current.length === next.length && current.every((node, index) => {
+    const candidate = next[index];
+    return candidate !== undefined && node.id === candidate.id && node.title === candidate.title;
+  });
+}
+
 function localTarget(value: string, label: string): string {
   if (!/^(?:\/(?!\/)|#)/.test(value)) throw new TypeError(`${label} must be a local target`);
   return value;
@@ -54,6 +64,7 @@ function localTarget(value: string, label: string): string {
 
 export function LibraryApp({ host, initialFilter, options: mountOptions, registerControl }: LibraryAppProps): JSX.Element {
   const [works, setWorks] = useState<readonly WorkSummary[]>([]);
+  const [documentNodes, setDocumentNodes] = useState<readonly { id: string; title: string }[]>([]);
   const [filter, setFilter] = useState<LibraryFilter>(initialFilter);
   const [query, setQuery] = useState("");
   const [ready, setReady] = useState(false);
@@ -69,6 +80,7 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
   const [hoveredWorkId, setHoveredWorkId] = useState<string | null>(null);
   const [keyboardPreviewId, setKeyboardPreviewId] = useState<string | null>(null);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [vimNavEnabled, setVimNavEnabled] = useState(readLibraryVimNav);
   const clearPreview = useCallback(() => {
     setHoveredWorkId(null);
     setKeyboardPreviewId(null);
@@ -118,6 +130,8 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
         for (const space of spaces) {
           loaded.push(...(await host.library.listWorks(space.id)));
         }
+        const loadedNodes = loaded.map(({ id, title }) => ({ id, title }));
+        setDocumentNodes((current) => sameDocumentNodes(current, loadedNodes) ? current : loadedNodes);
         // Bail out on identical data: returning the current array skips the
         // commit, so a no-change refresh costs the fetch but no render.
         setWorks((current) => (sameWorks(current, loaded) ? current : loaded));
@@ -211,6 +225,22 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
     }
   }, [filter]);
 
+  useEffect(() => {
+    const view = rootRef.current?.ownerDocument.defaultView;
+    if (!view) return;
+    const refresh = (event: Event): void => {
+      const storageKey = (event as StorageEvent).key;
+      if (event.type === "storage" && storageKey !== null && storageKey !== LIBRARY_VIM_NAV_STORAGE_KEY) return;
+      setVimNavEnabled(readLibraryVimNav());
+    };
+    view.addEventListener("storage", refresh);
+    view.addEventListener(LIBRARY_VIM_NAV_CHANGE_EVENT, refresh);
+    return () => {
+      view.removeEventListener("storage", refresh);
+      view.removeEventListener(LIBRARY_VIM_NAV_CHANGE_EVENT, refresh);
+    };
+  }, []);
+
   const createDirect = useCallback(
     async (kind: WorkKind): Promise<void> => {
       // Double-submit guard: two rapid menu activations would otherwise
@@ -280,8 +310,8 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
     }
   }, [dialogOpen]);
 
-  const filtered = filterWorks(works, filter);
-  const visible = filterWorks(works, filter, query);
+  const filtered = useMemo(() => filterWorks(works, filter), [works, filter]);
+  const visible = useMemo(() => filterWorks(works, filter, query), [works, filter, query]);
   const shown = visible.slice(0, visibleCount);
   const hasMore = visible.length > shown.length;
   const activeWork =
@@ -314,12 +344,18 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
     [shown, selectedWorkId],
   );
 
+  const keyboardStateRef = useRef({ paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled, clearPreview });
+  useLayoutEffect(() => {
+    keyboardStateRef.current = { paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled, clearPreview };
+  }, [paletteOpen, dialogOpen, query, moveSelection, activeWork, options, vimNavEnabled, clearPreview]);
+
   useEffect(() => {
     const doc = rootRef.current?.ownerDocument;
     if (doc === undefined || doc === null) return;
     const ownerDoc = doc;
     function onKeyDown(event: globalThis.KeyboardEvent): void {
-      if (paletteOpen || dialogOpen) return;
+      const current = keyboardStateRef.current;
+      if (current.paletteOpen || current.dialogOpen) return;
       const root = rootRef.current;
       if (root !== null && (!root.isConnected || root.closest("[hidden]") !== null)) return;
       const targetNode = event.target as Node | null;
@@ -337,16 +373,16 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
       const tag = target?.tagName?.toUpperCase() ?? "";
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable === true;
       const meta = event.metaKey || event.ctrlKey;
-      const inEditorSidebar = options.isEditorSidebarVisible?.() ?? false;
+      const inEditorSidebar = current.options.isEditorSidebarVisible?.() ?? false;
 
       if (!inEditorSidebar && meta && (event.key === "\\" || event.key.toLowerCase() === "b") && !event.shiftKey && !event.altKey) {
         event.preventDefault();
         setRailCollapsed((prev) => !prev);
         return;
       }
-      if (event.key === "Escape") clearPreview();
+      if (event.key === "Escape") current.clearPreview();
       if (event.key === "Escape" && inInput && (target as { id?: string } | null)?.id === "library-search") {
-        if (query !== "") {
+        if (current.query !== "") {
           setQuery("");
           setVisibleCount(LIBRARY_RENDER_BATCH_SIZE);
         }
@@ -357,47 +393,46 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
 
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        moveSelection(1);
+        current.moveSelection(1);
         return;
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
-        moveSelection(-1);
+        current.moveSelection(-1);
         return;
       }
-      if (event.key === "Enter" && activeWork !== null && tag !== "A" && tag !== "BUTTON" && tag !== "SUMMARY") {
+      if (event.key === "Enter" && current.activeWork !== null && tag !== "A" && tag !== "BUTTON" && tag !== "SUMMARY") {
         event.preventDefault();
-        options.navigate?.({ workId: activeWork.id, kind: activeWork.kind });
+        current.options.navigate?.({ workId: current.activeWork.id, kind: current.activeWork.kind });
         return;
       }
 
-      if (!readLibraryVimNav()) return;
+      if (!current.vimNavEnabled) return;
       if (event.key === "j") {
         event.preventDefault();
-        moveSelection(1);
+        current.moveSelection(1);
       } else if (event.key === "k") {
         event.preventDefault();
-        moveSelection(-1);
+        current.moveSelection(-1);
       } else if (event.key === "/") {
         event.preventDefault();
         (rootRef.current?.querySelector("#library-search") as HTMLElement | null)?.focus?.();
-      } else if (event.key === "e" && activeWork !== null) {
+      } else if (event.key === "e" && current.activeWork !== null) {
         event.preventDefault();
-        options.navigate?.({ workId: activeWork.id, kind: activeWork.kind });
-      } else if (event.key === "p" && activeWork?.kind === "presentation" && options.presentWork !== undefined) {
+        current.options.navigate?.({ workId: current.activeWork.id, kind: current.activeWork.kind });
+      } else if (event.key === "p" && current.activeWork?.kind === "presentation" && current.options.presentWork !== undefined) {
         event.preventDefault();
-        options.presentWork(activeWork);
+        current.options.presentWork(current.activeWork);
       }
     }
     doc.addEventListener("keydown", onKeyDown);
     return () => doc.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, dialogOpen, query, moveSelection, activeWork, options, clearPreview]);
+  }, []);
   const kindLabel = KIND_LABELS[filter];
   const countLabel = `${filtered.length} ${filtered.length === 1 ? kindLabel : `${kindLabel}s`}${
     query.trim() !== "" ? ` · ${visible.length} shown` : ""
   }`;
   const isEmptyState = visible.length === 0 && query.trim() === "";
-  const nodes = useMemo(() => works.map((work) => ({ id: work.id, title: work.title })), [works]);
   const handleChanged = useCallback(
     (notice: string | null, tone?: NoticeTone) => {
       void reload(notice, tone);
@@ -478,8 +513,6 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
     setHoveredWorkId(work.id);
     setKeyboardPreviewId(null);
   }, []);
-
-  const vimNavEnabled = readLibraryVimNav();
 
   return (
     <div ref={rootRef} className={`library-shared-view library-arc-shell${railCollapsed ? " is-rail-collapsed" : ""}`}>
@@ -573,10 +606,10 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
             >
               {shown.map((work) => (
                 <LibraryCard
-                  key={`${work.id}:${work.updatedAt ?? ""}`}
+                  key={work.id}
                   host={host}
                   work={work}
-                  documentNodes={nodes}
+                  documentNodes={documentNodes}
                   options={options}
                   onChanged={handleChanged}
                   isSelected={work.id === activeSelectedId}
@@ -653,7 +686,7 @@ export function LibraryApp({ host, initialFilter, options: mountOptions, registe
               </div>
             </div>
             <div className="library-stage-preview">
-              <StagePreview key={`${popoverWork.id}:${popoverWork.updatedAt ?? ""}`} host={host} work={popoverWork} options={options} />
+              <StagePreview key={popoverWork.id} host={host} work={popoverWork} documentNodes={documentNodes} options={options} />
             </div>
           </div>
         ) : null}

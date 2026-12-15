@@ -9,7 +9,7 @@ import { basicSetup } from "codemirror"
 import { markdown } from "@codemirror/lang-markdown"
 import { tags } from "@lezer/highlight"
 import { Vim, getCM, vim } from "@replit/codemirror-vim"
-import { livePreviewField, livePreviewMode } from "./live_preview.js"
+import { livePreviewField, livePreviewMode, livePreviewViewExtension } from "./live_preview.js"
 import { elefMath, elefSourceHighlighting } from "./source_highlighting.js"
 import {
   ENABLED_STORAGE_KEY,
@@ -199,7 +199,7 @@ export class EditorEngine {
   declare editingMode: string;
   declare projectionNavigationOccurred: boolean;
   declare pendingProjectionInteraction: {
-    source: string;
+    doc: EditorState["doc"];
     anchorNode: Node | null | undefined;
     anchorOffset: number | undefined;
     focusNode: Node | null | undefined;
@@ -272,6 +272,7 @@ export class EditorEngine {
       markdown({ extensions: [elefMetadata, elefMath] }),
       elefSourceHighlighting,
       livePreviewField,
+      livePreviewViewExtension,
       snippetStopsField,
       theme,
       EditorView.updateListener.of((update: ViewUpdate) => this.handleUpdate(update))
@@ -571,7 +572,7 @@ export class EditorEngine {
     if (this.projectionNavigationOccurred) return
     const selection = window.getSelection()
     const before = {
-      source: this.value,
+      doc: this.view.state.doc,
       anchorNode: selection?.anchorNode,
       anchorOffset: selection?.anchorOffset,
       focusNode: selection?.focusNode,
@@ -589,7 +590,7 @@ export class EditorEngine {
     if (!before) return
     this.pendingProjectionInteraction = null
     const selection = window.getSelection()
-    if (before.source !== this.value || before.anchorNode !== selection?.anchorNode ||
+    if (before.doc !== this.view.state.doc || before.anchorNode !== selection?.anchorNode ||
       before.anchorOffset !== selection?.anchorOffset || before.focusNode !== selection?.focusNode ||
       before.focusOffset !== selection?.focusOffset) {
       this.projectionNavigationOccurred = true
@@ -599,14 +600,27 @@ export class EditorEngine {
   syncVisualSurfaceGeometry(): void {
     if (!this.toolbar) return
 
+    // Measure both boxes before touching styles. ResizeObserver can report
+    // the same geometry after our own CSS-variable writes; skip that no-op
+    // to avoid a needless style/layout cycle.
     const toolbarHeight = this.toolbar.getBoundingClientRect().height
     const surfaceHeight = Math.max(0, this.element.getBoundingClientRect().height - toolbarHeight)
-    this.element.style.setProperty("--editor-toolbar-height", `${toolbarHeight}px`)
-    this.element.style.setProperty("--editor-surface-height", `${surfaceHeight}px`)
+    const toolbarValue = `${toolbarHeight}px`
+    const surfaceValue = `${surfaceHeight}px`
+    if (this.element.style.getPropertyValue("--editor-toolbar-height") !== toolbarValue) {
+      this.element.style.setProperty("--editor-toolbar-height", toolbarValue)
+    }
+    if (this.element.style.getPropertyValue("--editor-surface-height") !== surfaceValue) {
+      this.element.style.setProperty("--editor-surface-height", surfaceValue)
+    }
   }
 
   get value() {
     return this.view.state.doc.sliceString(0, this.view.state.doc.length, "\n")
+  }
+
+  readRange(from: number, to: number): string {
+    return this.view.state.doc.sliceString(from, to, "\n")
   }
 
   get sourceValue() {

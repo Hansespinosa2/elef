@@ -11,6 +11,7 @@ Rails.application.routes.draw do
       resources :works, only: %i[index create show update destroy], controller: "/host_api" do
         member do
           patch :rename, to: "/host_api#rename"
+          get :preview, to: "/host_api#preview"
           get :media, to: "/host_api#media_index"
           delete "media/:digest", to: "/host_api#media_destroy", as: :media_item
         end

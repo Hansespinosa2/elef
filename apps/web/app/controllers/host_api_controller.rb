@@ -1,4 +1,6 @@
 class HostApiController < ApplicationController
+  MAX_PREVIEW_CHARS = 65_536
+
   before_action :set_work, only: %i[show update rename destroy media_index media_destroy]
 
   # JSON surface for the Phase 01 host/client contract conformance suite.
@@ -6,7 +8,8 @@ class HostApiController < ApplicationController
   # behavior is introduced here.
 
   def index
-    works = Work.where(workspace: host_workspace)
+    works = Work.select(:id, :workspace_id, :title, :kind, :updated_at, :lock_version, :preview_warnings)
+      .where(workspace: host_workspace)
     if params[:kind].present?
       return invalid_work_kind unless Work::WORK_TYPES.include?(params[:kind])
 
@@ -36,6 +39,15 @@ class HostApiController < ApplicationController
 
   def show
     render json: work_snapshot(@work)
+  end
+
+  def preview
+    work_id = host_workspace.works.where(id: params[:id]).select(:id).pick(:id)
+    return head :not_found unless work_id
+
+    source = Work.unscoped.where(id: work_id)
+      .pick(Arel.sql("substr(source, 1, #{MAX_PREVIEW_CHARS})"))
+    render json: { text: source.to_s }
   end
 
   def update
@@ -142,7 +154,8 @@ class HostApiController < ApplicationController
       title: work.title,
       kind: work.kind,
       updated_at: work.updated_at.iso8601(3),
-      warnings: work.preview_warnings
+      preview_version: work.lock_version.to_s,
+      warnings: work.cached_preview_warnings
     }
   end
 

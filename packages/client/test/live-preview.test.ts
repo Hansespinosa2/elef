@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EditorSelection, EditorState } from "@codemirror/state";
+import { ChangeSet, EditorSelection, EditorState } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
-import { findExecutablePythonFenceAt, livePreviewField, livePreviewMode } from "../src/features/editor/live_preview.js";
+import { appendMediaAssetPath, buildLivePreviewDecorations, findExecutablePythonFenceAt, livePreviewField, livePreviewMode, rebasePythonFenceRunBounds } from "../src/features/editor/live_preview.js";
 import { elefMetadata } from "../src/features/editor/engine.js";
 
 interface FoundDecoration {
@@ -21,11 +21,11 @@ function previewState(doc: string, selection = EditorSelection.cursor(0)): Edito
 
 function decorationsOf(state: EditorState): FoundDecoration[] {
   const found: FoundDecoration[] = [];
-  const preview = state.field(livePreviewField);
+  const preview = buildLivePreviewDecorations(state);
   assert.equal(preview.error, null);
   preview.decorations.between(0, state.doc.length, (from, to, value) => {
-    const spec = value.spec as { widget?: { kind?: string; value?: string }; class?: string };
-    if (spec.widget) found.push({ from, to, spec: `widget:${spec.widget.kind ?? "?"}:${spec.widget.value ?? ""}` });
+    const spec = value.spec as { widget?: { kind?: string; value?: string; codeProvider?: () => string }; class?: string };
+    if (spec.widget) found.push({ from, to, spec: `widget:${spec.widget.kind ?? "?"}:${spec.widget.codeProvider?.() ?? spec.widget.value ?? ""}` });
     else if (spec.class) found.push({ from, to, spec: `mark:${spec.class}` });
     else found.push({ from, to, spec: "replace:empty" });
   });
@@ -35,6 +35,13 @@ function decorationsOf(state: EditorState): FoundDecoration[] {
 function specsAt(found: FoundDecoration[], from: number, to: number): string[] {
   return found.filter((item) => item.from === from && item.to === to).map((item) => item.spec);
 }
+
+test("live preview asset paths preserve library-generation query parameters", () => {
+  assert.equal(
+    appendMediaAssetPath("elefasset://localhost/work-1?library_generation=8", ["path", "images", "diagram one.png"]),
+    "elefasset://localhost/work-1/path/images/diagram%20one.png?library_generation=8"
+  );
+});
 
 test("live preview hides emphasis delimiters until the caret enters", () => {
   const doc = "x\n\n**bold** and *soft*.\n";
@@ -94,17 +101,27 @@ test("live preview can be disabled without decorations", () => {
   assert.deepEqual(decorationsOf(disabled), []);
 });
 
-test("invisible directives collapse until entered", () => {
+test("invisible directives conceal their syntax until entered", () => {
   const doc = ":::align{center}\n\n# Solo\n\n:::\n";
   const end = previewState(doc, EditorSelection.cursor(18));
   const inactive = decorationsOf(end);
 
-  assert.deepEqual(specsAt(inactive, 0, 17), ["replace:empty"]);
-  assert.deepEqual(specsAt(inactive, 26, 30), ["replace:empty"]);
+  assert.deepEqual(specsAt(inactive, 0, 16), ["replace:empty"]);
+  assert.deepEqual(specsAt(inactive, 26, 29), ["replace:empty"]);
+  assert.ok(!inactive.some((item) => item.from === 0 && item.to === 17), "directive replacement must leave its line break in place");
 
   const entered = decorationsOf(previewState(doc, EditorSelection.cursor(4)));
   assert.deepEqual(specsAt(entered, 0, 16), ["mark:cm-live-active-syntax"]);
-  assert.deepEqual(specsAt(entered, 26, 30), ["replace:empty"]);
+  assert.deepEqual(specsAt(entered, 26, 29), ["replace:empty"]);
+});
+
+test("vertically aligned directives do not replace CodeMirror line breaks", () => {
+  const directive = ":::align{middle center}";
+  const doc = `${directive}\n\nCentered block\n`;
+  const inactive = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
+
+  assert.deepEqual(specsAt(inactive, 0, directive.length), ["replace:empty"]);
+  assert.ok(!inactive.some((item) => item.from === 0 && item.to === directive.length + 1));
 });
 
 test("comments can splice an invisible directive without exposing it", () => {
@@ -112,7 +129,8 @@ test("comments can splice an invisible directive without exposing it", () => {
   const inactive = decorationsOf(previewState(doc, EditorSelection.cursor(doc.length)));
 
   assert.ok(specsAt(inactive, 0, 3).includes("replace:empty"));
-  assert.ok(specsAt(inactive, 16, 21).includes("replace:empty"));
+  assert.ok(specsAt(inactive, 16, 20).includes("replace:empty"));
+  assert.ok(!inactive.some(item => item.from === 16 && item.to === 21), "directive replacement must leave its line break in place");
 });
 
 test("unknown directives stay visible so broken syntax is never hidden", () => {
@@ -146,6 +164,23 @@ test("live preview projects executable python fences as widgets when inactive an
   assert.ok(!nonExecutable.some((item) => item.spec.startsWith("widget:python")));
 });
 
+test("pending Python fence runs follow edits before the fence and cancel edits inside it", () => {
+  const doc = "Title\n```python run\nprint(1)\n```\n";
+  const from = doc.indexOf("```python");
+  const to = doc.indexOf("```", from + 3) + 3;
+  const insertion = "\n";
+  const changes = ChangeSet.of([{ from, to: from, insert: insertion }], doc.length);
+
+  assert.deepEqual(
+    rebasePythonFenceRunBounds({ from, to }, changes),
+    { from: from + 1, to: to + 1 },
+  );
+
+  const codeStart = doc.indexOf("print(1)");
+  const changedCode = ChangeSet.of([{ from: codeStart, to: codeStart + 8, insert: "print(2)" }], doc.length);
+  assert.equal(rebasePythonFenceRunBounds({ from, to }, changedCode), null);
+});
+
 test("Python fences after comments keep source offsets without enabling comment-spliced execution", () => {
   const doc = "<!-- draft note -->\n```python run\nprint(1)\n```\n";
   const fenceStart = doc.indexOf("```python");
@@ -166,6 +201,12 @@ test("Python fences after comments keep source offsets without enabling comment-
   assert.equal(findExecutablePythonFenceAt(previewState(joined), joined.indexOf("print(1)")), null);
   const joinedDecorations = decorationsOf(previewState(joined, EditorSelection.cursor(0)));
   assert.ok(!joinedDecorations.some((item) => item.spec.startsWith("widget:python:")));
+});
+
+test("Python fence scan fails closed when the immediately prior line exceeds its byte budget", () => {
+  const doc = `${"x".repeat(1024 * 1024)}\n\`\`\`python\nprint(1)\n\`\`\``;
+  const state = previewState(doc);
+  assert.equal(findExecutablePythonFenceAt(state, doc.indexOf("print(1)")), null);
 });
 
 test("an invalid backtick fence info string does not hide a later Python fence", () => {
@@ -246,6 +287,27 @@ test("live preview hides source comments and reveals the active comment for edit
   assert.ok(!decorationsOf(sourceMode).some(item => item.from < to && item.to > from));
 });
 
+test("multiline comments conceal text without replacing line breaks", () => {
+  const doc = "Before <!-- private\ncomment --> after";
+  const from = doc.indexOf("<!--");
+  const to = doc.indexOf("-->") + 3;
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(0)));
+  const replacements = decorations.filter(item => item.spec === "replace:empty" && item.from < to && item.to > from);
+
+  assert.ok(replacements.some(item => item.from === from && item.to === doc.indexOf("\n")));
+  assert.ok(replacements.some(item => item.from === doc.indexOf("\n") + 1 && item.to === to));
+  assert.ok(replacements.every(item => !doc.slice(item.from, item.to).includes("\n")));
+});
+
+test("large visible lines conceal comments from parser ranges without slicing the full line", () => {
+  const doc = `${"visible ".repeat(12_000)}<!-- private long-line note -->${" tail".repeat(12_000)}`;
+  const from = doc.indexOf("<!--");
+  const to = doc.indexOf("-->") + 3;
+  const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(0)));
+
+  assert.ok(specsAt(decorations, from, to).includes("replace:empty"));
+});
+
 test("syntax tree hints use projected offsets after comment removal", () => {
   const doc = "<!-- note -->\n> Quote\n\nAn ordinary paragraph long enough to contain the mapped offset.";
   const quoteStart = doc.indexOf("> Quote");
@@ -304,14 +366,16 @@ test("live preview renders an image whose alt text contains a comment", () => {
   assert.ok(selected.some(item => item.spec === "mark:cm-live-active-syntax" && item.from <= commentFrom && item.to >= commentTo));
 });
 
-test("live preview collapses multiline comment-only source blocks", () => {
+test("live preview conceals multiline comment text without replacing line breaks", () => {
   const doc = "Before\n\n<!-- Draft notes\nprivate details\n-->\n\nAfter";
   const from = doc.indexOf("<!--");
   const to = doc.indexOf("-->") + 3;
   const decorations = decorationsOf(previewState(doc, EditorSelection.cursor(0)));
-  const hiddenBlock = decorations.find(item => item.spec === "replace:empty" && item.from <= from && item.to >= to);
-  assert.ok(hiddenBlock);
-  assert.match(doc.slice(hiddenBlock.from, hiddenBlock.to), /\r|\n/);
+  const hiddenParts = decorations.filter(item => item.spec === "replace:empty" && item.from >= from && item.to <= to);
+  assert.ok(hiddenParts.length >= 3);
+  assert.equal(hiddenParts[0]?.from, from);
+  assert.equal(hiddenParts.at(-1)?.to, to);
+  assert.ok(hiddenParts.every(item => !/[\r\n]/.test(doc.slice(item.from, item.to))));
 });
 
 test("live preview hides formatting delimiters split by comments", () => {

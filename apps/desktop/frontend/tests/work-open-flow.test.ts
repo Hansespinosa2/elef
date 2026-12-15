@@ -28,3 +28,29 @@ test("a rejected open does not prevent the next navigation", async () => {
   await assert.rejects(open("missing"), /not found/)
   assert.equal(await open("next"), "next")
 })
+
+test("invalidating a root-bound open drains it and skips queued stale opens", async () => {
+  let release!: () => void
+  let markStarted!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const started = new Promise<void>(resolve => { markStarted = resolve })
+  const activated: string[] = []
+  const open = createWorkOpenFlow(async (id: string, isCurrent) => {
+    markStarted()
+    await pending
+    if (!isCurrent()) return false
+    activated.push(id)
+    return true
+  })
+  const first = open("old-root")
+  const queued = open("queued-old-root")
+  await started
+
+  const invalidation = open.invalidate()
+  release()
+  await invalidation
+
+  assert.equal(await first, false)
+  assert.equal(await queued, false)
+  assert.deepEqual(activated, [])
+})

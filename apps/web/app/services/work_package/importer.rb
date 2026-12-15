@@ -651,7 +651,11 @@ module WorkPackage
       if sample_id.present? && PresentationDetail.exists?(sample_id: sample_id)
         raise ImportConflict, "A presentation with sample id #{sample_id} already exists"
       end
-      if metadata.dig("document", "aliases").to_a.any? { |name| DocumentAlias.exists?(workspace: @workspace, alias_name: name) }
+      alias_names = metadata.dig("document", "aliases").to_a
+      aliases_exist = alias_names.each_slice(250).any? do |batch|
+        DocumentAlias.where(workspace: @workspace, alias_name: batch).exists?
+      end
+      if aliases_exist
         raise ImportConflict, "One of the document aliases already exists in this workspace"
       end
     end
@@ -734,10 +738,22 @@ module WorkPackage
     def import_aliases(work, metadata)
       return unless work.document?
 
+      Work.authorize_derived_metadata_writer!
       work.document_aliases.delete_all
-      metadata.dig("document", "aliases").to_a.each do |alias_name|
-        DocumentAlias.create!(workspace: @workspace, work: work, alias_name: alias_name)
+      alias_names = metadata.dig("document", "aliases").to_a
+      unless alias_names.empty?
+        timestamp = Time.current
+        DocumentAlias.insert_all!(alias_names.map do |alias_name|
+          {
+            workspace_id: @workspace.id,
+            work_id: work.id,
+            alias_name: alias_name,
+            created_at: timestamp,
+            updated_at: timestamp
+          }
+        end)
       end
+      work.refresh_search_aliases!
     end
 
     def import_assets(work, manifest, entries)

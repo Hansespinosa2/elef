@@ -11,6 +11,10 @@ test("shared conflict presentation fills host markup with text and preserves its
       <pre id="conflict-disk"></pre>
       <span id="conflict-source-name"></span>
       <textarea id="conflict-merge"></textarea>
+      <label class="merge-label" for="conflict-merge"></label>
+      <button data-conflict-resolution="disk"></button>
+      <button data-conflict-resolution="merge"></button>
+      <button data-conflict-resolution="local"></button>
     </dialog>
   `)
   const dialog = document.querySelector("dialog")
@@ -32,6 +36,20 @@ test("shared conflict presentation fills host markup with text and preserves its
   assert.equal(dialog.querySelector("#conflict-disk").textContent, "disk & source")
   assert.equal(dialog.querySelector("#conflict-source-name").textContent, "presentation.md")
   assert.equal(dialog.querySelector("#conflict-merge").value, "local draft")
+  assert.equal(dialog.querySelector('[data-conflict-resolution="disk"]').hidden, false)
+  assert.equal(dialog.querySelector('[data-conflict-resolution="merge"]').hidden, false)
+
+  presentConflictDialog(dialog, {
+    message: "The external source is too large to load.",
+    localSource: "preserved draft",
+    diskSourceAvailable: false,
+    diskSourceFile: "document.md"
+  })
+  assert.match(dialog.querySelector("#conflict-disk").textContent, /256 MiB read limit/)
+  assert.equal(dialog.querySelector('[data-conflict-resolution="disk"]').hidden, true)
+  assert.equal(dialog.querySelector('[data-conflict-resolution="merge"]').hidden, true)
+  assert.equal(dialog.querySelector('[data-conflict-resolution="local"]').hidden, false)
+  assert.equal(dialog.querySelector("#conflict-merge").hidden, true)
 
   assert.equal(presentConflictDialog(null), false)
 })

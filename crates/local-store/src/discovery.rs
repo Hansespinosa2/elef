@@ -67,6 +67,16 @@ pub(crate) fn path_id(path: &Path) -> String {
 
 impl Library {
     pub fn list_work_folders(&self) -> Result<Vec<WorkFolderSummary>, CoreError> {
+        self.list_work_folders_with_epoch()
+            .map(|(summaries, _, _, _)| summaries)
+    }
+
+    pub(crate) fn list_work_folders_with_epoch(
+        &self,
+    ) -> Result<(Vec<WorkFolderSummary>, u64, u64, bool), CoreError> {
+        let epoch_before = self
+            .search_watch_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         // Hold the index write lock across discovery + merge + replace so the
         // re-list is atomic against concurrent refresh/remove: a refresh that
         // lands mid-scan must strictly win or lose, never be silently
@@ -79,6 +89,12 @@ impl Library {
             .write()
             .expect("work folder index lock poisoned");
         let mut records = self.discover_work_folders()?;
+        let topology_changed = index.len() != records.len()
+            || index.iter().any(|(id, prior)| {
+                records.get(id).is_none_or(|current| {
+                    current.path != prior.path || current.source_file != prior.source_file
+                })
+            });
         // Discovery rebuilds records from disk, which would drop the
         // in-memory-only merge ancestry. Carry it over so a re-list between a
         // save and an external change does not silently degrade the next merge
@@ -105,7 +121,14 @@ impl Library {
                 work_folder.path.clone(),
             )
         });
-        Ok(summaries)
+        if topology_changed {
+            self.search_watch_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let epoch_after = self
+            .search_watch_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        Ok((summaries, epoch_before, epoch_after, topology_changed))
     }
 
     pub fn document_graph(&self) -> Result<Vec<DocumentGraphDocument>, CoreError> {

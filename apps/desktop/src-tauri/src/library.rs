@@ -12,14 +12,23 @@ use crate::state::DesktopState;
 #[derive(Debug, Serialize)]
 pub(crate) struct LibraryStatus {
     root: String,
+    library_generation: u64,
     work_folders: Vec<WorkFolderSummary>,
     config: LibraryConfig,
     config_notice: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct VersionedAuthoringRegistries {
+    #[serde(flatten)]
+    registries: AuthoringRegistries,
+    library_generation: u64,
+}
+
 pub(crate) fn library_status(
     library: &Library,
     root: &Path,
+    library_generation: u64,
 ) -> Result<LibraryStatus, CommandError> {
     let (config, config_notice) = match library.read_config() {
         Ok(config) => (config, None),
@@ -30,85 +39,173 @@ pub(crate) fn library_status(
     };
     Ok(LibraryStatus {
         root: root.to_string_lossy().into_owned(),
+        library_generation,
         work_folders: library.list_work_folders()?,
         config,
         config_notice,
     })
 }
+
+fn switch_library_root(
+    state: &DesktopState,
+    path: PathBuf,
+    cache_file: Option<PathBuf>,
+    persist: impl FnOnce(&str) -> Result<(), CommandError>,
+) -> Result<LibraryStatus, CommandError> {
+    state.use_library_with_cache_before_commit(path, cache_file, |status| persist(&status.root))
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct AuthoringRegistryWriteResult {
     content_hash: String,
 }
 
+fn derived_library_cache_file(app: &AppHandle, root: &Path) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let app_cache = app.path().app_cache_dir().ok()?;
+    let root_key = local_store::sha256_hex(canonical_root.to_string_lossy().as_bytes());
+    Some(
+        app_cache
+            .join("library-index")
+            .join(format!("{root_key}.json")),
+    )
+}
+
 #[tauri::command]
 pub(crate) async fn choose_library_root(
     app: AppHandle,
-    state: State<'_, DesktopState>,
 ) -> Result<Option<LibraryStatus>, CommandError> {
-    let Some(selection) = app
-        .dialog()
-        .file()
-        .set_title("Choose your Elef library folder")
-        .blocking_pick_folder()
-    else {
+    let dialog_app = app.clone();
+    let selection = crate::error::run_blocking(move || {
+        Ok(dialog_app
+            .dialog()
+            .file()
+            .set_title("Choose your Elef library folder")
+            .blocking_pick_folder())
+    })
+    .await?;
+    let Some(selection) = selection else {
         return Ok(None);
     };
     let path = selection
         .into_path()
         .map_err(|_| CommandError::new("invalid_input", "Choose a local folder.", false))?;
-    let status = state.use_library(path)?;
-    persist_library_root(&app, &status.root)?;
-    Ok(Some(status))
+    let cache_file = derived_library_cache_file(&app, &path);
+    crate::error::run_blocking(move || {
+        let state = app.state::<DesktopState>();
+        switch_library_root(&state, path, cache_file, |root| {
+            persist_library_root(&app, root)
+        })
+        .map(Some)
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn get_library_status(
-    state: State<'_, DesktopState>,
+pub(crate) async fn get_library_status(
+    app: AppHandle,
 ) -> Result<Option<LibraryStatus>, CommandError> {
-    let library = state
-        .library
-        .read()
-        .expect("library state lock poisoned")
-        .clone();
-    let Some(library) = library else {
-        return Ok(None);
-    };
-    Ok(Some(library_status(&library, library.root())?))
+    crate::error::run_blocking(move || {
+        let state = app.state::<DesktopState>();
+        #[cfg(feature = "webdriver")]
+        if state
+            .root
+            .read()
+            .expect("root state lock poisoned")
+            .is_none()
+            && let Some(root) = std::env::var_os("ELEF_E2E_LIBRARY_ROOT")
+        {
+            let path = PathBuf::from(root);
+            let cache_file = derived_library_cache_file(&app, &path);
+            state.use_library_with_cache_if_unset(path, cache_file)?;
+        }
+        #[cfg(not(feature = "webdriver"))]
+        let _ = &state;
+        if state
+            .root
+            .read()
+            .expect("root state lock poisoned")
+            .is_none()
+        {
+            restore_library_root(&app, &state);
+        }
+        let Ok((library, library_generation)) = state.current_library_versioned() else {
+            return Ok(None);
+        };
+        let root = library.root().to_path_buf();
+        Ok(Some(library_status(&library, &root, library_generation)?))
+    })
+    .await
 }
 #[tauri::command]
-pub(crate) fn read_library_config(
+pub(crate) async fn read_library_config(
+    app: AppHandle,
     state: State<'_, DesktopState>,
+    library_generation: Option<u64>,
 ) -> Result<LibraryConfig, CommandError> {
-    Ok(state.current_library()?.read_config()?)
+    let (_, current_generation) = state.current_library_versioned()?;
+    let expected_generation = library_generation.unwrap_or(current_generation);
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(expected_generation, |library| Ok(library.read_config()?))
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn write_library_config(
-    state: State<'_, DesktopState>,
+pub(crate) async fn write_library_config(
+    app: AppHandle,
     config: LibraryConfig,
+    library_generation: u64,
 ) -> Result<(), CommandError> {
-    state.current_library()?.write_config(&config)?;
-    Ok(())
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            library.write_config(&config)?;
+            Ok(())
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn read_authoring_registries(
+pub(crate) async fn read_authoring_registries(
+    app: AppHandle,
     state: State<'_, DesktopState>,
-) -> Result<AuthoringRegistries, CommandError> {
-    Ok(state.current_library()?.read_authoring_registries()?)
+) -> Result<VersionedAuthoringRegistries, CommandError> {
+    let (_, library_generation) = state.current_library_versioned()?;
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            Ok(VersionedAuthoringRegistries {
+                registries: library.read_authoring_registries()?,
+                library_generation,
+            })
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-pub(crate) fn write_authoring_registry(
-    state: State<'_, DesktopState>,
+pub(crate) async fn write_authoring_registry(
+    app: AppHandle,
     registry: String,
     entries: Vec<serde_json::Value>,
     base_hash: String,
+    library_generation: u64,
 ) -> Result<AuthoringRegistryWriteResult, CommandError> {
-    let content_hash = state
-        .current_library()?
-        .write_authoring_registry(&registry, &entries, &base_hash)?;
-    Ok(AuthoringRegistryWriteResult { content_hash })
+    let blocking_app = app.clone();
+    crate::error::run_blocking(move || {
+        let state = blocking_app.state::<DesktopState>();
+        state.with_library_generation(library_generation, |library| {
+            let content_hash = library.write_authoring_registry(&registry, &entries, &base_hash)?;
+            Ok(AuthoringRegistryWriteResult { content_hash })
+        })
+    })
+    .await
 }
 fn persisted_root_path(app: &AppHandle) -> Result<PathBuf, tauri::Error> {
     Ok(app.path().app_data_dir()?.join("library-root.json"))
@@ -145,12 +242,44 @@ pub(crate) fn restore_library_root(app: &AppHandle, state: &DesktopState) {
     let Some(root) = read_persisted_library_root(&path) else {
         return;
     };
-    let _ = state.use_library(root);
+    let cache_file = derived_library_cache_file(app, &root);
+    let _ = state.use_library_with_cache_if_unset(root, cache_file);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooser_persistence_failure_keeps_the_current_library_active() {
+        let current_root = tempfile::tempdir().expect("create current library");
+        let selected_root = tempfile::tempdir().expect("create selected library");
+        let state = DesktopState::default();
+        state
+            .use_library(current_root.path().to_path_buf())
+            .expect("open current library");
+        let (_, generation_before) = state
+            .current_library_versioned()
+            .expect("read current library generation");
+
+        let result = switch_library_root(&state, selected_root.path().to_path_buf(), None, |_| {
+            Err(CommandError::new(
+                "io_error",
+                "Could not store the library preference.",
+                true,
+            ))
+        });
+
+        assert_eq!(result.unwrap_err().code, "io_error");
+        let (active_library, generation_after) = state
+            .current_library_versioned()
+            .expect("current library remains available");
+        assert_eq!(
+            active_library.root(),
+            fs::canonicalize(current_root.path()).unwrap().as_path()
+        );
+        assert_eq!(generation_after, generation_before);
+    }
 
     #[test]
     fn pre_release_app_state_fixture_restores_existing_library_without_resetting_selection() {
@@ -192,8 +321,15 @@ mod tests {
             .expect("open the library selected by the previous Stable release");
         let canonical_library_root =
             fs::canonicalize(&library_root).expect("canonicalize the opened library root");
+        assert_eq!(
+            state
+                .root
+                .read()
+                .expect("read selected library root")
+                .as_ref(),
+            Some(&canonical_library_root)
+        );
         let library = state.current_library().expect("restored library is active");
-        assert_eq!(library.root(), canonical_library_root.as_path());
         let work = library
             .open_work_folder(LEGACY_WORK_ID)
             .expect("open the existing presentation without migrating its identity");

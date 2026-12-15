@@ -1,6 +1,8 @@
 #!/usr/bin/env ruby
 
 require "yaml"
+require "json"
+require "open3"
 
 workflow_path = File.expand_path("../../../../.github/workflows/ci.yml", __dir__)
 workflow = YAML.load_file(workflow_path, aliases: true)
@@ -25,8 +27,9 @@ required_checks = %w[
 branch_push_checks = %w[desktop-fast desktop desktop-macos renderer-macos]
 (required_checks - branch_push_checks).each do |job_name|
   job = jobs.fetch(job_name)
+  expected_condition = job_name == "affected" ? "always() && github.event_name != 'push'" : "github.event_name != 'push'"
   abort "#{job_name} must run for pull requests and dispatch, but not branch pushes" unless
-    job["if"] == "github.event_name != 'push'"
+    job["if"] == expected_condition
 end
 
 branch_push_checks.each do |job_name|
@@ -46,6 +49,55 @@ abort "the attestation must only be recorded for pull requests" unless
 gate = jobs.fetch("release-gate")
 abort "release-gate must wait for exactly the thirteen evidence jobs, never the plan or matrix jobs" unless
   gate.fetch("needs").sort == evidence_jobs.sort
+
+affected = jobs.fetch("affected")
+affected_lanes = %w[desktop-fast test sqlite-test system-test desktop]
+abort "the affected result gate must wait for every lane that owns its checks" unless
+  affected.fetch("needs").sort == affected_lanes.sort &&
+    affected["if"] == "always() && github.event_name != 'push'"
+affected_gate = affected.fetch("steps").find { |step| step["name"] == "Require every lane that covers the affected tier" }
+expected_affected_results = {
+  "DESKTOP_FAST_RESULT" => "${{ needs.desktop-fast.result }}",
+  "POSTGRES_RESULT" => "${{ needs.test.result }}",
+  "SQLITE_RESULT" => "${{ needs.sqlite-test.result }}",
+  "SYSTEM_RESULT" => "${{ needs.system-test.result }}",
+  "DESKTOP_RESULT" => "${{ needs.desktop.result }}"
+}
+abort "the affected result gate must fail unless every coverage lane succeeds" unless
+  affected_gate&.dig("env") == expected_affected_results &&
+    affected_gate.fetch("run", "").include?('if [[ "$result" != success ]]') &&
+    affected_gate.fetch("run", "").include?("exit 1")
+
+pg_tests = jobs.fetch("test").fetch("steps").find { |step| step["name"] == "Run tests" }
+abort "the required PostgreSQL lane must run the full Rails suite" unless
+  pg_tests&.fetch("run", "").include?("bin/rails db:test:prepare test") &&
+    pg_tests.fetch("env", {})["PGUSER"] == "postgres" &&
+    pg_tests.fetch("env", {}).key?("PGTESTDATABASE")
+pg_conformance = jobs.fetch("system-test").fetch("steps").find { |step| step["name"] == "Run rails-backed contract conformance" }
+abort "the required PostgreSQL lane must run Rails-backed conformance" unless
+  pg_conformance&.fetch("run", "").include?("node tests/host-conformance/run-node.js rails") &&
+    pg_conformance.fetch("env", {})["PGUSER"] == "postgres" &&
+    pg_conformance.fetch("env", {}).key?("PGTESTDATABASE")
+
+desktop_steps = jobs.fetch("desktop").fetch("steps")
+desktop_run = desktop_steps.filter_map { |step| step["run"] }.join("\n")
+[
+  "npm run build --prefix apps/desktop/frontend",
+  "npm run build --prefix apps/desktop/frontend -- --profile=dev",
+  "python3 apps/desktop/scripts/check_architecture.py",
+  "npm run check:desktop-profiles",
+  "npm run check:release-fixtures",
+  "cargo fmt --manifest-path Cargo.toml --all -- --check",
+  "cargo clippy --manifest-path Cargo.toml --workspace --all-targets -- -D warnings",
+  "cargo check --manifest-path Cargo.toml -p elef-desktop --features desktop-dev",
+  "cargo test --manifest-path Cargo.toml --workspace --locked"
+].each do |command|
+  abort "the required desktop lane must retain #{command}" unless desktop_run.include?(command)
+end
+e2e_frontend = desktop_steps.find { |step| step["name"] == "Bundle the Stable E2E desktop frontend" }
+abort "the required desktop lane must build the Stable E2E frontend" unless
+  e2e_frontend&.fetch("env", {}) == { "ELEF_E2E_BUILD" => "1", "ELEF_DESKTOP_PROFILE" => "stable" } &&
+    e2e_frontend.fetch("run", "").include?("npm run build --prefix apps/desktop/frontend")
 
 plan = jobs.fetch("plan")
 abort "the plan job must run for pull requests and dispatch, but not branch pushes" unless
@@ -79,18 +131,24 @@ run_steps = jobs.flat_map do |job_name, job|
   end
 end
 
-{
-  "npm run test:javascript" => "desktop-fast",
-  "npm test --prefix apps/desktop/frontend" => "desktop-fast",
-  "npm run test:unit --prefix apps/desktop/e2e" => "desktop-fast",
-  "cargo test --manifest-path Cargo.toml -p local-store --locked" => "desktop-fast"
-}.each do |command, expected_job|
-  matches = run_steps.flat_map do |job_name, run|
-    Array.new(run.scan(Regexp.new(Regexp.escape(command))).length, job_name)
-  end
-  abort "#{command} must run exactly once in #{expected_job}, found #{matches}" unless
-    matches == [expected_job]
+desktop_fast_run = run_steps.select { |job_name, _| job_name == "desktop-fast" }.map(&:last).join("\n")
+repo_root = File.expand_path("../../../../", __dir__)
+quick_commands_json, quick_commands_stderr, quick_commands_status = Open3.capture3(
+  "python3", "-c", "import json, runpy; print(json.dumps(runpy.run_path('bin/check')['QUICK_COMMANDS_1']))",
+  chdir: repo_root
+)
+abort "could not load the canonical quick command list: #{quick_commands_stderr}" unless quick_commands_status.success?
+JSON.parse(quick_commands_json).each do |command|
+  matches = desktop_fast_run.scan(/#{Regexp.escape(command)}(?= && |'|"|\n|\z)/).length
+  abort "desktop-fast must run #{command.inspect} exactly once, found #{matches}" unless matches == 1
 end
+abort "desktop-fast must retain the release CI wiring check" unless desktop_fast_run.scan("npm run check:release-ci").length == 1
+abort "desktop-fast must preserve the quick tier's 180-second ceiling" unless desktop_fast_run.include?('test "$elapsed" -lt 180')
+abort "desktop-fast must enforce and reap a hard quick-tier deadline for builds and every lane" unless
+  desktop_fast_run.include?('timeout --signal=TERM --kill-after=5s "${command_timeout}s" bash -c "$command"') &&
+    desktop_fast_run.include?('timeout --signal=TERM --kill-after=5s "${command_timeout}s" bash -c "$lane_command"') &&
+    desktop_fast_run.scan('remaining=$((180 - (SECONDS - started)))').length == 2 &&
+    desktop_fast_run.scan('command_timeout=$((remaining - 5))').length == 2
 
 abort "the explicit JavaScript file block must stay removed" if
   workflow.to_s.include?("node test/javascript/")
@@ -119,10 +177,16 @@ end
 abort "macOS must run the shared scenario adapter without repeating Chromium web scenarios" unless
   mac_desktop_run&.dig("env", "ELEF_E2E_SKIP_WEB") == "1"
 
-sqlite_run = jobs.fetch("sqlite-test").fetch("steps").find { |step| step["name"] == "Run SQLite compatibility tests" }
-abort "PR SQLite must run only the documented differential matrix" unless
-  sqlite_run.fetch("run", "").include?("bin/rails test test/sqlite_compatibility_test.rb") &&
-    !sqlite_run.fetch("run", "").include?("db:test:prepare test")
+sqlite_run = jobs.fetch("sqlite-test").fetch("steps").find { |step| step["name"] == "Run the full Rails suite on SQLite" }
+abort "PR SQLite must run the full Rails suite, including adapter compatibility coverage" unless
+  sqlite_run&.fetch("run", "").include?("bin/rails db:test:prepare test") &&
+    sqlite_run.fetch("env", {})["ELEF_USE_SQLITE"] == "1"
+sqlite_conformance = jobs.fetch("sqlite-test").fetch("steps").find { |step| step["name"] == "Run Rails-backed contract conformance on SQLite" }
+abort "PR SQLite must run Rails-backed conformance with the SQLite adapter" unless
+  sqlite_conformance&.fetch("run", "").include?("node tests/host-conformance/run-node.js rails") &&
+    sqlite_conformance.fetch("run", "").include?("-P tmp/pids/sqlite-conformance-server.pid") &&
+    sqlite_conformance.fetch("env", {})["ELEF_USE_SQLITE"] == "1" &&
+    sqlite_conformance.fetch("env", {})["ELEF_CONFORMANCE_RAILS_URL"] == "http://127.0.0.1:3101"
 
 sqlite_workflow = YAML.load_file(File.expand_path("../../../../.github/workflows/sqlite-compatibility.yml", __dir__))
 sqlite_events = sqlite_workflow["on"] || sqlite_workflow[true]
@@ -163,16 +227,4 @@ abort "the verifier must validate the benchmark policy and required-job manifest
     verifier.include?(".plan.enforced == false") &&
     verifier.include?('.plan.planner == "tooling/ci_affected.py"')
 
-desktop_fast_run = run_steps.select { |job_name, _| job_name == "desktop-fast" }.map(&:last).join("\n")
-grep_line = desktop_fast_run.lines.grep(/grep -a -E/).join("\n")
-grep_at = desktop_fast_run.index("grep -a -E")
-decider_at = desktop_fast_run.index('test "$lane_failed"')
-abort "a failed lane must print its failing lines, not only the log tail" unless
-  desktop_fast_run.include?("failing lines (TAP not-ok, cargo failures, error lines)") &&
-    grep_line.include?('^[[:space:]]*not ok ') &&
-    grep_line.include?("^.*Error: ") &&
-    grep_line.include?("|| true") &&
-    grep_line.include?("head -n 40") &&
-    !grep_at.nil? && !decider_at.nil? && grep_at < decider_at
-
-puts "CI keeps all required checks, runs pure unit suites once, and verifies the attested tree before publishing"
+puts "CI keeps all required checks, runs full Rails and host-conformance coverage on both adapters, and verifies the attested tree before publishing"

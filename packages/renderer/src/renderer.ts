@@ -1,6 +1,6 @@
 /// <reference path="./types/markdown-it.d.ts" />
 /// <reference path="./types/highlightjs-common.d.ts" />
-import MarkdownIt from "markdown-it"
+import MarkdownIt, { type MarkdownItInstance } from "markdown-it"
 import hljs from "highlight.js/lib/common"
 import katex from "katex"
 import {
@@ -27,6 +27,7 @@ import type {
   MapRegion,
   MarginSettings,
   ParsedBlock,
+  EditorStructure,
   ResolvedDocument,
   SourcePosition,
   SourceRange
@@ -111,13 +112,21 @@ export interface RenderPreviewInput {
   readonly allowRemoteMedia?: boolean
   readonly style?: PreviewStyleOverrides
   readonly marginSettings?: Partial<MarginSettings>
+  readonly firstSlideOnly?: boolean
 }
+
+const MAX_RENDER_BYTES = 50 * 1024 * 1024
 
 export interface RenderPreviewOutput {
   readonly html: string
   readonly warnings: string[]
   readonly editor_map: EditorMap
   readonly style: EditorStyle
+}
+
+export interface RenderPreviewOptions {
+  readonly chrome?: RendererChrome
+  readonly structure?: EditorStructure
 }
 
 // Client-flavored aliases (packages/client re-exports these names for card
@@ -198,14 +207,15 @@ function asRenderEnv(env: unknown): RenderEnv {
 
 const SAFE_LINK = /^(?:https?:|mailto:|tel:|#|\/|\.\.?\/|[^:]*$)/i
 
-const markdown = new MarkdownIt({
+let markdown: MarkdownItInstance
+markdown = new MarkdownIt({
   html: false,
   linkify: true,
   breaks: false,
   typographer: false,
   highlight(code, language) {
     if (language?.trim().toLowerCase() === "mermaid") {
-      return `<pre class="mermaid">${MarkdownIt().utils.escapeHtml(code)}</pre>`
+      return `<pre class="mermaid">${markdown.utils.escapeHtml(code)}</pre>`
     }
     if (language && hljs.getLanguage(language)) {
       try {
@@ -549,7 +559,7 @@ export function collectProjectedMediaReferences(source = ""): string[] {
 
 export function renderMarkdownBlock(source = "", options: MarkdownBlockOptions = {}): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
   const projection = projectMarkdownComments(source)
   return renderProjectedMarkdown(projection.text, options, commentSplicedPythonFenceGuard(projection, options))
 }
@@ -608,7 +618,7 @@ function renderAlreadyProjectedMarkdownBlock(source: string, options: MarkdownBl
 
 export function renderProjectedMarkdownBlock(source: string, options: MarkdownBlockOptions = {}): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
   return renderAlreadyProjectedMarkdownBlock(source, options)
 }
 
@@ -631,7 +641,7 @@ function renderProjectedMarkdown(
 
 export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
   const projection = projectMarkdownComments(source)
   const projectedOptions: MarkdownBlockOptions = {
     ...env,
@@ -642,7 +652,7 @@ export function renderArtBlock(source: string, env: MarkdownBlockOptions = {}, h
 
 export function renderProjectedArtBlock(source: string, env: MarkdownBlockOptions = {}, hostMode = "flowing"): string {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to render.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to render.")
   return renderArtBlockWithRenderer(source, env, hostMode, renderAlreadyProjectedMarkdownBlock)
 }
 
@@ -698,15 +708,18 @@ export function renderPreviewCore({
   mediaMap = {},
   allowRemoteMedia = false,
   style: styleOverrides = {},
-  marginSettings: marginOverrides = {}
-}: RenderPreviewInput = {}, { chrome = bareChrome }: { chrome?: RendererChrome } = {}): RenderPreviewOutput {
+  marginSettings: marginOverrides = {},
+  firstSlideOnly = false
+}: RenderPreviewInput = {}, { chrome = bareChrome, structure: suppliedStructure }: RenderPreviewOptions = {}): RenderPreviewOutput {
   if (typeof source !== "string") throw typedError("invalid_input", "Markdown source must be text.")
-  if (source.length > 50 * 1024 * 1024) throw typedError("too_large", "This Work is too large to preview.")
+  if (exceedsUtf8ByteLimit(source, MAX_RENDER_BYTES)) throw typedError("too_large", "This Work is too large to preview.")
   const mode = kind === "document" ? "document" : "presentation"
   const sourceName = String(title || "Untitled")
   const projection = projectMarkdownComments(source)
   const sourceContext = projectedSourceContext(projection)
-  const structure = buildEditorStructure(source, { sourceName, mode }, projection)
+  const structure = suppliedStructure?.editorMap.source_length === source.length && suppliedStructure.editorMap.mode === mode
+    ? suppliedStructure
+    : buildEditorStructure(source, { sourceName, mode }, projection)
   const map = structure.editorMap
   const slides: RenderSlide[] = structure.slides.map(({ map: slideMap, art_diagnostics: structureDiagnostics, ...metadata }) => {
     // Rendered slides carry the map diagnostics (absolute ranges); the
@@ -738,7 +751,7 @@ export function renderPreviewCore({
 
   const html = mode === "document"
     ? renderDocument(source, slides[0], style, env, chrome, sourceContext)
-    : renderPresentation(source, slides, style, marginSettings, env, chrome, sourceContext)
+    : renderPresentation(source, firstSlideOnly ? slides.slice(0, 1) : slides, style, marginSettings, env, chrome, sourceContext)
   return { html, warnings, editor_map: map, style }
 }
 
@@ -756,13 +769,14 @@ function renderDocument(
   const regions = new Map<string, MapRegion>(slide.editable_regions.map((region): [string, MapRegion] => [region.block_id, region]))
   const blocks: string[] = []
   let emptyIndex = 0
+  let mappedIndex = 0
   const appendEmpty = (mapped: MapBlock): void => {
     const region = regions.get(mapped.id)
     if (!region?.editable) return
     blocks.push(chrome.emptyDocumentBlock({ mapped }))
   }
   for (const block of slide.parsed_blocks) {
-    const mapped = mappedBlocks.shift()
+    const mapped = mappedBlocks[mappedIndex++]
     let empty = emptyBlocks[emptyIndex]
     while (empty && empty.range.start <= (mapped?.range.start ?? Number.POSITIVE_INFINITY)) {
       appendEmpty(empty)
@@ -853,8 +867,10 @@ function renderPresentation(
     // so they never shift parsed alignment.
     const mappedBlocks = slide.blocks.filter(block => !block.empty_placeholder)
     const emptyBlocks = slide.blocks.filter(block => block.empty_placeholder)
+    const mappedIndexes = new Map(slide.blocks.map((block, blockIndex) => [block.id, blockIndex]))
     const regions = new Map<string, MapRegion>(slide.editable_regions.map((region): [string, MapRegion] => [region.block_id, region]))
     const blocks = slide.parsed_blocks
+    const parsedIndexes = new Map(blocks.map((block, blockIndex) => [block, blockIndex]))
     let emptyIndex = 0
     const flushEmptyBefore = (boundary: number): string => {
       let markup = ""
@@ -891,7 +907,7 @@ function renderPresentation(
         : rendered
       // Controls address the full mapped list (placeholders included):
       // the client resolves blocks from the same map.
-      const mappedIndex = mapped ? slide.blocks.indexOf(mapped) : blockIndex
+      const mappedIndex = mapped ? (mappedIndexes.get(mapped.id) ?? blockIndex) : blockIndex
       const controls = valid ? chrome.presentationBlockControls({ slideIndex: index, blockIndex: mappedIndex, blockCount: slide.blocks.length, position: block.position }) : ""
       const blockMarkup = chrome.slideBlock({ className, attributes, content, controls, revealEvent: block.reveal_event })
       const markup = wrapInArtRegion
@@ -928,7 +944,7 @@ function renderPresentation(
       ? `<div class="slide-regions">${slide.regions.map(region => {
         const regionArtHost = region.some(block => block.art)
         const hostAttribute = regionArtHost ? ` data-art-host="fixed" data-art-overfull="false"` : ""
-        const regionBlocks = renderPlacedBlocks(region, block => blocks.indexOf(block), { artHost: regionArtHost })
+        const regionBlocks = renderPlacedBlocks(region, block => parsedIndexes.get(block) ?? 0, { artHost: regionArtHost })
         return `<div class="slide-region"${hostAttribute}>${regionBlocks}</div>`
       }).join("")}</div>`
       : renderPlacedBlocks(contentBlocks, (_block, localIndex) => localIndex + contentOffset, {
@@ -988,20 +1004,27 @@ function resolveAssetSource(source: string, env: RenderEnv): ResolvedAsset | nul
   if (digest) {
     const hash = digest[1]
     if (!hash) return null
-    return base ? { src: `${base}/${hash.toLowerCase()}` } : null
+    return base ? { src: appendMediaPath(base, [hash.toLowerCase()]) } : null
   }
   if (source.startsWith("images/")) {
     if (source.includes("\\") || /[\u0000-\u001f\u007f]/.test(source)) return null
     const components = source.split("/")
     if (components[0] !== "images" || components.length < 2 || components.some((component) => !component || component === "." || component === "..")) return null
     return base
-      ? { src: `${base}/path/${components.map(encodeURIComponent).join("/")}` }
+      ? { src: appendMediaPath(base, ["path", ...components]) }
       : env.allowRemoteMedia ? { src: source } : null
   }
   if (env.allowRemoteMedia && /^https?:\/\//i.test(source)) return { src: source }
   if (env.allowRemoteMedia && SAFE_LINK.test(source)) return { src: source }
   if (env.allowRemoteMedia && !base && SAFE_LINK.test(source) && !/^[a-z][a-z0-9+.-]*:/i.test(source)) return { src: source }
   return null
+}
+
+function appendMediaPath(base: string, components: readonly string[]): string {
+  const suffixIndex = base.search(/[?#]/)
+  const path = suffixIndex < 0 ? base : base.slice(0, suffixIndex)
+  const suffix = suffixIndex < 0 ? "" : base.slice(suffixIndex)
+  return `${path.replace(/\/+$/, "")}/${components.map(encodeURIComponent).join("/")}${suffix}`
 }
 
 function renderMath(expression: string, display: boolean, openDelimiter: string, closeDelimiter: string, chrome: RendererChrome = bareChrome, sourceExpression: string = expression): string {
@@ -1054,6 +1077,27 @@ function escapeHtml(value: unknown): string {
 
 function escapeAttribute(value: unknown): string {
   return escapeHtml(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;")
+}
+
+function exceedsUtf8ByteLimit(source: string, limit: number): boolean {
+  if (source.length > limit) return true
+
+  let bytes = 0
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index)
+    if (code <= 0x7f) bytes += 1
+    else if (code <= 0x7ff) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < source.length) {
+      const next = source.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        index += 1
+      } else bytes += 3
+    } else bytes += 3
+
+    if (bytes > limit) return true
+  }
+  return false
 }
 
 function typedError(code: string, message: string): Error & { code: string; retryable: boolean } {

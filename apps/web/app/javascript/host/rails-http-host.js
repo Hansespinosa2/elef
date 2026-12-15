@@ -112,6 +112,7 @@ export async function createRailsHost({ baseUrl, fetchImpl = fetch, csrfToken: p
       title: payload.title,
       kind: payload.kind,
       updatedAt: String(payload.updated_at),
+      previewVersion: payload.preview_version === undefined ? undefined : String(payload.preview_version),
       warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
     };
   }
@@ -158,6 +159,9 @@ export async function createRailsHost({ baseUrl, fetchImpl = fetch, csrfToken: p
   const worksPort = {
     async getWork(workId) {
       return toSnapshot(await request(`/api/host/works/${encodeURIComponent(workId)}`));
+    },
+    async getWorkPreview(workId) {
+      return request(`/api/host/works/${encodeURIComponent(workId)}/preview`);
     },
     async saveWork(workId, text, baseline) {
       try {

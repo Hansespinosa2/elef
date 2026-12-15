@@ -44,6 +44,7 @@ class SqliteCompatibilityTest < ActiveSupport::TestCase
     end
 
     workspace = Workspace.create!(name: "SQLite compatibility", slug: "sqlite-compatibility")
+    Work.authorize_derived_metadata_writer!
     now = connection.quote(Time.current)
     insert_work = lambda do |workspace_id:, kind:, title:|
       connection.execute(<<~SQL)

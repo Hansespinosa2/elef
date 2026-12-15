@@ -19,6 +19,7 @@ function workFolderSummary(overrides = {}) {
 
 function hostWith(calls, { snapshotSource = "# Work\n", list = [workFolderSummary()] } = {}) {
   return createTauriHost({
+    initialStatus: { root: "/lib", library_generation: 3 },
     invoke: async (command, payload) => {
       calls.push([command, payload])
       if (command === "list_work_folders") return list
@@ -55,6 +56,7 @@ test("getWork for an unlisted id falls back to one list instead of opening", asy
 test("rename refreshes the cached summary snapshots join onto", async () => {
   const calls = []
   const host = createTauriHost({
+    initialStatus: { root: "/lib", library_generation: 3, work_folders: [workFolderSummary()] },
     invoke: async (command) => {
       calls.push(command)
       if (command === "list_work_folders") return [workFolderSummary()]
@@ -79,7 +81,7 @@ test("first list serves the boot status without listing IPCs", async () => {
       calls.push(command)
       throw new Error(`unexpected command ${command}`)
     },
-    initialStatus: { root: "/lib", work_folders: [workFolderSummary()] },
+    initialStatus: { root: "/lib", library_generation: 3, work_folders: [workFolderSummary()] },
   })
   assert.deepEqual(await host.library.listWorkspaces(), [{ id: "local", name: "/lib" }])
   const works = await host.library.listWorks()
@@ -105,6 +107,7 @@ test("noted work folders serve the next list once", async () => {
 test("mutations drop the noted work folders", async () => {
   const calls = []
   const host = createTauriHost({
+    initialStatus: { root: "/lib", library_generation: 3 },
     invoke: async (command) => {
       calls.push(command)
       if (command === "list_work_folders") return [workFolderSummary()]
@@ -122,6 +125,7 @@ test("mutations drop the noted work folders", async () => {
 test("save drops the noted work folders so the next list sees the new mtime", async () => {
   const calls = []
   const host = createTauriHost({
+    initialStatus: { root: "/lib", library_generation: 3 },
     invoke: async (command) => {
       calls.push(command)
       if (command === "list_work_folders") return [workFolderSummary({ modified_ms: 2_000 })]
@@ -138,22 +142,103 @@ test("save drops the noted work folders so the next list sees the new mtime", as
   assert.deepEqual(calls, ["save_source", "list_work_folders"])
 })
 
+test("save preserves an oversized external conflict without reading its source", async () => {
+  const calls = []
+  const diskHash = "b".repeat(64)
+  const host = createTauriHost({
+    initialStatus: { root: "/lib", library_generation: 3 },
+    invoke: async (command) => {
+      calls.push(command)
+      if (command === "list_work_folders") return [workFolderSummary()]
+      if (command === "save_source") {
+        throw {
+          code: "conflict",
+          details: {
+            disk_hash: diskHash,
+            current: { source: null, source_file: "document.md" },
+          },
+        }
+      }
+      throw new Error(`unexpected command ${command}`)
+    },
+  })
+  await host.library.listWorks()
+
+  const result = await host.works.saveWork(MANIFESTLESS_ID, "local draft", { revision: "h1" })
+
+  assert.equal(result.kind, "conflict")
+  assert.equal(result.current.text, "")
+  assert.equal(result.current.textAvailable, false)
+  assert.equal(result.current.source_file, "document.md")
+  assert.deepEqual(result.current.baseline, { revision: diskHash })
+  assert.deepEqual(calls, ["list_work_folders", "save_source"])
+})
+
 test("root change invalidates the cached workspace", async () => {
   const calls = []
   let root = "/one"
   const host = createTauriHost({
     invoke: async (command) => {
       calls.push(command)
-      if (command === "get_library_status") return { root, work_folders: [] }
+      if (command === "get_library_status") return { root, library_generation: root === "/one" ? 1 : 2, work_folders: [] }
       throw new Error(`unexpected command ${command}`)
     },
   })
   assert.deepEqual(await host.library.listWorkspaces(), [{ id: "local", name: "/one" }])
   assert.deepEqual(await host.library.listWorkspaces(), [{ id: "local", name: "/one" }])
   root = "/two"
-  host.noteRootChanged()
+  host.noteRootChanged(2)
   assert.deepEqual(await host.library.listWorkspaces(), [{ id: "local", name: "/two" }])
   assert.deepEqual(calls, ["get_library_status", "get_library_status"])
+})
+
+test("root changes evict summaries before reusing a work id", async () => {
+  const calls = []
+  let listName = "First library work"
+  const host = createTauriHost({
+    initialStatus: { root: "/one", library_generation: 1 },
+    invoke: async (command) => {
+      calls.push(command)
+      if (command === "list_work_folders") return [workFolderSummary({ name: listName })]
+      if (command === "read_source_snapshot") return { source: "# Current\n", content_hash: "h1" }
+      throw new Error(`unexpected command ${command}`)
+    },
+  })
+  assert.equal((await host.library.listWorks())[0].title, "First library work")
+
+  host.noteRootChanging()
+  listName = "Second library work"
+  host.noteRootChanged(2)
+
+  assert.equal((await host.library.listWorks())[0].title, "Second library work")
+  assert.equal((await host.works.getWork(MANIFESTLESS_ID)).title, "Second library work")
+  assert.deepEqual(calls, ["list_work_folders", "list_work_folders", "read_source_snapshot"])
+})
+
+test("a save finishing during root selection does not rename a work in the new library", async () => {
+  const calls = []
+  let host
+  host = createTauriHost({
+    initialStatus: { root: "/one", library_generation: 1 },
+    invoke: async (command) => {
+      calls.push(command)
+      if (command === "list_work_folders") return [workFolderSummary({ name: "Before" })]
+      if (command === "save_source") {
+        host.noteRootChanging()
+        return { content_hash: "h2" }
+      }
+      if (command === "rename_work_folder") return workFolderSummary({ name: "After" })
+      throw new Error(`unexpected command ${command}`)
+    },
+  })
+  await host.library.listWorks()
+  const pendingSave = host.works.saveWork(MANIFESTLESS_ID, "# After\n", { revision: "h1" })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ["list_work_folders", "save_source"])
+
+  host.noteRootChanged(2)
+  assert.deepEqual(await pendingSave, { kind: "saved", baseline: { revision: "h2" } })
+  assert.deepEqual(calls, ["list_work_folders", "save_source"])
 })
 
 test("delete evicts the cached summary", async () => {
@@ -180,6 +265,7 @@ test("delete evicts the cached summary", async () => {
 test("addMedia sends Uint8Array with percent-encoded filename, importElef skips conflict resolution on name_collision, and summary derives kind from source_file", async () => {
   const calls = []
   const host = createTauriHost({
+    initialStatus: { root: "/lib", library_generation: 3 },
     invoke: async (command, args, options) => {
       calls.push([command, args, options])
       if (command === "upload_asset") {
@@ -206,6 +292,7 @@ test("addMedia sends Uint8Array with percent-encoded filename, importElef skips 
   assert.equal(calls[0][0], "upload_asset")
   assert.ok(calls[0][1] instanceof Uint8Array)
   assert.equal(calls[0][2].headers["x-elef-filename"], encodeURIComponent("café.png"))
+  assert.equal(calls[0][2].headers["x-elef-library-generation"], "3")
 
   const imported = await host.transfer.importElef(new Uint8Array([1, 2]))
   assert.equal(calls.filter(([cmd]) => cmd === "resolve_import_conflict").length, 0)

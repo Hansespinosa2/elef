@@ -224,7 +224,7 @@ function isWithinMediaBase(value: string, mediaBaseUrl: string): boolean {
       media.port === base.port &&
       media.username === "" &&
       media.password === "" &&
-      media.search === "" &&
+      media.search === base.search &&
       media.hash === "" &&
       basePath !== "" &&
       media.pathname.startsWith(`${basePath}/`)

@@ -1,6 +1,6 @@
 import { reportDiagnosticsExport } from "./diagnostics_export.js"
 import { canOpenPalette, desktopMenuKeyAction } from "./desktop_menu_keys.js"
-import { createWorkOpenFlow, prepareWorkOpen } from "./work_open_flow.js"
+import { createWorkOpenFlow, prepareWorkOpen, type WorkOpenGuard } from "./work_open_flow.js"
 import { measurePaintedAction } from "./performance_measurement.js"
 import { createRequestGuard } from "./request_identity.js"
 import { createInertBlocker } from "../input_blocker.js"
@@ -104,6 +104,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       kind: activeWorkFolder?.source_file === "document.md" ? "document" : "presentation",
       title: document.querySelector<HTMLInputElement>("#desktop-editor-title")?.value.trim() || activeWorkFolder?.name || "Untitled",
       workId: activeWorkFolder?.id || "",
+      libraryGeneration: activeWorkFolder?.library_generation,
       mediaBaseUrl: activeWorkFolder ? mediaUrlsForWorkFolder(activeWorkFolder).assetBaseUrl : "",
       documentNodes: await previewDocumentNodes(source)
     })
@@ -215,6 +216,12 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     ? documentGraphRuntime.createCache(async () => documentGraphRuntime.build(await fileLibrary.readDocumentGraph()))
     : null
   let libraryStatusLoaded = false
+  let rootSwitchPending = false
+  let mediaUploadSession = 0
+  const nextMediaUploadUrl = (url: string): string => {
+    mediaUploadSession += 1
+    return `${url}${url.includes("?") ? "&" : "?"}session=${mediaUploadSession}`
+  }
   let processingOpenedFiles = false
   let openFilesRequested = false
   let openFilesWaitingForSave = false
@@ -697,17 +704,52 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
   }
 
   async function chooseLibrary(): Promise<void> {
-    if (hasUnsavedChanges() && !(await flushSave())) return
-    clearNotice()
-    setStatus("Choose a folder for your library…")
+    if (rootSwitchPending) return
+    rootSwitchPending = true
+    const unblockEditor = blockEditorInput()
+    let rootChangeNotified = false
+    let rootChangeCommitted = false
+    const disableMediaUploads = () => {
+      mediaUploadSession += 1
+      elements.editorForm.dataset.mediaUploadUrlValue = ""
+      elements.editorForm.dataset.mediaEnabledValue = "false"
+    }
+    const restoreMediaUploads = () => {
+      if (!activeWorkFolder) {
+        disableMediaUploads()
+        return
+      }
+      const mediaUrls = mediaUrlsForWorkFolder(activeWorkFolder)
+      elements.editorForm.dataset.previewUrlValue = mediaUrls.previewUrl
+      elements.editorForm.dataset.mediaEnabledValue = "true"
+      elements.editorForm.dataset.mediaWorkKindValue = activeWorkFolder.source_file === "document.md" ? "document" : "presentation"
+      elements.editorForm.dataset.mediaUploadUrlValue = nextMediaUploadUrl(mediaUrls.uploadUrl)
+      elements.editorForm.dataset.mediaAssetBaseUrlValue = mediaUrls.assetBaseUrl
+    }
+    disableMediaUploads()
     try {
+      // Invalidate queued opens and let a currently preparing open reach its
+      // cancellation checks before saving or changing the native root.
+      await openWorkFlow.invalidate()
+      disableMediaUploads()
+      if (hasUnsavedChanges() && !(await flushSave())) return
+      clearNotice()
+      libraryHost?.noteRootChanging()
+      rootChangeNotified = true
+      setStatus("Choose a folder for your library…")
       const selected = await fileLibrary.chooseLibraryRoot()
       if (!selected) {
         setStatus("Library selection cancelled")
         return
       }
+      closeSession()
+      setActiveWorkFolder(null)
+      delete elements.editorForm.dataset.loadedWorkId
+      elements.editorForm.dataset.mediaUploadUrlValue = ""
+      elements.editorForm.dataset.mediaEnabledValue = "false"
       library = selected
-      libraryHost?.noteRootChanged()
+      libraryHost?.noteRootChanged(selected.library_generation)
+      rootChangeCommitted = true
       await loadDesktopAuthoringRegistry()
       documentGraphCache?.invalidate()
       libraryConfig = selected.config || libraryConfig
@@ -719,6 +761,11 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       if (await fileLibrary.pendingOpenedElefCount()) void processOpenedFiles()
     } catch (error) {
       showError(error)
+    } finally {
+      if (!rootChangeCommitted && rootChangeNotified) libraryHost?.noteRootChangeCancelled()
+      if (!rootChangeCommitted) restoreMediaUploads()
+      rootSwitchPending = false
+      unblockEditor()
     }
   }
 
@@ -786,9 +833,11 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     ]
   }
 
-  const openWork = createWorkOpenFlow(openWorkNow)
+  const openWorkFlow = createWorkOpenFlow(openWorkNow)
+  const openWork = (id: string): Promise<unknown> =>
+    rootSwitchPending ? Promise.resolve(false) : openWorkFlow(id)
 
-  async function openWorkNow(id: string): Promise<boolean> {
+  async function openWorkNow(id: string, isCurrent: WorkOpenGuard = () => true): Promise<boolean> {
     // Hide the library before the first await: pending card-preview idle
     // callbacks would otherwise spend fetches and main-thread renders
     // through the whole open. Every early exit below restores visibility;
@@ -800,10 +849,18 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     const restoreLibrary = () => { elements.library.hidden = libraryWasHidden }
     let unblockEditorTransition: (() => void) | null = null
     try {
-      if (document.body.classList.contains("presenting-work")) await exitPresentation()
+      if (!isCurrent()) { restoreLibrary(); return false }
+      if (document.body.classList.contains("presenting-work")) {
+        await exitPresentation()
+        if (!isCurrent()) { restoreLibrary(); return false }
+      }
       elements.editorForm.previewController?.finishEditing?.()
       await Promise.resolve()
-      if (activeWorkFolder && hasUnsavedChanges() && !(await flushSave())) { restoreLibrary(); return false }
+      if (!isCurrent()) { restoreLibrary(); return false }
+      if (activeWorkFolder && hasUnsavedChanges()) {
+        const saved = await flushSave()
+        if (!isCurrent() || !saved) { restoreLibrary(); return false }
+      }
       delete elements.editorForm.dataset.loadedWorkId
       let transition: { work: WorkFolder; prepared: unknown; revision: unknown } | null
       do {
@@ -829,6 +886,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
             return { documentTitles }
           })
         })
+        if (!isCurrent()) { restoreLibrary(); return false }
       } while (transition && (hasUnsavedChanges() || (saveFlow?.revision ?? 0) !== transition.revision))
       if (!transition) {
         if (activeWorkFolder) elements.editorForm.dataset.loadedWorkId = activeWorkFolder.id
@@ -842,7 +900,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       // active. Block input and perform one final flush before disposing its
       // session or installing the next work.
       unblockEditorTransition = blockEditorInput()
-      if (!(await flushSave())) {
+      const saved = await flushSave()
+      if (!isCurrent() || !saved) {
         if (activeWorkFolder) elements.editorForm.dataset.loadedWorkId = activeWorkFolder.id
         restoreLibrary()
         return false
@@ -858,7 +917,8 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         setWorkTitle: name => { elements.workTitle.textContent = name },
         setBreadcrumb: name => { shellElement<HTMLElement>("#breadcrumb-current").textContent = name },
         setTitleInput: name => { elements.titleInput.value = name }
-      })
+      }, work.library_generation)
+      if (!isCurrent()) { restoreLibrary(); return false }
       if (work.id !== id) {
         workFolders = workFolders.map(item => item.id === id ? { ...item, id: work.id } : item)
         documentGraphCache?.invalidate()
@@ -915,7 +975,7 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       elements.editorForm.dataset.previewUrlValue = mediaUrls.previewUrl
       elements.editorForm.dataset.mediaEnabledValue = "true"
       elements.editorForm.dataset.mediaWorkKindValue = work.source_file === "document.md" ? "document" : "presentation"
-      elements.editorForm.dataset.mediaUploadUrlValue = mediaUrls.uploadUrl
+      elements.editorForm.dataset.mediaUploadUrlValue = nextMediaUploadUrl(mediaUrls.uploadUrl)
       elements.editorForm.dataset.mediaAssetBaseUrlValue = mediaUrls.assetBaseUrl
       if (desktopFeatures.documentLinks) elements.editorField.dataset.documentLinkPaletteTitlesValue = JSON.stringify(documentTitles)
       const visualButton = document.querySelector("#visual-mode") as HTMLButtonElement | null
@@ -966,7 +1026,10 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
 
   async function renameWork(workFolder: WorkFolder, name: string): Promise<WorkFolder> {
     if (typeof name !== "string" || name.trim() === workFolder.name) return workFolder
-    const renamed = await fileLibrary.renameWorkFolder(workFolder.id, name.trim())
+    if (!Number.isSafeInteger(workFolder.library_generation)) {
+      throw new Error("Reopen this Work before renaming it.")
+    }
+    const renamed = await fileLibrary.renameWorkFolder(workFolder.id, name.trim(), workFolder.library_generation as number)
     if (activeWorkFolder && activeWorkFolder.id === workFolder.id) Object.assign(activeWorkFolder, renamed)
     workFolders = workFolders.map(item => item.id === workFolder.id ? { ...item, ...renamed } : item)
     await shell?.refresh()
@@ -1093,10 +1156,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
 
   function showConflict(conflict: SessionSaveConflict): void {
     const dialog = elements.editorForm.querySelector("#conflict-dialog") as HTMLDialogElement
+    const diskSourceAvailable = conflict.diskSourceAvailable !== false
     presentConflictDialog(dialog, {
-      message: "The source file changed outside Elef. Choose which version to keep, or edit a merge.",
+      message: diskSourceAvailable
+        ? "The source file changed outside Elef. Choose which version to keep, or edit a merge."
+        : "The external source is too large to load. Your draft is preserved; keeping your edits will replace the external file.",
       localSource: conflict.localSource,
       diskSource: conflict.diskSource,
+      diskSourceAvailable,
       ...(conflict.diskSourceFile === undefined ? {} : { diskSourceFile: conflict.diskSourceFile }),
       mergeSource: currentSource()
     })
@@ -1146,9 +1213,14 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
     const status = shellElement<HTMLElement>("#export-pptx-status")
     try {
       status.textContent = "Preparing PowerPoint…"
+      const libraryGeneration = activeWorkFolder.library_generation
+      if (typeof libraryGeneration !== "number" || !Number.isSafeInteger(libraryGeneration) || libraryGeneration < 0) {
+        throw new Error("Reopen this Work before exporting it.")
+      }
       const saved = await fileLibrary.exportPptx(activeWorkFolder.id, {
         title: elements.titleInput.value.trim() || activeWorkFolder.name,
-        source: currentSource()
+        source: currentSource(),
+        libraryGeneration,
       })
       if (saved) {
         status.textContent = "PowerPoint exported."
@@ -1183,6 +1255,10 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         return
       }
       showError(error)
+    } finally {
+      // OS-opened archives stay queued while the import gate is held. Resume
+      // draining after the menu import succeeds, is canceled, or fails.
+      void processOpenedFiles()
     }
   }
 
@@ -1211,6 +1287,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
       if (resolved) void processOpenedFiles()
     } catch (error) {
       showError(error)
+      // Native resolution restores the pending archive if it could not be
+      // committed. Keep the retry and discard actions available.
+      if (!elements.importConflictDialog.open) elements.importConflictDialog.showModal()
     } finally {
       buttons.forEach(button => { button.disabled = false })
     }
@@ -1692,7 +1771,9 @@ export function startFileLibraryApplication(platform: DesktopPlatform): void {
         if (target.url.startsWith("#")) location.hash = target.url
         if (parseLibraryRoute(target.url)?.filter === "documents") void showDocumentGraph()
       },
-      resolveMediaBaseUrl: work => mediaUrlsForWorkFolder(work.id).assetBaseUrl,
+      resolveMediaBaseUrl: work => typeof work.libraryGeneration === "number" && Number.isSafeInteger(work.libraryGeneration)
+        ? mediaUrlsForWorkFolder({ id: work.id, library_generation: work.libraryGeneration }).assetBaseUrl
+        : "",
       presentWork: work => {
         void openWork(work.id).then(opened => {
           if (opened) void startPresentation()

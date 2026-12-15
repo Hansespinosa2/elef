@@ -41,6 +41,7 @@ export interface SaveConflict {
   diskHash: string
   diskSnapshot: string
   diskSource: string
+  diskSourceAvailable: boolean
   diskSourceFile?: string | undefined
   localSource: string
   current: unknown
@@ -202,7 +203,8 @@ export function createSaveFlow({
 
   function handleConflict({ id, details = {} }: { id: string; details?: ConflictDetailsInput }): boolean | undefined {
     if (activeWork?.id !== id) return
-    const diskSource = typeof details.current?.source === "string" ? details.current.source : ""
+    const diskSourceAvailable = typeof details.current?.source === "string"
+    const diskSource = diskSourceAvailable ? details.current!.source as string : ""
     const diskHash = getConflictBaseline(details)
     if (!isValidConflictBaseline(diskHash)) {
       const error = Object.assign(new Error("Elef received an invalid file fingerprint."), {
@@ -215,8 +217,9 @@ export function createSaveFlow({
     activeConflict = {
       id,
       diskHash: diskHash as string,
-      diskSnapshot: getConflictSnapshot(details),
+      diskSnapshot: diskSourceAvailable ? getConflictSnapshot(details) : getSnapshot(),
       diskSource,
+      diskSourceAvailable,
       diskSourceFile: details.current?.source_file || activeWork.source_file,
       localSource: getSource(),
       current: details.current,
@@ -538,7 +541,7 @@ export function createSaveFlow({
   }
 
   async function useDiskVersion(): Promise<boolean> {
-    if (!activeConflict || !activeWork || sourceMutation) return false
+    if (!activeConflict || !activeWork || !activeConflict.diskSourceAvailable || sourceMutation) return false
     materializeEdits()
     const conflict = activeConflict
     const work = activeWork
@@ -575,7 +578,7 @@ export function createSaveFlow({
   }
 
   async function saveMergedVersion(mergedSource: string): Promise<boolean> {
-    if (!activeConflict || !activeWork || sourceMutation) return false
+    if (!activeConflict || !activeWork || !activeConflict.diskSourceAvailable || sourceMutation) return false
     materializeEdits()
     const conflict = activeConflict
     const work = activeWork

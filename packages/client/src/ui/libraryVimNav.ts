@@ -1,4 +1,5 @@
 export const LIBRARY_VIM_NAV_STORAGE_KEY = "elef.library.vimNav";
+export const LIBRARY_VIM_NAV_CHANGE_EVENT = "elef:library-vim-nav-change";
 
 export interface LibraryNavStorage {
   getItem(key: string): string | null;
@@ -34,6 +35,7 @@ export function readLibraryVimNav(storage?: LibraryNavStorage | null): boolean {
 export function writeLibraryVimNav(value: boolean, storage?: LibraryNavStorage | null): void {
   try {
     (storage ?? defaultNavStorage())?.setItem(LIBRARY_VIM_NAV_STORAGE_KEY, value ? "true" : "false");
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(LIBRARY_VIM_NAV_CHANGE_EVENT));
   } catch {
     // Private browsing and blocked storage should not disable navigation.
   }

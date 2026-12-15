@@ -37,11 +37,13 @@ export interface AuthoringRegistryTransport {
     snippets?: readonly SnippetEntry[];
     math_shortcuts?: readonly MathShortcutEntry[];
     hashes?: { snippets?: string | null; math_shortcuts?: string | null } | null;
+    libraryGeneration?: number | null;
   }>;
   writeRegistry(input: {
     registry: AuthoringRegistryName;
     entries: readonly AuthoringEntry[];
     baseHash?: string | null;
+    libraryGeneration?: number | null;
   }): Promise<{ entries?: readonly AuthoringEntry[]; contentHash?: string | null }>;
 }
 
@@ -227,6 +229,7 @@ export async function writeAuthoringRegistry(input: {
   registry: AuthoringRegistryName;
   entries: readonly AuthoringEntry[];
   baseHash?: string | null;
+  libraryGeneration?: number | null;
   writeRegistry: AuthoringRegistryTransport["writeRegistry"];
   updateLocal: (saved: { entries: readonly AuthoringEntry[]; contentHash?: string | null }) => void;
   reloadEditorRegistry: () => Promise<void>;
@@ -235,6 +238,7 @@ export async function writeAuthoringRegistry(input: {
     registry: input.registry,
     entries: input.entries,
     baseHash: input.baseHash ?? null,
+    libraryGeneration: input.libraryGeneration ?? null,
   });
   input.updateLocal({ entries: result.entries || input.entries, contentHash: result.contentHash ?? null });
   await input.reloadEditorRegistry();
@@ -248,6 +252,9 @@ export function authoringFailureMessage(error: { code?: string } | null, registr
   }
   if (error?.code === "invalid_input") {
     return "These settings are invalid. Check the name, trigger, category, aliases, and template.";
+  }
+  if (error?.code === "library_changed") {
+    return "The selected library changed. Close and reopen settings before saving.";
   }
   return "Could not save authoring settings. Check that the settings store is writable.";
 }

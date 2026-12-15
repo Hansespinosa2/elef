@@ -3,7 +3,7 @@
   <div>
     <p class="eyebrow mb-1 text-xs font-extrabold uppercase tracking-[0.12em] text-[#6d4aff]">Saved preview</p>
     <h1 class="mb-0 text-4xl font-bold"><%= @presentation.title %></h1>
-    <p class="mt-2 text-[#6f675c]"><%= pluralize(@presentation.slides.length, "slide") %> rendered from saved Markdown.</p>
+    <p class="mt-2 text-[#6f675c]"><%= pluralize(@presentation.reader_preview_document.slides.length, "slide") %> rendered from saved Markdown.</p>
   </div>
   <div class="show-actions flex flex-wrap items-center gap-3">
     <%= link_to "Edit", edit_presentation_path(@presentation), class: "button inline-flex min-h-10 items-center rounded-full border border-[#ddd5c8] bg-[#fffdf8] px-4 py-2 font-bold no-underline hover:bg-[#f7efe2]" %>
@@ -17,11 +17,14 @@
 <% if @presentation.published_release_status == "stale" %>
   <p class="release-state mb-6 rounded-xl border border-[#e7c56d] bg-[#fff8df] p-3 text-[#765700]" role="status">The published release is stale. Present mode remains pinned to the previous release until you publish again.</p>
 <% end %>
-<% if @presentation.document.warnings.any? %>
+<% if @presentation.reader_preview_limited? %>
+  <p class="mb-6 rounded-xl border border-[#e7c56d] bg-[#fff8df] p-3 text-[#765700]" role="status">This legacy Work exceeds the renderer limit. The preview shows a bounded prefix of the saved Markdown; the original source is unchanged.</p>
+<% end %>
+<% if @presentation.preview_warnings.any? %>
   <section class="presentation-warnings mb-6 rounded-2xl border border-[#e7c56d] bg-[#fff8df] p-4 text-[#765700]" aria-label="Markdown warnings">
     <h2 class="mb-2 text-lg font-bold">Markdown warnings</h2>
     <ul class="list-disc pl-5">
-      <% @presentation.document.warnings.each do |warning| %>
+      <% @presentation.preview_warnings.each do |warning| %>
         <li><%= warning %></li>
       <% end %>
     </ul>

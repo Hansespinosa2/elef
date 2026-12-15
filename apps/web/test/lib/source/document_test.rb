@@ -103,6 +103,82 @@ class SourceDocumentTest < ActiveSupport::TestCase
     assert_equal "modern", Source::Document.typography_from_source("---\r\ntypography: modern\r\n---\r\n# Title")
   end
 
+  test "oversized source fallbacks preserve bare CR line boundaries" do
+    renderer = Source::JavascriptRenderer
+    original_limit = renderer.const_get(:MAX_RENDER_BYTES)
+    renderer.send(:remove_const, :MAX_RENDER_BYTES)
+    renderer.const_set(:MAX_RENDER_BYTES, 16)
+    source = "---\relef_aliases: [\"Older title\"]\r---\r# Current title\r" + ("x" * 80)
+
+    assert_equal({ document_key: nil, aliases: ["Older title"] },
+      Source::Document.portable_document_link_metadata(source))
+    assert_equal "Current title", Source::Document.extract_first_h1(source)
+    updated = Source::Document.replace_first_h1(source, "Renamed title")
+    assert_includes updated, "# Renamed title\r"
+    assert updated.end_with?("x" * 80)
+  ensure
+    renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
+    renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
+  test "source line scanning preserves UTF-8 bytes and mixed line endings" do
+    source = "évidence\r\nα\rfinal\n"
+
+    assert_equal ["évidence\r\n", "α\r", "final\n"], Source::Document.each_source_line(source).to_a
+  end
+
+  test "chunked portable metadata drains the source after the front matter closes" do
+    consumed = []
+    chunks = ["---\nelef_aliases: [\"Alias\"]\n---\n".b, "a" * 32, "tail".b]
+    source = Enumerator.new do |yielder|
+      chunks.each do |chunk|
+        consumed << chunk.bytesize
+        yielder << chunk
+      end
+    end
+
+    assert_equal({ document_key: nil, aliases: ["Alias"] }, Source::Document.portable_document_link_metadata_from_chunks(source))
+    assert_equal chunks.map(&:bytesize), consumed
+  end
+
+  test "chunked portable metadata preserves CRLF and UTF-8 across chunk boundaries" do
+    chunks = ["---\r".b, "\nelef_aliases: [\"Caf".b, "\xc3".b, "\xa9\"]\r".b, "\n---\r\nbody".b]
+
+    assert_equal({ document_key: nil, aliases: ["Café"] },
+      Source::Document.portable_document_link_metadata_from_chunks(chunks))
+  end
+
+  test "chunked portable metadata bounds oversized lines and drains the source" do
+    consumed = []
+    chunks = ["---\n".b, "elef_aliases: [\"".b, "A".b * 32, "\"]\n---\nbody".b]
+    source = Enumerator.new do |yielder|
+      chunks.each do |chunk|
+        consumed << chunk.bytesize
+        yielder << chunk
+      end
+    end
+
+    stub_const(DocumentLinks::Parser, :MAX_STREAMING_LINE_BYTES, 16) do
+      assert_equal({ document_key: nil, aliases: [] },
+        Source::Document.portable_document_link_metadata_from_chunks(source))
+    end
+    assert_equal chunks.map(&:bytesize), consumed
+
+    first_line_chunks = ["x".b * 8, "y".b * 8, "z".b * 8]
+    consumed_first_line = []
+    first_line_source = Enumerator.new do |yielder|
+      first_line_chunks.each do |chunk|
+        consumed_first_line << chunk.bytesize
+        yielder << chunk
+      end
+    end
+    stub_const(DocumentLinks::Parser, :MAX_STREAMING_LINE_BYTES, 16) do
+      assert_equal({ document_key: nil, aliases: [] },
+        Source::Document.portable_document_link_metadata_from_chunks(first_line_source))
+    end
+    assert_equal first_line_chunks.map(&:bytesize), consumed_first_line
+  end
+
   test "style front matter tolerates a byte order mark before the delimiter" do
     assert_equal "dark", Source::Document.theme_from_source("\uFEFF---\ntheme: dark\n---\n# Title")
     assert_equal "modern", Source::Document.typography_from_source("\uFEFF---\ntypography: modern\n---\n# Title")

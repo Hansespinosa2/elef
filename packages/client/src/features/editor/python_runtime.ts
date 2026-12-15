@@ -39,7 +39,12 @@ const ALLOWED_TABLE_TAGS = new Set([
   "BR"
 ])
 
-let executionCache = new Map<string, Promise<PythonExecutionResult>>()
+const MAX_EXECUTION_CACHE_ENTRIES = 128
+const MAX_EXECUTION_CACHE_BYTES = 32 * 1024 * 1024
+const MAX_EXECUTION_CACHE_ENTRY_BYTES = 4 * 1024 * 1024
+type ExecutionCacheEntry = { promise: Promise<PythonExecutionResult>; bytes: number; keyBytes: number }
+let executionCache = new Map<string, ExecutionCacheEntry>()
+let executionCacheBytes = 0
 let customExecutor: PythonExecutor | null = null
 let executionTimeoutMs = PYTHON_EXECUTION_TIMEOUT_MS
 let workerInstance: Worker | null = null
@@ -78,6 +83,17 @@ export function resetPythonWorkerMessageCount(): void {
 
 export function clearPythonExecutionCache(): void {
   executionCache.clear()
+  executionCacheBytes = 0
+}
+
+export function getPythonExecutionCacheStatsForTests(): { entries: number; keyBytes: number; resultBytes: number; totalBytes: number } {
+  let keyBytes = 0
+  let resultBytes = 0
+  for (const entry of executionCache.values()) {
+    keyBytes += entry.keyBytes
+    resultBytes += entry.bytes
+  }
+  return { entries: executionCache.size, keyBytes, resultBytes, totalBytes: executionCacheBytes }
 }
 
 export function setPythonExecutorForTests(executor: PythonExecutor | null): void {
@@ -254,8 +270,17 @@ export function normalizePythonCode(code: string): string {
   return code.replace(/\r\n/g, "\n").trimEnd()
 }
 
-function cacheKeyFor(code: string, theme: PythonThemeConfig): string {
-  return `${normalizePythonCode(code)}\0${theme.darkMode ? "dark" : "light"}\0${theme.surface}\0${theme.accent}`
+async function cacheKeyFor(normalizedCode: string, theme: PythonThemeConfig): Promise<string | null> {
+  const cryptoApi = globalThis.crypto
+  if (!cryptoApi?.subtle || typeof TextEncoder === "undefined") return null
+  let rawDigest: ArrayBuffer
+  try {
+    rawDigest = await cryptoApi.subtle.digest("SHA-256", new TextEncoder().encode(normalizedCode))
+  } catch {
+    return null
+  }
+  const hash = [...new Uint8Array(rawDigest)].map(byte => byte.toString(16).padStart(2, "0")).join("")
+  return `${hash}\0${theme.darkMode ? "dark" : "light"}\0${theme.surface}\0${theme.accent}`
 }
 
 const MAX_PYTHON_RESULT_CHARS = 600_000
@@ -585,21 +610,73 @@ export async function runPythonCode(
     return failedPythonResult("Python code exceeds the 1 MB execution limit.")
   }
   const theme = pythonThemeConfig(element)
-  const key = cacheKeyFor(normalizedCode, theme)
+  const key = await cacheKeyFor(normalizedCode, theme)
+  if (key === null) return executeWithTimeout(normalizedCode, theme)
   if (options.force) {
-    executionCache.delete(key)
+    deleteExecutionCacheEntry(key)
   }
   const cached = executionCache.get(key)
-  if (cached) return cached
+  if (cached) {
+    executionCache.delete(key)
+    executionCache.set(key, cached)
+    return cached.promise
+  }
 
-  const pending = executeWithTimeout(normalizedCode, theme).then((result) => {
-    if (!result.ok && result.error?.includes("timed out")) {
-      executionCache.delete(key)
+  let pending: Promise<PythonExecutionResult>
+  pending = executeWithTimeout(normalizedCode, theme).then((result) => {
+    const entry = executionCache.get(key)
+    if (entry?.promise === pending) {
+      const bytes = executionResultCacheSize(result)
+      if ((!result.ok && result.error?.includes("timed out")) || bytes > MAX_EXECUTION_CACHE_ENTRY_BYTES) {
+        deleteExecutionCacheEntry(key)
+      } else {
+        entry.bytes = bytes
+        executionCacheBytes += bytes
+        evictExecutionCache()
+      }
     }
     return result
+  }, (error: unknown) => {
+    if (executionCache.get(key)?.promise === pending) deleteExecutionCacheEntry(key)
+    throw error
   })
-  executionCache.set(key, pending)
+  const entry: ExecutionCacheEntry = { promise: pending, bytes: 0, keyBytes: key.length * 2 + 96 }
+  executionCache.set(key, entry)
+  executionCacheBytes += entry.keyBytes
+  evictExecutionCache()
   return pending
+}
+
+function deleteExecutionCacheEntry(key: string): void {
+  const entry = executionCache.get(key)
+  if (!entry) return
+  executionCacheBytes -= entry.bytes + entry.keyBytes
+  executionCache.delete(key)
+}
+
+function evictExecutionCache(): void {
+  while (executionCache.size > MAX_EXECUTION_CACHE_ENTRIES || executionCacheBytes > MAX_EXECUTION_CACHE_BYTES) {
+    const oldest = executionCache.keys().next().value as string | undefined
+    if (oldest === undefined) break
+    deleteExecutionCacheEntry(oldest)
+  }
+}
+
+function executionResultCacheSize(result: PythonExecutionResult): number {
+  let bytes = 256
+  const add = (value: string | null | undefined): void => { bytes += (value?.length ?? 0) * 2 }
+  add(result.error)
+  for (const frame of result.frames) {
+    bytes += 128
+    add(frame.stdout)
+    add(frame.dataframeHtml)
+    for (const svg of frame.figuresSvg) add(svg)
+  }
+  if (result.slider) {
+    bytes += result.slider.values.length * 8
+    add(result.slider.label)
+  }
+  return bytes
 }
 
 export function sanitizePythonTable(tableMarkup: string, doc: Document): DocumentFragment {

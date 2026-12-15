@@ -19,6 +19,7 @@ function workFolderSummary(overrides = {}) {
 
 function hostWith(calls, { list = [workFolderSummary()], rename = null } = {}) {
   return createTauriHost({
+    initialStatus: { root: "/lib", library_generation: 3, work_folders: list },
     invoke: async (command, payload) => {
       calls.push([command, payload])
       if (command === "list_work_folders") return list
@@ -47,7 +48,13 @@ test("saveWork renames the folder when the first h1 below front matter changes",
   const host = hostWith(calls)
   const result = await saveText(host, "---\ntitle: Ignored\n---\n# New title\n\nBody.\n")
   assert.deepEqual(result, { kind: "saved", baseline: { revision: "h2" } })
-  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "New title" }]])
+  assert.deepEqual(calls.find(([command]) => command === "save_source"), ["save_source", {
+    id: WORK_ID,
+    source: "---\ntitle: Ignored\n---\n# New title\n\nBody.\n",
+    baseHash: "h1",
+    libraryGeneration: 3,
+  }])
+  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "New title", libraryGeneration: 3 }]])
   const snapshot = await host.works.getWork(WORK_ID)
   assert.equal(snapshot.title, "New title")
 })
@@ -70,7 +77,7 @@ test("saveWork sanitizes folder-hostile characters instead of rejecting the save
   const calls = []
   const host = hostWith(calls)
   await saveText(host, "# a/b: c?\n\nBody.\n")
-  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "a b c" }]])
+  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "a b c", libraryGeneration: 3 }]])
 })
 
 test("saveWork keeps the title when the heading cannot name a folder", async () => {
@@ -98,7 +105,7 @@ test("saveWork resolves the current title through a list fallback when unlisted"
   // No listWorks first: summaries is empty, so the sync falls back to a
   // single list instead of opening (and repairing) the work folder.
   await host.works.saveWork(WORK_ID, "# Fresh title\n\nBody.\n", { revision: "h1" })
-  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "Fresh title" }]])
+  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "Fresh title", libraryGeneration: 3 }]])
   assert.deepEqual(
     calls.map(([command]) => command),
     ["save_source", "read_source_snapshot", "list_work_folders", "rename_work_folder"]
@@ -110,7 +117,7 @@ test("saveWork syncs presentation titles through the same folder path", async ()
   const host = hostWith(calls, { list: [workFolderSummary({ kind: "presentation", name: "Old deck" })] })
   await host.library.listWorks()
   await host.works.saveWork(WORK_ID, "# New deck\n\n---\n", { revision: "h1" })
-  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "New deck" }]])
+  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "New deck", libraryGeneration: 3 }]])
 })
 
 test("followHeadingTitle adopts a changed h1 after a quiet save and reports the new name", async () => {
@@ -119,7 +126,7 @@ test("followHeadingTitle adopts a changed h1 after a quiet save and reports the 
   await host.library.listWorks()
   const name = await host.followHeadingTitle(WORK_ID, "# New title\n\nBody.\n")
   assert.equal(name, "New title")
-  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "New title" }]])
+  assert.deepEqual(renameCalls(calls), [["rename_work_folder", { id: WORK_ID, name: "New title", libraryGeneration: 3 }]])
   const snapshot = await host.works.getWork(WORK_ID)
   assert.equal(snapshot.title, "New title")
 })

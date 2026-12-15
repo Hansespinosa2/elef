@@ -36,6 +36,7 @@ export function createFakeHost() {
       title: work.title,
       kind: work.kind,
       updatedAt: work.updatedAt,
+      previewVersion: work.revision,
       warnings: [],
     };
   }
@@ -93,6 +94,10 @@ export function createFakeHost() {
     async getWork(workId) {
       const work = works.get(workId) ?? notFound("work");
       return snapshot(work);
+    },
+    async getWorkPreview(workId) {
+      const work = works.get(workId) ?? notFound("work");
+      return { text: work.text.slice(0, 65_536) };
     },
     async saveWork(workId, text, baseline) {
       const work = works.get(workId) ?? notFound("work");

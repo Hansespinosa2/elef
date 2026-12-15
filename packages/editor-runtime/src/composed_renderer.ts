@@ -16,6 +16,7 @@ import {
   buildDocumentGraph,
   extractDocumentLinkTokens,
   extractFirstMarkdownHeading,
+  extractMarkdownSearchHeadings,
   frontMatterHasKey,
   isLinkableDocumentTitle,
   linkableDocumentTitles,
@@ -23,6 +24,7 @@ import {
   normalizeTypographyValue,
   omitMarkdownComments,
   parsePortableDocumentLinks,
+  presentationTheme,
   projectMarkdownComments,
   readStyle,
   readStyleOverrides,
@@ -145,6 +147,89 @@ const omitMarkdownCommentsMany = (sources: string[]) => sources.map(source => {
     return ""
   }
 })
+
+const MAX_MATERIALIZED_DOCUMENT_LINK_TOKENS = 10_000
+function commentRangesInSourceCharacters(
+  source: string,
+  ranges: readonly { readonly from: number; readonly to: number }[]
+): Array<{ from: number; to: number }> {
+  const mapped: Array<{ from: number; to: number }> = []
+  let sourceOffset = 0
+  let characterOffset = 0
+  const advance = (target: number): void => {
+    while (sourceOffset < target) {
+      const codePoint = source.codePointAt(sourceOffset)
+      sourceOffset += codePoint !== undefined && codePoint > 0xffff ? 2 : 1
+      characterOffset += 1
+    }
+  }
+  for (const range of ranges) {
+    advance(range.from)
+    const from = characterOffset
+    advance(range.to)
+    mapped.push({ from, to: characterOffset })
+  }
+  return mapped
+}
+
+const buildWorkMetadata = (
+  source: string,
+  options: { sourceName: string; mode: "document" | "presentation"; defaultTheme?: string; defaultTypography?: string; mediaBaseUrl?: string }
+) => {
+  const projection = source.includes("<!--") ? projectMarkdownComments(source) : null
+  const searchCommentProjectionComplete = !projection || (
+    projection.sourceCommentRanges.length <= 100_000 && projection.removedRanges.length <= 100_000
+  )
+  const metadataSource = projection?.text ?? source
+  const styleOverrides = readStyleOverrides(source)
+  const theme = styleOverrides.theme ?? options.defaultTheme ?? "match"
+  const typography = styleOverrides.typography ?? options.defaultTypography ?? "book"
+  const documentLinkTokens = options.mode === "document"
+    ? extractDocumentLinkTokens(source, MAX_MATERIALIZED_DOCUMENT_LINK_TOKENS + 1)
+    : []
+  const documentLinkTokensOmitted = documentLinkTokens.length > MAX_MATERIALIZED_DOCUMENT_LINK_TOKENS
+  const structure = buildEditorStructure(source, options, projection ?? undefined)
+  const searchHeadings = searchCommentProjectionComplete
+    ? extractMarkdownSearchHeadings(metadataSource, options.mode)
+    : ""
+  const searchAliases = searchCommentProjectionComplete && options.mode === "document"
+    ? parsePortableDocumentLinks(source).aliases
+    : []
+  const resolvedTheme = normalizeThemeValue(theme)
+  const resolvedTypography = normalizeTypographyValue(typography)
+  const firstSlide = structure.slides[0]
+  const previewBlocks = firstSlide?.blocks ?? []
+  const previewMarkdownLength = previewBlocks.reduce((sum, block) => sum + block.markdown.length, 0)
+  const lineageCardHtml = options.mode === "presentation" &&
+    previewBlocks.length <= 32 && previewMarkdownLength <= 8 * 1024
+    ? renderPreviewCore({
+      source,
+      kind: "presentation",
+      title: options.sourceName,
+      ...(options.mediaBaseUrl ? { mediaBaseUrl: options.mediaBaseUrl } : {}),
+      allowRemoteMedia: true,
+      style: { theme: resolvedTheme, typography: resolvedTypography },
+      marginSettings: structure.marginSettings,
+      firstSlideOnly: true
+    }, { structure }).html
+    : ""
+  return {
+    structure,
+    searchHeadings,
+    searchAliases,
+    searchSourceRemovedRanges: projection && searchCommentProjectionComplete
+      ? commentRangesInSourceCharacters(source, projection.removedRanges)
+      : [],
+    searchCommentProjectionComplete,
+    documentLinkTokens: documentLinkTokensOmitted ? [] : documentLinkTokens,
+    documentLinkTokensOmitted,
+    styleOverrides,
+    resolvedTheme,
+    resolvedTypography,
+    presentationTheme: presentationTheme(theme, typography),
+    lineageCardHtml
+  }
+}
 declare global {
   // Bundle seam for MiniRacer, workers and importmap consumers: untyped by
   // design, since only JS/Ruby read it. TypeScript consumers import the
@@ -155,6 +240,7 @@ declare global {
 globalThis.ElefRenderer = Object.freeze({
   collectMediaReferences,
   collectProjectedMediaReferences,
+  buildWorkMetadata,
   renderArtBlock,
   renderMarkdownBlock,
   renderMarkdownBlockBare,
@@ -174,6 +260,8 @@ globalThis.ElefRenderer = Object.freeze({
   linkableDocumentTitles,
   normalizeThemeValue,
   normalizeTypographyValue,
+  presentationTheme,
+  extractMarkdownSearchHeadings,
   parsePortableDocumentLinks,
   readStyle,
   readStyleOverrides,

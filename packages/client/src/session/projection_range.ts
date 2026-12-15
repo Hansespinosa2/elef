@@ -73,6 +73,20 @@ export function canSkipCommentProjectionForPlainTextEdit(source: string, edit: P
   return /^[\p{L}\p{N}\p{M} ]*$/u.test(context)
 }
 
+// Safe collapsed text edits inside an already-read visual block need no
+// document-wide comment projection. Deletions are limited to a plain-text
+// neighborhood so they cannot join Markdown punctuation into an HTML comment
+// delimiter or remove part of one. Edits near a block edge use the full
+// source path because the surrounding source is not available here.
+export function canSkipCommentProjectionForPlainTextChange(source: string, edit: ProjectionRangeEdit): boolean {
+  if (canSkipCommentProjectionForPlainTextEdit(source, edit)) return true
+  if (edit.insert !== "" || edit.from >= edit.to || edit.from < 4 || edit.to > source.length - 4) return false
+  const neighborhood = source.slice(edit.from - 4, edit.from) +
+    source.slice(edit.from, edit.to) +
+    source.slice(edit.to, edit.to + 4)
+  return /^[\p{L}\p{N}\p{M} ]+$/u.test(neighborhood)
+}
+
 function extendsMaximumOrderedListMarker(source: string, offset: number, insertedDigits: number): boolean {
   const lineStart = Math.max(source.lastIndexOf("\n", offset - 1), source.lastIndexOf("\r", offset - 1)) + 1
   const lineEndCandidates = [source.indexOf("\n", offset), source.indexOf("\r", offset)].filter(index => index >= 0)
