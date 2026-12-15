@@ -1,6 +1,6 @@
 FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node
 
-FROM ruby:3.4-trixie@sha256:4a8ce6f3fffaabf9ef030f091c8e9d0560b6381aa64949a043c83dc123a08433 AS build
+FROM ruby:3.4-trixie@sha256:c06fcd0ae2ea3125d5dd9f4456f6d09afecaa44fccef3c57ee1ac6912165232e AS build
 
 ENV APP_HOME=/rails \
     BUNDLE_DEPLOYMENT=1 \
