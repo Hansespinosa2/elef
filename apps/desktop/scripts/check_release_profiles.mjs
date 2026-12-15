@@ -132,9 +132,11 @@ assert.deepEqual(stableChunks, devChunks.map(chunk => chunk.replace("dist-dev/",
 // the Dev bundle resolves everything to the full surface.
 for (const dist of [
   "packages/editor-runtime/dist/index.stable.js",
+  "packages/client/dist/elef-client.stable.js",
   "packages/client/dist/port-session.js",
   "packages/client/dist/sanitize.js",
   "packages/client/dist/vim-preferences.js",
+  "packages/work-model/dist/elef-work-model.stable.js",
   "packages/work-model/dist/document-transforms.js"
 ]) {
   assert.ok(stableInputs.has(dist), `Stable desktop bundle lost the shared input ${dist}`)
@@ -145,7 +147,6 @@ assert.ok(composedRendererInputs.has("packages/work-model/dist/document-map.js")
 for (const dist of [
   "packages/editor-runtime/dist/index.js",
   "packages/client/dist/elef-client.js",
-  "packages/client/dist/elef-client.stable.js",
   "packages/work-model/dist/elef-work-model.js",
   "packages/work-model/dist/document-links.js"
 ]) {
@@ -192,7 +193,7 @@ if (process.platform === "darwin") {
 assert.ok(devInputs.has("apps/desktop/frontend/src/update-runtime-disabled.js"), "repository Dev must resolve the disabled runtime")
 assert.ok(!devInputs.has("apps/desktop/frontend/src/update-runtime-macos.js"), "repository Dev must not resolve the updater-capable runtime")
 
-// The Stable shell opens works in source mode; Dev keeps the visual default.
+// Both Dev and Stable shells now default to source mode.
 assert.ok(
   readText(verification.stable_frontend).includes('data-editor-mode="source"'),
   "the Stable shell must default to source mode"
@@ -202,8 +203,8 @@ assert.ok(
   "the Stable shell must not carry the visual default"
 )
 assert.ok(
-  readText(verification.dev_frontend).includes('data-editor-mode="visual"'),
-  "the Dev shell must keep the visual default"
+  readText(verification.dev_frontend).includes('data-editor-mode="source"'),
+  "the Dev shell must default to source mode"
 )
 
 // IPC denial: the Stable production capability never grants the graph
@@ -213,6 +214,9 @@ const devAcl = readJson("apps/desktop/src-tauri/capabilities/main-dev.json")
 const stableE2eAcl = readJson("apps/desktop/src-tauri/capabilities/e2e-stable.json")
 assert.ok(!stableAcl.permissions.includes("allow-document-graph"), "the Stable capability must not grant the graph command")
 assert.ok(devAcl.permissions.includes("allow-document-graph"), "the Dev capability must grant the graph command")
+for (const [name, acl] of [["Stable", stableAcl], ["Dev", devAcl]]) {
+  assert.ok(acl.permissions.includes("core:app:allow-version"), `${name} About must read the native version without test-only grants`)
+}
 assert.deepEqual(
   [...devAcl.permissions].sort(),
   [...stableAcl.permissions, "allow-document-graph"].sort(),
@@ -241,55 +245,16 @@ const devE2eAcl = readJson("apps/desktop/src-tauri/capabilities/e2e.json")
 assert.ok(devE2eAcl.permissions.includes("allow-install-update"), "the Dev e2e capability must grant the loopback install command")
 assert.ok(devE2eAcl.permissions.includes("updater:allow-check"), "the Dev e2e capability must grant the loopback update check")
 
-// Native gating: the graph command exists only under desktop-dev, the
-// install command exists only on macOS or in the Dev WebDriver harness,
-// and the build manifest gates the same matrix the handler registration
-// implements.
-const buildSource = readText("apps/desktop/src-tauri/build.rs")
-assert.ok(buildSource.includes("(desktop_dev, has_update_command, webdriver)"), "build.rs must gate commands on the desktop-dev, updater, and webdriver matrix")
-assert.ok(
-  buildSource.includes('let has_update_command = target_os == "macos" || (desktop_dev && webdriver);'),
-  "build.rs must define the updater matrix from the target OS plus Dev WebDriver"
-)
-assert.ok(
-  buildSource.includes('command_list!("document_graph", "install_update")'),
-  "build.rs must grant the graph and install commands to the macOS Dev matrix cell"
-)
-assert.ok(
-  buildSource.includes('command_list!("document_graph")'),
-  "build.rs must grant the graph command to the Linux Dev matrix cell"
-)
-assert.ok(
-  buildSource.includes('command_list!("install_update")'),
-  "build.rs must grant the install command to the macOS Stable matrix cell"
-)
-assert.ok(
-  buildSource.includes('command_list!("document_graph", "export_diagnostics_fixture")'),
-  "build.rs must grant the graph command to the Linux Dev e2e matrix cell"
-)
-assert.equal(
-  buildSource.match(/command_list!\("document_graph"/g)?.length || 0,
-  3,
-  "build.rs must grant the graph command in exactly the three single-line Dev matrix cells"
-)
+// Command registration and the feature matrix are owned by the architecture
+// checker; this profile check proves only that the excluded graph command has
+// no Stable transport or UI path.
 const workFoldersSource = readText("apps/desktop/src-tauri/src/work_folders.rs")
 assert.ok(
   workFoldersSource.includes('#[cfg(feature = "desktop-dev")]\n#[tauri::command]\n') &&
-    workFoldersSource.includes("pub(crate) fn document_graph("),
+    workFoldersSource.includes("pub(crate) async fn document_graph("),
   "the graph command must exist only under desktop-dev"
 )
 const nativeSource = readText("apps/desktop/src-tauri/src/lib.rs")
-for (const arm of [
-  '#[cfg(all(feature = "desktop-dev", feature = "webdriver"))]\n    let builder = builder.invoke_handler(app_commands!(\n        document_graph,\n        install_update,\n        export_diagnostics_fixture\n    ));',
-  '#[cfg(all(\n        feature = "desktop-dev",\n        not(feature = "webdriver"),\n        target_os = "macos"\n    ))]\n    let builder = builder.invoke_handler(app_commands!(document_graph, install_update));',
-  '#[cfg(all(\n        feature = "desktop-dev",\n        not(feature = "webdriver"),\n        not(target_os = "macos")\n    ))]\n    let builder = builder.invoke_handler(app_commands!(document_graph));',
-  '#[cfg(all(\n        not(feature = "desktop-dev"),\n        target_os = "macos",\n        feature = "webdriver"\n    ))]\n    let builder = builder.invoke_handler(app_commands!(install_update, export_diagnostics_fixture));',
-  '#[cfg(all(\n        not(feature = "desktop-dev"),\n        target_os = "macos",\n        not(feature = "webdriver")\n    ))]\n    let builder = builder.invoke_handler(app_commands!(install_update));',
-  '#[cfg(all(\n        not(feature = "desktop-dev"),\n        not(target_os = "macos"),\n        feature = "webdriver"\n    ))]\n    let builder = builder.invoke_handler(app_commands!(export_diagnostics_fixture));',
-  '#[cfg(all(\n        not(feature = "desktop-dev"),\n        not(target_os = "macos"),\n        not(feature = "webdriver")\n    ))]\n    let builder = builder.invoke_handler(app_commands!());'
-]) {
-  assert.ok(nativeSource.includes(arm), `lib.rs lost a handler matrix arm: ${arm.split("\n")[0]}`)
-}
 // The install command, its updater plugin import, and the updater/restart
 // plugin registration compile only where the updater boundary allows
 // installs; the readiness cleanup follows the same gate while the ack
@@ -298,8 +263,8 @@ const updatesSource = readText("apps/desktop/src-tauri/src/updates.rs")
 const updaterCfg = '#[cfg(any(\n    target_os = "macos",\n    all(feature = "desktop-dev", feature = "webdriver")\n))]'
 assert.ok(updatesSource.includes(`${updaterCfg}\nuse tauri_plugin_updater::UpdaterExt;`), "updates.rs must gate the updater plugin import on the updater matrix")
 assert.ok(updatesSource.includes(`${updaterCfg}\n#[tauri::command]\npub(crate) async fn install_update(`), "updates.rs must gate install_update on the updater matrix")
-assert.ok(updatesSource.includes("Install Elef update on quit"), "the native install confirmation must name the safe-quit flow")
-assert.ok(updatesSource.includes("Your work is saved. Elef will restart after installation."), "the native install confirmation must promise the saved restart")
+assert.ok(updatesSource.includes("install it when you quit?"), "the native consent must name deferred activation")
+assert.ok(updatesSource.includes("You can keep working while it downloads."), "the native consent must explain background preparation")
 assert.ok(nativeSource.includes(".plugin(tauri_plugin_process::init())\n        .plugin(updater.build());"), "lib.rs must register the updater plugins only on updater builds")
 assert.ok(nativeSource.includes('"check-for-updates" => {'), "lib.rs must keep the Stable macOS update-check menu action")
 const cargoManifest = readText("apps/desktop/src-tauri/Cargo.toml")
@@ -323,16 +288,24 @@ assert.ok(
 // Desktop entry contract: the shell boots through the profile-selected
 // modules and hands the shared application its profile inputs.
 const desktopMain = readText("apps/desktop/frontend/src/main.js")
-for (const module of ["#desktop/file-library-transport", "#desktop/editor-runtime", "#desktop/document-graph-runtime", "#desktop/update-runtime"]) {
+const desktopAdapters = readText("apps/desktop/frontend/src/tauri-adapters.js")
+for (const module of ["#desktop/editor-runtime", "#desktop/document-graph-runtime"]) {
   assert.ok(desktopMain.includes(`from "${module}"`), `main.js must boot through ${module}`)
+}
+for (const module of ["#desktop/file-library-transport", "#desktop/update-runtime"]) {
+  assert.ok(desktopAdapters.includes(`from "${module}"`), `tauri-adapters.js must compose ${module}`)
 }
 for (const input of ["profile: desktopProfile", "features: desktopFeatures", "featureFlags: desktopFeatureFlags", "documentGraphRuntime", "presentationEditorRuntime", "updateRuntime", "updateEnabled: updateRuntime.enabled"]) {
   assert.ok(desktopMain.includes(input), `main.js must pass ${input} to the shared application`)
 }
 assert.ok(desktopMain.includes("checkForUpdate: updateRuntime.checkForUpdate"), "main.js must check updates through the update runtime")
-assert.ok(desktopMain.includes("installPendingUpdate: updateRuntime.installPendingUpdate"), "main.js must install updates through the update runtime")
+assert.ok(desktopMain.includes("updateRuntime,"), "main.js must pass the update runtime into the shared application")
 assert.ok(desktopMain.includes("updaterSeam: updateRuntime.updaterSeam"), "main.js must source the updater seam from the update runtime")
 assert.ok(!desktopMain.includes("@tauri-apps/plugin-updater") && !desktopMain.includes("@tauri-apps/plugin-process"), "main.js must not import the updater plugins directly")
+assert.ok(
+  readText("apps/desktop/frontend/src/file-library/application.ts").includes("updateRuntime.armPendingUpdate"),
+  "the shared desktop application must arm the native confirmed install through the update runtime"
+)
 // The macOS runtime carries the single-install flow (plugin check plus the
 // native confirmed install command) and the safe-quit arming state; the
 // disabled runtime reports the package-managed boundary with no seam.
@@ -441,9 +414,19 @@ assert.ok(fixtureBuilder.includes("Skipped updater install fixtures on Linux"), 
 assert.ok(readText("apps/desktop/e2e/install-macos-dmg-fixture.js").includes("verify_arch") && readText("apps/desktop/e2e/install-macos-dmg-fixture.js").includes("arm64"), "the packaged Stable DMG must be an Apple Silicon build")
 assert.ok(readText("apps/desktop/e2e/updater-fixture-server.mjs").includes("stable-package"), "the updater fixture server must serve the Stable N archive")
 const stablePackagedSpec = readText("apps/desktop/e2e/stable-packaged.spec.js")
-for (const pin of ["mode?value=stable-package", 'invoke("install_update"', '"0.2.0"', "previousInstallationsRemoved", ".elef-update-", "export_diagnostics_fixture"]) {
+// Exercise the owning UI/quit flow, rather than bypassing it with a direct
+// installer invocation. Retain the native call/version assertion as well as
+// bundle replacement and post-launch cleanup evidence.
+for (const pin of ["mode?value=stable-package",
+  '$("#check-for-updates").click()', 'answerMacNativeDialog("Install on Quit")',
+  "getCurrentWindow().close()", "/artifact-status", "/release-artifact",
+  "requestMacQuit()", "process.kill(pid, 0)",
+  '"0.2.0"', "previousInstallationsRemoved", ".elef-update-", "export_diagnostics_fixture"]) {
   assert.ok(stablePackagedSpec.includes(pin), `the Stable packaged spec must pin ${pin}`)
 }
+assert.ok(!macosRuntime.includes("__elefUpdateTestHooks"), "packaged updates must exercise real close, without a restart interception")
+assert.ok(updatesSource.includes("take_prepared_update") && updatesSource.includes("confirm_native_action_with_buttons"),
+  "activation must consume a native-held update prepared after native consent")
 
 // Smoke contracts: the Stable binary never carries desktop-dev, and the
 // identity probes build both identities with distinct binaries and bus names.
@@ -501,23 +484,25 @@ assert.ok(stableSpec.includes("notRegistered = new RegExp"), "Linux Stable updat
 assert.ok(stableSpec.includes("permissionDenied = new RegExp"), "Linux Stable updater checks must recognize Tauri permission denials")
 assert.ok(stableSpec.includes("allow-${permission}"), "Linux Stable updater permission denials must name the exact required capability")
 assert.ok(!stableSpec.includes("stage_update"), "the single-install flow must not name the dropped staged split")
-// Safe-quit wording: the dialog arms for quit (no immediate install), the
-// close flow installs on a saved flush and defers otherwise, with no new
-// prompts on the save path.
-const desktopHost = readText("apps/web/app/views/desktop_host.html")
-assert.ok(desktopHost.includes(">Install on quit</button>"), "the update dialog must arm for quit instead of installing immediately")
-const sharedApplication = readText("packages/editor-runtime/src/lib/file_library_application.ts")
-assert.ok(sharedApplication.includes("is ready to install on quit."), "the update dialog must name the safe-quit flow")
-assert.ok(sharedApplication.includes("armUpdateForQuit"), "the update dialog must arm the checked update for quit")
-assert.ok(sharedApplication.includes("will install version"), "arming must tell the user the install waits for quit")
+// Consent happens once, before background preparation. Quit consumes only
+// the approved native copy; it never prompts, downloads again or relaunches.
+assert.ok(updatesSource.includes('"Install on Quit".into()') && updatesSource.includes('"Later".into()'),
+  "the native offer must provide explicit Install on Quit and Later choices")
+const sharedApplication = readText("apps/desktop/frontend/src/file-library/application.ts")
+assert.ok(sharedApplication.includes("armUpdateForQuit"), "manual update checks must request consent and prepare for quit")
+assert.ok(sharedApplication.includes("will install version"), "preparation must tell the user installation waits for quit")
 assert.ok(sharedApplication.includes("if (updateEnabled) startupUpdateCheck.schedule(10_000)"), "the idle update check must run only where updates are enabled")
+assert.ok(sharedApplication.includes("if (!showNoUpdate)") && sharedApplication.includes("Update available"),
+  "background checks must only announce availability")
 const closeFlow = readText("apps/desktop/frontend/src/close-flow.js")
 assert.ok(closeFlow.includes("takeArmedUpdate"), "the close flow must consume the armed update on a safe quit")
-assert.ok(closeFlow.includes("clearArmedUpdate"), "the close flow must defer the armed update on an unsafe save")
+assert.ok(!closeFlow.includes("clearArmedUpdate"), "unsafe saves must retain approved updates for a later safe quit")
+assert.ok(closeFlow.includes("setClosing(true)") && closeFlow.includes("setClosing(false)"),
+  "quit must prevent edits until save and activation finish, then restore input if it stays open")
 
 // Deferred features stay flag-kept: desktop defaults off, register rows
 // present, and no lineage controller on either desktop profile.
-const flagDefaults = readText("packages/editor-runtime/src/lib/feature_flags.ts")
+const flagDefaults = readText("apps/desktop/frontend/src/file-library/feature_flags.ts")
 assert.ok(flagDefaults.includes("ELEF_ENABLE_REVISIONS: false"), "the revisions desktop default must stay off")
 assert.ok(flagDefaults.includes("ELEF_ENABLE_LINEAGE: false"), "the lineage desktop default must stay off")
 const flagRegister = readText("docs/desktop/feature-flags.md")

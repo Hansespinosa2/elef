@@ -1,6 +1,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { parseHTML } from "linkedom";
+import { buildEditorStructure } from "@elef/renderer";
 
 import {
   mountPresentationEditor,
@@ -112,6 +113,12 @@ function fakeEditor() {
     },
     replaceRange(text: string, from: number, to: number) {
       state.value = state.value.slice(0, from) + text + state.value.slice(to);
+    },
+    replaceRangeWithSelection(text: string, from: number, to: number, selection: { from: number; to: number }) {
+      state.value = state.value.slice(0, from) + text + state.value.slice(to);
+      state.selectionStart = Math.min(from + selection.from, from + selection.to);
+      state.selectionEnd = Math.max(from + selection.from, from + selection.to);
+      state.selectionHead = from + selection.to;
     },
     replaceRanges(changes: { from: number; to: number; insert: string }[]) {
       [...changes]
@@ -260,6 +267,20 @@ test("client presentation editor removes blocks with surrounding blank cleanup",
   assert.ok(!editorState.value.includes("First"));
   assert.ok(editorState.value.includes("# Alpha"));
   assert.ok(editorState.value.includes("# Beta"));
+  mount.destroy();
+});
+
+test("client presentation editor does not commit a deletion that would split a comment", () => {
+  const { form } = mountForm();
+  const editorState = fakeEditor();
+  editorState.value = "<!-- source note -->\n\nFirst\n\n---\n\n# Beta\n\nSecond\n";
+  const mount = mountEditor(form, testMap(), editorState);
+
+  mount.editor.deleteBlock(0, 0);
+
+  assert.equal(editorState.value, "<!-- source note -->\n\nFirst\n\n---\n\n# Beta\n\nSecond\n");
+  assert.equal(editorState.commits.length, 0);
+  assert.equal(mount.editor.operationPending, false);
   mount.destroy();
 });
 
@@ -422,6 +443,23 @@ test("presentation caret in an editable block drives the engine selection", () =
   mount.destroy();
 });
 
+test("presentation caret capture uses the live block without scanning the canvas", () => {
+  const { mount, block } = syncFixture();
+  const canvas = mount.editor.canvas();
+  assert.ok(canvas);
+  const querySelectorAll = canvas.querySelectorAll.bind(canvas);
+  let blockScans = 0;
+  canvas.querySelectorAll = ((selector: string) => {
+    if (selector === "[data-editor-block-id]") blockScans += 1;
+    return querySelectorAll(selector);
+  }) as typeof canvas.querySelectorAll;
+
+  assert.deepEqual(mount.editor.captureCaret(), { blockId: "b1", sourceOffset: 11 });
+  assert.equal(blockScans, 0);
+  assert.ok(block.isConnected);
+  mount.destroy();
+});
+
 test("presentation readonly blocks never move the engine selection", () => {
   const { mount, editor } = syncFixture({ editable: false });
 
@@ -471,17 +509,18 @@ test("presentation flush discards pending edits whose base no longer matches", (
   mount.destroy();
 });
 
-test("presentation cross-block beforeinput commits one source edit before the DOM can mutate", () => {
+test("presentation cross-block beforeinput retains hidden notes in the selected range", () => {
   const { mount, editor, block } = syncFixture();
   const second = block.ownerDocument.createElement("div");
   second.dataset.editorBlockId = "b2"; second.textContent = "Last";
   second.setAttribute("contenteditable", "true");
   block.setAttribute("contenteditable", "true");
   block.parentElement?.append(second);
-  editor.value = "First\n\nLast";
+  editor.value = "First\n\n<!-- note -->\n\nLast";
+  const lastStart = editor.value.indexOf("Last");
   mount.editor.map!.editable_regions = [
     { id: "r1", block_id: "b1", kind: "paragraph", editable: true, content_range: { start: 0, end: 5 } },
-    { id: "r2", block_id: "b2", kind: "paragraph", editable: true, content_range: { start: 7, end: 11 } },
+    { id: "r2", block_id: "b2", kind: "paragraph", editable: true, content_range: { start: lastStart, end: lastStart + 4 } },
   ];
   mount.editor.getSelection = () => ({
     isCollapsed: false, anchorNode: block.firstChild, anchorOffset: 3, focusNode: second.firstChild, focusOffset: 2,
@@ -494,8 +533,11 @@ test("presentation cross-block beforeinput commits one source edit before the DO
   let prevented = false;
   mount.editor.projectionBeforeinput({ target: block, inputType: "insertText", data: "X", preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
-  assert.equal(editor.value, "FirXst");
-  assert.deepEqual(changes, [{ insert: "X", from: 3, to: 9 }]);
+  assert.equal(editor.value, "FirX<!-- note -->st");
+  assert.equal(changes.length, 1);
+  assert.equal((changes[0] as { from: number }).from, 3);
+  assert.equal((changes[0] as { to: number }).to, lastStart + 2);
+  assert.equal((changes[0] as { insert: string }).insert, "X<!-- note -->");
   assert.deepEqual(mount.editor.pendingCaretRestore, { sourceOffset: 4, preferredBlockId: null });
   mount.destroy();
 });
@@ -1200,5 +1242,262 @@ test("presentation restoreSelections clears without mapping in source mode", () 
 
   assert.equal(removed, 1);
   assert.equal(appended.length, 0);
+  mount.destroy();
+});
+
+test("client presentation editor aligns and deletes a non-editable multi-construct grouped block", () => {
+  const source = [
+    "# Authors",
+    "",
+    "## Fitzgerald",
+    "American novelist",
+    "- The Great Gatsby",
+    "",
+    "Footer",
+  ].join("\n");
+  const { editorMap } = buildEditorStructure(source, { mode: "presentation" });
+  const { document, form } = mountForm();
+  const editorState = fakeEditor();
+  editorState.value = source;
+  const mount = mountEditor(form, editorMap as unknown as Parameters<typeof mountEditor>[1], editorState);
+
+  assert.equal(editorMap.slides[0]?.editable_regions[1]?.editable, false);
+
+  const select = document.createElement("select");
+  Object.defineProperty(select, "value", { value: "center", configurable: true });
+  select.setAttribute("data-presentation-editor-align", "");
+  select.setAttribute("data-slide-index", "0");
+  select.setAttribute("data-block-index", "1");
+  form.append(select);
+  mount.editor.alignmentChanged({ target: select, preventDefault: () => {} });
+
+  assert.equal(
+    editorState.value,
+    "# Authors\n\n:::align{center}\n\n## Fitzgerald\nAmerican novelist\n- The Great Gatsby\n\nFooter",
+  );
+
+  const updated = buildEditorStructure(editorState.value, { mode: "presentation" }).editorMap;
+  mount.destroy();
+  const secondMount = mountEditor(form, updated as unknown as Parameters<typeof mountEditor>[1], editorState);
+  secondMount.editor.deleteBlock(0, 1);
+
+  assert.equal(editorState.value, "# Authors\n\nFooter");
+  secondMount.destroy();
+});
+
+test("presentation visual wrapping on an opaque selection prevents default without committing, blurring, or stranding caret restore", () => {
+  const { document, form } = mountForm();
+  const canvas = document.createElement("div");
+  canvas.className = "presentation-editor-projection";
+  canvas.setAttribute("data-presentation-editor-target", "canvas");
+  const block = document.createElement("div");
+  block.setAttribute("data-editor-block-id", "b1");
+  block.setAttribute("contenteditable", "true");
+  Object.defineProperty(block, "contentEditable", { value: "true" });
+  block.textContent = "---";
+  let blurred = 0;
+  block.blur = () => { blurred += 1; };
+  canvas.append(block);
+  form.append(canvas);
+
+  const editorState = fakeEditor();
+  editorState.value = "---";
+  let wrapCalls = 0;
+  let rangeCalls = 0;
+  editorState.replaceRange = () => { rangeCalls += 1; };
+  editorState.replaceRangeWithSelection = () => { wrapCalls += 1; };
+  const map = testMap();
+  map.editable_regions = [{ id: "r1", block_id: "b1", kind: "paragraph", editable: true, content_range: { start: 0, end: 3 } }];
+
+  const mount = mountPresentationEditor(form as unknown as Parameters<typeof mountPresentationEditor>[0], {
+    editorMap: map,
+    getEditor: () => editorState,
+    deps: {
+      ...stubDeps(),
+      visibleOffsetAtPoint: (_block, _node, offset) => offset,
+      sourceOffsetForVisibleOffset: (_slice, offset) => offset,
+    },
+    env: {
+      ...stubEnv(),
+      activeElement: () => block as unknown as Element,
+      getSelection: () => ({
+        isCollapsed: false,
+        anchorNode: block.firstChild,
+        anchorOffset: 0,
+        focusNode: block.firstChild,
+        focusOffset: 3,
+      }) as unknown as Selection,
+    },
+  });
+
+  for (const data of ["*", "`"]) {
+    let prevented = false;
+    mount.editor.projectionBeforeinput({
+      target: block as unknown as EventTarget,
+      inputType: "insertText",
+      data,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(editorState.value, "---");
+    assert.equal(wrapCalls, 0);
+    assert.equal(rangeCalls, 0);
+    assert.equal(blurred, 0);
+    assert.equal(mount.editor.pendingCaretRestore, undefined);
+  }
+  mount.destroy();
+});
+
+test("presentation visual wrapping declines code blocks and active display math spans", () => {
+  const { document, form } = mountForm();
+  const canvas = document.createElement("div");
+  canvas.className = "presentation-editor-projection";
+  canvas.setAttribute("data-presentation-editor-target", "canvas");
+  const codeBlock = document.createElement("div");
+  codeBlock.setAttribute("data-editor-block-id", "c1");
+  codeBlock.setAttribute("contenteditable", "true");
+  Object.defineProperty(codeBlock, "contentEditable", { value: "true" });
+  codeBlock.textContent = "const x = 1";
+  const mathBlock = document.createElement("div");
+  mathBlock.setAttribute("data-editor-block-id", "m1");
+  mathBlock.setAttribute("contenteditable", "true");
+  Object.defineProperty(mathBlock, "contentEditable", { value: "true" });
+  const mathSpan = document.createElement("span");
+  mathSpan.className = "editor-math-active editor-live-math-display";
+  mathSpan.setAttribute("data-editor-math-active", "true");
+  mathSpan.setAttribute("data-editor-math-source", "x + y");
+  mathSpan.textContent = "$$x + y$$";
+  mathBlock.append(mathSpan);
+  const commentBlock = document.createElement("div");
+  commentBlock.setAttribute("data-editor-block-id", "n1");
+  commentBlock.setAttribute("contenteditable", "true");
+  Object.defineProperty(commentBlock, "contentEditable", { value: "true" });
+  commentBlock.textContent = "before after";
+  canvas.append(codeBlock, mathBlock, commentBlock);
+  form.append(canvas);
+
+  const editorState = fakeEditor();
+  editorState.value = "```js\nconst x = 1\n```\n\n$$x + y$$\n\nbefore <!-- note --> after";
+  let wrapCalls = 0;
+  let blurred = 0;
+  codeBlock.blur = () => { blurred += 1; };
+  mathBlock.blur = () => { blurred += 1; };
+  editorState.replaceRangeWithSelection = () => { wrapCalls += 1; };
+  const map = testMap();
+  map.editable_regions = [
+    { id: "r1", block_id: "c1", kind: "code", editable: true, content_range: { start: 0, end: 21 } },
+    { id: "r2", block_id: "m1", kind: "paragraph", editable: true, content_range: { start: 23, end: 32 } },
+    { id: "r3", block_id: "n1", kind: "paragraph", editable: true, content_range: { start: editorState.value.indexOf("before"), end: editorState.value.length } },
+  ];
+
+  let selection = {
+    isCollapsed: false,
+    anchorNode: codeBlock.firstChild,
+    anchorOffset: 0,
+    focusNode: codeBlock.firstChild,
+    focusOffset: 5,
+  };
+  let active: Element = codeBlock as unknown as Element;
+
+  const mount = mountPresentationEditor(form as unknown as Parameters<typeof mountPresentationEditor>[0], {
+    editorMap: map,
+    getEditor: () => editorState,
+    deps: {
+      ...stubDeps(),
+      visibleOffsetAtPoint: (_block, _node, offset) => offset,
+      sourceOffsetForVisibleOffset: (_slice, offset) => offset,
+    },
+    env: {
+      ...stubEnv(),
+      activeElement: () => active,
+      getSelection: () => selection as unknown as Selection,
+    },
+  });
+
+  mount.editor.projectionBeforeinput({
+    target: codeBlock as unknown as EventTarget,
+    inputType: "insertText",
+    data: "*",
+    preventDefault() {},
+  });
+  assert.equal(wrapCalls, 0);
+  assert.equal(blurred, 0);
+  assert.equal(mount.editor.pendingCaretRestore, undefined);
+
+  active = mathBlock as unknown as Element;
+  selection = {
+    isCollapsed: false,
+    anchorNode: mathSpan.firstChild,
+    anchorOffset: 2,
+    focusNode: mathSpan.firstChild,
+    focusOffset: 3,
+  };
+  mount.editor.projectionBeforeinput({
+    target: mathBlock as unknown as EventTarget,
+    inputType: "insertText",
+    data: "*",
+    preventDefault() {},
+  });
+  assert.equal(wrapCalls, 0);
+  assert.equal(blurred, 0);
+  assert.equal(mount.editor.pendingCaretRestore, undefined);
+
+  active = commentBlock as unknown as Element;
+  selection = {
+    isCollapsed: false,
+    anchorNode: commentBlock.firstChild,
+    anchorOffset: 0,
+    focusNode: commentBlock.firstChild,
+    focusOffset: 12,
+  };
+  let prevented = false;
+  mount.editor.projectionBeforeinput({
+    target: commentBlock as unknown as EventTarget,
+    inputType: "insertText",
+    data: "`",
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(wrapCalls, 0);
+  assert.equal(editorState.value.includes("<!-- note -->"), true);
+  mount.destroy();
+});
+
+test("client presentation editor clears updatingSource and re-enables controls if commitSource rejects", async () => {
+  const { form } = mountForm(
+    `<select data-presentation-editor-align data-slide-index="0" data-block-index="0"><option value="center" selected>Center</option></select>`,
+  );
+  const editorState = {
+    ...fakeEditor(),
+    commitSource: () => Promise.reject(new Error("save failed")),
+  };
+  const mount = mountEditor(form, testMap(), editorState);
+  const select = form.querySelector("[data-presentation-editor-align]") as unknown as HTMLSelectElement;
+  mount.editor.alignmentChanged({ target: select, preventDefault: () => {} });
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal((mount.editor as unknown as { updatingSource: boolean }).updatingSource, false);
+  assert.equal((mount.editor as unknown as { operationPending: boolean }).operationPending, false);
+  assert.equal(select.disabled, false);
+  mount.destroy();
+});
+
+test("client presentation editor rolls back map and block classes if commitSource resolves false", async () => {
+  const { form } = mountForm(
+    `<select data-presentation-editor-align data-slide-index="0" data-block-index="0"><option value="center" selected>Center</option></select>`,
+  );
+  const editorState = {
+    ...fakeEditor(),
+    commitSource: () => Promise.resolve(false),
+  };
+  const mount = mountEditor(form, testMap(), editorState);
+  const select = form.querySelector("[data-presentation-editor-align]") as unknown as HTMLSelectElement;
+  mount.editor.alignmentChanged({ target: select, preventDefault: () => {} });
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal((mount.editor as unknown as { updatingSource: boolean }).updatingSource, false);
+  assert.equal((mount.editor as unknown as { operationPending: boolean }).operationPending, false);
+  assert.equal(select.disabled, false);
+  assert.equal(mount.editor.map?.slides?.[0]?.blocks?.[0]?.position?.horizontal, undefined);
   mount.destroy();
 });

@@ -21,6 +21,9 @@ module Elef
   class Application < Rails::Application
     # Initialize configuration defaults for originally generated Rails version.
     config.load_defaults 8.1
+    # Work media is served through scoped controllers with explicit MIME and
+    # disposition handling; the generic Active Storage endpoints are unused.
+    config.active_storage.draw_routes = false
 
     # Please, add to the `ignore` list any other `lib` subdirectories that do
     # not contain `.rb` files, or that should not be reloaded or eager loaded.

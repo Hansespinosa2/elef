@@ -112,6 +112,7 @@ export async function createRailsHost({ baseUrl, fetchImpl = fetch, csrfToken: p
       title: payload.title,
       kind: payload.kind,
       updatedAt: String(payload.updated_at),
+      previewVersion: payload.preview_version === undefined ? undefined : String(payload.preview_version),
       warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
     };
   }
@@ -158,6 +159,9 @@ export async function createRailsHost({ baseUrl, fetchImpl = fetch, csrfToken: p
   const worksPort = {
     async getWork(workId) {
       return toSnapshot(await request(`/api/host/works/${encodeURIComponent(workId)}`));
+    },
+    async getWorkPreview(workId) {
+      return request(`/api/host/works/${encodeURIComponent(workId)}/preview`);
     },
     async saveWork(workId, text, baseline) {
       try {
@@ -262,20 +266,10 @@ export async function createRailsHost({ baseUrl, fetchImpl = fetch, csrfToken: p
   };
 
   const transferPort = {
-    async exportElef(workIds) {
-      const chunks = [];
-      for (const workId of workIds) {
-        const snapshot = await worksPort.getWork(workId);
-        chunks.push(await requestBytes(`/${segment(snapshot.kind)}/${encodeURIComponent(workId)}/export`));
-      }
-      const total = chunks.reduce((sum, part) => sum + part.length, 0);
-      const bytes = new Uint8Array(total);
-      let offset = 0;
-      for (const part of chunks) {
-        bytes.set(part, offset);
-        offset += part.length;
-      }
-      return bytes;
+    async exportElef(workId) {
+      if (Array.isArray(workId)) throw new Error("exportElef accepts one Work per call");
+      const snapshot = await worksPort.getWork(workId);
+      return requestBytes(`/${segment(snapshot.kind)}/${encodeURIComponent(workId)}/export`);
     },
     async importElef(bytes, workspaceId) {
       const form = new FormData();

@@ -20,13 +20,15 @@
   <div class="linked-context-grid mt-4 grid gap-5 md:grid-cols-2">
     <section aria-labelledby="outgoing-links-heading">
       <h2 id="outgoing-links-heading" class="mb-2 text-lg font-bold">Outgoing links</h2>
-      <% outgoing = @document.outgoing_documents %>
-      <% unresolved = @document.unresolved_link_tokens %>
+      <% linked_context = @document.linked_context %>
+      <% outgoing = linked_context.fetch(:outgoing) %>
+      <% unresolved = linked_context.fetch(:unresolved) %>
       <% if outgoing.any? || unresolved.any? %>
         <ul class="list-disc pl-5">
           <% outgoing.each do |document| %><li><%= link_to document.title, document_path(document), class: "document-link" %></li><% end %>
-          <% unresolved.each do |token| %><li class="text-[#a63a2d]">Unresolved: <%= token.title %></li><% end %>
+          <% unresolved.each do |title| %><li class="text-[#a63a2d]">Unresolved: <%= title %></li><% end %>
         </ul>
+        <% if linked_context.fetch(:truncated) %><p class="mt-2 text-sm text-[#6f675c]">Showing the first 100 distinct targets.</p><% end %>
       <% else %>
         <p class="text-[#6f675c]">No outgoing links.</p>
       <% end %>

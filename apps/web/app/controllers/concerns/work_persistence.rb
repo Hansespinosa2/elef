@@ -97,7 +97,17 @@ module WorkPersistence
     return head :not_found unless blob
 
     response.headers["Cache-Control"] = "private, max-age=3600"
-    send_data blob.download, type: blob.content_type, disposition: :inline, filename: blob.filename.to_s
+    send_work_media_blob(blob)
+  end
+
+  def send_work_media_blob(blob)
+    inline = WorkAssets.safe_inline_content_type?(blob.content_type)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    send_data blob.download,
+      type: WorkAssets.safe_content_type(blob.content_type),
+      disposition: inline ? :inline : :attachment,
+      filename: blob.filename.to_s
   end
 
   def render_work_history(work)
@@ -118,8 +128,9 @@ module WorkPersistence
   # work is reloaded, for callers that mirror the work to another store.
   def upload_work_asset(work, allow_video: false, &after_save)
     upload = params.require(:file)
-    content_type = upload.content_type.to_s
-    unless content_type.start_with?("image/") || (allow_video && content_type == "video/mp4")
+    content_type = WorkAssets.normalize_content_type(upload.content_type)
+    allowed_types = WorkAssets::SAFE_IMAGE_CONTENT_TYPES + (allow_video ? WorkAssets::SAFE_VIDEO_CONTENT_TYPES : [])
+    unless allowed_types.include?(content_type)
       error = allow_video ? "Choose an image or MP4 video." : "Choose an image file."
       return render json: { error: error }, status: :unprocessable_content
     end
@@ -127,7 +138,17 @@ module WorkPersistence
       return render json: { error: "Media files must be #{MAX_UPLOAD_MEGABYTES} MB or smaller." }, status: :unprocessable_content
     end
 
-    blob = WorkAssets.attach_upload(work, upload, content_type: content_type)
+    blob = WorkAssets.attach_upload(
+      work,
+      upload,
+      content_type: content_type,
+      allowed_content_types: allowed_types
+    )
+    unless blob
+      error = allow_video ? "Choose an image or MP4 video." : "Choose an image file."
+      return render json: { error: error }, status: :unprocessable_content
+    end
+
     digest = WorkAssets.digest(blob)
     work.reload
     after_save&.call(work)
@@ -174,5 +195,7 @@ module WorkPersistence
     redirect_to work_edit_path(work), notice: "#{work_type_label(work)} imported."
   rescue WorkPackage::ImportConflict => error
     redirect_to root_path, alert: error.message
+  rescue WorkPackage::InvalidPackage
+    redirect_to root_path, alert: "This work package is invalid or exceeds import limits."
   end
 end

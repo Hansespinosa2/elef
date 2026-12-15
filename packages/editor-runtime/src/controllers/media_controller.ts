@@ -1,6 +1,8 @@
 import { Controller } from "@hotwired/stimulus"
 import { mediaInsertText } from "@elef/work-model/document-transforms"
 import { bindEditorAction } from "../lib/editor_actions.js"
+import { runtimeFetch } from "../lib/runtime_fetch.js"
+import { ensureRuntimeMediaPersisted, runtimeMediaUploadHeaders } from "../lib/runtime_media_persistence.js"
 
 interface MediaTransferItem {
   kind: string;
@@ -19,24 +21,135 @@ interface SourceRange {
   to: number;
 }
 
+interface AutosaveControllerHandle {
+  workIdValue: string;
+  saveEnabledValue: boolean;
+  updateRevisionTokens(data: unknown): void;
+}
+
+interface SlideOverviewControllerHandle {
+  sourceRanges(source: string): Array<{ start: number; end: number }>;
+}
+
 const IMAGE_TYPES_BY_EXTENSION: Record<string, string> = {
   avif: "image/avif",
   bmp: "image/bmp",
   gif: "image/gif",
   heic: "image/heic",
-  heif: "image/heif",
+  heif: "image/heic",
   jpeg: "image/jpeg",
   jpg: "image/jpeg",
   png: "image/png",
-  svg: "image/svg+xml",
   tif: "image/tiff",
   tiff: "image/tiff",
   webp: "image/webp"
 }
 
+const SAFE_IMAGE_CONTENT_TYPES = new Set(Object.values(IMAGE_TYPES_BY_EXTENSION))
+const MAX_IMAGE_TRANSFER_BYTES = 50 * 1024 * 1024
+const MAX_BASE64_DATA_IMAGE_CHARS = Math.ceil(MAX_IMAGE_TRANSFER_BYTES / 3) * 4
+
 export function imageTypeForFilename(filename = ""): string | null {
   const extension = filename.match(/\.([^.]+)$/)?.[1]?.toLowerCase()
   return (extension && IMAGE_TYPES_BY_EXTENSION[extension]) || null
+}
+
+export function safeImageBlobFromDataUrl(url: string): Blob | null {
+  if (!/^data:/i.test(url)) return null
+  const comma = url.indexOf(",")
+  if (comma < 5) return null
+
+  const [declaredType = "", ...parameters] = url.slice(5, comma).split(";")
+  const contentType = declaredType.trim().toLowerCase()
+  if (!SAFE_IMAGE_CONTENT_TYPES.has(contentType)) return null
+
+  const payload = url.slice(comma + 1)
+  const base64 = parameters.some((parameter) => parameter.trim().toLowerCase() === "base64")
+  let bytes: Uint8Array
+  if (base64) {
+    const encoded = payload.replace(/[\t\n\f\r ]/g, "")
+    if (
+      !encoded || encoded.length > MAX_BASE64_DATA_IMAGE_CHARS ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)
+    ) return null
+    let binary: string
+    try {
+      binary = atob(encoded)
+    } catch {
+      return null
+    }
+    if (binary.length > MAX_IMAGE_TRANSFER_BYTES) return null
+    bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index)
+    }
+  } else {
+    if (payload.length > MAX_IMAGE_TRANSFER_BYTES * 3) return null
+    let byteLength = 0
+    for (let index = 0; index < payload.length; index += 1) {
+      if (payload[index] === "%") {
+        if (!/^[\da-f]{2}$/i.test(payload.slice(index + 1, index + 3))) return null
+        index += 2
+      } else if (payload.charCodeAt(index) > 0x7f) {
+        return null
+      }
+      byteLength += 1
+      if (byteLength > MAX_IMAGE_TRANSFER_BYTES) return null
+    }
+    if (!byteLength) return null
+
+    bytes = new Uint8Array(byteLength)
+    let offset = 0
+    for (let index = 0; index < payload.length; index += 1) {
+      if (payload[index] === "%") {
+        bytes[offset] = Number.parseInt(payload.slice(index + 1, index + 3), 16)
+        index += 2
+      } else {
+        bytes[offset] = payload.charCodeAt(index)
+      }
+      offset += 1
+    }
+  }
+
+  if (!bytes.length) return null
+  const blobBytes = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(blobBytes).set(bytes)
+  return new Blob([blobBytes], { type: contentType })
+}
+
+export async function readBoundedResponseBlob(response: Response, maxBytes = MAX_IMAGE_TRANSFER_BYTES): Promise<Blob | null> {
+  const contentLength = response.headers.get("content-length")
+  if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) {
+    try {
+      await response.body?.cancel()
+    } catch {
+      // The response may already be unusable; rejection still stays fail-closed.
+    }
+    return null
+  }
+  if (!response.body) return null
+
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel()
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  const parts: BlobPart[] = chunks.map((chunk) => chunk as unknown as BlobPart)
+  return new Blob(parts, { type: response.headers.get("content-type") || "" })
 }
 
 export async function imageTypeFromContents(file: Blob): Promise<string | null> {
@@ -57,10 +170,6 @@ export async function imageTypeFromContents(file: Blob): Promise<string | null> 
   if (header.slice(4, 8) === "ftyp") {
     if (/avif|avis/.test(brand)) return "image/avif"
     if (/heic|heix|hevc|hevx|heim|heis|mif1|msf1/.test(brand)) return "image/heic"
-  }
-
-  if (/^(?:\uFEFF)?\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg(?:\s|>)/i.test(header)) {
-    return "image/svg+xml"
   }
 
   return null
@@ -107,8 +216,19 @@ export function urlFromTransfer(transfer: MediaTransfer | null | undefined): str
 }
 
 export default class extends Controller<HTMLElement> {
-  static targets = ["input", "fit", "status"]
+  static targets = ["input", "status"]
   static values = { uploadUrl: String, enabled: Boolean, workKind: String }
+
+  declare pendingRange: SourceRange | null
+  declare targetSlideIndex: number | null
+  declare unbindEditorActions: (() => void) | undefined
+  declare inputTarget: HTMLInputElement
+  declare enabledValue: boolean
+  declare uploadUrlValue: string
+  declare hasWorkKindValue: boolean
+  declare workKindValue: string
+  declare hasStatusTarget: boolean
+  declare statusTarget: HTMLElement
 
   connect(): void {
     this.pendingRange = null
@@ -278,18 +398,25 @@ export default class extends Controller<HTMLElement> {
   async fileFromUrl(url: string): Promise<File | null> {
     if (!url) return null
     try {
+      if (/^data:/i.test(url)) {
+        const blob = safeImageBlobFromDataUrl(url)
+        return blob ? new File([blob], "dropped-image", { type: blob.type }) : null
+      }
+
       const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
         ? AbortSignal.timeout(5000)
         : undefined
-      const response = await fetch(url, signal ? { signal } : {})
+      const response = await runtimeFetch(this.application, url, signal ? { signal } : {})
       if (!response.ok) return null
-      const blob = await response.blob()
+      const blob = await readBoundedResponseBlob(response)
+      if (!blob) return null
 
       let type: string | null = blob.type || ""
-      if (!type.startsWith("image/")) {
+      if (!SAFE_IMAGE_CONTENT_TYPES.has(type)) {
+        if (type.startsWith("image/")) return null
         type = imageTypeForFilename(url) || await imageTypeFromContents(blob)
       }
-      if (!type?.startsWith("image/")) return null
+      if (!type || !SAFE_IMAGE_CONTENT_TYPES.has(type)) return null
 
       let filename = "dropped-image"
       try {
@@ -321,14 +448,14 @@ export default class extends Controller<HTMLElement> {
   async fileForSourceUpload(file: File): Promise<File | null> {
     const declaredType = file.type || ""
     let type: string | null
-    if (declaredType.startsWith("image/")) {
+    if (SAFE_IMAGE_CONTENT_TYPES.has(declaredType)) {
       type = declaredType
     } else if (["", "application/octet-stream"].includes(declaredType)) {
       type = imageTypeForFilename(file.name) || await imageTypeFromContents(file)
     } else {
       return null
     }
-    if (!type?.startsWith("image/")) return null
+    if (!type || !SAFE_IMAGE_CONTENT_TYPES.has(type)) return null
 
     const knownExtension = Object.entries(IMAGE_TYPES_BY_EXTENSION).find(([, mimeType]) => mimeType === type)?.[0]
     const filenameExtension = file.name.match(/\.([^.]+)$/)?.[1]?.toLowerCase()
@@ -412,117 +539,39 @@ export default class extends Controller<HTMLElement> {
 
   async ensurePersisted(): Promise<boolean> {
     if (this.enabledValue && this.uploadUrlValue) return true
-
-    const form = (this.element.closest("form") || this.element) as HTMLFormElement
-    const kind = this.hasWorkKindValue ? this.workKindValue : "presentation"
-    const fallbackTitle = kind === "document" ? "Untitled document" : "Untitled presentation"
-    const title = form.querySelector<HTMLInputElement>(`input[name="${kind}[title]"]`)?.value || fallbackTitle
-    const source = this.editor?.value || form.querySelector<HTMLTextAreaElement>(`textarea[name="${kind}[source]"]`)?.value || ""
-    const theme = form.querySelector<HTMLSelectElement>(`select[name="${kind}[theme]"]`)?.value || ""
-    const typography = form.querySelector<HTMLSelectElement>(`select[name="${kind}[typography]"]`)?.value || ""
-
-    const csrfToken = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content || ""
-    const body = new FormData()
-    body.append(`${kind}[title]`, title)
-    body.append(`${kind}[source]`, source)
-    body.append(`${kind}[theme]`, theme)
-    body.append(`${kind}[typography]`, typography)
-    body.append("editor_mode", form.querySelector<HTMLInputElement>('[name="editor_mode"]')?.value || "visual")
-
-    const response = await fetch(form.action, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "X-CSRF-Token": csrfToken
-      },
-      body
-    })
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      throw new Error(errorData.errors?.join(", ") || `Failed to save new ${kind} before upload.`)
-    }
-
-    const data = await response.json()
-    this.enabledValue = true
-    this.uploadUrlValue = data.upload_url
-    const workUrl = data.upload_url.replace(/\/assets\/?$/, "")
-    if (form) {
-      form.action = workUrl
-      let methodInput = form.querySelector<HTMLInputElement>('input[name="_method"]')
-      if (!methodInput) {
-        methodInput = document.createElement("input")
-        methodInput.type = "hidden"
-        methodInput.name = "_method"
-        methodInput.value = "patch"
-        form.prepend(methodInput)
-      }
-      let lockInput = form.querySelector<HTMLInputElement>(`input[name="${kind}[lock_version]"]`)
-      if (!lockInput) {
-        lockInput = document.createElement("input")
-        lockInput.type = "hidden"
-        lockInput.name = `${kind}[lock_version]`
-        form.prepend(lockInput)
-      }
-      lockInput.value = data.lock_version ?? 0
-
-      let baseRevInput = form.querySelector<HTMLInputElement>(`input[name="${kind}[base_revision]"]`)
-      if (!baseRevInput) {
-        baseRevInput = document.createElement("input")
-        baseRevInput.type = "hidden"
-        baseRevInput.name = `${kind}[base_revision]`
-        form.prepend(baseRevInput)
-      }
-      baseRevInput.value = data.revision_token || ""
-
-      let sessionInput = form.querySelector<HTMLInputElement>(`input[name="${kind}[edit_session_id]"]`)
-      if (!sessionInput) {
-        sessionInput = document.createElement("input")
-        sessionInput.type = "hidden"
-        sessionInput.name = `${kind}[edit_session_id]`
-        sessionInput.value = typeof globalThis.crypto?.randomUUID === "function" ? crypto.randomUUID() : Math.random().toString(36).slice(2)
-        form.prepend(sessionInput)
-      }
-
-      const previewController = this.application.getControllerForElementAndIdentifier(this.element, "preview")
-      if (previewController) {
-        previewController.urlValue = `${workUrl}/preview`
-      }
-      const autosaveController = this.application.getControllerForElementAndIdentifier(this.element, "autosave")
-      if (autosaveController) {
-        autosaveController.workIdValue = data.id
-        autosaveController.saveEnabledValue = true
-        autosaveController.updateRevisionTokens(data)
-      }
-    }
-    window.history.replaceState({}, "", data.edit_url || `${workUrl}/edit`)
-    return true
+    return ensureRuntimeMediaPersisted(this.application, this)
   }
 
   async upload(file: File, range: SourceRange | null, { rangeId = null }: { rangeId?: number | null } = {}): Promise<void> {
     const fileName = file.name || "pasted-image"
+    let uploadUrl = ""
     this.setStatus(`${this.enabledValue && this.uploadUrlValue ? "Uploading" : "Preparing"} ${fileName}…`, true)
     try {
       if (!this.enabledValue || !this.uploadUrlValue) {
         await this.ensurePersisted()
       }
+      uploadUrl = this.uploadUrlValue
       this.setStatus(`Uploading ${fileName}…`, true)
       const body = new FormData()
       body.append("file", file, file.name)
-      body.append("fit", this.hasFitTarget ? this.fitTarget.value : "contain")
+      body.append("fit", "contain")
 
-      const response = await fetch(this.uploadUrlValue, {
+      const response = await runtimeFetch(this.application, this.uploadUrlValue, {
         method: "POST",
         headers: {
           Accept: "application/json",
-          "X-CSRF-Token": document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content || ""
+          ...runtimeMediaUploadHeaders(this.application)
         },
         body
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || "Media could not be uploaded.")
+      if (!this.enabledValue || this.uploadUrlValue !== uploadUrl) {
+        throw new Error("The selected Work changed before the image finished uploading.")
+      }
 
-      this.application.getControllerForElementAndIdentifier(this.element, "autosave")?.updateRevisionTokens(result)
+      const autosaveController = this.application.getControllerForElementAndIdentifier(this.element, "autosave") as (Controller & AutosaveControllerHandle) | null
+      autosaveController?.updateRevisionTokens(result)
 
       const editor = this.editor
       if (!editor) throw new Error("The Markdown editor is not ready yet.")
@@ -578,6 +627,6 @@ export default class extends Controller<HTMLElement> {
   }
 
   get slideOverview() {
-    return this.application.getControllerForElementAndIdentifier(this.element, "slide-overview")
+    return this.application.getControllerForElementAndIdentifier(this.element, "slide-overview") as (Controller & SlideOverviewControllerHandle) | null
   }
 }

@@ -1,5 +1,5 @@
 import { Controller } from "@hotwired/stimulus"
-// The 2K style-vocab entry (not the 179K map barrel): appearance commits
+// The small style-vocab entry (not the 179K map barrel): appearance commits
 // stay synchronous while the map parser stays out of the open path.
 import { withAppearanceValue } from "@elef/work-model/style-vocab"
 
@@ -7,6 +7,26 @@ const normalizeSource = (source: unknown): string => String(source ?? "").replac
 
 export default class extends Controller {
   static targets = ["panelContainer", "themeField", "theme", "typographyField", "typography", "hint"]
+
+  declare form: HTMLFormElement | null
+  declare mode: "source" | "visual"
+  declare styledSource: string
+  declare sourceStyleStale: boolean
+  declare style: { theme?: string; typography?: string }
+  declare panelContainerTarget: HTMLDetailsElement
+  declare hasPanelContainerTarget: boolean
+  declare themeFieldTarget: HTMLElement
+  declare hasThemeFieldTarget: boolean
+  declare themeTarget: HTMLSelectElement
+  declare typographyFieldTarget: HTMLElement
+  declare hasTypographyFieldTarget: boolean
+  declare typographyTarget: HTMLSelectElement
+  declare hintTarget: HTMLElement
+  declare hasHintTarget: boolean
+  declare modeChanged: (event: Event) => void
+  declare sourceChanged: (event: Event) => void
+  declare appearanceChanged: (event: Event) => void
+  declare previewUpdated: (event: Event) => void
 
   connect() {
     this.form = this.element.closest("form")
@@ -48,8 +68,10 @@ export default class extends Controller {
       this.style[key] = event.target.value
       if (this.mode !== "visual" || this.sourceStyleStale || source === this.currentSource()) return
 
-      const sourceField = this.form.querySelector('[name$="[source]"]')
-      const editor = this.form.querySelector(".source-field")?.editorController
+      const form = this.form
+      if (!form) return
+      const sourceField = form.querySelector<HTMLTextAreaElement>('[name$="[source]"]')
+      const editor = form.querySelector<HTMLElement>(".source-field")?.editorController
       if (editor?.setExternalValue) {
         editor.setExternalValue(source)
       } else if (sourceField) {
@@ -106,6 +128,6 @@ export default class extends Controller {
   }
 
   currentSource() {
-    return this.form?.querySelector('[name$="[source]"]')?.value || ""
+    return this.form?.querySelector<HTMLTextAreaElement>('[name$="[source]"]')?.value || ""
   }
 }

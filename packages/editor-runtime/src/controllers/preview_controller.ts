@@ -1,8 +1,35 @@
 import { Controller } from "@hotwired/stimulus"
 import { installPreviewHtml } from "../lib/editor_view.js"
 import { buildPreviewRequestBody } from "../lib/preview_request_body.js"
+import { scrollPreviewToSourceOffset } from "../lib/preview_autoscroll.js"
 import { markStage } from "../lib/stage_marks.js"
 import { attachCanvasScaling } from "@elef/client"
+import { PrintFreezeListeners, type PrintFreezeOptions } from "../lib/print_freeze.js"
+import { runtimeFetch } from "../lib/runtime_fetch.js"
+import type { EditorMap } from "@elef/work-model"
+
+interface PreviewPayload {
+  html?: string | null;
+  warnings?: unknown;
+  editor_map?: EditorMap | null;
+}
+
+interface ReadyPreviewPayload extends PreviewPayload {
+  html: string;
+}
+
+interface PendingProjection {
+  payload: ReadyPreviewPayload;
+  response: Response;
+  source: string;
+}
+
+interface PendingPreviewScroll {
+  left: number;
+  top: number;
+  restore: boolean;
+  autoscrollOffset: number | null;
+}
 
 const ART_WARNING_MESSAGES: Record<string, string> = Object.freeze({
   ART_NO_FIT: "Art does not fit the fixed slide. All authored content remains available.",
@@ -14,13 +41,57 @@ export default class extends Controller<HTMLElement> {
   static targets = ["container", "warnings", "status", "retry"]
   static values = { url: String, delay: { type: Number, default: 300 }, timeout: { type: Number, default: 8000 } }
 
+  declare active: boolean
+  declare requestFields: Array<(HTMLElement & { name: string; disabled: boolean; value: string }) | null>
+  declare timer: ReturnType<typeof setTimeout> | null
+  declare requestId: number
+  declare queuedRequestId: number | null
+  declare pendingProjection: PendingProjection | null
+  declare projectionFresh: boolean
+  declare serverWarnings: unknown[]
+  declare warningsTarget: HTMLElement
+  declare localWarnings: string[]
+  declare artWarnings: Map<Element, string>
+  declare artWarningObserver: MutationObserver | null
+  declare containerTarget: HTMLElement
+  declare focusoutHandler: EventListener
+  declare localPreviewError: EventListener
+  declare localPreviewRecovered: EventListener
+  declare artDiagnostic: EventListener
+  declare sourceEditHandler: EventListener
+  declare modeChangeScrollHandler: EventListener
+  declare previewUserScrollHandler: () => void
+  declare hasContainerTarget: boolean
+  declare canvasDetachers: Array<() => void>
+  declare cancelPendingPreviewScroll: (() => void) | null
+  declare delayValue: number
+  declare requestController: AbortController | null
+  declare urlValue: string
+  declare timeoutValue: number
+  declare hasRetryTarget: boolean
+  declare retryTarget: HTMLElement
+  declare hasStatusTarget: boolean
+  declare statusTarget: HTMLElement
+  declare pendingPreviewScroll: PendingPreviewScroll | null
+
+  frozenForPrint = false
+  pendingRefreshWhileFrozen = false
+  pendingSourceEditScroll: { offset: number; source: string; cancelled: boolean } | null = null
+  private readonly printFreezeListeners = new PrintFreezeListeners(
+    () => this.unfreezeForPrint(),
+    () => this.active,
+    () => this.frozenForPrint
+  )
+
   connect() {
     this.element.previewController = this
+    this.frozenForPrint = false
+    this.pendingRefreshWhileFrozen = false
     this.requestFields = [
-      this.element.querySelector(".editor-input-proxy"),
-      this.element.querySelector(".editor-title-input"),
-      this.element.querySelector("[data-appearance-target='theme']"),
-      this.element.querySelector("[data-appearance-target='typography']")
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>(".editor-input-proxy"),
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>(".editor-title-input"),
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>("[data-appearance-target='theme']"),
+      this.element.querySelector<HTMLElement & { name: string; disabled: boolean; value: string }>("[data-appearance-target='typography']")
     ]
     this.timer = null
     this.requestId = 0
@@ -47,7 +118,7 @@ export default class extends Controller<HTMLElement> {
       if (!event.target.closest?.("[data-editor-block-id]") || !this.containerTarget.contains(event.target)) return
 
       queueMicrotask(() => {
-        if (this.isEditingProjection()) return
+        if (!this.active || this.isEditingProjection()) return
 
         if (this.pendingProjection) this.applyPendingProjection()
         else if (!this.projectionFresh) this.markProjectionStale(false)
@@ -56,10 +127,35 @@ export default class extends Controller<HTMLElement> {
     this.localPreviewError = (event: any) => this.handleLocalPreviewError(event)
     this.localPreviewRecovered = () => this.handleLocalPreviewRecovered()
     this.artDiagnostic = (event: any) => this.handleArtDiagnostic(event)
+    this.sourceEditHandler = (event: any) => {
+      if (this.element.dataset.editorMode !== "source") return
+      const offset = event.detail?.offset
+      if (typeof offset !== "number" || !Number.isFinite(offset)) return
+      this.pendingSourceEditScroll = { offset, source: this.currentSource(), cancelled: false }
+    }
+    this.modeChangeScrollHandler = (event: any) => {
+      if (event.detail?.mode !== "source") this.pendingSourceEditScroll = null
+    }
+    this.previewUserScrollHandler = () => {
+      if (this.pendingSourceEditScroll) this.pendingSourceEditScroll.cancelled = true
+    }
+    // The boot projection is installed by the editor view before this
+    // controller connects, and no fetch has run yet to re-sync: scale the
+    // installed frames now so full-size slides never render unscaled
+    // (clipped by the projection container) until the first edit.
+    if (this.hasContainerTarget) {
+      this.syncSlideScaling()
+      this.containerTarget.addEventListener("wheel", this.previewUserScrollHandler, { passive: true })
+      this.containerTarget.addEventListener("touchstart", this.previewUserScrollHandler, { passive: true })
+      this.containerTarget.addEventListener("pointerdown", this.previewUserScrollHandler, { passive: true })
+      this.containerTarget.addEventListener("keydown", this.previewUserScrollHandler)
+    }
     this.element.addEventListener("focusout", this.focusoutHandler)
     this.element.addEventListener("elef:live-preview-error", this.localPreviewError)
     this.element.addEventListener("elef:live-preview-recovered", this.localPreviewRecovered)
     this.element.addEventListener("elef:art-diagnostic", this.artDiagnostic)
+    this.element.addEventListener("elef:source-edit", this.sourceEditHandler)
+    this.element.addEventListener("elef:editor-mode-change", this.modeChangeScrollHandler)
   }
 
   // Slide frames carry no Stimulus hooks since the presentation canvas
@@ -76,21 +172,64 @@ export default class extends Controller<HTMLElement> {
 
   disconnect() {
     this.active = false
-    clearTimeout(this.timer)
+    this.unfreezeForPrint()
+    this.cancelPendingPreviewScroll?.()
+    if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
     this.abortActiveRequest()
     this.clearSlideScaling()
     this.queuedRequestId = null
+    this.pendingProjection = null
+    this.pendingSourceEditScroll = null
     this.element.removeEventListener("focusout", this.focusoutHandler)
     this.element.removeEventListener("elef:live-preview-error", this.localPreviewError)
     this.element.removeEventListener("elef:live-preview-recovered", this.localPreviewRecovered)
     this.element.removeEventListener("elef:art-diagnostic", this.artDiagnostic)
+    this.element.removeEventListener("elef:source-edit", this.sourceEditHandler)
+    this.element.removeEventListener("elef:editor-mode-change", this.modeChangeScrollHandler)
+    if (this.hasContainerTarget && this.previewUserScrollHandler) {
+      this.containerTarget.removeEventListener("wheel", this.previewUserScrollHandler)
+      this.containerTarget.removeEventListener("touchstart", this.previewUserScrollHandler)
+      this.containerTarget.removeEventListener("pointerdown", this.previewUserScrollHandler)
+      this.containerTarget.removeEventListener("keydown", this.previewUserScrollHandler)
+    }
     this.artWarningObserver?.disconnect()
     if (this.element.previewController === this) delete this.element.previewController
   }
 
+  freezeForPrint(options: PrintFreezeOptions = {}): void {
+    this.unfreezeForPrint()
+    if (!this.active) return
+    this.frozenForPrint = true
+    this.pendingRefreshWhileFrozen = false
+    this.printFreezeListeners.arm(options)
+  }
+
+  armPrintInteractionRecovery(): void {
+    this.printFreezeListeners.armInteractionRecovery()
+  }
+
+  unfreezeForPrint(options: { replayPending?: boolean } = {}): void {
+    const wasFrozen = this.frozenForPrint
+    const needsRefresh = this.pendingRefreshWhileFrozen
+    this.frozenForPrint = false
+    this.pendingRefreshWhileFrozen = false
+    this.printFreezeListeners.dispose()
+    if (!wasFrozen || !this.active || options.replayPending === false) return
+    if (needsRefresh) {
+      this.schedule()
+    } else if (this.pendingProjection && !this.isEditingProjection()) {
+      this.applyPendingProjection()
+    }
+  }
+
   schedule() {
-    clearTimeout(this.timer)
+    if (this.frozenForPrint) {
+      this.pendingRefreshWhileFrozen = true
+      this.projectionFresh = false
+      return
+    }
+    if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
     this.pendingProjection = null
     const revision = ++this.requestId
@@ -105,7 +244,20 @@ export default class extends Controller<HTMLElement> {
 
   retry(event: any) {
     event?.preventDefault()
-    clearTimeout(this.timer)
+    this.refreshNow()
+  }
+
+  // Structural commits (Enter splits, block deletes) need their reinstall
+  // without waiting out the typing debounce: every keystroke resets the
+  // 300ms schedule, so an Enter followed by typing keeps pushing its own
+  // consequence back. Same immediate path as a manual retry.
+  refreshNow(): void {
+    if (this.frozenForPrint) {
+      this.pendingRefreshWhileFrozen = true
+      this.projectionFresh = false
+      return
+    }
+    if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
     this.pendingProjection = null
     const revision = ++this.requestId
@@ -116,7 +268,12 @@ export default class extends Controller<HTMLElement> {
   }
 
   async refresh(requestId = this.requestId) {
+    if (this.timer) clearTimeout(this.timer)
     this.timer = null
+    if (this.frozenForPrint) {
+      this.pendingRefreshWhileFrozen = true
+      return false
+    }
     if (this.requestController) {
       if (this.active && requestId === this.requestId) this.queuedRequestId = requestId
       return false
@@ -127,14 +284,14 @@ export default class extends Controller<HTMLElement> {
     let timedOut = false
     let timeout: ReturnType<typeof setTimeout> | undefined
     const body = buildPreviewRequestBody(this.requestFields)
-    body.set("revision", requestId)
+    body.set("revision", String(requestId))
     body.set("projection", "editor")
     const sourceFieldName = [...body.keys()].find((name) => name.endsWith("[source]"))
     const requestedSource = sourceFieldName ? body.get(sourceFieldName)?.toString() ?? "" : ""
 
     try {
       markStage("preview-fetch-start")
-      const request = fetch(this.urlValue, {
+      const request = runtimeFetch(this.application, this.urlValue, {
         method: "POST",
         headers: {
           Accept: "application/json",
@@ -142,7 +299,7 @@ export default class extends Controller<HTMLElement> {
         },
         signal: requestController.signal,
         body
-      }).then(async (response) => ({ response, payload: await response.json() }))
+      }).then(async (response) => ({ response, payload: await response.json() as PreviewPayload }))
       const timeoutFailure = new Promise<never>((_, reject) => {
         timeout = setTimeout(() => {
           timedOut = true
@@ -157,7 +314,7 @@ export default class extends Controller<HTMLElement> {
       if (!this.active || requestId !== this.requestId) return false
 
       this.renderWarnings(payload.warnings || [])
-      if (!response.ok || payload.html === null || payload.html === undefined) {
+      if (!response.ok || typeof payload.html !== "string") {
         // A source map only describes a projection when that projection was
         // installed. Keep the previous map paired with the last-good HTML.
         const unavailablePayload = { ...payload, editor_map: null }
@@ -175,15 +332,17 @@ export default class extends Controller<HTMLElement> {
         return
       }
 
+      const readyPayload: ReadyPreviewPayload = { ...payload, html: payload.html }
+
       if (this.isEditingProjection()) {
-        this.pendingProjection = { payload, response, source: requestedSource }
+        this.pendingProjection = { payload: readyPayload, response, source: requestedSource }
         this.hideRetry()
         this.setStatus("Preview ready — finish editing to update the visual structure.")
         return
       }
 
-      this.installProjection(payload, response, requestedSource)
-      return response.ok && payload.html !== null && payload.html !== undefined
+      this.installProjection(readyPayload, response, requestedSource)
+      return true
     } catch (error) {
       const failureName = error instanceof Error ? error.name : ""
       if (failureName === "AbortError" && !timedOut) return
@@ -218,6 +377,8 @@ export default class extends Controller<HTMLElement> {
         })
       } else if (
         this.active &&
+        !this.frozenForPrint &&
+        !this.pendingRefreshWhileFrozen &&
         !this.requestController &&
         !this.projectionFresh &&
         !this.pendingProjection &&
@@ -243,41 +404,186 @@ export default class extends Controller<HTMLElement> {
   }
 
   isEditingProjection() {
-    const activeEditable = document.activeElement?.closest?.("[contenteditable='true']")
+    const active = typeof document === "undefined" ? null : document.activeElement
+    const activeEditable = active?.closest?.("[contenteditable='true']")
     return Boolean(activeEditable && this.containerTarget.contains(activeEditable))
   }
 
   finishEditing() {
-    const activeEditable = document.activeElement?.closest?.("[contenteditable='true']")
+    const active = typeof document === "undefined" ? null : document.activeElement
+    const activeEditable = active?.closest?.("[contenteditable='true']")
     if (!activeEditable || !this.containerTarget.contains(activeEditable)) return false
 
+    const selection = typeof window === "undefined" ? null : window.getSelection?.()
+    if (selection?.focusNode && activeEditable.contains(selection.focusNode)) {
+      selection.removeAllRanges()
+    }
     ;(activeEditable as HTMLElement).blur()
     return true
   }
 
   applyPendingProjection() {
-    if (!this.pendingProjection || this.isEditingProjection()) return
+    if (this.frozenForPrint || !this.pendingProjection || this.isEditingProjection()) return
 
     const projection = this.pendingProjection
     this.pendingProjection = null
     this.installProjection(projection.payload, projection.response, projection.source)
   }
 
-  installProjection(payload: any, response: any, source: any) {
+  async flushForPrint(): Promise<boolean> {
+    if (!this.active) return false
+    if (this.frozenForPrint) this.unfreezeForPrint({ replayPending: false })
+
+    if (this.finishEditing()) {
+      await Promise.resolve()
+      if (!this.active) return false
+    }
+    if (this.pendingProjection) {
+      this.applyPendingProjection()
+      await Promise.resolve()
+      if (!this.active) return false
+    }
+
+    const hadPendingTimer = Boolean(this.timer)
+    if (this.timer) {
+      if (this.timer !== null) clearTimeout(this.timer)
+      this.timer = null
+    }
+
+    const hadInFlightRequest = Boolean(this.requestController)
+    if (this.requestController) {
+      this.abortActiveRequest()
+    }
+
+    if (hadPendingTimer || hadInFlightRequest || !this.projectionFresh || !this.containerTarget.childElementCount) {
+      const result = await this.refresh(++this.requestId)
+      if (!this.active || result !== true) return false
+      if (this.pendingProjection) {
+        this.applyPendingProjection()
+      }
+      await Promise.resolve()
+      if (!this.active) return false
+    }
+
+    if (this.pendingProjection || !this.projectionFresh || this.timer || this.requestController) {
+      return false
+    }
+
+    // Clear any source-mode scroll snapshot (which hides the live surface behind an
+    // absolute overlay with opacity: 0 and inert) before paginating/printing.
+    this.cancelPendingPreviewScroll?.()
+
+    return Boolean(this.containerTarget.childElementCount)
+  }
+
+  installProjection(payload: ReadyPreviewPayload, response: Response, source: string) {
+    if (this.frozenForPrint) {
+      if (!this.sameSource(this.currentSource(), source)) {
+        this.pendingRefreshWhileFrozen = true
+      } else {
+        this.pendingProjection = { payload, response, source }
+      }
+      return
+    }
     if (!this.sameSource(this.currentSource(), source)) {
       this.schedule()
       return
     }
 
-    const scrollLeft = this.containerTarget.scrollLeft
-    const scrollTop = this.containerTarget.scrollTop
+    // A prior install may still be waiting for its first pagination. Its
+    // intended offset can exceed the temporary unpaginated scroll range.
+    const pending = this.pendingPreviewScroll
+    const scrollLeft = pending?.restore ? pending.left : this.containerTarget.scrollLeft
+    const scrollTop = pending?.restore ? pending.top : this.containerTarget.scrollTop
+    const sourceEditScroll = this.element.dataset?.editorMode === "source" ? this.pendingSourceEditScroll : null
+    this.pendingSourceEditScroll = null
+    const autoscrollOffset = sourceEditScroll &&
+      !sourceEditScroll.cancelled &&
+      this.sameSource(sourceEditScroll.source, source) &&
+      payload?.editor_map
+      ? sourceEditScroll.offset
+      : (pending?.autoscrollOffset ?? null)
+    const oldRoot = this.containerTarget.querySelector(".document-editor-projection") as HTMLElement | null
+    const visibleRoot = oldRoot?.querySelector(":scope > [data-preview-scroll-snapshot]") ?? oldRoot
+    const oldView = visibleRoot?.cloneNode(true) as HTMLElement | undefined
+    const oldHeight = oldRoot?.getBoundingClientRect().height ?? 0
+    this.cancelPendingPreviewScroll?.()
     recordPreviewTrace("preview-install-start")
     this.clearSlideScaling()
     installPreviewHtml(this.containerTarget, payload.html)
     this.syncSlideScaling()
     recordPreviewTrace("preview-install-ready")
+    const surface = this.containerTarget.querySelector(".document-editor-projection [data-document-pages-target='surface']")
+    if (surface && this.element.dataset.editorMode === "source") {
+      const root = surface.closest(".document-editor-projection") as HTMLElement | null
+      if (root && oldView) {
+        oldView.removeAttribute("data-controller")
+        oldView.querySelectorAll("[data-controller]").forEach(node => node.removeAttribute("data-controller"))
+        oldView.querySelectorAll("a, button, input, select, textarea, [tabindex], [contenteditable]").forEach(node => {
+          node.setAttribute("tabindex", "-1")
+          node.removeAttribute("contenteditable")
+          node.removeAttribute("href")
+          node.removeAttribute("role")
+          if (node.matches("button, input, select, textarea")) node.setAttribute("disabled", "")
+        })
+        oldView.setAttribute("data-preview-scroll-snapshot", "")
+        Object.assign(oldView.style, { position: "absolute", top: "0", left: "0", width: "100%", pointerEvents: "none" })
+        Object.assign(root.style, { minHeight: `${oldHeight}px`, position: "relative" })
+        ;(surface as HTMLElement).style.opacity = "0"
+        surface.setAttribute("inert", "")
+        surface.setAttribute("aria-hidden", "true")
+        root.append(oldView)
+      }
+      const pending = { left: scrollLeft, top: scrollTop, restore: true, autoscrollOffset }
+      this.pendingPreviewScroll = pending
+      const cancel = () => {
+        this.containerTarget.removeEventListener("elef:document-pages-settled", settled)
+        this.containerTarget.removeEventListener("wheel", userMoved)
+        this.containerTarget.removeEventListener("touchstart", userMoved)
+        this.containerTarget.removeEventListener("pointerdown", userMoved)
+        this.containerTarget.removeEventListener("keydown", userMoved)
+        this.element.removeEventListener("elef:editor-mode-change", cancel)
+        oldView?.remove()
+        ;(surface as HTMLElement).style.opacity = ""
+        surface.removeAttribute("inert")
+        surface.removeAttribute("aria-hidden")
+        if (root) {
+          root.style.minHeight = ""
+          root.style.position = ""
+        }
+        if (this.pendingPreviewScroll === pending) this.pendingPreviewScroll = null
+        if (this.cancelPendingPreviewScroll === cancel) this.cancelPendingPreviewScroll = null
+      }
+      const userMoved = () => {
+        pending.restore = false
+        pending.autoscrollOffset = null
+      }
+      const settled = (event: Event) => {
+        if (event.target !== surface) return
+        cancel()
+        const autoscrolled = pending.autoscrollOffset !== null && payload?.editor_map
+          ? scrollPreviewToSourceOffset(this.containerTarget, payload.editor_map, pending.autoscrollOffset)
+          : false
+        if (!autoscrolled && pending.restore) {
+          this.containerTarget.scrollLeft = pending.left
+          this.containerTarget.scrollTop = pending.top
+        }
+      }
+      this.cancelPendingPreviewScroll = cancel
+      this.containerTarget.addEventListener("elef:document-pages-settled", settled)
+      this.containerTarget.addEventListener("wheel", userMoved, { passive: true })
+      this.containerTarget.addEventListener("touchstart", userMoved, { passive: true })
+      this.containerTarget.addEventListener("pointerdown", userMoved, { passive: true })
+      this.containerTarget.addEventListener("keydown", userMoved)
+      this.element.addEventListener("elef:editor-mode-change", cancel)
+    }
     this.containerTarget.scrollLeft = scrollLeft
-    this.containerTarget.scrollTop = scrollTop
+    const autoscrolled = !surface && autoscrollOffset !== null && this.element.dataset?.editorMode === "source" && payload?.editor_map
+      ? scrollPreviewToSourceOffset(this.containerTarget, payload.editor_map, autoscrollOffset)
+      : false
+    if (!autoscrolled) {
+      this.containerTarget.scrollTop = scrollTop
+    }
     this.projectionFresh = true
     delete this.element.dataset.previewProjectionStale
     this.containerTarget.removeAttribute("aria-busy")
@@ -316,10 +622,11 @@ export default class extends Controller<HTMLElement> {
     this.serverWarnings = Array.isArray(warnings) ? warnings : []
     const visibleWarnings = [...this.localWarnings, ...this.artWarnings.values(), ...this.serverWarnings]
     const list = this.warningsTarget.querySelector("ul")
+    if (!list) return
     list.replaceChildren()
-    visibleWarnings.forEach((warning: any) => {
+    visibleWarnings.forEach((warning: unknown) => {
       const item = document.createElement("li")
-      item.textContent = warning
+      item.textContent = String(warning)
       list.append(item)
     })
     this.warningsTarget.hidden = visibleWarnings.length === 0

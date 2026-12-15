@@ -1,8 +1,7 @@
+import { surfaceIsDark } from "./theme_surface.js"
+
 export const MERMAID_CONTAINER_SELECTOR = "pre.mermaid"
 export const MERMAID_ERROR_CLASS = "mermaid-error"
-
-const TRANSPARENT_BACKGROUNDS = ["transparent", "rgba(0, 0, 0, 0)"]
-const DARK_LUMINANCE_THRESHOLD = 0.5
 
 type MermaidApi = NonNullable<typeof globalThis.mermaid>;
 
@@ -61,32 +60,16 @@ export function loadMermaid(): Promise<MermaidApi> {
   return loading
 }
 
-function opaqueBackground(element: Element | Document | null | undefined): string {
-  let node: Element | null = element instanceof Element && element.isConnected ? element : null
-  while (node && node.nodeType === Node.ELEMENT_NODE) {
-    const { backgroundColor } = window.getComputedStyle(node)
-    if (backgroundColor && !TRANSPARENT_BACKGROUNDS.includes(backgroundColor) && !backgroundColor.endsWith(", 0)")) {
-      return backgroundColor
-    }
-    node = node.parentElement
-  }
-  return window.getComputedStyle(document.body).backgroundColor || "rgb(17, 22, 26)"
-}
-
-function surfaceIsDark(element: Element | Document | null | undefined): boolean {
-  const channels = (opaqueBackground(element).match(/[\d.]+/g) || []).slice(0, 3).map(Number)
-  if (channels.length !== 3 || channels.some((channel) => Number.isNaN(channel))) return true
-  const [red = 0, green = 0, blue = 0] = channels.map((channel) => channel / 255)
-  return 0.2126 * red + 0.7152 * green + 0.0722 * blue < DARK_LUMINANCE_THRESHOLD
-}
-
 function oradiaTheme(element: Element | Document | null | undefined) {
   const style = window.getComputedStyle(element instanceof Element && element.isConnected ? element : document.body)
   const token = (name: string, fallback: string): string => style.getPropertyValue(name).trim() || fallback
   const fontFamily = token("--oradia-sans", "sans-serif")
   const shared = {
     fontFamily,
-    darkMode: surfaceIsDark(element),
+    darkMode: surfaceIsDark(element, {
+      fallbackBackground: "rgb(17, 22, 26)",
+      unknownBackgroundIsDark: true
+    }),
     background: token("--oradia-slate-950", "#11161a")
   }
 

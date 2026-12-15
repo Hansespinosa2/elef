@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { readFile, readdir } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -8,9 +8,19 @@ const ci = await readFile(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8
 const release = await readFile(path.join(repoRoot, ".github/workflows/desktop-release.yml"), "utf8")
 const rootPackage = JSON.parse(await readFile(path.join(repoRoot, "package.json"), "utf8"))
 const tierRunner = await readFile(path.join(repoRoot, "bin/check"), "utf8")
+const workflowDirectory = path.join(repoRoot, ".github/workflows")
+const workflowFiles = (await readdir(workflowDirectory)).filter(file => file.endsWith(".yml"))
+const workflows = new Map(await Promise.all(workflowFiles.map(async file => [
+  file,
+  await readFile(path.join(workflowDirectory, file), "utf8")
+])))
+const prHygiene = workflows.get("pr-hygiene.yml")
+const pdfEvidence = workflows.get("pdf-export-evidence.yml")
+const slowLane = workflows.get("slow-lane.yml")
+const dependabot = await readFile(path.join(repoRoot, ".github/dependabot.yml"), "utf8")
 
 function jobBlock(workflow, file, name) {
-  const headings = [...workflow.matchAll(/^  ([a-z0-9-]+):$/gm)]
+  const headings = [...workflow.matchAll(/^  ([a-z0-9_-]+):$/gm)]
   const index = headings.findIndex(match => match[1] === name)
   assert.ok(index >= 0, `${file} is missing the ${name} job`)
   const start = headings[index].index
@@ -23,6 +33,159 @@ function needsList(block, file, name) {
   assert.ok(match, `${file} ${name} must declare its evidence jobs as an inline needs list`)
   return match[1].split(",").map(entry => entry.trim()).filter(entry => entry.length > 0)
 }
+
+function runBodies(workflow) {
+  const lines = workflow.split("\n")
+  const bodies = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const header = /^([ ]*)(-[ ]+)?run:\s*[|>]([+-]?[1-9][+-]?|[+-])?(?:[ ]+#.*)?\s*$/.exec(lines[index])
+    if (!header) continue
+    const keyIndent = header[1].length + (header[2]?.length ?? 0)
+    const parentIndent = Math.max(0, keyIndent - 2)
+    const explicitIndent = header[3]?.match(/[1-9]/)
+    let bodyIndent = explicitIndent ? keyIndent + Number(explicitIndent[0]) : null
+    const body = []
+    for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
+      const line = lines[cursor]
+      if (line.trim()) {
+        const lineIndent = line.match(/^[ ]*/)[0].length
+        if (bodyIndent === null) {
+          if (lineIndent <= parentIndent) break
+          bodyIndent = lineIndent
+        } else if (lineIndent < bodyIndent) {
+          break
+        }
+      }
+      body.push(line)
+    }
+    bodies.push(body.join("\n"))
+  }
+  return bodies
+}
+
+function actionReferences(workflow) {
+  return [...workflow.matchAll(/^[ ]*(?:-[ ]+)?uses:\s*([^\s#]+)/gm)].map(match => match[1])
+}
+
+function stepBlock(workflow, stepStart) {
+  const lineEnd = workflow.indexOf("\n", stepStart)
+  const line = workflow.slice(stepStart, lineEnd < 0 ? workflow.length : lineEnd)
+  const sequenceUses = /^([ ]*)-[ ]+uses:/.exec(line)
+  const propertyUses = /^([ ]*)uses:/.exec(line)
+  assert.ok(sequenceUses || propertyUses, "step parser must start on a uses field")
+  const indentation = sequenceUses ? sequenceUses[1].length : propertyUses[1].length - 2
+  let blockStart = stepStart
+
+  if (!sequenceUses) {
+    const before = workflow.slice(0, stepStart)
+    const sequenceItem = new RegExp(`^${" ".repeat(indentation)}- `, "gm")
+    const precedingItems = [...before.matchAll(sequenceItem)]
+    assert.ok(precedingItems.length > 0, "uses fields must belong to a workflow step")
+    blockStart = precedingItems.at(-1).index
+  }
+
+  const blockLines = workflow.slice(blockStart).split("\n")
+  let consumed = blockLines[0].length + 1
+  let blockEnd = workflow.length
+  for (const candidate of blockLines.slice(1)) {
+    const candidateIndent = candidate.match(/^[ ]*/)[0].length
+    if (candidate.trim() && candidateIndent <= indentation) {
+      blockEnd = blockStart + consumed
+      break
+    }
+    consumed += candidate.length + 1
+  }
+  return workflow.slice(blockStart, blockEnd)
+}
+
+function assertStableRustToolchains(workflow, file) {
+  for (const match of workflow.matchAll(/^[ ]*(?:-[ ]+)?uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}\s*(?:#.*)?$/gm)) {
+    const block = stepBlock(workflow, match.index)
+    assert.match(block, /\n\s+with:\n\s+toolchain:\s+stable(?:\s|$)/, `${file} must specify stable explicitly when rust-toolchain is SHA-pinned`)
+  }
+}
+
+const parserCanary = [
+  "jobs:",
+  "  scan_ruby:",
+  "    steps:",
+  "      - uses: actions/checkout@0123456789012345678901234567890123456789",
+  "      - run: >- # folded shell canary",
+  "          echo ${{ github.ref_name }}",
+  "      - name: Explicit indentation canary",
+  "        run: |2- # explicit indentation canary",
+  "          echo ${{ github.base_ref }}"
+].join("\n")
+assert.deepEqual(actionReferences(parserCanary), ["actions/checkout@0123456789012345678901234567890123456789"])
+assert.deepEqual(runBodies(parserCanary), [
+  "          echo ${{ github.ref_name }}",
+  "          echo ${{ github.base_ref }}"
+])
+assert.match(parserCanary, /^  ([a-z0-9_-]+):$/m, "job parsing must recognize underscore IDs such as scan_ruby")
+const rustPinCanary = [
+  "jobs:",
+  "  audit:",
+  "    steps:",
+  "      - name: Set up Rust",
+  "        uses: dtolnay/rust-toolchain@0123456789012345678901234567890123456789 # reviewed pin"
+].join("\n")
+assert.throws(() => assertStableRustToolchains(rustPinCanary, "canary"), /must specify stable explicitly/)
+assert.doesNotThrow(() => assertStableRustToolchains(`${rustPinCanary}\n        with:\n          toolchain: stable`, "canary"))
+assert.doesNotThrow(() => assertStableRustToolchains([
+  "jobs:",
+  "  audit:",
+  "    steps:",
+  "      - uses: dtolnay/rust-toolchain@0123456789012345678901234567890123456789 # reviewed pin",
+  "        with:",
+  "          toolchain: stable"
+].join("\n"), "sequence canary"))
+
+// Every external Action is pinned to an immutable commit. Dependabot keeps
+// those reviewed pins current through the github-actions ecosystem updater.
+assert.match(dependabot, /package-ecosystem:\s*github-actions/, "Dependabot must update pinned GitHub Actions")
+for (const [file, workflow] of workflows) {
+  const actionRefs = actionReferences(workflow)
+  for (const reference of actionRefs) {
+    if (reference.startsWith("./")) continue
+    assert.match(reference, /@[0-9a-f]{40}$/, `${file} action must use a full commit SHA: ${reference}`)
+  }
+  assertStableRustToolchains(workflow, file)
+  assert.match(workflow, /^permissions:\s*(?:\{\}|\n)/m, `${file} must declare top-level permissions`)
+
+  const missingTimeouts = []
+  const jobsStart = workflow.search(/^jobs:\s*$/m)
+  if (jobsStart >= 0) {
+    const jobsSource = workflow.slice(jobsStart)
+    const jobHeads = [...jobsSource.matchAll(/^  ([a-z0-9_-]+):\s*$/gm)]
+    for (let index = 0; index < jobHeads.length; index += 1) {
+      const start = jobHeads[index].index
+      const end = index + 1 < jobHeads.length ? jobHeads[index + 1].index : jobsSource.length
+      const block = jobsSource.slice(start, end)
+      if (!/^    timeout-minutes:\s*\d+\s*$/m.test(block)) missingTimeouts.push(jobHeads[index][1])
+    }
+  }
+  assert.deepEqual(missingTimeouts, [], `${file} jobs need explicit timeout-minutes`)
+
+  const interpolatedRuns = runBodies(workflow).filter(body => /\$\{\{/.test(body))
+  assert.deepEqual(interpolatedRuns, [], `${file} must pass workflow values to shell steps through env, not expression interpolation`)
+  assert.doesNotMatch(workflow, /^[ ]*(?:-[ ]+)?run:\s*[^|>\n].*\$\{\{/m, `${file} inline shell commands must not interpolate expressions`)
+}
+
+// The evidence artifact remains manual-only, and release writes are scoped
+// to the jobs that create or publish a release.
+assert.doesNotMatch(pdfEvidence, /^  push:\s*$/m, "PDF evidence must not retain branch-only temporary push triggers")
+const releasePermissions = new Map(["macos", "arch-asset", "publish", "aur-publish"].map(name => [name, jobBlock(release, "desktop-release.yml", name)]))
+assert.match(release, /^permissions:\s*\{\}\s*$/m, "desktop release must default to no permissions")
+assert.match(releasePermissions.get("macos"), /permissions:\n      contents: write/, "macOS release creation needs only contents write")
+assert.match(releasePermissions.get("arch-asset"), /permissions:\n      contents: write/, "Arch release uploads need only contents write")
+assert.match(releasePermissions.get("publish"), /permissions:\n      contents: write/, "release publication needs only contents write")
+assert.match(releasePermissions.get("aur-publish"), /permissions:\n      contents: write/, "AUR publication must update the public release notes after publishing")
+
+assert.match(prHygiene, /if: github\.actor != 'dependabot\[bot\]'/, "description hygiene must use the actor identity for Dependabot")
+assert.doesNotMatch(prHygiene, /startsWith\([^\n]*dependabot\//, "PR hygiene must not infer the actor from the branch prefix")
+assert.match(prHygiene, /pull-requests: read/, "description hygiene needs read access to enumerate PR files")
+assert.match(prHygiene, /github\.rest\.pulls\.listFiles/, "description hygiene must pass changed paths to the screenshot policy")
+assert.match(slowLane, /SLOW_LANE_RESULT: \$\{\{ needs\.slow-lane-full\.result \}\}/, "slow-lane result must enter the shell through the environment")
 
 // CI keeps its existing triggers: pull requests, pushes to dev/main, manual dispatch.
 assert.match(ci, /\n  pull_request:\n/, "CI must keep running for pull requests")
@@ -63,7 +226,7 @@ assert.ok(matrix.includes("plan"), "ci-gate must aggregate the shadow plan")
 
 // Gate A aggregates every evidence job, records the exact SHA, and re-verifies itself.
 const gate = jobBlock(ci, "ci.yml", "release-gate")
-assert.deepEqual(needsList(gate, "ci.yml", "release-gate").sort(), [
+const evidenceJobs = [
   "desktop-fast",
   "scan_ruby",
   "scan_js",
@@ -77,10 +240,19 @@ assert.deepEqual(needsList(gate, "ci.yml", "release-gate").sort(), [
   "renderer-macos",
   "production-smoke",
   "development-smoke"
-].sort(), "release-gate must wait for every evidence job exactly once")
+]
+assert.deepEqual(needsList(gate, "ci.yml", "release-gate").sort(), [...evidenceJobs].sort(), "release-gate must wait for every evidence job exactly once")
 assert.ok(!needsList(gate, "ci.yml", "release-gate").some(job => job === "plan" || job === "ci-gate"), "release-gate must never wait for the plan or matrix jobs")
 const attestation = jobBlock(ci, "ci.yml", "record-ci-attestation")
 assert.ok(!needsList(attestation, "ci.yml", "record-ci-attestation").some(job => job === "plan" || job === "ci-gate"), "record-ci-attestation must never wait for the plan or matrix jobs")
+assert.deepEqual(needsList(attestation, "ci.yml", "record-ci-attestation").sort(), [...evidenceJobs].sort(), "record-ci-attestation must wait for the same evidence jobs as release-gate")
+const manifestMatch = attestation.match(/required_jobs='(\[[^']+\])'/)
+assert.ok(manifestMatch, "the attestation must include its required evidence job manifest")
+assert.deepEqual(JSON.parse(manifestMatch[1]), evidenceJobs, "the attestation manifest must match the release evidence list")
+const verifier = await readFile(path.join(repoRoot, "tooling/release/verify-deployment-authorization"), "utf8")
+const verifierJobs = verifier.match(/^required_checks=\(([^)]+)\)$/m)
+assert.ok(verifierJobs, "deployment authorization must declare its required jobs")
+assert.deepEqual(verifierJobs[1].trim().split(/\s+/), evidenceJobs, "deployment authorization must verify the same evidence jobs")
 assert.ok(!gate.includes("ref_name =="), "release-gate follows the CI triggers; it must not add a push-only branch condition")
 assert.ok(gate.includes("SOURCE_SHA: ${{ github.sha }}"), "release-gate must record the exact gated SHA")
 assert.ok(gate.includes("ref: ${{ github.sha }}"), "release-gate must check out the exact gated SHA")
@@ -113,6 +285,12 @@ const aurPublish = jobBlock(release, "desktop-release.yml", "aur-publish")
 assert.ok(aurPublish.includes("needs: publish"), "AUR publication must wait for the published release")
 assert.ok(aurPublish.includes("environment: desktop-aur-publishing"), "AUR publication must use its protected environment")
 assert.ok(aurPublish.includes("node apps/desktop/scripts/publish_desktop_aur_minimal.mjs"), "AUR publication must run the minimal tag-flow publisher")
+
+const macos = jobBlock(ci, "ci.yml", "desktop-macos")
+assert.ok(macos.includes("cargo audit --file Cargo.lock --deny warnings"), "desktop-macos must audit Rust dependencies")
+assert.ok(macos.includes("cargo install cargo-audit --version 0.22.2 --locked"), "desktop-macos must install the pinned audit tool with --locked")
+assert.ok(macos.includes("cargo test --manifest-path Cargo.toml --workspace --locked"), "desktop-macos must test the locked Rust dependency graph")
+assert.doesNotMatch(ci, /expiry 2026-12-01/, "expired Cargo audit exceptions must be reviewed and renewed")
 
 // Secrets discipline: pull-request CI receives none; the release workflow scopes each secret.
 assert.ok(!ci.includes("secrets."), "CI jobs must not receive secrets; pull-request runs stay credential-free")

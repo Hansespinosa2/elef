@@ -2,7 +2,34 @@ require "application_system_test_case"
 
 class ArtTest < ApplicationSystemTestCase
   def wait_for_art_settled
-    return if has_selector?(".presentation-surface[data-controller~='art-layout'] [data-elef-art-root][data-art-settled='true']", wait: 10)
+    settled = page.evaluate_async_script(<<~JAVASCRIPT)
+      const callback = arguments[arguments.length - 1];
+      const surface = document.querySelector('.presentation-surface[data-controller~="art-layout"]');
+      let completed = false;
+      let stableFrames = 0;
+      const finish = (value) => {
+        if (completed) return;
+        completed = true;
+        window.clearTimeout(timeout);
+        callback(value);
+      };
+      const timeout = window.setTimeout(() => finish(false), 10000);
+      const check = () => {
+        if (completed) return;
+        const roots = [...(surface?.querySelectorAll("[data-elef-art-root]") || [])];
+        const allSettled = roots.length > 0 && roots.every((root) =>
+          root.dataset.artSettled === "true" && root.dataset.artStatus !== "pending"
+        );
+        stableFrames = allSettled ? stableFrames + 1 : 0;
+        if (stableFrames >= 2) finish(true);
+        else requestAnimationFrame(check);
+      };
+      Promise.resolve(document.fonts?.ready).then(
+        () => requestAnimationFrame(check),
+        () => requestAnimationFrame(check)
+      );
+    JAVASCRIPT
+    return if settled
 
     state = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
@@ -65,7 +92,7 @@ class ArtTest < ApplicationSystemTestCase
       source: "# Launch workflow\n\n:::art\n1. Discover\n2. Design\n3. Build\n4. Launch"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     wait_for_art_settled
     data = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
@@ -120,7 +147,7 @@ class ArtTest < ApplicationSystemTestCase
     ].each do |start, count, expected_start|
       markers = (start...(start + count)).map { |number| "#{number}. Item #{number}" }
       document = Document.create!(title: "Art pagination #{start}", source: ":::art\n#{markers.join("\n")}")
-      visit edit_document_path(document)
+      visit edit_document_path(document, editor_mode: "visual")
       assert_selector ".document-editor-projection [data-elef-art-root]", wait: 10
       initial = paginate_with_item_limit(2)
 
@@ -149,7 +176,7 @@ class ArtTest < ApplicationSystemTestCase
 
   test "a one-item Sequence has no connector" do
     document = Document.create!(title: "Single Art item", source: ":::art\n1. One step")
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     assert_selector ".document-editor-projection [data-elef-art-root]", wait: 10
 
     connector = page.evaluate_script(<<~JAVASCRIPT)
@@ -165,7 +192,7 @@ class ArtTest < ApplicationSystemTestCase
     lead = "This one authored item must stay intact. " * 700
     document = Document.create!(title: "Oversized Art item", source: ":::art\n1. #{lead}")
 
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     assert_selector ".document-editor-projection [data-elef-art-root]", wait: 10
     page.evaluate_script("window.Stimulus.getControllerForElementAndIdentifier(document.querySelector('.document-editor-projection'), 'document-pages').paginate()")
     assert_selector ".document-surface[data-document-pages-settled='true']", wait: 10
@@ -181,7 +208,7 @@ class ArtTest < ApplicationSystemTestCase
       title: "Art rich Sequence",
       source: "# Implementation roadmap\n\n:::art\n1. Discovery\n   - Interview users\n   - Map the current process\n2. Design\n   - Prioritize constraints\n   - Produce a prototype\n3. Delivery\n   - Build the system\n   - Validate with teams\n4. Adoption\n   - Train users\n   - Measure outcomes"
     )
-    visit edit_presentation_path(rich)
+    visit edit_presentation_path(rich, editor_mode: "visual")
     wait_for_art_settled
     assert_selector "[data-elef-art-root][data-art-mode='sequence'][data-art-density='rich']", wait: 10
     rich_state = page.evaluate_script("(() => { const root = document.querySelector('.presentation-surface[data-controller~=\"art-layout\"] [data-elef-art-root]'); const host = root.closest('[data-art-host=\"fixed\"]'); const items = [...root.querySelector('.elef-art-list').children]; let top = 0, left = 0, node = root; while (node && node !== host) { top += node.offsetTop; left += node.offsetLeft; node = node.offsetParent; } const contains = element => element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1; return {layout: root.dataset.artLayout, status: root.dataset.artStatus, diagnostic: root.dataset.artDiagnostic || null, offset: [left, top], root: [root.scrollWidth, root.clientWidth, root.scrollHeight, root.clientHeight], host: [host.scrollWidth, host.clientWidth, host.scrollHeight, host.clientHeight], hostChildren: [...host.children].map(child => [child.className, child.offsetTop, child.offsetHeight]), items: items.map((item) => [item.scrollWidth, item.clientWidth, item.scrollHeight, item.clientHeight]), containment: contains(host) && contains(root) && items.every(contains) && node === host && left + root.offsetWidth <= host.clientWidth + 1 && top + root.offsetHeight <= host.clientHeight + 1} })()")
@@ -195,7 +222,7 @@ class ArtTest < ApplicationSystemTestCase
     # Ten items overflow the fixed slide host now that block controls float
     # outside the content flow (eight fit once the in-flow button bar left).
     many = Presentation.create!(title: "Art no-fit", source: "# Hiring pipeline\n\n:::art\n#{(1..10).map { |index| "#{index}. Step #{index}" }.join("\n")}")
-    visit edit_presentation_path(many)
+    visit edit_presentation_path(many, editor_mode: "visual")
     wait_for_art_settled
     art = find(".presentation-surface[data-controller~='art-layout'] [data-elef-art-root]")
     many_geometry = page.evaluate_script("(() => { const root = document.querySelector('.presentation-surface[data-controller~=\"art-layout\"] [data-elef-art-root]'); const host = root.closest('[data-art-host=\"fixed\"]'); let top = 0, node = root; while (node && node !== host) { top += node.offsetTop; node = node.offsetParent; } return {status: root.dataset.artStatus, layout: root.dataset.artLayout, root: [root.scrollHeight, root.clientHeight, root.offsetHeight], host: [host.scrollHeight, host.clientHeight], top, children: [...host.children].map(child => [child.offsetTop, child.offsetHeight])} })()")
@@ -220,7 +247,7 @@ class ArtTest < ApplicationSystemTestCase
     MARKDOWN
     document = Document.create!(title: "Rich Art peers", source: rich_source)
 
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     rich = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
         const root = document.querySelector(".document-surface [data-elef-art-root]");
@@ -260,7 +287,7 @@ class ArtTest < ApplicationSystemTestCase
       - Offline-first desktop
     MARKDOWN
     peer_document = Document.create!(title: "Compact Art peers", source: peer_source)
-    visit edit_document_path(peer_document)
+    visit edit_document_path(peer_document, editor_mode: "visual")
     compact = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
         const root = document.querySelector(".document-surface [data-elef-art-root]");
@@ -316,7 +343,7 @@ class ArtTest < ApplicationSystemTestCase
     MARKDOWN
     two_column = Presentation.create!(title: "Two column Art", source: two_column_source)
 
-    visit edit_presentation_path(two_column)
+    visit edit_presentation_path(two_column, editor_mode: "visual")
     wait_for_art_settled
     two = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
@@ -365,7 +392,7 @@ class ArtTest < ApplicationSystemTestCase
       5. Audit
     MARKDOWN
     three_column = Presentation.create!(title: "Three column Art", source: three_column_source)
-    visit edit_presentation_path(three_column)
+    visit edit_presentation_path(three_column, editor_mode: "visual")
     wait_for_art_settled
     three = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
@@ -393,7 +420,7 @@ class ArtTest < ApplicationSystemTestCase
     assert three.fetch("items").all? { |width, client_width, height, client_height| width <= client_width + 1 && height <= client_height + 1 }, three.inspect
   end
 
-  test "grouped Art controls stay anchored across Rails and JavaScript renderers" do
+  test "grouped Art controls stay anchored in the shared JavaScript projection" do
     source = ["# Work", *%w[left center right].map do |horizontal|
       title = horizontal.titleize
       [
@@ -405,7 +432,7 @@ class ArtTest < ApplicationSystemTestCase
     end].join("\n\n")
     presentation = Presentation.create!(title: "Grouped Art controls", source: source)
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector "form.visual-editor-form:not([data-preview-projection-stale='true'])", wait: 10
     wait_for_art_settled
 
@@ -413,45 +440,6 @@ class ArtTest < ApplicationSystemTestCase
     assert_grouped_art_control_geometry(javascript_geometry)
     first_art_index = javascript_geometry.first.fetch("blockIndex")
     first_footer_index = javascript_geometry[1].fetch("blockIndex")
-
-    editor_map = Source::Document.editor_map(source, source_name: presentation.title, mode: :presentation)
-    rails_html = PresentationsController.renderer.render(
-      partial: "presentations/slides",
-      locals: { presentation: presentation, editable: true, editor_map: editor_map }
-    )
-    rails_geometry = page.evaluate_script(<<~JAVASCRIPT, rails_html)
-      (() => {
-        const staging = document.createElement("div");
-        staging.innerHTML = arguments[0];
-        const surface = staging.firstElementChild;
-        surface.style.cssText = "position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99999;pointer-events:none";
-        document.body.append(surface);
-        // Pill placement is JS-owned: run the live controller's placement on
-        // staged Rails markup exactly as mount does for rendered previews.
-        [...surface.querySelectorAll(".slide-block-shell")].forEach((shell) => document.querySelector(".visual-editor-form").presentationEditorController.placeAlignmentPill(shell));
-        const result = [...surface.querySelectorAll(".slide-region-block")].filter((region) => region.querySelector("[data-elef-art-root]")).map((region) => {
-          const shell = region.querySelector(":scope > .slide-block-shell");
-          const controls = shell?.querySelector(":scope > .presentation-editor-block-controls");
-          const select = controls?.querySelector("select[data-presentation-editor-align]");
-          const shellRect = shell?.getBoundingClientRect();
-          const controlsRect = controls?.getBoundingClientRect();
-          return {
-            classes: region.className.split(/\\s+/).filter(name => name.startsWith("position-")),
-            shellDirect: controls?.parentElement === shell,
-            relative: shell && getComputedStyle(shell).position === "relative",
-            absoluteControls: controls && getComputedStyle(controls).position === "absolute",
-            topOffset: controlsRect && shellRect ? Math.abs(controlsRect.top - shellRect.top) : null,
-            leftGap: controlsRect && shellRect ? controlsRect.left - shellRect.right : null,
-            rightGap: controlsRect && shellRect ? shellRect.left - controlsRect.right : null,
-            blockIndex: select?.dataset.blockIndex ?? null,
-            blockId: shell?.querySelector(":scope > .slide-block")?.dataset.editorBlockId ?? null
-          };
-        });
-        surface.remove();
-        return result;
-      })()
-    JAVASCRIPT
-    assert_grouped_art_control_geometry(rails_geometry)
 
     first(".presentation-surface.presentation-editor-projection [data-elef-art-root]").hover
     hover_state = page.evaluate_script(<<~JAVASCRIPT)
@@ -481,7 +469,7 @@ class ArtTest < ApplicationSystemTestCase
     assert_field "Markdown source", with: /:::align\{bottom center\}/, wait: 5
     assert_selector '[data-autosave-target="status"]', exact_text: "Saved", wait: 10
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector "form.visual-editor-form:not([data-preview-projection-stale='true'])", wait: 10
     assert_field "Markdown source", with: /:::align\{middle right\}/
     assert_field "Markdown source", with: /:::align\{bottom center\}/
@@ -493,7 +481,7 @@ class ArtTest < ApplicationSystemTestCase
     assert_includes find(".slide-block[data-editor-block-id='#{first_footer_block_id}']")["class"], "position-center"
   end
 
-  test "titleless body Art controls stay anchored in middle stacks and bottom lanes" do
+  test "titleless body Art controls stay anchored in the shared projection" do
     source = [
       ":::align{middle left}\n:::art\n- Middle Art",
       ":::align{center}\nMiddle follower",
@@ -502,54 +490,12 @@ class ArtTest < ApplicationSystemTestCase
     ].join("\n\n")
     presentation = Presentation.create!(title: "Titleless grouped Art", source: source)
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector "form.visual-editor-form:not([data-preview-projection-stale='true'])", wait: 10
     wait_for_art_settled
 
     javascript_geometry = body_grouped_art_control_geometry(".presentation-surface.presentation-editor-projection")
     assert_body_grouped_art_control_geometry(javascript_geometry)
-
-    editor_map = Source::Document.editor_map(source, source_name: presentation.title, mode: :presentation)
-    rails_html = PresentationsController.renderer.render(
-      partial: "presentations/slides",
-      locals: { presentation: presentation, editable: true, editor_map: editor_map }
-    )
-    rails_geometry = page.evaluate_script(<<~JAVASCRIPT, rails_html)
-      (() => {
-        const staging = document.createElement("div");
-        staging.innerHTML = arguments[0];
-        const surface = staging.firstElementChild;
-        surface.style.cssText = "position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99999;pointer-events:none";
-        document.body.append(surface);
-        // Pill placement is JS-owned: run the live controller's placement on
-        // staged Rails markup exactly as mount does for rendered previews.
-        [...surface.querySelectorAll(".slide-block-shell")].forEach((shell) => document.querySelector(".visual-editor-form").presentationEditorController.placeAlignmentPill(shell));
-        const result = [...surface.querySelectorAll(".slide-middle-group > .slide-block-item > .slide-region-block, .slide-bottom-lane > .slide-block-item > .slide-region-block")]
-          .filter((region) => region.querySelector("[data-elef-art-root]"))
-          .map((region) => {
-            const shell = region.querySelector(":scope > .slide-block-shell");
-          const controls = shell?.querySelector(":scope > .presentation-editor-block-controls");
-            const select = controls?.querySelector("select[data-presentation-editor-align]");
-            const shellRect = shell?.getBoundingClientRect();
-            const controlsRect = controls?.getBoundingClientRect();
-            return {
-              lane: region.closest(".slide-middle-group") ? "middle" : "bottom",
-              classes: region.className.split(/\\s+/).filter(name => name.startsWith("position-")),
-              shellDirect: controls?.parentElement === shell,
-              relative: shell && getComputedStyle(shell).position === "relative",
-              absoluteControls: controls && getComputedStyle(controls).position === "absolute",
-              topOffset: controlsRect && shellRect ? Math.abs(controlsRect.top - shellRect.top) : null,
-            leftGap: controlsRect && shellRect ? controlsRect.left - shellRect.right : null,
-              rightGap: controlsRect && shellRect ? shellRect.left - controlsRect.right : null,
-              blockIndex: select?.dataset.blockIndex ?? null,
-              blockId: shell?.querySelector(":scope > .slide-block")?.dataset.editorBlockId ?? null
-            };
-          });
-        surface.remove();
-        return result;
-      })()
-    JAVASCRIPT
-    assert_body_grouped_art_control_geometry(rails_geometry)
 
     first(".presentation-surface.presentation-editor-projection [data-elef-art-root]").hover
     body_hover = page.evaluate_script(<<~JAVASCRIPT)
@@ -580,7 +526,7 @@ class ArtTest < ApplicationSystemTestCase
     assert_field "Markdown source", with: /:::align\{middle right\}/, wait: 5
     assert_selector '[data-autosave-target="status"]', exact_text: "Saved", wait: 10
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector "form.visual-editor-form:not([data-preview-projection-stale='true'])", wait: 10
     assert_field "Markdown source", with: /:::align\{middle right\}/
     assert_equal "middle right", first("select[data-presentation-editor-align][data-block-index='#{middle_index}']", visible: :all)["value"]
@@ -692,7 +638,7 @@ class ArtTest < ApplicationSystemTestCase
 
   test "a hidden fixed Art host stays pending until it becomes measurable" do
     presentation = Presentation.create!(title: "Hidden Art host", source: ":::art\n- Alpha\n- Beta")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     wait_for_art_settled
 
     page.execute_script(<<~JAVASCRIPT)
@@ -711,7 +657,7 @@ class ArtTest < ApplicationSystemTestCase
   test "compact horizontal Sequence with an unbreakable lead falls back to wrapped vertical Sequence" do
     long_word = "ElefArtUnbreakable" + ("x" * 600)
     presentation = Presentation.create!(title: "Art long token", source: ":::art\n1. #{long_word}\n2. Continue")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     wait_for_art_settled
 
     art = find(".presentation-surface[data-controller~='art-layout'] [data-elef-art-root]")
@@ -752,7 +698,7 @@ class ArtTest < ApplicationSystemTestCase
   test "document Sequence preserves order and reflows at 320, 640, and 320 CSS pixels in RTL" do
     source = ":::art\n1. Reliability and availability\n2. Simplicity and clarity\n3. Performance under load\n4. Portability across platforms\n5. Long authored content remains complete"
     document = Document.create!(title: "Art reflow", source: source)
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
 
     measurements = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
@@ -801,7 +747,7 @@ class ArtTest < ApplicationSystemTestCase
       "# Slide #{index + 1}\n\n:::art\n- Alpha #{index + 1}\n- Beta #{index + 1}"
     end
     presentation = Presentation.create!(title: "Many Art roots", source: slides.join("\n---\n"))
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".presentation-surface[data-controller~='art-layout'] [data-elef-art-root][data-art-settled='true']", count: 100, wait: 20
     page.evaluate_async_script("const done = arguments[0]; document.fonts.ready.then(() => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 250))));")
 
@@ -876,19 +822,22 @@ class ArtTest < ApplicationSystemTestCase
     assert_equal "ready", print_state.fetch("status"), print_state.inspect
     page.driver.browser.execute_cdp("Emulation.setEmulatedMedia", media: "screen")
 
-    overfull = Presentation.create!(title: "Printable Art no-fit", source: "# Hiring pipeline\n\n:::art\n#{(1..8).map { |number| "#{number}. Step #{number}" }.join("\n")}")
+    # Ten items overflow under the unified Tailwind base (eight fit since
+    # preflight; see the presentation-layout parity fix). Keep this count
+    # above the fit threshold so the no-fit branch stays covered.
+    overfull = Presentation.create!(title: "Printable Art no-fit", source: "# Hiring pipeline\n\n:::art\n#{(1..10).map { |number| "#{number}. Step #{number}" }.join("\n")}")
     visit print_presentation_path(overfull)
     assert_selector ".presentation-print [data-elef-art-root][data-art-settled='true']", wait: 15
     no_fit = find(".presentation-print [data-elef-art-root]")
     assert_equal "fallback-no-fit", no_fit["data-art-status"]
     assert_equal "ART_NO_FIT", no_fit["data-art-diagnostic"]
     assert_equal "true", no_fit.find(:xpath, "ancestor::*[@data-art-host='fixed']")["data-art-overfull"]
-    assert_equal 8, no_fit.all(".elef-art-list > li").length
+    assert_equal 10, no_fit.all(".elef-art-list > li").length
     page.driver.browser.execute_cdp("Emulation.setEmulatedMedia", media: "print")
     page.evaluate_async_script("const done = arguments[0]; requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 300))); ")
     no_fit_print = page.evaluate_script("(() => { const root = document.querySelector('.presentation-print [data-elef-art-root]'); const host = root.closest('[data-art-host=\"fixed\"]'); return {status: root.dataset.artStatus, settled: root.dataset.artSettled, layout: root.dataset.artLayout, host: host && [host.clientWidth, host.clientHeight, host.scrollWidth, host.scrollHeight], root: [root.clientWidth, root.clientHeight, root.scrollWidth, root.scrollHeight], print: matchMedia('print').matches} })()")
     assert_equal "fallback-no-fit", no_fit_print.fetch("status"), no_fit_print.inspect
-    assert_equal 8, find(".presentation-print [data-elef-art-root]").all(".elef-art-list > li").length
+    assert_equal 10, find(".presentation-print [data-elef-art-root]").all(".elef-art-list > li").length
     page.driver.browser.execute_cdp("Emulation.setEmulatedMedia", media: "screen")
   end
 end

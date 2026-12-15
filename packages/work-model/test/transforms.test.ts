@@ -1,15 +1,21 @@
+import { addSlide, deleteSlide, moveBlock, moveSlide } from "../src/document_transforms.js"
 import test from "node:test"
 import assert from "node:assert/strict"
+import { extractFirstMarkdownHeading } from "../src/heading.js"
 import {
   frontMatterHasKey,
+  omitMarkdownComments,
+  removeBlock,
   normalizeThemeValue,
   normalizeTypographyValue,
+  readStyle,
   readStyleOverrides,
   replaceFirstHeading,
   sourceAnchorLines,
   withAppearanceValue,
   withFrontMatterValue
 } from "../src/index.js"
+import { buildEditorMap } from "./support/markdown.js"
 
 test("style normalization keeps vocabulary values and falls back otherwise", () => {
   assert.equal(normalizeThemeValue("dark"), "dark")
@@ -112,6 +118,17 @@ test("front matter writes preserve the file line endings and match keys literall
   assert.throws(() => withFrontMatterValue("# T\n", "", "dark"), TypeError)
 })
 
+test("deleting a slide counts CRLF as one line ending when joining an unfinished quote note", () => {
+  const source = "> <!-- unfinished\r\n---\r\nRemoved\r\n> suffix"
+  const delimiterStart = source.indexOf("---")
+  const suffixStart = source.indexOf("> suffix")
+  const result = deleteSlide(source, [
+    { range: { start: 0, end: delimiterStart }, delimiter_range: { start: delimiterStart, end: delimiterStart + 5 } },
+    { range: { start: delimiterStart + 5, end: suffixStart }, delimiter_range: null }
+  ], 1)
+  assert.equal(result, "> <!-- unfinished\r\n\r\n> suffix")
+})
+
 test("appearance values still validate before delegating", () => {
   assert.equal(withAppearanceValue("# T\n", "theme", "dark"), "---\ntheme: dark\n---\n# T\n")
   assert.throws(() => withAppearanceValue("# T\n", "theme", "unknown"), TypeError)
@@ -128,6 +145,9 @@ test("heading replacement rewrites the first level-one heading", () => {
     replaceFirstHeading("---\ntitle: x\n---\n# Old\n", "New"),
     "---\ntitle: x\n---\n# New\n"
   )
+  assert.equal(replaceFirstHeading("# <!-- note -->\n# Public", "New"), "# <!-- note -->\n# New")
+  assert.equal(replaceFirstHeading("# <!-- note --> ###\n# Public", "New"), "# <!-- note --> ###\n# New")
+  assert.equal(replaceFirstHeading("# ###\n# Public", "New"), "# New\n# Public")
 })
 
 test("heading replacement skips fenced code and normalizes the title", () => {
@@ -136,12 +156,32 @@ test("heading replacement skips fenced code and normalizes the title", () => {
   assert.equal(replaceFirstHeading("# Old\r\n\r\nBody\r\n", "New"), "# New\r\n\r\nBody\r\n")
 })
 
+test("block deletion keeps a quote prefix on an unfinished note at a container boundary", () => {
+  const source = "align{right}\n\n> <!-- draft\n\n# Remove\n\n# Keep\n\n<!-- second -->\n\nTail"
+  const slide = buildEditorMap(source).slides[0]
+  const block = slide?.blocks.find(candidate => candidate.markdown === "# Remove")
+  assert.ok(slide && block)
+  const updated = removeBlock(source, slide, block)
+  assert.ok(updated)
+  assert.match(updated, /> <!-- draft/)
+  assert.match(omitMarkdownComments(updated), /# Keep/)
+})
+
 test("heading replacement inserts a heading when none exists", () => {
   assert.equal(replaceFirstHeading("Body text\n", "New"), "# New\n\nBody text\n")
   assert.equal(replaceFirstHeading("", "New"), "# New")
   assert.equal(replaceFirstHeading("---\ntitle: x\n---\nBody\n", "New"), "---\ntitle: x\n---\n# New\n\nBody\n")
   assert.equal(replaceFirstHeading("Body\r\n", "New"), "# New\r\n\r\nBody\r\n")
   assert.equal(replaceFirstHeading("Body\rmore\r", "New"), "# New\r\rBody\rmore\r")
+  assert.equal(replaceFirstHeading("Body <!-- keep -->", "New <!--"), "# New \\<!--\n\nBody <!-- keep -->")
+  for (const source of [
+    "---\ntheme: dark\n--- <!-- keep\nnotes\n-->\nBody",
+    "---\ntheme: dark\n--- <!-- keep\nnotes\n-->"
+  ]) {
+    const updated = replaceFirstHeading(source, "New")
+    assert.ok(updated.includes("<!-- keep\nnotes\n-->"))
+    assert.equal(extractFirstMarkdownHeading(updated), "New")
+  }
   assert.throws(() => replaceFirstHeading(null, "New"), TypeError)
 })
 
@@ -153,4 +193,139 @@ test("anchor lines number content lines after front matter", () => {
   assert.deepEqual(sourceAnchorLines("---\ntitle: x\n---\n"), [4])
   assert.deepEqual(sourceAnchorLines("---\r\ntitle: x\r\n---\r\n# T\r\n"), [4])
   assert.throws(() => sourceAnchorLines(null), TypeError)
+})
+
+test("source anchors follow the first visible character after comments", () => {
+  assert.deepEqual(sourceAnchorLines("  <!-- draft\n--> # Title"), [2])
+  assert.deepEqual(sourceAnchorLines("  <!-- one --> <!-- two -->\n  # Title"), [2])
+})
+
+test("heading renames keep retained note delimiters outside a newly typed code span", () => {
+  const tick = String.fromCharCode(96)
+  const source = "# Old <!-- draft " + tick + " -->\n"
+  const renamed = replaceFirstHeading(source, "New" + tick)
+  assert.doesNotMatch(omitMarkdownComments(renamed), /draft/)
+  assert.match(renamed, /<!-- draft/);
+
+  const crossing = replaceFirstHeading("# Old <!-- keep ` -->\n", "`new <!--")
+  assert.match(crossing, /\\<!--/)
+  assert.match(crossing, /<!-- keep/)
+  assert.match(omitMarkdownComments(crossing), /`new \\<!--/)
+})
+
+test("moving slides accepts closed fences and inline code containing fence markers", () => {
+  const source = "`contains ``` ticks`\n\n> ```\n> code\n> ```\n---\nB\n---\nC"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 3)
+  assert.ok(moveSlide(source, map, 0, 1))
+})
+
+test("moving slides refuses to place a separator after an open display-math fence", () => {
+  const source = "$$\n---\nB\n---\nC"
+  const firstSeparator = source.indexOf("---")
+  const secondSeparator = source.indexOf("---", firstSeparator + 3)
+  const map = { slides: [
+    { range: { start: 0, end: firstSeparator }, delimiter_range: { start: firstSeparator, end: firstSeparator + 4 } },
+    { range: { start: firstSeparator + 4, end: secondSeparator }, delimiter_range: { start: secondSeparator, end: secondSeparator + 4 } },
+    { range: { start: secondSeparator + 4, end: source.length }, delimiter_range: null }
+  ] }
+  assert.equal(moveSlide(source, map, 0, 1), null)
+})
+
+test("moving slides refuses an unfinished comment that could capture a moved slide", () => {
+  const source = "A\n---\nB\n\n<!-- unfinished"
+  const map = buildEditorMap(source)
+
+  assert.equal(map.slides.length, 2)
+  assert.equal(moveSlide(source, map, 0, 1), null)
+})
+
+test("rename, source anchors and block removal preserve source notes", () => {
+  const source = "<!--\n# Hidden\n-->\n\n# Visible <!-- inline -->\n\n:::align{right}\n\n<!-- keep this -->\n\nBlock"
+  assert.equal(replaceFirstHeading(source, "Renamed"), source.replace("Visible", "Renamed"))
+  assert.deepEqual(sourceAnchorLines(source), [5, 11])
+  const slide = buildEditorMap(source, { mode: "presentation" }).slides[0]
+  assert.equal(removeBlock(source, slide, slide?.blocks[1]), source.slice(0, source.indexOf(":::align")) + "<!-- keep this -->\n")
+})
+
+test("slide operations keep source notes on separators and preserve contiguous ranges", () => {
+  const source = "A\n<!-- preface -->\n--- <!-- keep -->\nB"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 2)
+  const delimiter = map.slides[0]?.delimiter_range
+  assert.equal(delimiter?.start, map.slides[0]?.range.end)
+  assert.equal(delimiter?.end, map.slides[1]?.range.start)
+  assert.equal(deleteSlide(source, map.slides, 0), "<!-- preface -->\n<!-- keep -->\nB")
+  assert.equal(deleteSlide(source, map.slides, 1), "A\n<!-- preface -->\n<!-- keep -->\n")
+  const moved = moveSlide(source, map, 1, 0)
+  assert.match(moved ?? "", /<!-- preface -->/)
+  assert.match(moved ?? "", /<!-- keep -->/)
+})
+
+test("deleting a slide keeps a note immediately before its separator", () => {
+  const source = "A\n<!-- keep --> ---\nB"
+  const map = buildEditorMap(source)
+  assert.equal(deleteSlide(source, map.slides, 0), "<!-- keep -->\nB")
+})
+
+test("moving a slide keeps same-line separator comments in one contiguous delimiter range", () => {
+  const source = "A\n<!-- note --> ---\nB\n---\nC"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 3)
+  assert.equal(map.slides[0]?.range.end, map.slides[0]?.delimiter_range?.start)
+  const moved = moveSlide(source, map, 0, 2)
+  assert.ok(moved)
+  assert.equal((moved.match(/<!-- note -->/g) || []).length, 1)
+  assert.equal(buildEditorMap(moved).slides.length, 3)
+})
+
+test("moving a slide keeps a multiline note attached to the separator it exposes", () => {
+  const source = "A\n<!-- note\n--> ---\nB"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 2)
+  const moved = moveSlide(source, map, 1, 0)
+  assert.ok(moved)
+  assert.equal((moved.match(/<!-- note/g) ?? []).length, 1)
+  assert.equal(buildEditorMap(moved).slides.length, 2)
+})
+
+test("end-of-source separators and moved blocks own their full comment ranges", () => {
+  const source = "A\n--- <!-- personal -->"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides[0]?.delimiter_range?.end, source.length)
+  assert.equal(map.slides[1]?.range.start, source.length)
+  assert.equal(deleteSlide(source, map.slides, 1), "A\n<!-- personal -->\n")
+
+  const mixedEndings = "A\r\n\r\nB<!--\na\n-->"
+  const slide = buildEditorMap(mixedEndings).slides[0]
+  assert.equal(moveBlock(mixedEndings, slide, 0, 1), "B<!--\na\n-->\r\n\r\nA")
+
+})
+
+test("a body separator note does not move the first slide boundary", () => {
+  const source = "---\ntheme: dark\n---\n<!-- note --> ---\n# Body"
+  const map = buildEditorMap(source)
+
+  assert.equal(map.front_matter?.body_start, source.indexOf("<!-- note -->"))
+  const firstSlide = map.slides[0]
+  assert.ok(firstSlide)
+  assert.ok(firstSlide.range.start <= firstSlide.range.end)
+
+  const moveSource = "---\ntheme: dark\n---\n# First\n<!-- note --> ---\n# Body"
+  const moveMap = buildEditorMap(moveSource)
+  const moved = moveSlide(moveSource, moveMap, 0, 1)
+  assert.ok(moved)
+  assert.equal((moved.match(/<!-- note -->/g) ?? []).length, 1)
+  assert.equal(buildEditorMap(moved).slides.length, 2)
+})
+
+test("moving an empty last slide keeps an EOF separator before following content", () => {
+  const source = "A\n---\nB\n--- <!-- note -->"
+  const map = buildEditorMap(source)
+  assert.equal(map.slides.length, 3)
+
+  const moved = moveSlide(source, map, 2, 0)
+  assert.ok(moved)
+  assert.equal(buildEditorMap(moved).slides.length, 3)
+  assert.match(moved, /<!-- note -->\nB/)
 })

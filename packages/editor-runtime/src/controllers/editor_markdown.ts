@@ -2,11 +2,24 @@ import { cachedKatex, loadKatex } from "../lib/katex_loader.js"
 import type { RevealActives, RevealToken } from "./editor_reveal.js"
 
 import { mathSourceAt, scanMathSource } from "@elef/work-model/math-source"
+import {
+  expandDeletionAcrossEmptyInlineCode,
+  markdownCodeFenceMarkerAt,
+  markdownCodeRanges,
+  prepareMarkdownCommentInsertion,
+  projectMarkdownComments
+} from "@elef/work-model/markdown-comments"
+
+type HiddenCommentRange = { from: number; to: number; containerPrefix?: string }
+type MathCommentRange = { start: number; end: number }
+type ActiveEmptyMathToken = InlineToken & { commentGap?: boolean }
 
 export interface InlineToken {
   length: number;
   content: string;
   contentOffset?: number;
+  contentSourceStart?: number;
+  contentSourceEnd?: number;
   kind: string;
   formatType?: "strong" | "emphasis" | "strike";
 }
@@ -27,10 +40,13 @@ export interface FormatBudget {
 
 export function markdownForVisibleText(markdown: string, text: string, kind: string, element: Element | null = null, { documentMode = false, revealActives = undefined }: { documentMode?: boolean; revealActives?: RevealActives | null } = {}): string {
   const source = markdown || ""
+  const commentProjection = projectMarkdownComments(source)
+  const commentRanges = commentProjection.removedRanges
+  const sourceCommentRanges = commentProjection.sourceCommentRanges
   const rawValue = rawVisibleText(text)
 
   if (kind === "table") return markdownForTable(source, element)
-  if (kind === "image") return markdownForImage(source, element, visibleText(text))
+  if (kind === "image") return markdownForImage(source, element, visibleText(text), commentProjection)
   if (kind === "code") return markdownForCode(source, rawValue)
 
   const protectedElements = protectedElementsFor(element)
@@ -38,10 +54,10 @@ export function markdownForVisibleText(markdown: string, text: string, kind: str
   const activeCount = allMathElements.filter((candidate) => candidate.dataset.editorMathActive === "true").length
   const activeDisplayMath = activeDisplayMathBlock(source, allMathElements)
   if (activeDisplayMath !== null) return activeDisplayMath
-  const sourceAtoms = sourceAtomCounts(source)
+  const sourceAtoms = sourceAtomCounts(source, commentRanges, 0, sourceCommentRanges)
   const expectedAtoms = protectedElements.length + activeCount
   if (element?.querySelectorAll && sourceAtoms.total !== expectedAtoms &&
-    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms.total, protectedElements.length, expectedAtoms)) return source
+    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms.total, protectedElements.length, expectedAtoms, commentRanges, sourceCommentRanges)) return source
   // Revealed inline constructs project their source slices; a pairing
   // mismatch (null map from the host) refuses, the batch staying in the
   // DOM for the next flush. Absent maps are the legacy concealed path.
@@ -63,18 +79,18 @@ export function markdownForVisibleText(markdown: string, text: string, kind: str
   const trailingExtra = valueTrimmed ? (normalizedText.match(/[ \t\u00a0]*$/)?.[0] ?? "") : ""
   const value = structured ? renderedText : normalizeInlineRenderedText(renderedText)
   const formatBudget = inlineFormatBudget(element)
-  if (actives.size > 0 && !revealTokensAgree(source, actives, formatBudget)) return source
+  if (actives.size > 0 && !revealTokensAgree(source, actives, formatBudget, sourceCommentRanges)) return source
 
   if (kind === "list" || kind === "quote") {
-    const projection = structuredBlockProjection(source, kind, protectedElements, formatBudget, { preserveEmptyLines: documentMode }, allMathElements, actives)
+    const projection = structuredBlockProjection(source, kind, protectedElements, formatBudget, { preserveEmptyLines: documentMode }, allMathElements, actives, commentRanges, sourceCommentRanges)
     const structuredValue = documentMode ? addStructuredMarkers(source, value, kind) : value
-    const preserved = preserveProjectedMarkdown(source, structuredValue, projection, { preserveLineBreaks: documentMode, trailingExtra })
+    const preserved = preserveProjectedMarkdown(source, structuredValue, projection, { preserveLineBreaks: documentMode, trailingExtra }, sourceCommentRanges)
     if (preserved !== null) return preserved
   }
 
   if (source === "" && documentMode) return value.replace(/\u00a0/g, " ")
 
-  const preserved = preserveInlineMarkdown(source, value, protectedElements, formatBudget, allMathElements, trailingExtra, actives)
+  const preserved = preserveInlineMarkdown(source, value, protectedElements, formatBudget, allMathElements, trailingExtra, actives, commentRanges, sourceCommentRanges)
   // A failed source projection must never serialize display-only atoms or
   // lossy rendered text into canonical Markdown. Atom markers are never
   // legitimate source: if one survived the differ, the alignment was
@@ -84,19 +100,22 @@ export function markdownForVisibleText(markdown: string, text: string, kind: str
 }
 
 export function sourceOffsetForVisiblePosition(source: string, element: Element | null, visiblePosition: number, revealActives?: RevealActives | null): number | null {
+  const commentProjection = projectMarkdownComments(source)
+  const commentRanges = commentProjection.removedRanges
+  const sourceCommentRanges = commentProjection.sourceCommentRanges
   const protectedElements = protectedElementsFor(element)
   const allMathElements = allMathElementsFor(element)
   const activeCount = allMathElements.filter((candidate) => candidate.dataset.editorMathActive === "true").length
-  const sourceAtoms = sourceAtomCounts(source).total
+  const sourceAtoms = sourceAtomCounts(source, commentRanges, 0, sourceCommentRanges).total
   const expectedAtoms = protectedElements.length + activeCount
   if (sourceAtoms !== expectedAtoms &&
-    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms, protectedElements.length, expectedAtoms)) return null
+    !hasMatchingActiveMathDelimiter(source, allMathElements, sourceAtoms, protectedElements.length, expectedAtoms, commentRanges, sourceCommentRanges)) return null
 
   if (revealActives === null) return null
   const actives: RevealActives = revealActives ?? new Map()
   const formatBudget = inlineFormatBudget(element)
-  if (actives.size > 0 && !revealTokensAgree(source, actives, formatBudget)) return null
-  const projection = inlineProjection(source, 0, protectedElements, 0, formatBudget, allMathElements, actives)
+  if (actives.size > 0 && !revealTokensAgree(source, actives, formatBudget, sourceCommentRanges)) return null
+  const projection = inlineProjection(source, 0, protectedElements, 0, formatBudget, allMathElements, actives, commentRanges, sourceCommentRanges)
   return projection.boundaries[visiblePosition] ?? null
 }
 
@@ -379,14 +398,30 @@ function tableCells(line: string): Array<{ start: number; end: number }> {
   return ranges
 }
 
-function markdownForImage(source: string, element: Element | null, fallback: string): string {
-  const image = source.match(/^([ \t]*)!\[([^\]]*)\]\(([^)\s]+)(?:\s+([^)]*?))?\)([ \t]*)$/)
+function markdownForImage(source: string, element: Element | null, fallback: string, sourceProjection = projectMarkdownComments(source)): string {
+  const image = sourceProjection.text.match(/^([ \t]*)!\[([^\]]*)\]\(([^)\s]+)(?:\s+([^)]*?))?\)([ \t]*)$/)
   if (!image) return fallback
 
   const caption = element?.querySelector?.(".editor-media-caption") as HTMLElement | null | undefined
   const alt = visibleText(caption?.innerText || caption?.textContent || fallback)
-  const title = image[4] ? ` ${image[4]}` : ""
-  return `${image[1]}![${alt}](${image[3]}${title})${image[5]}`
+  const projectedAlt = image[2] ?? ""
+  const altStart = (image.index ?? 0) + (image[1] ?? "").length + 2
+  const originalAltStart = sourceProjection.originalOffset(altStart, "before")
+  const originalAltEnd = sourceProjection.originalOffset(altStart + projectedAlt.length, "after")
+  const originalAlt = source.slice(originalAltStart, originalAltEnd)
+  const altCommentRanges = sourceProjection.sourceCommentRanges
+    .filter(range => range.from >= originalAltStart && range.to <= originalAltEnd)
+    .map(range => ({ from: range.from - originalAltStart, to: range.to - originalAltStart }))
+  if (alt === projectedAlt) return source
+  const bounds = commonEditBounds(projectedAlt, alt)
+  const visibleEnd = projectedAlt.length - bounds.suffix
+  const from = sourceProjection.originalOffset(altStart + bounds.prefix, "after") - originalAltStart
+  const to = bounds.prefix === visibleEnd
+    ? from
+    : sourceProjection.originalOffset(altStart + visibleEnd, "before") - originalAltStart
+  const inserted = alt.slice(bounds.prefix, alt.length - bounds.suffix)
+  const editedAlt = replaceSourceRangeKeepingComments(originalAlt, from, to, inserted, altCommentRanges)
+  return `${source.slice(0, originalAltStart)}${editedAlt}${source.slice(originalAltEnd)}`
 }
 
 function activeDisplayMathBlock(source: string, allMathElements: HTMLElement[]): string | null {
@@ -408,14 +443,27 @@ function activeDisplayMathBlock(source: string, allMathElements: HTMLElement[]):
   const after = source.slice(closingIndex + closing.length)
   if (!/^[ \t]{0,3}$/.test(before) || !/^[ \t]*$/.test(after)) return null
 
-  return before + fullText + after
+  const projection = projectMarkdownComments(source)
+  const projectedStart = projection.projectedOffset(openingIndex)
+  const projectedEnd = projection.projectedOffset(closingIndex + closing.length)
+  const projectedBlock = projection.text.slice(projectedStart, projectedEnd)
+  if (fullText === projectedBlock) return source
+
+  const bounds = commonEditBounds(projectedBlock, fullText)
+  const visibleEnd = projectedBlock.length - bounds.suffix
+  const from = projection.originalOffset(projectedStart + bounds.prefix, "after")
+  const to = bounds.prefix === visibleEnd
+    ? from
+    : projection.originalOffset(projectedStart + visibleEnd, "before")
+  const insertion = fullText.slice(bounds.prefix, fullText.length - bounds.suffix)
+  return replaceSourceRangeKeepingComments(source, from, to, insertion, projection.sourceCommentRanges)
 }
 
-function preserveInlineMarkdown(source: string, value: string, protectedElements: HTMLElement[], formatBudget: FormatBudget | null, allMathElements: HTMLElement[] = [], trailingExtra = "", revealActives: RevealActives = new Map()): string | null {
-  const projection = inlineProjection(source, 0, protectedElements, 0, formatBudget, allMathElements, revealActives)
-  const segmented = preserveSegmentedByMarkers(source, value, projection, trailingExtra, revealActives)
+function preserveInlineMarkdown(source: string, value: string, protectedElements: HTMLElement[], formatBudget: FormatBudget | null, allMathElements: HTMLElement[] = [], trailingExtra = "", revealActives: RevealActives = new Map(), commentRanges: readonly HiddenCommentRange[] = [], sourceCommentRanges: readonly HiddenCommentRange[] = []): string | null {
+  const projection = inlineProjection(source, 0, protectedElements, 0, formatBudget, allMathElements, revealActives, commentRanges, sourceCommentRanges)
+  const segmented = preserveSegmentedByMarkers(source, value, projection, trailingExtra, revealActives, sourceCommentRanges)
   if (segmented !== undefined) return segmented
-  return preserveProjectedMarkdown(source, value, projection, { trailingExtra })
+  return preserveProjectedMarkdown(source, value, projection, { trailingExtra }, sourceCommentRanges)
 }
 
 // Diff text around protected atoms as independent segments, emitting
@@ -431,7 +479,8 @@ function preserveSegmentedByMarkers(
   value: string,
   projection: InlineProjection,
   trailingExtra: string,
-  revealActives: RevealActives
+  revealActives: RevealActives,
+  sourceCommentRanges: readonly HiddenCommentRange[]
 ): string | undefined {
   if (revealActives.size > 0) return undefined
   const splitMarkers = (text: string): string[] => text.split(/(\uE000[0-9a-z]+\uE001)/)
@@ -457,6 +506,8 @@ function preserveSegmentedByMarkers(
     const segmentStart = projection.boundaries[previousOffset]
     const segmentEnd = projection.boundaries[previousOffset + previousPart.length]
     if (segmentStart === undefined || segmentEnd === undefined) return undefined
+    const segmentComments = sourceCommentRanges.filter(range => range.from < segmentEnd && range.to > segmentStart)
+    if (segmentComments.some(range => range.from < segmentStart || range.to > segmentEnd)) return undefined
     const isLast = index === previousParts.length - 1
     const preserved = preserveProjectedMarkdown(
       source.slice(segmentStart, segmentEnd),
@@ -473,16 +524,23 @@ function preserveSegmentedByMarkers(
       // value keeps marker-adjacent spaces the edge trims would hide
       // from `previous`, so trimming either side duplicates whitespace
       // (and arms consumedRun on a middle run). Diff untrimmed.
-      { preserveLineBreaks: true, trailingExtra: isLast ? trailingExtra : "" }
+      { preserveLineBreaks: true, trailingExtra: isLast ? trailingExtra : "" },
+      segmentComments.map(range => ({
+        from: range.from - segmentStart,
+        to: range.to - segmentStart,
+        ...(range.containerPrefix ? { containerPrefix: range.containerPrefix } : {})
+      }))
     )
     if (preserved === null) return undefined
     output.push(preserved)
     previousOffset += previousPart.length
   }
-  return output.join("")
+  const sourceStart = projection.boundaries[0] ?? 0
+  const sourceEnd = projection.boundaries[projection.text.length] ?? source.length
+  return source.slice(0, sourceStart) + output.join("") + source.slice(sourceEnd)
 }
 
-function preserveProjectedMarkdown(source: string, value: string, projection: InlineProjection, { preserveLineBreaks = false, trailingExtra = "" }: { preserveLineBreaks?: boolean; trailingExtra?: string } = {}): string | null {
+function preserveProjectedMarkdown(source: string, value: string, projection: InlineProjection, { preserveLineBreaks = false, trailingExtra = "" }: { preserveLineBreaks?: boolean; trailingExtra?: string } = {}, sourceCommentRanges: readonly HiddenCommentRange[] = projectMarkdownComments(source).sourceCommentRanges): string | null {
   // Projections never contain carriage returns (structured lines are stripped
   // before projection; inline whitespace is collapsed), so normalize the
   // edited value the same way before diffing — otherwise every CRLF line
@@ -562,10 +620,222 @@ function preserveProjectedMarkdown(source: string, value: string, projection: In
     // source stays ASCII.
     const trailingEvidence = trailingExtra.replace(/\u00a0/g, " ")
     if (suffix === 0 && valueSuffix === 0) insertion += trailingEvidence
-    else return `${source.slice(0, from)}${insertion}${source.slice(to)}${trailingEvidence}`
+    else return `${replaceSourceRangeKeepingComments(source, from, to, insertion, sourceCommentRanges)}${trailingEvidence}`
   }
-  const result = `${source.slice(0, from)}${insertion}${source.slice(to)}`
+  const result = replaceSourceRangeKeepingComments(source, from, to, insertion, sourceCommentRanges)
   return result
+}
+
+function hiddenCommentRanges(source: string): HiddenCommentRange[] {
+  if (!source.includes("<!--") || !source.includes("-->")) return []
+  return projectMarkdownComments(source).removedRanges
+}
+
+function commentRangeAt(ranges: readonly HiddenCommentRange[], offset: number): HiddenCommentRange | null {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    const range = ranges[middle]
+    if (!range || range.to <= offset) left = middle + 1
+    else right = middle
+  }
+  const range = ranges[left]
+  return range && range.from <= offset && offset < range.to ? range : null
+}
+
+function nextCommentRangeAt(ranges: readonly HiddenCommentRange[], offset: number): HiddenCommentRange | null {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    const range = ranges[middle]
+    if (!range || range.to <= offset) left = middle + 1
+    else right = middle
+  }
+  return ranges[left] ?? null
+}
+
+function mathCommentRanges(ranges: readonly HiddenCommentRange[]): MathCommentRange[] {
+  return ranges.map(({ from, to }) => ({ start: from, end: to }))
+}
+
+function replaceSourceRangeKeepingComments(
+  source: string,
+  from: number,
+  to: number,
+  insertion: string,
+  commentRanges: readonly HiddenCommentRange[]
+): string {
+  let safeFrom = from
+  let safeTo = to
+  for (const range of commentRanges) {
+    if (range.from < safeFrom && safeFrom < range.to) safeFrom = range.from
+    if (range.from < safeTo && safeTo < range.to) safeTo = range.to
+  }
+  const emptyCodeDeletion = expandDeletionAcrossEmptyInlineCode(source, safeFrom, safeTo, insertion)
+  if (emptyCodeDeletion) {
+    safeFrom = emptyCodeDeletion.from
+    safeTo = emptyCodeDeletion.to
+  }
+  const crossed = commentRanges.filter(range => range.from < safeTo && range.to > safeFrom)
+  if (!crossed.length) {
+    const adjacentBefore = commentRanges.find(range => range.from === safeFrom)
+    const adjacentAfter = commentRanges.find(range => range.from === safeTo)
+    let safeInsertion = insertion
+    const retained = adjacentAfter ?? nextCommentRangeAt(commentRanges, safeTo)
+    if (retained) {
+      const retainedStartAfter = retained.from + safeInsertion.length - (safeTo - safeFrom)
+      const protectedEdit = protectSpliceCommentOpener(source, safeFrom, safeTo, safeInsertion, retainedStartAfter)
+      if (protectedEdit) {
+        safeFrom = protectedEdit.from
+        safeInsertion = protectedEdit.insert
+      }
+    }
+    const protectedCodeOpener = protectSpliceCommentCodeOpener(source, safeFrom, safeTo, safeInsertion, commentRanges)
+    if (protectedCodeOpener) {
+      safeFrom = protectedCodeOpener.from
+      safeInsertion = protectedCodeOpener.insert
+    }
+    if (adjacentAfter && hasOddTrailingBackslashes(source, safeFrom, safeInsertion)) safeInsertion += "\\"
+    if (adjacentBefore || adjacentAfter) {
+      safeInsertion = prepareMarkdownCommentInsertion(
+        safeInsertion,
+        adjacentBefore ? source.slice(adjacentBefore.from, adjacentBefore.to) : "",
+        source.slice(adjacentAfter?.from ?? safeTo),
+        source.slice(0, safeFrom),
+        adjacentAfter ? { start: 0, end: adjacentAfter.to - adjacentAfter.from } : undefined,
+        source
+      )
+    } else {
+      const laterComment = nextCommentRangeAt(commentRanges, safeTo)
+      if (laterComment) {
+        safeInsertion = prepareMarkdownCommentInsertion(
+          safeInsertion,
+          "",
+          source.slice(safeTo),
+          source.slice(0, safeFrom),
+          { start: laterComment.from - safeTo, end: laterComment.to - safeTo },
+          source
+        )
+      }
+    }
+    return `${source.slice(0, safeFrom)}${safeInsertion}${source.slice(safeTo)}`
+  }
+  let preservedInsertion = insertion
+  let retainedComments = ""
+  for (const range of crossed) {
+    const comment = source.slice(range.from, range.to)
+    if (range.containerPrefix) {
+      if (!/[\r\n]$/.test(`${preservedInsertion}${retainedComments}`)) retainedComments += sourceLineEnding(source)
+      retainedComments += range.containerPrefix
+    } else if (hasOddTrailingBackslashes(source, safeFrom, `${preservedInsertion}${retainedComments}`)) {
+      preservedInsertion += "\\"
+    }
+    retainedComments += comment
+  }
+  preservedInsertion = prepareMarkdownCommentInsertion(
+    preservedInsertion,
+    retainedComments,
+    source.slice(safeTo),
+    source.slice(0, safeFrom),
+    undefined,
+    source
+  )
+  return `${source.slice(0, safeFrom)}${preservedInsertion}${retainedComments}${source.slice(safeTo)}`
+}
+
+function protectSpliceCommentOpener(
+  source: string,
+  from: number,
+  to: number,
+  insertion: string,
+  retainedCommentStart: number
+): { from: number; insert: string } | null {
+  const candidate = `${source.slice(0, from)}${insertion}${source.slice(to)}`
+  const insertedEnd = from + insertion.length
+  const openerSearchEnd = Math.min(candidate.length, insertedEnd + (insertion ? 0 : 1))
+  const codeRanges = markdownCodeRanges(candidate)
+  const comments = projectMarkdownComments(candidate).sourceCommentRanges
+  let cursor = Math.max(0, from - "<!--".length + 1)
+  while (cursor <= openerSearchEnd) {
+    const openerStart = candidate.indexOf("<!--", cursor)
+    if (openerStart < 0 || openerStart > openerSearchEnd) return null
+    cursor = openerStart + 1
+    const openerEnd = openerStart + "<!--".length
+    const touchesEdit = insertion
+      ? openerStart < insertedEnd && openerEnd > from
+      : openerStart < from && openerEnd > from
+    if (!touchesEdit) continue
+    if (codeRanges.some(range => range.start <= openerStart && openerStart < range.end)) continue
+    const comment = comments.find(range => range.from === openerStart)
+    if (!comment || comment.to <= retainedCommentStart) continue
+    const safeFrom = Math.min(openerStart, from)
+    const relativeOpener = openerStart - safeFrom
+    const segment = candidate.slice(safeFrom, insertedEnd)
+    const safeInsert = `${segment.slice(0, relativeOpener)}\\${segment.slice(relativeOpener)}`
+    return { from: safeFrom, insert: safeInsert }
+  }
+  return null
+}
+
+function protectSpliceCommentCodeOpener(
+  source: string,
+  from: number,
+  to: number,
+  insertion: string,
+  retainedComments: readonly HiddenCommentRange[]
+): { from: number; insert: string } | null {
+  if (!retainedComments.length || !insertion.includes("`")) return null
+
+  // A newly inserted backtick can pair with an older opener before a hidden
+  // note, making that note part of inline code. Escape the opener to preserve
+  // the existing projection.
+  const candidate = `${source.slice(0, from)}${insertion}${source.slice(to)}`
+  const insertedEnd = from + insertion.length
+  const projectedCommentStarts = new Set(projectMarkdownComments(candidate).sourceCommentRanges.map(range => range.from))
+  const codeRanges = markdownCodeRanges(candidate)
+  let codeRangeIndex = 0
+  for (const comment of retainedComments) {
+    const candidateCommentStart = comment.from < from
+      ? comment.from
+      : comment.from + insertion.length - (to - from)
+    if (projectedCommentStarts.has(candidateCommentStart)) continue
+
+    let codeRange = codeRanges[codeRangeIndex]
+    while (codeRange && codeRange.end <= candidateCommentStart) {
+      codeRangeIndex += 1
+      codeRange = codeRanges[codeRangeIndex]
+    }
+    if (!codeRange || codeRange.start > candidateCommentStart) continue
+    if (codeRange.start >= insertedEnd || codeRange.end <= from) continue
+    if (markdownCodeFenceMarkerAt(candidate, candidateCommentStart)) continue
+
+    const opener = /^`+/.exec(candidate.slice(codeRange.start))?.[0]
+    if (!opener) continue
+    const safeFrom = Math.min(from, codeRange.start)
+    const prefix = candidate.slice(safeFrom, codeRange.start)
+    const suffix = candidate.slice(codeRange.start + opener.length, insertedEnd)
+    const escapedOpener = [...opener].map(character => `\\${character}`).join("")
+    return { from: safeFrom, insert: `${prefix}${escapedOpener}${suffix}` }
+  }
+  return null
+}
+
+function sourceLineEnding(source: string): string {
+  return source.includes("\r\n") ? "\r\n" : source.includes("\r") && !source.includes("\n") ? "\r" : "\n"
+}
+
+function hasOddTrailingBackslashes(source: string, sourceOffset: number, insertion: string): boolean {
+  let count = 0
+  let cursor = insertion.length - 1
+  while (cursor >= 0 && insertion[cursor] === "\\") {
+    count += 1
+    cursor -= 1
+  }
+  if (cursor >= 0) return count % 2 === 1
+  for (cursor = sourceOffset - 1; cursor >= 0 && source[cursor] === "\\"; cursor -= 1) count += 1
+  return count % 2 === 1
 }
 
 function isLagWhitespace(char: string | undefined): boolean {
@@ -628,7 +898,20 @@ function commonEditBounds(previous: string, next: string): { prefix: number; suf
   return { prefix, suffix }
 }
 
-function inlineProjection(source: string, sourceOffset = 0, protectedElements: HTMLElement[] = [], protectedStartIndex = 0, formatBudget: FormatBudget | null = null, allMathElements: HTMLElement[] = [], revealActives: RevealActives = new Map()): InlineProjection {
+function inlineProjection(
+  source: string,
+  sourceOffset = 0,
+  protectedElements: HTMLElement[] = [],
+  protectedStartIndex = 0,
+  formatBudget: FormatBudget | null = null,
+  allMathElements: HTMLElement[] = [],
+  revealActives: RevealActives = new Map(),
+  commentRanges: readonly HiddenCommentRange[] = [],
+  sourceCommentRanges: readonly HiddenCommentRange[] = commentRanges,
+  sourceMathCommentRanges: readonly MathCommentRange[] = mathCommentRanges(sourceCommentRanges)
+): InlineProjection {
+  const tokenSource = maskCommentRanges(source, sourceOffset, sourceCommentRanges)
+  const tokenProjection = inlineCommentTokenProjection(source, sourceOffset, sourceCommentRanges)
   let text = ""
   const boundaries: number[] = []
   let hasSyntax = false
@@ -657,6 +940,25 @@ function inlineProjection(source: string, sourceOffset = 0, protectedElements: H
     }
   }
 
+  const appendCommentAwarePlain = (start: number, end: number): void => {
+    let cursor = start
+    while (cursor < end) {
+      const absoluteOffset = sourceOffset + cursor
+      const comment = commentRangeAt(sourceCommentRanges, absoluteOffset)
+      if (comment) {
+        const skipTo = Math.min(end, comment.to - sourceOffset)
+        if (boundaries.length === 0) boundaries[0] = absoluteOffset
+        boundaries[text.length] = sourceOffset + skipTo
+        cursor = skipTo
+        continue
+      }
+      const nextComment = nextCommentRangeAt(sourceCommentRanges, absoluteOffset)
+      const segmentEnd = Math.min(end, nextComment ? nextComment.from - sourceOffset : end)
+      appendPlain(source.slice(cursor, segmentEnd), absoluteOffset)
+      cursor = segmentEnd
+    }
+  }
+
   const appendProjection = (projection: InlineProjection): void => {
     if (!projection.text) return
     boundaries[text.length] = projection.boundaries[0] as number
@@ -679,8 +981,21 @@ function inlineProjection(source: string, sourceOffset = 0, protectedElements: H
   }
 
   for (let index = 0; index < source.length;) {
-    const token = inlineTokenAt(source.slice(index), formatBudget, source[index - 1]) ||
-      activeEmptyMathTokenAt(source, index, allMathElements[mathIndex])
+    const absoluteOffset = sourceOffset + index
+    const comment = commentRangeAt(commentRanges, absoluteOffset)
+    if (comment) {
+      hasSyntax = true
+      if (boundaries.length === 0) boundaries[0] = absoluteOffset
+      const skipTo = Math.min(comment.to, sourceOffset + source.length)
+      boundaries[text.length] = skipTo
+      index += skipTo - absoluteOffset
+      continue
+    }
+    const emptyActiveMath = activeEmptyMathTokenAt(source, index, allMathElements[mathIndex], sourceOffset, sourceCommentRanges)
+    const token = (emptyActiveMath?.commentGap ? emptyActiveMath : null) ||
+      inlineTokenAtProjectedSource(tokenProjection, index, formatBudget) ||
+      commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource) ||
+      emptyActiveMath
     if (!token) {
       const codePoint = source.codePointAt(index) ?? 0
       const width = codePoint > 0xffff ? 2 : 1
@@ -695,7 +1010,7 @@ function inlineProjection(source: string, sourceOffset = 0, protectedElements: H
       const mathElement = allMathElements[mathIndex]
       const isActive = mathElement?.dataset?.editorMathActive === "true"
       if (isActive) {
-        appendPlain(source.slice(index, index + token.length), sourceOffset + index)
+        appendCommentAwarePlain(index, index + token.length)
       } else {
         const protectedElement = protectedElements[protectedIndex]
         appendProtected(protectedElement ? atomMarker(protectedStartIndex + protectedIndex) : token.content, sourceOffset + index, sourceOffset + index + token.length)
@@ -711,39 +1026,49 @@ function inlineProjection(source: string, sourceOffset = 0, protectedElements: H
       // concealed code projects content only.
       const revealed = revealActives.get(sourceOffset + index)
       if (revealed) {
-        appendPlain(source.slice(index, index + token.length), sourceOffset + index)
+        appendCommentAwarePlain(index, index + token.length)
       } else {
-        appendPlain(token.content, sourceOffset + index + (token.contentOffset ?? 0))
+        const contentStart = token.contentSourceStart ?? index + (token.contentOffset ?? 0)
+        appendPlain(token.content, sourceOffset + contentStart)
       }
     } else if (token.kind === "document_link") {
       // Revealed document links project the full [[slice]]; concealed
       // ones project the label only.
       const revealed = revealActives.get(sourceOffset + index)
       if (revealed) {
-        appendPlain(source.slice(index, index + token.length), sourceOffset + index)
+        appendCommentAwarePlain(index, index + token.length)
       } else {
-        appendPlain(token.content, sourceOffset + index + (token.contentOffset ?? 0))
+        const contentStart = token.contentSourceStart ?? index + (token.contentOffset ?? 0)
+        const contentEnd = token.contentSourceEnd ?? contentStart + token.content.length
+        appendCommentAwarePlain(contentStart, contentEnd)
       }
     } else if (token.kind === "escape") {
-      appendPlain(token.content, sourceOffset + index + (token.contentOffset ?? 0))
+      const contentStart = token.contentSourceStart ?? index + (token.contentOffset ?? 0)
+      appendPlain(token.content, sourceOffset + contentStart)
     } else {
       // Revealed formats and links bypass recursion: the full slice
       // (with nested delimiters as plain text) is already visible in
       // the DOM.
       const revealed = token.kind === "format" || token.kind === "link" ? revealActives.get(sourceOffset + index) : undefined
       if (revealed) {
-        appendPlain(source.slice(index, index + token.length), sourceOffset + index)
+        appendCommentAwarePlain(index, index + token.length)
         index += token.length
         continue
       }
+      const contentStart = token.contentSourceStart ?? index + (token.contentOffset ?? 0)
+      const contentEnd = token.contentSourceEnd ?? contentStart + token.content.length
+      const contentSource = source.slice(contentStart, contentEnd)
       const content = inlineProjection(
-        token.content,
-        sourceOffset + index + (token.contentOffset ?? 0),
+        contentSource,
+        sourceOffset + contentStart,
         protectedElements.slice(protectedIndex),
         protectedStartIndex + protectedIndex,
         formatBudget,
         allMathElements.slice(mathIndex),
-        revealActives
+        revealActives,
+        commentRanges,
+        sourceCommentRanges,
+        sourceMathCommentRanges
       )
       appendProjection(content)
       protectedIndex += content.atomCount
@@ -755,7 +1080,7 @@ function inlineProjection(source: string, sourceOffset = 0, protectedElements: H
   return { text, boundaries, hasSyntax, atomCount: protectedIndex, mathCount: mathIndex }
 }
 
-function structuredBlockProjection(source: string, kind: string, protectedElements: HTMLElement[], formatBudget: FormatBudget | null = null, { preserveEmptyLines = false }: { preserveEmptyLines?: boolean } = {}, allMathElements: HTMLElement[] = [], revealActives: RevealActives = new Map()): InlineProjection {
+function structuredBlockProjection(source: string, kind: string, protectedElements: HTMLElement[], formatBudget: FormatBudget | null = null, { preserveEmptyLines = false }: { preserveEmptyLines?: boolean } = {}, allMathElements: HTMLElement[] = [], revealActives: RevealActives = new Map(), commentRanges: readonly HiddenCommentRange[] = [], sourceCommentRanges: readonly HiddenCommentRange[] = commentRanges): InlineProjection {
   const lines = source.split("\n")
   const boundaries: number[] = []
   let text = ""
@@ -763,6 +1088,7 @@ function structuredBlockProjection(source: string, kind: string, protectedElemen
   let sourceOffset = 0
   let protectedIndex = 0
   let mathIndex = 0
+  const sourceMathCommentRanges = mathCommentRanges(sourceCommentRanges)
 
   lines.forEach((line, lineIndex) => {
     // Strip a CRLF carriage return for projection: the editable DOM never
@@ -782,7 +1108,10 @@ function structuredBlockProjection(source: string, kind: string, protectedElemen
       protectedIndex,
       formatBudget,
       allMathElements.slice(mathIndex),
-      revealActives
+      revealActives,
+      commentRanges,
+      sourceCommentRanges,
+      sourceMathCommentRanges
     )
     protectedIndex += projection.atomCount
     mathIndex += projection.mathCount || 0
@@ -827,7 +1156,134 @@ function addStructuredMarkers(source: string, value: string, kind: string): stri
   return lines.join("\n")
 }
 
-function inlineTokenAt(source: string, formatBudget: FormatBudget | null = null, previousCharacter = ""): InlineToken | null {
+function maskCommentRanges(source: string, sourceOffset: number, ranges: readonly HiddenCommentRange[]): string {
+  if (!ranges.length) return source
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    const range = ranges[middle]
+    if (!range || range.to <= sourceOffset) left = middle + 1
+    else right = middle
+  }
+  let cursor = 0
+  const sourceEnd = sourceOffset + source.length
+  const parts: string[] = []
+  let masked = false
+  for (let index = left; index < ranges.length; index += 1) {
+    const range = ranges[index]
+    if (!range) continue
+    if (range.from >= sourceEnd) break
+    const from = Math.max(0, range.from - sourceOffset)
+    const to = Math.min(source.length, range.to - sourceOffset)
+    if (to <= cursor) continue
+    if (from > cursor) parts.push(source.slice(cursor, from))
+    parts.push(source.slice(Math.max(cursor, from), to).replace(/[^\r\n]/g, " "))
+    cursor = to
+    masked = true
+  }
+  if (!masked) return source
+  parts.push(source.slice(cursor))
+  return parts.join("")
+}
+
+interface InlineCommentTokenProjection {
+  text: string
+  identity: boolean
+  projectedOffsets: number[]
+  sourceStarts: number[]
+  sourceEnds: number[]
+}
+
+function inlineCommentTokenProjection(
+  source: string,
+  sourceOffset: number,
+  ranges: readonly HiddenCommentRange[]
+): InlineCommentTokenProjection {
+  let left = 0
+  let right = ranges.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (ranges[middle]!.to <= sourceOffset) left = middle + 1
+    else right = middle
+  }
+  const firstPossibleComment = ranges[left]
+  if (!firstPossibleComment || firstPossibleComment.from >= sourceOffset + source.length) {
+    return { text: source, identity: true, projectedOffsets: [], sourceStarts: [], sourceEnds: [] }
+  }
+  const projectedOffsets = new Array<number>(source.length + 1)
+  const sourceStarts: number[] = [0]
+  const sourceEnds: number[] = [0]
+  const parts: string[] = []
+  let projectedOffset = 0
+  let sourceIndex = 0
+  while (sourceIndex < source.length) {
+    const comment = commentRangeAt(ranges, sourceOffset + sourceIndex)
+    if (comment) {
+      const skipTo = Math.min(source.length, comment.to - sourceOffset)
+      while (sourceIndex < skipTo) {
+        projectedOffsets[sourceIndex] = projectedOffset
+        const character = source[sourceIndex] ?? ""
+        if (character === "\r" || character === "\n") {
+          sourceEnds[projectedOffset] = sourceIndex
+          parts.push(character)
+          projectedOffset += 1
+          sourceStarts[projectedOffset] = sourceIndex + 1
+          sourceEnds[projectedOffset] = sourceIndex + 1
+        } else {
+          sourceEnds[projectedOffset] = sourceIndex + 1
+        }
+        sourceIndex += 1
+        projectedOffsets[sourceIndex] = projectedOffset
+      }
+      continue
+    }
+    projectedOffsets[sourceIndex] = projectedOffset
+    sourceStarts[projectedOffset] ??= sourceIndex
+    sourceEnds[projectedOffset] ??= sourceIndex
+    parts.push(source[sourceIndex] ?? "")
+    projectedOffset += 1
+    sourceStarts[projectedOffset] = sourceIndex + 1
+    sourceEnds[projectedOffset] = sourceIndex + 1
+    sourceIndex += 1
+    projectedOffsets[sourceIndex] = projectedOffset
+  }
+  projectedOffsets[source.length] ??= projectedOffset
+  return { text: parts.join(""), identity: false, projectedOffsets, sourceStarts, sourceEnds }
+}
+
+function inlineTokenAtProjectedSource(
+  projection: InlineCommentTokenProjection,
+  sourceIndex: number,
+  formatBudget: FormatBudget | null = null
+): InlineToken | null {
+  if (projection.identity) {
+    const token = inlineTokenAt(projection.text.slice(sourceIndex), formatBudget, projection.text[sourceIndex - 1] ?? "", false)
+    if (!token) return null
+    return {
+      ...token,
+      contentSourceStart: sourceIndex + (token.contentOffset ?? 0),
+      contentSourceEnd: sourceIndex + (token.contentOffset ?? 0) + token.content.length
+    }
+  }
+  const projectedIndex = projection.projectedOffsets[sourceIndex]
+  if (projectedIndex === undefined) return null
+  const token = inlineTokenAt(projection.text.slice(projectedIndex), formatBudget, projection.text[projectedIndex - 1] ?? "", false)
+  if (!token) return null
+  const tokenEnd = projection.sourceStarts[projectedIndex + token.length] ?? sourceIndex + token.length
+  const contentStartIndex = projectedIndex + (token.contentOffset ?? 0)
+  const contentEndIndex = contentStartIndex + token.content.length
+  const contentSourceStart = projection.sourceEnds[contentStartIndex] ?? sourceIndex + (token.contentOffset ?? 0)
+  const contentSourceEnd = projection.sourceStarts[contentEndIndex] ?? contentSourceStart + token.content.length
+  return {
+    ...token,
+    length: Math.max(0, tokenEnd - sourceIndex),
+    contentSourceStart,
+    contentSourceEnd
+  }
+}
+
+function inlineTokenAt(source: string, formatBudget: FormatBudget | null = null, previousCharacter = "", recognizeMath = true): InlineToken | null {
   let match = source.match(/^\\\$/)
   if (match) return { length: (match[0] ?? "").length, content: "$", contentOffset: 1, kind: "escape" }
 
@@ -879,9 +1335,11 @@ function inlineTokenAt(source: string, formatBudget: FormatBudget | null = null,
     if (match) return { length: (match[0] ?? "").length, content: match[2] ?? "", contentOffset: 1, kind: "format", formatType: "emphasis" }
   }
 
-  const math = mathSourceAt(source)
-  if (math && math.interior !== "" && (math.open !== "$" || previousCharacter !== "$")) {
-    return { length: math.end, content: math.interior, kind: "math" }
+  if (recognizeMath) {
+    const math = mathSourceAt(source)
+    if (math && math.interior !== "" && (math.open !== "$" || previousCharacter !== "$")) {
+      return { length: math.end, content: math.interior, kind: "math" }
+    }
   }
 
   return null
@@ -904,12 +1362,21 @@ function inlineFormatBudget(element: Element | null): FormatBudget | null {
 // Walk top-level tokens with a throwaway budget clone: mapped starts
 // are always top-level (pairing is outermost-only), so each must
 // appear here with equal length and kind.
-function revealTokensAgree(source: string, actives: RevealActives, budget: FormatBudget | null): boolean {
+function revealTokensAgree(source: string, actives: RevealActives, budget: FormatBudget | null, commentRanges: readonly HiddenCommentRange[] = []): boolean {
   const seen = new Map<number, { length: number; kind: string; formatType: string | undefined }>()
   const walk = budget ? { ...budget } : null
+  const tokenSource = maskCommentRanges(source, 0, commentRanges)
+  const tokenProjection = inlineCommentTokenProjection(source, 0, commentRanges)
+  const sourceMathCommentRanges = mathCommentRanges(commentRanges)
   let index = 0
   while (index < source.length) {
-    const token = inlineTokenAt(source.slice(index), walk, source[index - 1] ?? "")
+    const comment = commentRangeAt(commentRanges, index)
+    if (comment) {
+      index += Math.min(comment.to, source.length) - index
+      continue
+    }
+    const token = inlineTokenAtProjectedSource(tokenProjection, index, walk) ||
+      commentAwareMathTokenAt(source, index, 0, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (!token) {
       index += 1
       continue
@@ -939,29 +1406,55 @@ export function allMathElementsFor(element: Element | null): HTMLElement[] {
   return [...(element?.querySelectorAll<HTMLElement>("[data-editor-math-source], [data-editor-math-active]") || [])]
 }
 
-function hasMatchingActiveMathDelimiter(source: string, allMathElements: HTMLElement[], sourceAtoms: number, protectedAtomCount: number, expectedAtoms: number): boolean {
+function hasMatchingActiveMathDelimiter(source: string, allMathElements: HTMLElement[], sourceAtoms: number, protectedAtomCount: number, expectedAtoms: number, commentRanges: readonly HiddenCommentRange[], sourceCommentRanges: readonly HiddenCommentRange[] = commentRanges): boolean {
   const missingAtoms = expectedAtoms - sourceAtoms
   if (missingAtoms <= 0 || sourceAtoms < protectedAtomCount) return false
 
   // An active span can outlive the source token while its empty delimiters
   // are being edited. Count that mismatch only when a delimiter pair appears
   // at the same math position in the source and DOM.
-  return matchingEmptyActiveMathCount(source, allMathElements) === missingAtoms
+  return matchingEmptyActiveMathCount(source, allMathElements, commentRanges, 0, { mathIndex: 0, count: 0 }, sourceCommentRanges) === missingAtoms
 }
 
-function matchingEmptyActiveMathCount(source: string, allMathElements: HTMLElement[], state: { mathIndex: number; count: number } = { mathIndex: 0, count: 0 }): number {
+function matchingEmptyActiveMathCount(
+  source: string,
+  allMathElements: HTMLElement[],
+  commentRanges: readonly HiddenCommentRange[],
+  sourceOffset = 0,
+  state: { mathIndex: number; count: number } = { mathIndex: 0, count: 0 },
+  sourceCommentRanges: readonly HiddenCommentRange[] = commentRanges
+): number {
+  const tokenSource = maskCommentRanges(source, sourceOffset, sourceCommentRanges)
+  const tokenProjection = inlineCommentTokenProjection(source, sourceOffset, sourceCommentRanges)
+  const sourceMathCommentRanges = mathCommentRanges(sourceCommentRanges)
   for (let index = 0; index < source.length;) {
-    const token = inlineTokenAt(source.slice(index), null, source[index - 1])
+    const comment = commentRangeAt(commentRanges, sourceOffset + index)
+    if (comment) {
+      index += Math.min(source.length, comment.to - sourceOffset) - index
+      continue
+    }
+    const emptyMath = activeEmptyMathTokenAt(source, index, allMathElements[state.mathIndex], sourceOffset, sourceCommentRanges)
+    if (emptyMath?.commentGap) {
+      state.mathIndex += 1
+      state.count += 1
+      index += emptyMath.length
+      continue
+    }
+
+    const token = inlineTokenAtProjectedSource(tokenProjection, index) ||
+      commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (token) {
       if (token.kind === "math") state.mathIndex += 1
       else if (token.kind === "link" || token.kind === "format") {
-        matchingEmptyActiveMathCount(token.content, allMathElements, state)
+        const contentStart = token.contentSourceStart ?? index + (token.contentOffset ?? 0)
+        const contentEnd = token.contentSourceEnd ?? contentStart + token.content.length
+        const contentSource = source.slice(contentStart, contentEnd)
+        matchingEmptyActiveMathCount(contentSource, allMathElements, commentRanges, sourceOffset + contentStart, state, sourceCommentRanges)
       }
       index += token.length
       continue
     }
 
-    const emptyMath = activeEmptyMathTokenAt(source, index, allMathElements[state.mathIndex])
     if (emptyMath) {
       state.mathIndex += 1
       state.count += 1
@@ -976,21 +1469,39 @@ function matchingEmptyActiveMathCount(source: string, allMathElements: HTMLEleme
   return state.count
 }
 
-function activeEmptyMathTokenAt(source: string, index: number, element: HTMLElement | undefined): InlineToken | null {
+function activeEmptyMathTokenAt(
+  source: string,
+  index: number,
+  element: HTMLElement | undefined,
+  sourceOffset = 0,
+  sourceCommentRanges: readonly HiddenCommentRange[] = []
+): ActiveEmptyMathToken | null {
   if (element?.dataset?.editorMathActive !== "true") return null
 
   const open = element.dataset.editorMathOpen || "$"
   const close = element.dataset.editorMathClose || open
-  const delimiter = `${open}${close}`
-  if (!source.startsWith(delimiter, index)) return null
+  if (!source.startsWith(open, index)) return null
+
+  let closeStart = index + open.length
+  let commentGap = false
+  while (true) {
+    const comment = commentRangeAt(sourceCommentRanges, sourceOffset + closeStart)
+    if (!comment || comment.from !== sourceOffset + closeStart) break
+    const next = Math.min(source.length, comment.to - sourceOffset)
+    if (next <= closeStart) break
+    closeStart = next
+    commentGap = true
+  }
+  if (!source.startsWith(close, closeStart)) return null
+  const length = closeStart + close.length - index
 
   if (open.startsWith("$") && close.startsWith("$")) {
-    if (source[index - 1] === "$" || source[index + delimiter.length] === "$") return null
+    if (source[index - 1] === "$" || source[index + length] === "$") return null
   } else if (isEscapedAt(source, index)) {
     return null
   }
 
-  return { length: delimiter.length, content: "", kind: "math" }
+  return { length, content: "", kind: "math", ...(commentGap ? { commentGap: true } : {}) }
 }
 
 function isEscapedAt(source: string, index: number): boolean {
@@ -1021,10 +1532,42 @@ function visibleTextWithProtectedAtoms(element: Element, count: number): string 
   }
 }
 
-function sourceAtomCounts(source: string): { math: number; image: number; total: number } {
+function commentAwareMathTokenAt(
+  source: string,
+  index: number,
+  sourceOffset: number,
+  comments: readonly MathCommentRange[],
+  previousCharacter: string,
+  projectedSource: string
+): InlineToken | null {
+  const math = mathSourceAt(source, index, comments, sourceOffset)
+  if (!math || math.interior === "" || (math.open === "$" && previousCharacter === "$")) return null
+  return {
+    length: math.end - index,
+    content: projectedSource.slice(math.contentStart ?? index + math.open.length, math.end - math.close.length),
+    contentOffset: math.open.length,
+    kind: "math"
+  }
+}
+
+function sourceAtomCounts(
+  source: string,
+  commentRanges: readonly HiddenCommentRange[] = hiddenCommentRanges(source),
+  sourceOffset = 0,
+  sourceCommentRanges: readonly HiddenCommentRange[] = commentRanges,
+  sourceMathCommentRanges: readonly MathCommentRange[] = mathCommentRanges(sourceCommentRanges)
+): { math: number; image: number; total: number } {
   const counts = { math: 0, image: 0 }
+  const tokenSource = maskCommentRanges(source, sourceOffset, sourceCommentRanges)
+  const tokenProjection = inlineCommentTokenProjection(source, sourceOffset, sourceCommentRanges)
   for (let index = 0; index < source.length;) {
-    const token = inlineTokenAt(source.slice(index), null, source[index - 1])
+    const comment = commentRangeAt(commentRanges, sourceOffset + index)
+    if (comment) {
+      index += Math.min(comment.to, sourceOffset + source.length) - (sourceOffset + index)
+      continue
+    }
+    const token = inlineTokenAtProjectedSource(tokenProjection, index) ||
+      commentAwareMathTokenAt(source, index, sourceOffset, sourceMathCommentRanges, source[index - 1] ?? "", tokenSource)
     if (!token) {
       const codePoint = source.codePointAt(index) ?? 0
       index += codePoint > 0xffff ? 2 : 1
@@ -1033,7 +1576,10 @@ function sourceAtomCounts(source: string): { math: number; image: number; total:
     if (token.kind === "math") counts.math += 1
     else if (token.kind === "image") counts.image += 1
     else if (token.kind === "link" || token.kind === "format") {
-      const nested = sourceAtomCounts(token.content)
+      const contentStart = token.contentSourceStart ?? index + (token.contentOffset ?? 0)
+      const contentEnd = token.contentSourceEnd ?? contentStart + token.content.length
+      const contentSource = source.slice(contentStart, contentEnd)
+      const nested = sourceAtomCounts(contentSource, commentRanges, sourceOffset + contentStart, sourceCommentRanges, sourceMathCommentRanges)
       counts.math += nested.math
       counts.image += nested.image
     }

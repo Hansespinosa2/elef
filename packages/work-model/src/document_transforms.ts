@@ -7,6 +7,11 @@
 // map bookkeeping, commits, and DOM updates stay host-side. No DOM, React,
 // filesystem, network, Rails or Tauri.
 
+import { markdownCommentRanges, markdownFenceOpenAtEnd, omitMarkdownComments, replaceSourceKeepingComments } from "./markdown_comments.js"
+import { displayMathFenceOpenAtEnd } from "./math_source.js"
+import { initialFrontMatter } from "./style_vocab.js"
+export { replaceSourceKeepingComments } from "./markdown_comments.js"
+
 // Minimal structural views of the editor map: the transforms accept any map
 // object with these fields (including the client editors' local shapes),
 // never the full document-map interfaces, so no runtime import couples the
@@ -122,7 +127,39 @@ export function deleteSlide(source: string, slides: readonly TransformSlide[] | 
     from = range.start
     to = slide.delimiter_range?.end || range.end
   }
-  return `${source.slice(0, from)}${source.slice(to)}`
+  const updated = replaceSourceKeepingComments(source, from, to)
+  return separateUnfinishedQuoteNoteAtJoin(source, updated, to)
+}
+
+function separateUnfinishedQuoteNoteAtJoin(source: string, updated: string, removedThrough: number): string {
+  const suffix = source.slice(removedThrough)
+  if (!suffix || !updated.endsWith(suffix)) return updated
+  const before = updated.slice(0, updated.length - suffix.length)
+  const nextLine = suffix.split(/\r\n|\r|\n/, 1)[0] ?? ""
+  if (!/^[ \t]{0,3}>/.test(nextLine)) return updated
+  const trailingEndings = /(?:\r\n|\r|\n)+$/.exec(before)?.[0] ?? ""
+  if (hasTwoTrailingLineEndings(before)) return updated
+  const withoutEndings = before.slice(0, before.length - trailingEndings.length)
+  const lineStart = Math.max(withoutEndings.lastIndexOf("\n"), withoutEndings.lastIndexOf("\r")) + 1
+  const previousLine = withoutEndings.slice(lineStart)
+  const opener = previousLine.lastIndexOf("<!--")
+  if (!/^[ \t]{0,3}>/.test(previousLine) || opener < 0 || previousLine.indexOf("-->", opener + 4) >= 0) return updated
+  const lineEnding = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
+  return `${before}${lineEnding}${suffix}`
+}
+
+function previousLineEndingStart(source: string, end: number): number {
+  if (end >= 2 && source.slice(end - 2, end) === "\r\n") return end - 2
+  const last = source[end - 1]
+  return last === "\r" || last === "\n" ? end - 1 : -1
+}
+
+function hasTwoTrailingLineEndings(source: string): boolean {
+  const last = previousLineEndingStart(source, source.length)
+  if (last < 0) return false
+  let previousEnd = last
+  while (previousEnd > 0 && (source[previousEnd - 1] === " " || source[previousEnd - 1] === "\t")) previousEnd -= 1
+  return previousLineEndingStart(source, previousEnd) >= 0
 }
 
 export function moveSlide(source: string, map: TransformMap | null | undefined, index: number, target: number): string | null {
@@ -137,21 +174,65 @@ export function moveSlide(source: string, map: TransformMap | null | undefined, 
     const trailing = body.match(/\s*$/)?.[0] || ""
     sections.push({ body: body.slice(0, body.length - trailing.length), trailing })
   }
-  const separators: string[] = []
+  const sourceComments = markdownCommentRanges(source)
+  const separatorParts: Array<{ text: string; markerOffset: number }> = []
   for (const [slideIndex, slide] of slides.slice(0, -1).entries()) {
     const section = sections[slideIndex]
     const delimiter = slide.delimiter_range
     if (!section || !delimiter) return null
-    separators.push(`${section.trailing}${source.slice(delimiter.start, delimiter.end)}`)
+    let marker = source.indexOf("---", delimiter.start)
+    while (marker >= 0 && marker + 3 <= delimiter.end && sourceComments.some(comment => comment.start <= marker && marker < comment.end)) {
+      marker = source.indexOf("---", marker + 3)
+    }
+    if (marker < 0 || marker + 3 > delimiter.end) return null
+    separatorParts.push({
+      text: `${section.trailing}${source.slice(delimiter.start, delimiter.end)}`,
+      markerOffset: section.trailing.length + marker - delimiter.start
+    })
   }
   const last = sections.at(-1)
   if (!last) return null
+  const lineEnding = source.match(/\r\n|\r|\n/)?.[0] || "\n"
   const finalTrailing = last.trailing
   const moved = sections.splice(index, 1)[0]
   if (!moved) return null
   sections.splice(target, 0, moved)
-  const body = sections.map((section, sectionIndex) => `${section.body}${separators[sectionIndex] || ""}`).join("")
-  return `${source.slice(0, bodyStart)}${body}${finalTrailing}`
+  const separatorMarkerOffsets: number[] = []
+  let emittedLength = 0
+  const body = sections.map((section, sectionIndex) => {
+    const separatorPart = separatorParts[sectionIndex]
+    const separator = separatorPart?.text ?? ""
+    const following = sections[sectionIndex + 1]
+    const needsLineBreak = section.body.length > 0 && separator.length > 0 &&
+      !/[\r\n]$/.test(section.body) && !/^[ \t]*(?:\r\n|\r|\n)/.test(separator)
+    const needsFollowingLineBreak = Boolean(following?.body.length && separator.length > 0 &&
+      !/[\r\n]$/.test(separator) && !/^[ \t]*(?:\r\n|\r|\n)/.test(following.body))
+    const beforeSeparatorLength = section.body.length + (needsLineBreak ? lineEnding.length : 0)
+    if (separatorPart) separatorMarkerOffsets.push(bodyStart + emittedLength + beforeSeparatorLength + separatorPart.markerOffset)
+    const rendered = `${section.body}${needsLineBreak ? lineEnding : ""}${separator}${needsFollowingLineBreak ? lineEnding : ""}`
+    emittedLength += rendered.length
+    return rendered
+  }).join("")
+  for (const section of sections.slice(0, -1)) {
+    const projected = omitMarkdownComments(section.body)
+    if (markdownFenceOpenAtEnd(section.body) || displayMathFenceOpenAtEnd(projected)) return null
+  }
+  const updated = `${source.slice(0, bodyStart)}${body}${finalTrailing}`
+  const updatedComments = markdownCommentRanges(updated)
+  if (separatorMarkerOffsets.some(offset => updatedComments.some(comment => comment.start <= offset && offset < comment.end))) {
+    return null
+  }
+  const originalFrontMatter = initialFrontMatter(source)
+  const updatedFrontMatter = initialFrontMatter(updated)
+  if (Boolean(originalFrontMatter) !== Boolean(updatedFrontMatter) ||
+      (originalFrontMatter && updatedFrontMatter && originalFrontMatter.bodyStart !== updatedFrontMatter.bodyStart)) {
+    return null
+  }
+  // The move keeps every slide separator. The checks above keep each new
+  // section boundary outside an open Markdown or math fence; preserving the
+  // original front-matter boundary prevents a body section from consuming
+  // leading separators as metadata.
+  return updated
 }
 
 export function blockOperationStart(
@@ -217,10 +298,8 @@ export function removeBlock(
   const span = blockOperationRange(block, slide)
   if (!span) return null
   const before = source.slice(0, span.from)
-  let after = source.slice(span.to)
-  if (before.trim() === "" && after.startsWith("\n")) after = after.slice(1)
-  else if (after.startsWith("\n") && before.endsWith("\n\n")) after = after.slice(1)
-  return `${before}${after}`
+  const skipBlank = source[span.to] === "\n" && (before.trim() === "" || before.endsWith("\n\n"))
+  return replaceSourceKeepingComments(source, span.from, span.to + (skipBlank ? 1 : 0))
 }
 
 export function moveBlock(
@@ -245,7 +324,7 @@ export function moveBlock(
   for (const { block, range } of ranged) {
     const start = blockOperationStart(slide, block)
     const raw = source.slice(range.start, range.end)
-    const ending = raw.match(/\r\n|\n|\r$/)?.[0] || ""
+    const ending = raw.match(/(?:\r\n|\n|\r)$/)?.[0] || ""
     const contentEnd = range.end - ending.length
     bodies.push(source.slice(start, contentEnd))
     if (firstStart === null) firstStart = start

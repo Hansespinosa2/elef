@@ -14,7 +14,7 @@
 //   inside math, or bare `<`/`>`.
 // - `&` and `\\` appear only inside aligned/matrix/cases environments.
 // - Table cells carry only trivial inline math (no pipes, no `\\`).
-// - Images use portable `images/*.svg` references (frozen in assets/).
+// - Images use portable `images/*.png` references (frozen in assets/).
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createRequire } from "node:module"
@@ -253,7 +253,7 @@ function mixedUnit(index, bucket) {
   lines.push("")
   if (index % 4 === 1) {
     const image = (index % 16 >> 2) + 1
-    lines.push(`![${IMAGE_ALTS[(index >> 2) % IMAGE_ALTS.length]}](images/perf-${image}.svg)`)
+    lines.push(`![${IMAGE_ALTS[(index >> 2) % IMAGE_ALTS.length]}](images/perf-${image}.png)`)
     bucket.images += 1
     lines.push("")
   }

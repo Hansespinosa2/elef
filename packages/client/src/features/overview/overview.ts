@@ -3,6 +3,7 @@
 // the host constructs it with DOM roots plus an editor seam and delegates its
 // lifecycle and actions. The web Stimulus controller is the thin adapter.
 import { caretAfterInsert } from "../../session/source_ops.js"
+import { measureSlideLayout } from "./layout_warnings.js"
 
 export interface OverviewEditor {
   value: string
@@ -71,6 +72,7 @@ export class SlideOverview {
     this.mediaLoaded = () => this.scheduleMeasurement()
     this.preview?.addEventListener("load", this.mediaLoaded, true)
     this.preview?.addEventListener("loadeddata", this.mediaLoaded, true)
+    this.preview?.addEventListener("error", this.mediaLoaded, true)
     if (typeof ResizeObserver === "function") {
       this.previewObserver = new ResizeObserver(() => this.scheduleMeasurement())
       if (this.preview) this.previewObserver.observe(this.preview)
@@ -91,6 +93,7 @@ export class SlideOverview {
     if (this.mediaLoaded) {
       this.preview?.removeEventListener("load", this.mediaLoaded, true)
       this.preview?.removeEventListener("loadeddata", this.mediaLoaded, true)
+      this.preview?.removeEventListener("error", this.mediaLoaded, true)
     }
     if (typeof cancelAnimationFrame === "function" && this.measurementFrame !== undefined) cancelAnimationFrame(this.measurementFrame)
   }
@@ -303,25 +306,26 @@ export class SlideOverview {
   }
 
   measureOverflow(): void {
+    if (!this.warningsTarget) return
     recordPreviewTrace("slide-overflow-start")
     const frames = [...(this.preview?.querySelectorAll(".slide-frame") || [])]
     const measurements = frames.map((frame, index) => {
-      const slide = frame.querySelector(":scope > .slide")
+      const slide = frame.querySelector<HTMLElement>(":scope > .slide")
       if (!slide) return null
       return {
         frame,
         slide,
         index,
-        overflowing: slide.scrollHeight > slide.clientHeight + 4 || slide.scrollWidth > slide.clientWidth + 4
+        ...measureSlideLayout(slide)
       }
     })
     const messages: Array<string> = []
     measurements.forEach(measurement => {
       if (!measurement) return
-      const { frame, slide, index, overflowing } = measurement
+      const { frame, slide, index, overflowing, messages: slideMessages } = measurement
       frame.classList.toggle("is-overflowing", overflowing)
       slide.classList.toggle("is-overflowing", overflowing)
-      if (overflowing) messages.push(`Slide ${index + 1} extends beyond its 16:9 frame. Shorten, reflow, or split its content.`)
+      messages.push(...slideMessages.map(message => `Slide ${index + 1} · ${message}`))
     })
 
     this.warningListTarget.replaceChildren()

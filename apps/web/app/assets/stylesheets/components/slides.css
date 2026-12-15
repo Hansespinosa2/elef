@@ -56,6 +56,13 @@
   position: relative;
   padding: 5rem;
   color: var(--work-surface-ink);
+  color-scheme: var(--work-color-scheme, light);
+}
+
+.slide::selection,
+.slide ::selection {
+  background-color: var(--work-selection-background);
+  color: var(--work-surface-ink);
 }
 
 .presentation-editor-projection .slide { border-color: var(--work-editor-slide-border); }
@@ -125,10 +132,12 @@
   width: 100%;
 }
 
-.presentation-mode .slide-block.is-presentation-reveal-hidden,
-.presenting-work .slide-block.is-presentation-reveal-hidden {
-  pointer-events: none !important;
-  visibility: hidden !important;
+@media screen {
+  .presentation-mode .slide-block.is-presentation-reveal-hidden,
+  .presenting-work .slide-block.is-presentation-reveal-hidden {
+    pointer-events: none !important;
+    visibility: hidden !important;
+  }
 }
 
 .slide-title {
@@ -370,8 +379,88 @@
 .slide-bottom-lane .slide-region-block.position-bottom,
 .slide-bottom-lane .slide-block-shell.position-bottom { margin-block-start: 0; }
 
-.slide h1 { font-size: 7rem; line-height: 0.95; }
-.slide h2 { font-size: 5rem; }
+/* Content slides use the same type and spacing budgets in preview, Present,
+   and print. Sparse statements and SmartArt retain their own composition. */
+.slide:is(.slide-two-column, .slide-three-column):not(:has(.elef-art)),
+.slide.slide-table,
+.slide.slide-body:not(:has(.elef-art)):where(:has(.slide-block ~ .slide-block, .slide-block-shell ~ .slide-block-shell)) {
+  --slide-title-size: 3.5rem;
+  --slide-title-leading: 1.08;
+  --slide-heading-size: 1.65rem;
+  --slide-heading-leading: 1.22;
+  --slide-copy-size: 1.5rem;
+  --slide-cell-size: 1.0625rem;
+  --slide-content-gap: 1rem;
+  --slide-column-gap: 2rem;
+}
+
+.slide:is(.slide-two-column, .slide-three-column):not(:has(.elef-art)) {
+  --slide-title-size: 3rem;
+  --slide-heading-size: 1.625rem;
+  --slide-copy-size: 1.375rem;
+}
+
+.slide.slide-body:not(:has(.elef-art)):where(:has(
+  .slide-block:nth-child(4), .slide-block-shell:nth-child(4),
+  .slide-middle-group > .slide-block-item:nth-child(4)
+)) {
+  --slide-title-size: 2.75rem;
+  --slide-copy-size: 1.375rem;
+}
+
+.slide.slide-body:not(:has(.elef-art)):where(:has(table)) {
+  --slide-title-size: 2.5rem;
+  --slide-copy-size: 1.1875rem;
+}
+
+.slide .slide-content { gap: var(--slide-content-gap, 0); }
+.slide .slide-region { --slide-region-gap: var(--slide-content-gap, 0.75rem); }
+.slide .slide-regions { gap: var(--slide-column-gap, clamp(1rem, 3vw, 3rem)); }
+
+.slide .slide-content h1 { font-size: var(--slide-title-size, 7rem); line-height: var(--slide-title-leading, 0.95); }
+.slide .slide-content h2 { font-size: var(--slide-heading-size, 5rem); line-height: var(--slide-heading-leading, inherit); }
+.slide .slide-content :is(p, li, blockquote) {
+  font-size: var(--slide-copy-size, var(--slide-theme-copy-size, 2.4rem));
+}
+.slide .slide-content :is(th, td) { font-size: var(--slide-cell-size, 2.4rem); }
+.slides-typography-technical .slide,
+.slides-presentation-technical-light .slide { --slide-theme-copy-size: 0.96em; }
+
+/* The block containing an image or video yields height to neighboring text
+   and tables. Its children can shrink with the block, including captions in
+   the visual editor. */
+.slide:not(.slide-image) :is(.slide-content, .slide-region) >
+  :is(.slide-block, .slide-block-shell) {
+  flex-shrink: 0;
+}
+
+.slide:not(.slide-image) :is(.slide-content, .slide-region) >
+  :is(.slide-block, .slide-block-shell):has(.presentation-media-contain):not(:has(.presentation-media-cover)) {
+  flex: 0 1 auto;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.slide:not(.slide-image) :is(.slide-block-shell > .slide-block, .slide-block > figure, .slide-block p)
+  :is(.presentation-media-contain) {
+  flex: 0 1 auto;
+  min-block-size: 0;
+  max-block-size: none;
+  align-self: flex-start;
+  object-position: left center;
+}
+
+.slide:not(.slide-image) :is(.slide-block-shell > .slide-block, .slide-block > figure, .slide-block p):has(.presentation-media-contain) {
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.slide:not(.slide-image) .slide-block.position-center .presentation-media-contain { align-self: center; object-position: center; }
+.slide:not(.slide-image) .slide-block.position-right .presentation-media-contain { align-self: flex-end; object-position: right center; }
+
+.slide .slide-content figcaption { font-size: 0.875rem; line-height: 1.35; }
 .presentation-surface pre {
   background: #191714;
   border: 1px solid rgba(255, 247, 232, 0.12);
@@ -385,6 +474,16 @@
   overflow: auto;
   padding: 1.5rem;
   text-align: left;
+}
+
+.presentation-surface pre:not(.mermaid[data-processed], .mermaid.mermaid-error) {
+  color-scheme: dark;
+}
+
+.presentation-surface pre:not(.mermaid[data-processed], .mermaid.mermaid-error) ::selection,
+.presentation-surface pre:not(.mermaid[data-processed], .mermaid.mermaid-error)::selection {
+  background-color: var(--work-code-selection-background);
+  color: var(--work-code-selection-ink);
 }
 
 .presentation-surface pre code {

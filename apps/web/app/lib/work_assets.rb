@@ -1,7 +1,29 @@
 require "digest"
 
 module WorkAssets
+  PREVIEW_WORK_ID_PLACEHOLDER = "__elef_work_id__".freeze
+  PREVIEW_DIGEST_PLACEHOLDER = "__elef_asset_digest__".freeze
+
   module_function
+
+  SAFE_IMAGE_CONTENT_TYPES = %w[
+    image/png image/jpeg image/gif image/bmp image/tiff image/webp image/avif image/heic
+  ].freeze
+  SAFE_VIDEO_CONTENT_TYPES = %w[video/mp4].freeze
+  SAFE_MEDIA_CONTENT_TYPES = (SAFE_IMAGE_CONTENT_TYPES + SAFE_VIDEO_CONTENT_TYPES).freeze
+
+  def normalize_content_type(content_type)
+    content_type.to_s.split(";", 2).first.to_s.strip.downcase
+  end
+
+  def safe_content_type(content_type)
+    normalized = normalize_content_type(content_type)
+    SAFE_MEDIA_CONTENT_TYPES.include?(normalized) ? normalized : "application/octet-stream"
+  end
+
+  def safe_inline_content_type?(content_type)
+    SAFE_MEDIA_CONTENT_TYPES.include?(normalize_content_type(content_type))
+  end
 
   def digest(blob)
     cached = blob.metadata["elef_sha256"] || blob.metadata[:elef_sha256]
@@ -56,7 +78,7 @@ module WorkAssets
       value = identifier.to_s.strip
       cleaned = value.sub(/\Aelef-asset:/, "").sub(/\A\.?\/?assets\//, "").strip
       blob = assets_map[value] || assets_map[cleaned] || assets_map[File.basename(value)]
-      blob && [asset_path(work, digest(blob)), blob.content_type]
+      blob && [asset_path(work, digest(blob)), safe_content_type(blob.content_type)]
     end
   end
 
@@ -64,7 +86,7 @@ module WorkAssets
     blob = resolve_blob(work, identifier)
     return nil unless blob
 
-    [asset_path(work, digest(blob)), blob.content_type]
+    [asset_path(work, digest(blob)), safe_content_type(blob.content_type)]
   end
 
   def asset_path(work, sha)
@@ -74,13 +96,29 @@ module WorkAssets
     )
   end
 
-  def attach_upload(work, upload, content_type:)
+  def asset_base_path(work)
+    helper = work.document? ? :media_asset_document_path : :media_asset_presentation_path
+    path = Rails.application.routes.url_helpers.public_send(
+      helper,
+      PREVIEW_WORK_ID_PLACEHOLDER,
+      PREVIEW_DIGEST_PLACEHOLDER,
+      script_name: Rails.application.config.relative_url_root
+    )
+    path.delete_suffix("/#{PREVIEW_DIGEST_PLACEHOLDER}")
+  end
+
+  def attach_upload(work, upload, content_type:, allowed_content_types: SAFE_IMAGE_CONTENT_TYPES)
     blob = ActiveStorage::Blob.create_and_upload!(
       io: upload, filename: upload.original_filename, content_type: content_type
     )
     # Analysis touches the owning work. Finish it before attachment so the
     # upload response carries the lock version autosave will actually see.
     blob.analyze
+    unless allowed_content_types.include?(normalize_content_type(blob.content_type))
+      blob.purge
+      return nil
+    end
+
     work.assets.attach(blob)
     blob
   end

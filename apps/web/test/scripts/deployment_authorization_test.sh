@@ -100,13 +100,13 @@ build_fixtures() {
   local include_artifact="${4:-true}"
   local run_attempt="${5:-1}"
   local artifact_attempt="${6:-1}"
-  local required_jobs='["desktop-fast","scan_ruby","scan_js","test","sqlite-test","system-test","desktop","desktop-macos","renderer-macos","production-smoke","development-smoke"]'
+  local required_jobs='["desktop-fast","scan_ruby","scan_js","test","sqlite-test","system-test","affected","desktop","arch-package","desktop-macos","renderer-macos","production-smoke","development-smoke"]'
 
   GH_COMMIT_PRS_JSON="$(jq -n --arg sha "$commit_sha" '[{number: 52, merged_at: "2026-09-25T12:00:00Z", merge_commit_sha: $sha, base: {ref: "dev"}}]')"
   GH_PULL_REQUEST_JSON="$(jq -n --arg sha "$commit_sha" '{number: 52, merged_at: "2026-09-25T12:00:00Z", merge_commit_sha: $sha, base: {ref: "dev"}, head: {sha: $sha, ref: "feature/ci"}}')"
   GH_PR_CHECKS_JSON="$(jq -n '
     {statusCheckRollup: (
-      ["desktop-fast", "scan_ruby", "scan_js", "test", "sqlite-test", "system-test", "desktop", "desktop-macos", "renderer-macos", "production-smoke", "development-smoke"]
+      ["desktop-fast", "scan_ruby", "scan_js", "test", "sqlite-test", "system-test", "affected", "desktop", "arch-package", "desktop-macos", "renderer-macos", "production-smoke", "development-smoke"]
       | to_entries
       | map({
           name: .value,
@@ -119,7 +119,7 @@ build_fixtures() {
     )}
   ')"
   GH_RUN_STATUS_JSON="$(jq -n --arg sha "$commit_sha" --arg conclusion "$run_conclusion" --argjson run_attempt "$run_attempt" '{id: 900, run_attempt: $run_attempt, event: "pull_request", status: "completed", conclusion: $conclusion, head_sha: $sha, head_branch: "feature/ci", path: ".github/workflows/ci.yml", pull_requests: []}')"
-  GH_JOBS_JSON="$(jq -n --arg failed "$failed_job" '{jobs: (["desktop-fast", "scan_ruby", "scan_js", "test", "sqlite-test", "system-test", "desktop", "desktop-macos", "renderer-macos", "production-smoke", "development-smoke", "record-ci-attestation"] | map({name: ., conclusion: (if . == $failed then "failure" else "success" end)}))}')"
+  GH_JOBS_JSON="$(jq -n --arg failed "$failed_job" '{jobs: (["desktop-fast", "scan_ruby", "scan_js", "test", "sqlite-test", "system-test", "affected", "desktop", "arch-package", "desktop-macos", "renderer-macos", "production-smoke", "development-smoke", "record-ci-attestation"] | map({name: ., conclusion: (if . == $failed then "failure" else "success" end)}))}')"
 
   if [[ "$include_artifact" == true ]]; then
     GH_ARTIFACTS_JSON="$(jq -n --argjson attempt "$artifact_attempt" '{artifacts: [{id: 123, name: ("ci-attestation-pr52-run900-attempt" + ($attempt | tostring)), expired: false}]}')"
@@ -128,7 +128,7 @@ build_fixtures() {
   fi
 
   jq -n \
-    --argjson schema_version 3 \
+    --argjson schema_version 4 \
     --argjson pr_number 52 \
     --argjson workflow_run_id 900 \
     --argjson run_attempt "$artifact_attempt" \
@@ -168,6 +168,12 @@ assert_rejected "an attestation that omits the required CI jobs"
 
 build_fixtures system-test
 assert_rejected "a PR run with a failed required job"
+
+build_fixtures affected
+assert_rejected "a PR run with a failed affected-tier job"
+
+build_fixtures arch-package
+assert_rejected "a PR run with a failed Arch package evidence job"
 
 build_fixtures renderer-macos
 assert_rejected "a PR run with a failed Apple Silicon renderer job"

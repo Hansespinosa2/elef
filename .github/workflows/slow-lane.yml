@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   slow-lane-full:
-    runs-on: ubuntu-latest
+    # Match the Linux desktop CI runner so the release envelope uses the same WebKit.
+    runs-on: ubuntu-24.04
     # bin/check all carries its own 45-minute ceiling; the extra budget is
     # toolchain, dependency, and browser setup on a cold runner.
     timeout-minutes: 60
@@ -35,9 +36,9 @@ jobs:
         options: --health-cmd "pg_isready -U postgres -d elef_test" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
@@ -46,23 +47,29 @@ jobs:
             apps/desktop/frontend/package-lock.json
             apps/desktop/e2e/package-lock.json
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           ruby-version: .ruby-version
           working-directory: apps/web
           bundler-cache: true
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: . -> target
       - name: Install Linux desktop build dependencies
         run: |
           timeout 600 sudo apt-get update
-          timeout 900 sudo apt-get install --yes build-essential curl dbus-daemon file iproute2 iptables libayatana-appindicator3-dev libdbus-1-dev libgtk-3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev openbox patchelf unzip webkit2gtk-driver wget xdotool xvfb zip
+          if apt-cache show webkitgtk-webdriver 2>/dev/null | grep -q '^Filename:'; then
+            webkit_driver_pkg=webkitgtk-webdriver
+          else
+            webkit_driver_pkg=webkit2gtk-driver
+          fi
+          timeout 900 sudo apt-get install --yes build-essential curl dbus-daemon file iproute2 iptables libayatana-appindicator3-dev libdbus-1-dev libgtk-3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev openbox patchelf unzip "$webkit_driver_pkg" wget xdotool xvfb zip
       - name: Install frontend dependencies
         run: |
           npm ci
@@ -70,7 +77,7 @@ jobs:
           npm ci --prefix apps/desktop/e2e
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/e2e/package-lock.json') }}
@@ -79,6 +86,11 @@ jobs:
       - name: Install headless browser
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx --prefix apps/desktop/e2e playwright install chromium
+      - name: Build shared packages before fixtures
+        # dist/ is built, never committed: the fixture build resolves every
+        # shared package through the frontend bundle, so bootstrap first —
+        # the same order every CI lane and the release workflow use.
+        run: npm run build:packages
       - name: Build test-only N-1 and N desktop updater packages
         run: node apps/desktop/e2e/build-update-fixtures.mjs
       - name: Run the full release envelope with its time ceiling
@@ -103,10 +115,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve the slow-lane log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: slow-lane-log-${{ github.run_id }}-attempt${{ github.run_attempt }}
-          path: /tmp/elef-slow-lane.log
+          path: |
+            /tmp/elef-slow-lane.log
+            apps/desktop/e2e/logs/check-*.log
           if-no-files-found: warn
           retention-days: 14
 
@@ -118,13 +132,15 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Publish what failed where
+        env:
+          SLOW_LANE_RESULT: ${{ needs.slow-lane-full.result }}
         run: |
           {
             echo "## Slow-lane status"
             echo ""
-            echo "- Branch: \`${{ github.ref_name }}\` @ \`${{ github.sha }}\`"
-            echo "- Full envelope: ${{ needs.slow-lane-full.result }}"
-            echo "- Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "- Branch: \`${GITHUB_REF_NAME}\` @ \`${GITHUB_SHA}\`"
+            echo "- Full envelope: ${SLOW_LANE_RESULT}"
+            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo ""
             echo "A red slow lane blocks nothing by itself; it tells the shepherd"
             echo "exactly which envelope step failed on the merged dev tip."

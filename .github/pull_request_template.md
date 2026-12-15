@@ -16,8 +16,11 @@
 user-visible behavior. Crop each shot to the specific changed part (not only
 full pages); label them Before: and After: and name what to look at. Add more
 pairs for multi-step workflows. In the web UI just paste/drag screenshots into
-this box (GitHub hosts them). From CLI/API, where upload is unavailable, commit
-them to a scratch assets branch and embed the hosted URLs. Non-visual change
+this box (GitHub hosts them). From CLI/API, where upload is unavailable, put
+them on the separate `pr-screenshot-assets` branch and embed the raw hosted
+URLs. Never add PR evidence screenshots to the branch being merged into
+`dev`/`main`; PR hygiene checks both hosted image URLs and changed file paths.
+Non-visual change
 (CI-only, persistence-only): screenshot the evidence instead (e.g. the passing
 check output side-by-side with the pre-change failure, or the unchanged UI
 before and after) — a "None" Screenshots section fails PR hygiene. Desktop-

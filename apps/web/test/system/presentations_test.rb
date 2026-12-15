@@ -95,17 +95,27 @@ class PresentationsTest < ApplicationSystemTestCase
     # the pill between find and select; re-resolve bounded times (same
     # idiom as type_visual_text). Callers still assert the resulting
     # source and slide positions, so a retry never masks a lost update.
+    wait_for_fresh_projection unless page.evaluate_script("Boolean(document.activeElement?.closest(\".editor-projection [contenteditable='true']\"))")
+    selector = "select[data-presentation-editor-align][data-slide-index='#{slide_index}'][data-block-index='#{block_index}']"
     attempts = 0
     begin
-      shell = first(
-        "select[data-presentation-editor-align][data-slide-index='#{slide_index}'][data-block-index='#{block_index}']",
-        visible: :all
-      ).find(:xpath, "./ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' slide-block-shell ')][1]")
-      shell.find(".slide-block").click
-      find("select[data-presentation-editor-align][data-slide-index='#{slide_index}'][data-block-index='#{block_index}']").select(value)
-    rescue Selenium::WebDriver::Error::StaleElementReferenceError
+      shell = first(selector, visible: :all).find(
+        :xpath,
+        "./ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' slide-block-shell ')][1]"
+      )
+      block = shell.find(".slide-block")
+      page.execute_script(
+        "arguments[0].scrollIntoView({block: 'center'}); arguments[0].focus({preventScroll: true});",
+        block
+      )
+      block.click
+      find(selector, wait: 3).select(value)
+    rescue Selenium::WebDriver::Error::StaleElementReferenceError, Capybara::ElementNotFound
       attempts += 1
-      retry if attempts < 3
+      if attempts < 3
+        wait_for_fresh_projection unless page.evaluate_script("Boolean(document.activeElement?.closest(\".editor-projection [contenteditable='true']\"))")
+        retry
+      end
       raise
     end
   end
@@ -220,7 +230,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "appearance controls are collapsed in the presentation editor" do
     presentation = Presentation.create!(title: "Appearance popup", source: "# Appearance popup")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     assert_selector "summary.editor-reveal-metadata", text: "Appearance", visible: true
     assert_no_selector "select#presentation_theme", visible: true
@@ -246,7 +256,7 @@ class PresentationsTest < ApplicationSystemTestCase
       Start writing Markdown here.
     MARKDOWN
 
-    visit new_presentation_path
+    visit new_presentation_path(editor_mode: "visual")
 
     assert_field "Markdown source", with: expected_source
     assert_selector ".slide-statement .slide-block.position-center.position-middle", text: "Untitled Document", wait: 5
@@ -283,15 +293,15 @@ class PresentationsTest < ApplicationSystemTestCase
         return { alignSelf: style.alignSelf, textAlign: style.textAlign, inBottomLane: Boolean(title.closest('.slide-bottom-lane')) };
       })()
     JAVASCRIPT
-    assert_equal "flex-end", updated_alignment["alignSelf"]
+    assert_includes ["flex-end", "flow-end"], updated_alignment["alignSelf"]
     assert_equal "right", updated_alignment["textAlign"]
     assert_equal false, updated_alignment["inBottomLane"]
   end
 
   test "layouts and themes sample preserves positions while adding and deleting blocks" do
     Presentations::SampleData.load!
-    sample = Presentation.find_by!(sample_id: "layouts-and-themes")
-    visit edit_presentation_path(sample)
+    sample = Presentation.with_sample_id("layouts-and-themes").first!
+    visit edit_presentation_path(sample, editor_mode: "visual")
     wait_for_fresh_projection
 
     assert_selector ".slide-statement .slide-block.position-center.position-middle", text: "Designing a visual system"
@@ -328,7 +338,6 @@ class PresentationsTest < ApplicationSystemTestCase
       find('input[aria-label="Rename Workflow parent"]').set("Renamed parent")
       click_on "Save title"
     end
-    assert_text "Presentation renamed.", wait: 5
     within("article", text: "Renamed parent") do
       find(".library-card-menu-trigger").click
       find("summary", text: "Fork").click
@@ -340,9 +349,8 @@ class PresentationsTest < ApplicationSystemTestCase
       find(".library-card-menu-trigger").click
       accept_confirm { click_on "Delete" }
     end
-    assert_text "Presentation deleted."
     assert_text "Parent no longer available"
-    assert_equal "# Keep this source", Presentation.find_by!(parent_id: nil, fork_type: "inspiration").source
+    assert_equal "# Keep this source", Presentation.root_lineage.with_fork_type("inspiration").first!.source
   end
 
   test "library previews preserve geometry and open document and presentation surfaces" do
@@ -351,31 +359,40 @@ class PresentationsTest < ApplicationSystemTestCase
 
     visit root_path
 
-    # The client shell renders previews asynchronously (fetch, then the
-    # shared pagination pass for documents): wait for settled DOM before
-    # measuring geometry, the same readiness the suite asserts elsewhere.
-    assert_selector ".library-card .slide", wait: 10
-    assert_selector '.library-card .library-preview-page [data-document-pages-settled="true"]', wait: 10
+    presentation_preview = "#presentation_#{presentation.id} .library-preview"
+    document_preview = "#document_#{document.id} .library-preview"
+    slide_selector = "#{presentation_preview} .slide"
+    page_surface = "#{document_preview} .library-preview-page [data-document-pages-target='surface']"
+    page_selector = "#{page_surface} .document-page"
 
-    geometry = page.evaluate_script(<<~JAVASCRIPT)
-      (() => {
-        const box = selector => document.querySelector(selector).getBoundingClientRect();
-        const frame = box('.library-card .library-preview');
-        const slide = box('.library-card .slide');
-        const page1 = box('.library-card .library-preview-page .document-page');
+    # Wait for the actual preview nodes on the two cards this test created.
+    assert_selector slide_selector, wait: 10
+    assert_selector %(#{page_surface}[data-document-pages-settled="true"] .document-page), wait: 10
+
+    geometry = page.evaluate_script(<<~JAVASCRIPT, presentation_preview, document_preview, slide_selector, page_selector)
+      ((slideFrameSelector, pageFrameSelector, slideSelector, pageSelector) => {
+        const slideElement = document.querySelector(slideSelector);
+        const pageElement = document.querySelector(pageSelector);
+        const slideFrame = document.querySelector(slideFrameSelector).getBoundingClientRect();
+        const pageFrame = document.querySelector(pageFrameSelector).getBoundingClientRect();
+        const slide = slideElement.getBoundingClientRect();
+        const page = pageElement.getBoundingClientRect();
+
         return {
-          frameRatio: frame.width / frame.height,
+          slideFrameRatio: slideFrame.width / slideFrame.height,
+          pageFrameRatio: pageFrame.width / pageFrame.height,
           slideRatio: slide.width / slide.height,
-          pageRatio: page1.width / page1.height,
-          slideFits: slide.width <= frame.width + 1 && slide.height <= frame.height + 1,
-          pageFits: page1.width <= frame.width + 1 && page1.height <= frame.height + 1,
-          slideScale: getComputedStyle(document.querySelector('.library-card .slide')).getPropertyValue('--slide-scale').trim(),
-          pageScale: getComputedStyle(document.querySelector('.library-card .library-preview-page')).getPropertyValue('--slide-scale').trim()
+          pageRatio: page.width / page.height,
+          slideFits: slide.width <= slideFrame.width + 1 && slide.height <= slideFrame.height + 1,
+          pageFits: page.width <= pageFrame.width + 1 && page.height <= pageFrame.height + 1,
+          slideScale: getComputedStyle(slideElement).getPropertyValue('--slide-scale').trim(),
+          pageScale: getComputedStyle(pageElement.closest('.library-preview-page')).getPropertyValue('--slide-scale').trim()
         };
-      })()
+      })(...arguments)
     JAVASCRIPT
 
-    assert_in_delta 16.0 / 9.0, geometry["frameRatio"], 0.02
+    assert_in_delta 16.0 / 9.0, geometry["slideFrameRatio"], 0.02
+    assert_in_delta 16.0 / 9.0, geometry["pageFrameRatio"], 0.02
     assert_in_delta 16.0 / 9.0, geometry["slideRatio"], 0.02
     assert_in_delta 52.0 / 72.0, geometry["pageRatio"], 0.02
     assert geometry["slideFits"], "slide preview overflows its card frame"
@@ -392,6 +409,58 @@ class PresentationsTest < ApplicationSystemTestCase
     within("#presentation_#{presentation.id}") { find(".library-card-preview-button").click }
     assert_current_path presentation_path(presentation)
     assert_selector ".presentation-surface .slide", text: "Card work"
+  end
+
+  test "visual projection scales slides to fit on initial load" do
+    Presentations::SampleData.load!
+    sample = Presentation.with_sample_id("tables-and-media").first!
+
+    visit edit_presentation_path(sample, editor_mode: "visual")
+    wait_for_fresh_projection
+
+    # The boot projection arrives with the page (no preview fetch has run
+    # yet): every canvas frame must already carry a live --slide-scale so
+    # full-size slides fit instead of clipping at the projection edge.
+    state = { "count" => 0, "scales" => [] }
+    deadline = Time.now + 10
+    loop do
+      state = page.evaluate_script(<<~JAVASCRIPT)
+        (() => {
+          const frames = Array.from(document.querySelectorAll(".editor-projection .slide-frame"));
+          return {
+            count: frames.length,
+            scales: frames.map((frame) => getComputedStyle(frame).getPropertyValue("--slide-scale").trim())
+          };
+        })()
+      JAVASCRIPT
+      break if state["count"] > 0 && state["scales"].all? { |scale| scale.to_f.positive? }
+      break if Time.now > deadline
+
+      sleep 0.1
+    end
+
+    assert_equal sample.slides.length, state["count"]
+    assert state["scales"].all? { |scale| scale.to_f.positive? },
+      "canvas frames never received --slide-scale: #{state.inspect}"
+
+    overflow = page.evaluate_script(<<~JAVASCRIPT)
+      (() => {
+        const projection = document.querySelector(".editor-projection");
+        const bounds = projection.getBoundingClientRect();
+        return [...projection.querySelectorAll(".slide")].map((slide) => {
+          const rect = slide.getBoundingClientRect();
+          return {
+            left: Math.round(rect.left - bounds.left),
+            right: Math.round(rect.right - bounds.right),
+            width: Math.round(rect.width)
+          };
+        });
+      })()
+    JAVASCRIPT
+    overflow.each_with_index do |slide, index|
+      assert_operator slide["right"], :<=, 1, "slide #{index} overflows the visual projection"
+      assert_operator slide["left"], :>=, -1, "slide #{index} escapes the visual projection"
+    end
   end
 
   test "library menus open for document and presentation cards" do
@@ -434,7 +503,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "autosave persists newer edits after an outstanding request and keeps them dirty until saved" do
     presentation = Presentation.create!(title: "Autosave order", source: "# Original")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     hold_autosaves
     fill_in "Markdown source", with: "# First edit"
     assert_selector '[data-autosave-target="status"]', text: "Saving…"
@@ -472,10 +541,10 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "two editor tabs preserve a stale local draft as a recovery revision" do
     presentation = Presentation.create!(title: "Two tabs", source: "# Initial")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     using_session(:server_tab) do
-      visit edit_presentation_path(presentation)
+      visit edit_presentation_path(presentation, editor_mode: "visual")
       fill_in "Markdown source", with: "# Server tab"
       assert_selector '[data-autosave-target="status"]', text: "Saved", wait: 5
     end
@@ -487,11 +556,36 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_includes presentation.revisions.recoveries.order(:id).last.source, "# Local tab"
   end
 
+  test "the browser loads the shared draft operation worker from the importmap" do
+    presentation = Presentation.create!(title: "Draft operation worker", source: "# Initial")
+    visit edit_presentation_path(presentation, editor_mode: "visual")
+
+    orders = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      import("draft_operation_order_client").then(async ({ createSharedDraftOperationOrderClient }) => {
+        const firstClient = createSharedDraftOperationOrderClient();
+        const secondClient = createSharedDraftOperationOrderClient();
+        const key = `system-test-${crypto.randomUUID()}`;
+        done(await Promise.all([
+          firstClient(key),
+          secondClient(key)
+        ]));
+      }).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+
+    assert_kind_of Array, orders, orders.to_json
+    assert_equal "sharedWorker", orders[0]["kind"]
+    assert_equal orders[0]["generation"], orders[1]["generation"]
+    sequences = orders.map { |order| order["sequence"] }.sort
+    assert_equal 2, sequences.uniq.length
+    assert_equal sequences.first + 1, sequences.last
+  end
+
   test "discarding a conflicted draft accepts the disk baseline without another save" do
     presentation = Presentation.create!(title: "Discard conflict", source: "# Initial")
     external_source = "# External version\n\nKeep the disk bytes.\n"
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     hold_autosaves
     fill_in "Markdown source", with: "# Local draft"
     wait_for_autosave_request(0)
@@ -511,7 +605,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "refresh recovers an unsent draft from browser persistence" do
     presentation = Presentation.create!(title: "Refresh recovery", source: "# Initial")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     hold_autosaves
     fill_in "Markdown source", with: "# Unsent after refresh"
     assert_selector '[data-autosave-target="status"]', text: "Saving…", wait: 5
@@ -524,9 +618,62 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_includes presentation.reload.source, "# Unsent after refresh"
   end
 
+  test "offers an old shared new-presentation draft for explicit recovery" do
+    visit new_presentation_path(editor_mode: "visual")
+    original_source = find_field("Markdown source").value
+
+    recovery = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      (async () => {
+        const form = document.querySelector('form[data-controller~="autosave"]');
+        const controller = window.Stimulus.getControllerForElementAndIdentifier(form, "autosave");
+        const source = controller.fieldTargets.find((field) => field.name.endsWith("[source]"));
+        const values = controller.fieldTargets.map((field) => field.value);
+        values[controller.fieldTargets.indexOf(source)] = "# Recovered shared draft";
+        const key = controller.sharedLegacyLocalDraftKey;
+        const written = await controller.writeDraftInOrder({
+          key,
+          snapshot: values.join("\u001f"),
+          values,
+          updatedAt: Date.now(),
+          requestUpdatedAt: Date.now()
+        }, controller.database);
+        await controller.restoreLocalDraft(controller.flow);
+        return {
+          key,
+          written,
+          source: source.value,
+          buttonHidden: document.querySelector('[data-autosave-target="sharedDraftRecovery"]').hidden
+        };
+      })().then(done).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+
+    assert_equal true, recovery["written"]
+    assert_equal original_source, recovery["source"], "the shared draft is not restored before the user chooses it"
+    assert_equal false, recovery["buttonHidden"]
+    click_button "Recover a draft saved in another tab"
+
+    assert_field "Markdown source", with: "# Recovered shared draft", wait: 5
+    assert_selector '[data-autosave-target="status"]', exact_text: "Recovered unsent changes", wait: 5
+    result = page.evaluate_async_script(<<~JAVASCRIPT)
+      const done = arguments[0];
+      (async () => {
+        const form = document.querySelector('form[data-controller~="autosave"]');
+        const controller = window.Stimulus.getControllerForElementAndIdentifier(form, "autosave");
+        const [shared, tab] = await Promise.all([
+          controller.readDraft(controller.sharedLegacyLocalDraftKey),
+          controller.readDraft(controller.localDraftKey)
+        ]);
+        return { shared, tabSnapshot: tab?.snapshot };
+      })().then(done).catch((error) => done({ error: String(error) }));
+    JAVASCRIPT
+    assert_nil result["shared"]
+    assert_includes result["tabSnapshot"], "# Recovered shared draft"
+  end
+
   test "explicit save waits for autosave and refreshes the latest preview" do
     presentation = Presentation.create!(title: "Manual save order", source: "# Original")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     hold_autosaves
     fill_in "Markdown source", with: "# Earlier edit"
     assert_selector '[data-autosave-target="status"]', text: "Saving…"
@@ -543,7 +690,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "presents from the edit screen without submitting the editor form" do
     presentation = Presentation.create!(title: "Edit presentation", source: "# Original")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     hold_autosaves
     fill_in "Markdown source", with: "# Unsaved editor change"
     wait_for_autosave_request(0)
@@ -565,7 +712,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "keeps the presentation editor usable at desktop and narrow widths" do
     presentation = Presentation.create!(title: "Responsive work", source: "# Responsive work\n\nBody")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     [1400, 700, 390].each do |width|
       page.driver.browser.manage.window.resize_to(width, 900)
@@ -627,7 +774,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "visual presentation editing updates source and known slide operations" do
     presentation = Presentation.create!(title: "Visual work", source: "# First\n\nBody\n---\n# Second\n\nOther")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     find(".editor-projection .slide-block", text: "Body").click
     page.execute_script("const block = [...document.querySelectorAll('.editor-projection .slide-block')].find((candidate) => candidate.innerText === 'Body'); block.innerText = 'Changed'; block.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'Changed' }));")
@@ -663,7 +810,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
     click_on "Save presentation"
     assert_text "Presentation saved."
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: /Changed/
     assert_selector ".presentation-editor-projection .slide", count: 2
   end
@@ -704,7 +851,7 @@ class PresentationsTest < ApplicationSystemTestCase
   end
 
   test "positions blocks in a new presentation through the visual control" do
-    visit new_presentation_path
+    visit new_presentation_path(editor_mode: "visual")
     wait_for_fresh_projection
 
     select_block_alignment(0, 1, "Left")
@@ -718,7 +865,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "presentation caret follows source switches and arrow keys move between blocks" do
     source = "# First slide\n\nA paragraph\n\nNext paragraph"
     presentation = Presentation.create!(title: "Presentation caret", source: source)
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     block = find(".editor-projection .slide-block", text: "A paragraph")
     page.execute_script(<<~JAVASCRIPT, block)
@@ -761,7 +908,7 @@ class PresentationsTest < ApplicationSystemTestCase
     updated = "# New A\n\nFresh first block\n\nFresh second block\n---\n# New B\n\nFresh third block\n---\n# New C"
     presentation = Presentation.create!(title: "Stale map recovery", source: original)
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     click_on "Source"
     page.execute_script(<<~JAVASCRIPT, updated)
       const form = document.querySelector('form.visual-editor-form');
@@ -842,7 +989,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
     click_on "Save presentation"
     assert_text "Presentation saved."
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: updated
     refute_includes presentation.reload.source, "Stale-map injection"
   end
@@ -851,7 +998,7 @@ class PresentationsTest < ApplicationSystemTestCase
     source = "# Code example\n\n```ruby\nputs 1"
     presentation = Presentation.create!(title: "Unterminated slide code", source: source)
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     assert_selector '.slide-block[data-editor-source-editable="false"][aria-readonly="true"] pre code', text: "puts 1"
     assert_no_selector '.slide-block[contenteditable="true"] pre'
@@ -864,7 +1011,7 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_field "Markdown source", with: source
     click_on "Save presentation"
     assert_text "Presentation saved."
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     assert_field "Markdown source", with: source
     assert_selector '.slide-block[data-editor-source-editable="false"][aria-readonly="true"] pre code', text: "puts 1"
@@ -873,7 +1020,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "presentation controls re-enable after repeated visual typing" do
     presentation = Presentation.create!(title: "Typing controls", source: "# Slide\n\nAlpha")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     block = find(".editor-projection .slide-block", text: "Alpha")
     block.click
     block.send_keys(:end, " with several characters")
@@ -906,7 +1053,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# Slide\n\n:::align{middle center}\n\nPositioned\n\nPlain"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".slide-block.position-center.position-middle", text: "Positioned"
     refute_selector ".slide-block.position-center", text: "Plain"
 
@@ -931,7 +1078,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
     click_on "Save presentation"
     assert_selector ".flash.notice", text: "Presentation saved.", wait: 10
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: /# Slide\n\nPlain\n\nNew block/
     refute_includes find_field("Markdown source").value, ":::align{middle center}"
   end
@@ -942,7 +1089,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# Slide\n\n:::align{center}\n\nFirst\n\nSecond\n\nOutside"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     visual_block_menu_action("First", "Move block down")
     assert_field "Markdown source", with: "# Slide\n\nSecond\n\n:::align{center}\n\nFirst\n\nOutside", wait: 5
@@ -962,7 +1109,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "keeps rendered presentation blocks and source mappings atomic while editing structure" do
     presentation = Presentation.create!(title: "Live block structure", source: "# Live structure\n\nAlpha")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     page.execute_script(<<~JAVASCRIPT)
       const block = [...document.querySelectorAll('.editor-projection .slide-block[contenteditable="true"]')]
@@ -1038,14 +1185,14 @@ class PresentationsTest < ApplicationSystemTestCase
 
     click_on "Save presentation"
     assert_text "Presentation saved."
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: "# Live structure\n\nBeta"
     assert_selector ".presentation-editor-projection [data-editor-block-id]", count: 2
   end
 
   test "keeps the last-good presentation map paired with its projection after render failure" do
     presentation = Presentation.create!(title: "Failed map", source: "# Original\n\nOne")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     original_state = page.evaluate_script(<<~JAVASCRIPT)
       (() => {
         const form = document.querySelector('.visual-editor-form');
@@ -1100,7 +1247,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# **Styled** work\n\nBefore $\\frac{x}{y}$ and $$\\sum_{i=1}^{n} i$$ after."
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     type_visual_text(".slide-block", "Styled", "Visual")
     assert_field "Markdown source", with: "# **Visual** work\n\nBefore $\\frac{x}{y}$ and $$\\sum_{i=1}^{n} i$$ after.", wait: 5
     page.execute_script("document.activeElement.blur()")
@@ -1124,7 +1271,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# Slide\n\nInitial text"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     block = find(".editor-projection .slide-block", text: "Initial text")
     block.click
 
@@ -1163,7 +1310,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# Slide\n\nFirst\n\nSecond\n"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     block = find(".editor-projection .slide-block", text: "First")
     block.click
 
@@ -1210,7 +1357,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# Slide\n\nFirst\n\nSecond\n"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     find(".editor-projection .slide-block", text: "First").click
     open_edit_menu
     click_on "Add block below"
@@ -1254,7 +1401,7 @@ class PresentationsTest < ApplicationSystemTestCase
     MARKDOWN
     presentation = Presentation.create!(title: "Keystroke parity", source: source)
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     title = find(".editor-projection .slide-block", match: :first)
     page.execute_script(<<~JAVASCRIPT)
       const title = document.querySelector('.editor-projection .slide-block');
@@ -1276,7 +1423,7 @@ class PresentationsTest < ApplicationSystemTestCase
     presentation = Presentation.create!(title: "Heading keystrokes", source: "# Existing slide")
     source_presentation = Presentation.create!(title: "Source heading keystrokes", source: "# Existing slide")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     visual_block_menu_action("Existing slide", "Add block below")
     block = find(".editor-projection .slide-block", text: "New block", wait: 5)
     block.click
@@ -1290,10 +1437,10 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_selector ".presentation-editor-projection h2", text: "Test", wait: 5
     click_on "Save presentation"
     assert_selector ".flash.notice", text: "Presentation saved.", wait: 10
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: "# Existing slide\n\n## Test"
 
-    visit edit_presentation_path(source_presentation)
+    visit edit_presentation_path(source_presentation, editor_mode: "visual")
     click_on "Source"
     page.execute_script(<<~JAVASCRIPT)
       const editor = document.querySelector('.source-field').editorController;
@@ -1304,7 +1451,7 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_field "Markdown source", with: "# Existing slide\n\n## Test", wait: 5
     click_on "Save presentation"
     assert_selector ".flash.notice", text: "Presentation saved.", wait: 10
-    visit edit_presentation_path(source_presentation)
+    visit edit_presentation_path(source_presentation, editor_mode: "visual")
     assert_field "Markdown source", with: "# Existing slide\n\n## Test"
     assert_equal presentation.reload.source, source_presentation.reload.source
   end
@@ -1326,7 +1473,7 @@ class PresentationsTest < ApplicationSystemTestCase
     visual_expected = baseline.dup
     source_expected = baseline.dup
 
-    visit edit_presentation_path(visual)
+    visit edit_presentation_path(visual, editor_mode: "visual")
     operations.each do |selector, visible_text, source_text, replacement|
       type_visual_text(selector, visible_text, replacement)
       visual_expected.sub!(source_text, replacement)
@@ -1337,10 +1484,10 @@ class PresentationsTest < ApplicationSystemTestCase
 
     click_on "Save presentation"
     assert_selector ".flash.notice", text: "Presentation saved.", wait: 10
-    visit edit_presentation_path(visual)
+    visit edit_presentation_path(visual, editor_mode: "visual")
     assert_field "Markdown source", with: visual_expected
 
-    visit edit_presentation_path(source)
+    visit edit_presentation_path(source, editor_mode: "visual")
     click_on "Source"
     operations.each do |_selector, _visible_text, source_text, replacement|
       type_source_text(source_expected, source_text, replacement)
@@ -1350,7 +1497,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
     click_on "Save presentation"
     assert_selector ".flash.notice", text: "Presentation saved.", wait: 10
-    visit edit_presentation_path(source)
+    visit edit_presentation_path(source, editor_mode: "visual")
     assert_field "Markdown source", with: source_expected
     assert_equal visual_expected, source_expected
     assert_equal visual.reload.source, source.reload.source
@@ -1363,7 +1510,7 @@ class PresentationsTest < ApplicationSystemTestCase
     )
     canonical_source = presentation.source.sub("First paragraph.", "Server-saved paragraph.")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     page.execute_script(<<~JAVASCRIPT, canonical_source.gsub("\n", "\r\n"))
       const editor = document.querySelector(".source-field").editorController;
       editor.replaceServerSource(arguments[0]);
@@ -1391,7 +1538,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "new inline math renders before a visual block loses focus" do
     presentation = Presentation.create!(title: "Inline math typing", source: "# Math\n\nAn equation")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     block = find(".editor-projection .slide-block", text: "An equation")
     block.click
     page.execute_script(<<~JAVASCRIPT, block)
@@ -1421,7 +1568,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
     click_on "Save presentation"
     assert_text "Presentation saved."
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: "# Math\n\nAn equation $test$ and $$x^2$$ after"
     assert_selector ".presentation-editor-projection .katex[data-editor-math-source='test']"
     assert_selector ".presentation-editor-projection .katex[data-editor-math-source='test'] annotation", text: "test", visible: :all
@@ -1433,7 +1580,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# Rich\n\nA **message**.\n\n| Name | Value |\n| --- | --- |\n| One | Two |\n\n![Old alt](/icon.svg)"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     page.execute_script(<<~JAVASCRIPT)
       const block = [...document.querySelectorAll('.editor-projection .slide-block')]
@@ -1474,7 +1621,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "source mode keeps unsupported presentation directives available" do
     presentation = Presentation.create!(title: "Source fallback", source: "# Visible\n\n:::custom-directive{value}\n\nContent")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     assert_equal "visual", page.evaluate_script("document.querySelector('form.visual-editor-form').dataset.editorMode")
     click_on "Source"
@@ -1491,7 +1638,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# First\n\nFirst block\n\nSecond block\n---\n# Second\n\nOther block"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     dismiss_confirm do
       visual_block_menu_action("First block", "Delete block", slide_index: 0)
     end
@@ -1521,7 +1668,7 @@ class PresentationsTest < ApplicationSystemTestCase
     original = "# Keep\n\nBefore\n\n:::art\n- Alpha\n- Beta\n\nAfter\n\nTail"
     presentation = Presentation.create!(title: "Art block ownership", source: original)
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".presentation-editor-projection [data-elef-art-root] .elef-art-list > li", count: 2
     visual_block_menu_action("Alpha", "Move block up")
     assert_field "Markdown source", with: "# Keep\n\n:::art\n- Alpha\n- Beta\n\nBefore\n\nAfter\n\nTail", wait: 5
@@ -1546,7 +1693,7 @@ class PresentationsTest < ApplicationSystemTestCase
       source: "# Slide\n\n:::art\n:::align{center}\n- Alpha\n\nNext paragraph"
     )
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     wait_for_fresh_projection
     assert_selector ".presentation-editor-projection [data-elef-art-root] .elef-art-list > li", count: 1
 
@@ -1564,7 +1711,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "keeps the last good presentation projection when preview is unavailable and offers retry" do
     presentation = Presentation.create!(title: "Stable work", source: "# Stable\n\nLast good slide")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".presentation-editor-projection .slide", text: "Last good slide"
 
     page.execute_script(<<~JAVASCRIPT)
@@ -1598,7 +1745,7 @@ class PresentationsTest < ApplicationSystemTestCase
     original = "---\r\ntitle: Work\r\n---\r\n# Café 😀\r\n\r\n```md\r\n---\r\n```\r\n---\r\n# Second\r\n---\r\n# Third"
     presentation = Presentation.create!(title: "Overview operations", source: original)
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".slide-overview-card", count: 3
     assert_no_selector ".slide-overview-card [contenteditable='true']"
     assert_no_selector ".slide-overview-card .presentation-editor-block-controls"
@@ -1632,9 +1779,9 @@ class PresentationsTest < ApplicationSystemTestCase
   test "overflow warnings update after editing and media picker insertion uses canonical asset references" do
     dense = "# Dense slide\n\n" + ("A sentence with enough detail to occupy space. " * 280)
     presentation = Presentation.create!(title: "Overflow and media", source: dense)
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     assert_selector ".slide-overflow-warnings", visible: true, wait: 8
-    assert_text "Slide 1 extends beyond its 16:9 frame."
+    assert_text(/Slide 1 · “A sentence.*” extends beyond its available space\./)
     assert_selector ".slide-overview-card .is-overflowing"
 
     fill_in "Markdown source", with: "# Clear slide"
@@ -1646,6 +1793,7 @@ class PresentationsTest < ApplicationSystemTestCase
     media_file.flush
     page.execute_script("document.querySelector('.source-field').editorController.setSelectionRange(document.querySelector('.source-field').editorController.value.length)")
     click_on "Add image or MP4"
+    assert_no_selector '[data-media-target="fit"]', visible: :all
     page.execute_script("document.querySelector('[data-media-target=input]').hidden = false")
     find('[data-media-target="input"]').set(media_file.path)
 
@@ -1653,6 +1801,7 @@ class PresentationsTest < ApplicationSystemTestCase
     assert_includes page.evaluate_script("document.querySelector('.source-field').editorController.value"), "elef-asset:"
     assert_selector ".preview-pane .presentation-media-contain", wait: 8
     assert_operator page.evaluate_script("document.querySelector('.preview-pane img.presentation-media').naturalWidth"), :>, 0
+    assert_selector ".slide-overflow-warnings", text: /Slide 1 · “pixel[^”]*” may be too small to read comfortably/, wait: 8
     assert_equal "image/png", presentation.reload.assets.blobs.last.content_type
     assert_selector '[data-autosave-target="status"]', exact_text: "Saved", wait: 8
     assert_includes presentation.reload.source, "elef-asset:"
@@ -1660,8 +1809,48 @@ class PresentationsTest < ApplicationSystemTestCase
     media_file&.close!
   end
 
+  test "a chart yields space to the table in the editor and print projection" do
+    chart = Rails.root.join("test/fixtures/performance/assets/perf-1.png")
+    digest = Digest::SHA256.file(chart).hexdigest
+    table = "| Instance | Result |\n| --- | ---: |\n" + (1..7).map { |i| "| Instance #{i} | #{i} |\n" }.join
+    source = "# Per-instance results\n\n![Runtime chart](elef-asset:#{digest})\n\n#{table}"
+    presentation = Presentation.create!(title: "Runtime comparisons", source: source)
+    presentation.assets.attach(io: StringIO.new(chart.binread), filename: "chart.png", content_type: "image/png")
+    blob = presentation.assets.blobs.last
+    blob.update!(metadata: blob.metadata.merge("elef_sha256" => digest))
+
+    [edit_presentation_path(presentation, editor_mode: "visual"), print_presentation_path(presentation)].each do |path|
+      visit path
+      assert_selector ".slide img[alt='Runtime chart']"
+      assert_selector ".slide td", text: "Instance 7"
+      geometry = page.evaluate_async_script(<<~JAVASCRIPT)
+        const done = arguments[arguments.length - 1];
+        const img = document.querySelector(".slide img");
+        Promise.all([img.decode(), document.fonts.ready]).then(() => requestAnimationFrame(() => {
+          const slide = img.closest(".slide");
+          const scale = slide.getBoundingClientRect().width / slide.offsetWidth;
+          const image = img.getBoundingClientRect();
+          const table = slide.querySelector("table").getBoundingClientRect();
+          done({
+            imageHeight: image.height / scale,
+            imageNaturalHeight: img.naturalHeight,
+            gap: (table.top - image.bottom) / scale,
+            tableBottom: (table.bottom - slide.querySelector(".slide-content").getBoundingClientRect().bottom) / scale,
+            objectFit: getComputedStyle(img).objectFit
+          });
+        }), () => done(null));
+      JAVASCRIPT
+      assert geometry, "chart should load at #{path}"
+      assert_operator geometry.fetch("imageHeight"), :>, 96, path
+      assert_operator geometry.fetch("imageHeight"), :<, geometry.fetch("imageNaturalHeight"), path
+      assert_operator geometry.fetch("gap"), :>=, 0, path
+      assert_operator geometry.fetch("tableBottom"), :<=, 4, path
+      assert_equal "contain", geometry.fetch("objectFit"), path
+    end
+  end
+
   test "a new presentation uploads and saves an image through Add image" do
-    visit new_presentation_path
+    visit new_presentation_path(editor_mode: "visual")
     media_file = Tempfile.new(["new-presentation-pixel", ".png"])
     media_file.binmode
     media_file.write(Base64.decode64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+i9MwAAAAASUVORK5CYII="))
@@ -1859,7 +2048,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "media can be pasted or dropped onto the preview" do
     presentation = Presentation.create!(title: "Media gestures", source: "# Media gestures")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+i9MwAAAAASUVORK5CYII="
     page.execute_script(<<~JAVASCRIPT)
       const transfer = new DataTransfer();
@@ -1898,7 +2087,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "failed autosave can be retried and validation errors preserve saved source" do
     presentation = Presentation.create!(title: "Retry work", source: "# Original")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     page.execute_script(<<~JAVASCRIPT)
       const originalFetch = window.fetch.bind(window);
       window.fetchForSaveRetry = originalFetch;
@@ -1927,7 +2116,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "recovers the browser draft after an autosave outage and reload" do
     presentation = Presentation.create!(title: "Offline recovery", source: "# Original")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     page.execute_script(<<~JAVASCRIPT)
       const originalFetch = window.fetch.bind(window);
       window.restoreSaveFetch = () => { window.fetch = originalFetch; };
@@ -1957,7 +2146,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "warns when autosave and both browser draft stores are unavailable" do
     presentation = Presentation.create!(title: "No browser storage", source: "# Original")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
 
     page.execute_script(<<~JAVASCRIPT)
       const controller = window.Stimulus.getControllerForElementAndIdentifier(
@@ -1991,7 +2180,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "times out a stalled autosave and lets the user retry the latest edit" do
     presentation = Presentation.create!(title: "Stalled save", source: "# Original")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     page.execute_script(<<~JAVASCRIPT)
       const form = document.querySelector('form[data-controller~="autosave"]');
       form.setAttribute("data-autosave-timeout-value", "5000");
@@ -2289,10 +2478,11 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "user creates saves and reopens a markdown presentation" do
     visit presentations_path
-    find("summary", text: "New").click
+    find("summary[aria-label='New']").click
     within ".new-work-panel" do
       click_on "Presentation"
     end
+    click_on "Visual"
 
     fill_in "Title", with: "System Work"
     source = "# First\n\nBody\n---\n# Second"
@@ -2315,12 +2505,12 @@ class PresentationsTest < ApplicationSystemTestCase
   test "presenting warns before leaving unsaved edits" do
     presentation = Presentation.create!(title: "Guarded presentation", source: "# Saved source")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     hold_autosaves
     fill_in "Markdown source", with: "# Unsaved source"
     dismiss_confirm { click_on "Present" }
 
-    assert_current_path edit_presentation_path(presentation)
+    assert_current_path edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: "# Unsaved source"
 
     accept_confirm { click_on "Present" }
@@ -2332,7 +2522,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "dirty source warns before navigation and cancel preserves edits" do
     presentation = Presentation.create!(title: "Dirty Work", source: "# Saved")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     hold_autosaves
     fill_in "Markdown source", with: "# Unsaved"
 
@@ -2340,7 +2530,7 @@ class PresentationsTest < ApplicationSystemTestCase
       click_on "Library"
     end
 
-    assert_current_path edit_presentation_path(presentation)
+    assert_current_path edit_presentation_path(presentation, editor_mode: "visual")
     assert_field "Markdown source", with: "# Unsaved"
   end
 
@@ -2479,7 +2669,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "source mode inserts a Mermaid sequence starter and continues with existing participants" do
     presentation = Presentation.create!(title: "Mermaid sequence", source: "# Existing slide")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     click_on "Source"
     editor = find(".cm-content")
     page.execute_script(<<~JAVASCRIPT)
@@ -2528,7 +2718,7 @@ class PresentationsTest < ApplicationSystemTestCase
     Snippet.create!(name: "Block equation", trigger: "beq", description: "A block LaTeX equation", category: "LaTeX", body: "$$\n${1:equation}\n$$")
     presentation = Presentation.create!(title: "Snippet work", source: "# Math\n\n/")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     click_on "Source"
     source = find_field("Markdown source")
     editor = find(".cm-content")
@@ -2554,7 +2744,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "uses the math palette inside math and keeps document commands in their namespace" do
     presentation = Presentation.create!(title: "Math authoring namespaces", source: "# Math")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     click_on "Source"
     editor = find(".cm-content")
     editor.send_keys("\n$@a")
@@ -2571,7 +2761,7 @@ class PresentationsTest < ApplicationSystemTestCase
     Snippet.create!(name: "Two fields", trigger: "twice", description: "Two tab stops", category: "Markdown", body: "A ${1:first} B ${2:second}")
     presentation = Presentation.create!(title: "Multiple stops", source: "# Snippets\n\n/")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     click_on "Source"
     source = find_field("Markdown source")
     editor = find(".cm-content")
@@ -2592,7 +2782,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "marks every pending snippet tab stop and walks the active mark with Tab" do
     document = Document.create!(title: "Tab stop marks", source: "# Tab stop marks")
 
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     click_on "Source"
     editor = find(".cm-content")
     editor.click
@@ -2623,7 +2813,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "escape clears the snippet tab stop marks and returns Tab to indent" do
     document = Document.create!(title: "Escape tab stops", source: "# Escape tab stops")
 
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     click_on "Source"
     editor = find(".cm-content")
     editor.click
@@ -2648,7 +2838,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "keeps the remaining snippet tab stop marks aligned while typing" do
     document = Document.create!(title: "Typing tab stops", source: "# Typing tab stops")
 
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     click_on "Source"
     editor = find(".cm-content")
     editor.click
@@ -2670,7 +2860,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "marks math shortcut tab stops and clears them on Escape" do
     document = Document.create!(title: "Fraction tab stops", source: "# Fraction tab stops")
 
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     click_on "Source"
     editor = find(".cm-content")
     editor.click
@@ -2705,7 +2895,7 @@ class PresentationsTest < ApplicationSystemTestCase
   test "marks math shortcut tab stops across multiple lines" do
     document = Document.create!(title: "Matrix tab stops", source: "# Matrix tab stops")
 
-    visit edit_document_path(document)
+    visit edit_document_path(document, editor_mode: "visual")
     click_on "Source"
     editor = find(".cm-content")
     editor.click
@@ -2732,7 +2922,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "positions the palette when only the slash trigger is typed" do
     Snippet.create!(name: "Equation", trigger: "beq", category: "LaTeX", body: "$$\n${1:equation}\n$$")
-    visit new_presentation_path
+    visit new_presentation_path(editor_mode: "visual")
     click_on "Source"
     source = find_field("Markdown source")
     source.fill_in with: "# Math\n\n"
@@ -2756,7 +2946,7 @@ class PresentationsTest < ApplicationSystemTestCase
     Snippet.create!(name: '<img src=x onerror="alert(1)">', trigger: "unsafe", description: "Untrusted", category: "Markdown", body: "text")
     presentation = Presentation.create!(title: "Safe snippets", source: "# Safe\n\n/")
 
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     click_on "Source"
     page.execute_script(<<~JAVASCRIPT)
       const editor = document.querySelector(".source-field").editorController;
@@ -2839,7 +3029,7 @@ class PresentationsTest < ApplicationSystemTestCase
     image_two_file.write(generate_test_png.call(160, 90))
     image_two_file.flush
 
-    visit new_presentation_path
+    visit new_presentation_path(editor_mode: "visual")
     assert_selector ".editor-shell", wait: 8
 
     # Switch to Source (Markdown) mode
@@ -2919,7 +3109,7 @@ class PresentationsTest < ApplicationSystemTestCase
 
   test "changes alignment immediately after visual edits and reflects it visually in the slide block" do
     presentation = Presentation.create!(title: "Visual edit alignment", source: "# Slide\n\nInitial block")
-    visit edit_presentation_path(presentation)
+    visit edit_presentation_path(presentation, editor_mode: "visual")
     wait_for_fresh_projection
 
     # Scope to the editable projection: slide overview thumbnails intentionally

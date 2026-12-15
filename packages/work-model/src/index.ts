@@ -8,15 +8,19 @@ export {
   buildNewWorkSource,
   frontMatterHasKey,
   initialFrontMatter,
+  omitMarkdownComments,
+  isExecutablePythonFence,
   MARGIN_SETTING_KEYS,
   METADATA_BOOLEAN_VALUES,
   METADATA_TOP_LEVEL_KEYS,
   metadataValueChoices,
   normalizeThemeValue,
   normalizeTypographyValue,
+  parsePythonFenceInfo,
   POSITION_VOCABULARY,
   presentationTheme,
   PRESENTATION_THEMES,
+  projectMarkdownComments,
   readStyle,
   readStyleOverrides,
   replaceFirstHeading,
@@ -27,6 +31,7 @@ export {
   withFrontMatterValue
 } from "@elef/work-model/document-map"
 export type {
+  EditorMapOptions,
   EditorMap,
   EditorStructure,
   EditorStyle,
@@ -41,6 +46,7 @@ export type {
   ParsedBlock,
   ParsedSlide,
   PresentationTheme,
+  PythonFenceInfo,
   SlideMetadata,
   SourceLine,
   SourcePosition,
@@ -83,12 +89,23 @@ export {
   createDocumentLinkResolver,
   extractDocumentLinkTitles,
   extractDocumentLinkTokens,
-  extractFirstMarkdownHeading,
   isLinkableDocumentTitle,
   linkableDocumentTitles,
   parseDocumentLinkAt,
-  parsePortableDocumentLinks
+  parsePortableDocumentLinks,
+  rewriteDocumentLinkTitle
 } from "@elef/work-model/document-links"
+export {
+  extractFirstMarkdownHeading,
+  extractMarkdownSearchHeadingLines,
+  extractMarkdownSearchHeadings,
+  extractMarkdownSearchProjection,
+  searchHeadingLinesFromSource,
+  searchHeadingsFromStructure
+} from "@elef/work-model/heading"
+export type { SearchHeadingLine } from "@elef/work-model/heading"
+export type { CompactSearchHeadingProjection } from "@elef/work-model/heading"
+export type { SearchHeadingOffsetCheckpoint } from "@elef/work-model/heading"
 export type {
   DocumentGraph,
   DocumentGraphEdge,
@@ -105,6 +122,8 @@ export {
   resolveArtBindings
 } from "@elef/work-model/art-source"
 export type {
+  ArtMarkdownParser,
+  ArtMarkdownToken,
   ArtBinding,
   ArtBindings,
   ArtBoundaryMap,
@@ -116,6 +135,8 @@ export type {
   ArtSourceRange,
   ArtTargetLines
 } from "@elef/work-model/art-source"
+export { mathSourceAt, scanMathSource, sourceIsEscaped } from "@elef/work-model/math-source"
+export type { MathSource } from "@elef/work-model/math-source"
 export {
   NON_TRAILING_BOTTOM_WARNING,
   slidePositionClasses,

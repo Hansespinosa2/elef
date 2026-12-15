@@ -26,14 +26,16 @@ the architecture authority order (doctrine → architecture → code):
   a chord/label/palette registry carries behavior (matching, display), not
   just cross-boundary types, so it must not live there.
 
-Hosts never define their own chords; they mount the registry (web Stimulus
-global keydown, desktop webview keydown + native menu accelerators).
+Hosts mount the registry for shared actions (web Stimulus global keydown,
+desktop webview keydown + native menu accelerators). The desktop host owns
+native window zoom.
 
 ## Final shortcut map
 
-`⌘` = Cmd on Mac, `Ctrl` elsewhere. "Palette" = listed in the web command
-palette (`⌘K`) with description + chord chip; the desktop has no palette and
-falls back to its native menu bar.
+`⌘` = Cmd on Mac, `Ctrl` elsewhere. "Palette" = listed in the command
+palette (`⌘K`) with description + chord chip; the palette is the shared
+`CommandPalette` component on both hosts, while desktop editor-scoped
+actions ride the native menu and editor chrome.
 
 | Action | Web | Desktop | Palette |
 |---|---|---|---|
@@ -52,6 +54,7 @@ falls back to its native menu bar.
 | Load sample works | — (palette) | n/a (no desktop control) | yes |
 | Toggle Vim mode | — (palette) | — (menu/settings, no chord) | yes |
 | Toggle source metadata | — (palette) | — (no chord) | yes |
+| Zoom in / out / reset | Browser controls | `⌘+` (also `⌘=`) / `⌘-` / `⌘0` and View menu | no |
 | Keyboard shortcuts | — (palette; opens the reference dialog) | — (Edit-actions menu, no chord) | yes |
 | New snippet, appearance, settings pages, library views, Vim settings | — (palette) | n/a or menu | yes |
 
@@ -100,6 +103,9 @@ menu items (search-focus falls back to the Open Work menu).
   both hosts keyboard-first.
 - Present `⌘↵`: web = Stimulus global keydown; desktop = webview keydown
   (not a native accelerator, so macOS/Linux/Windows behave identically).
+- Desktop zoom scales the webview in 10-point steps from 50% through 200%.
+  Reset Zoom returns to 100%. The level follows the open window across views
+  and starts at 100% when the app loads.
 - Show Library vs Open Work (desktop): separate menu ids since the
   duplicate-id fix; Open Work (`⌘O`) shows the library and focuses search,
   Show Library just shows it.

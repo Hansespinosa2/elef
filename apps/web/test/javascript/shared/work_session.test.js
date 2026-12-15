@@ -125,6 +125,26 @@ test("work session carries identity and disposal state", async () => {
   second.session.dispose()
 })
 
+test("concurrent work-session flushes share one save", async () => {
+  const { session, state } = setup()
+  let releaseSave
+  const saveGate = new Promise(resolve => { releaseSave = resolve })
+  state.saveImpl = async () => {
+    await saveGate
+    return { content_hash: hash("b") }
+  }
+  await session.replaceText("local")
+
+  const first = session.flush()
+  const second = session.flush()
+  assert.equal(first, second)
+  await flush()
+  assert.equal(state.saves.length, 1)
+  releaseSave()
+  assert.equal((await first).kind, "saved")
+  session.dispose()
+})
+
 test("same-tick replacements keep the first writer and drop the stale one", async () => {
   let collisionText = "old"
   const { session } = setup({
@@ -246,10 +266,10 @@ test("work session splices local changes and rejects bad ranges", async () => {
   await timers.advance(50)
   await flush()
   assert.equal(session.dirty, false)
-  assert.throws(() => session.applyLocalChange({ from: 0, to: 99, insert: "x" }), RangeError)
-  assert.throws(() => session.applyLocalChange({ from: 2, to: 1, insert: "x" }), RangeError)
-  assert.throws(() => session.applyLocalChange({ from: 0, to: 1 }), TypeError)
-  assert.throws(() => session.applyLocalChange(null), TypeError)
+  await assert.rejects(session.applyLocalChange({ from: 0, to: 99, insert: "x" }), RangeError)
+  await assert.rejects(session.applyLocalChange({ from: 2, to: 1, insert: "x" }), RangeError)
+  await assert.rejects(session.applyLocalChange({ from: 0, to: 1 }), TypeError)
+  await assert.rejects(session.applyLocalChange(null), TypeError)
   session.dispose()
 })
 
@@ -438,6 +458,9 @@ test("work session stops polling after dispose", async () => {
     kind: "failed",
     error: { category: "cancelled", message: "Session is disposed.", retryable: false }
   })
+  let lateStatusCount = 0
+  session.onStatus(() => { lateStatusCount += 1 })
+  assert.equal(lateStatusCount, 0)
   await assert.rejects(session.replaceText("late"), /disposed/)
 })
 
@@ -607,5 +630,54 @@ test("snapshot cadence failures report once and keep the cadence alive", async (
   await timers.advance(1000)
   await flush()
   assert.deepEqual(state.snapshots, [["work-1", "periodic", "NEW"]])
+  session.dispose()
+})
+
+test("watcher echoes of a completed save do not merge, rewrite the editor, or force saves while the user keeps typing", async () => {
+  const setTextCalls = []
+  let text = "initial"
+  const fixture = setup({
+    text,
+    policy: {
+      saveDelay: 2000,
+      externalPollMs: 1000,
+      getText: () => text,
+      setText: async value => {
+        setTextCalls.push(value)
+        text = value
+        return true
+      }
+    }
+  })
+  const { session, state, timers, conflicts, externals } = fixture
+
+  // First edit saves normally after the 2s quiet window.
+  text = "saved once"
+  session.noteChange()
+  await timers.advance(2000)
+  await flush()
+  assert.equal(state.saves.length, 1)
+  state.readImpl = async id => {
+    state.reads.push(id)
+    return { source: "saved once", source_file: "talk.md", content_hash: state.savedHash }
+  }
+
+  // User resumes typing before the watcher echo of "saved once" arrives.
+  text = "saved once and still typing"
+  session.noteChange()
+  state.pollQueue.push({ work_id: "work-1", kind: "SourceChanged" })
+  await timers.advance(1000)
+  await flush()
+
+  assert.deepEqual(state.reads, ["work-1"])
+  assert.deepEqual(state.snapshots, [])
+  assert.deepEqual(state.merges, [])
+  assert.deepEqual(setTextCalls, [])
+  assert.equal(state.saves.length, 1)
+  assert.equal(text, "saved once and still typing")
+  assert.equal(session.dirty, true)
+  assert.deepEqual(conflicts, [])
+  assert.equal(externals.length, 1)
+  assert.equal(externals[0].baseline.revision, state.savedHash)
   session.dispose()
 })

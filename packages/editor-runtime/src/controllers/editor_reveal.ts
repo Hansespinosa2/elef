@@ -1,3 +1,5 @@
+import { projectMarkdownComments } from "@elef/work-model/markdown-comments"
+
 // Visual inline revelation (slices 1-2: emphasis, strong,
 // strikethrough, code, links). Rendered inline constructs conceal
 // their delimiters; when the caret enters one, the element swaps for an
@@ -22,6 +24,7 @@ export interface RevealToken {
   end: number;
   open: string;
   close: string;
+  containsHiddenComment?: boolean;
 }
 
 export interface RevealPair {
@@ -30,9 +33,8 @@ export interface RevealPair {
   activeSpan: HTMLElement | null;
 }
 
-// Verified token-start -> active-span map for the differ. The differ
-// stays dependency-free (its node harness inlines it dependency-free),
-// so hosts resolve this and inject it through options.
+// Verified token-start -> active-span map for the differ. Hosts resolve
+// this and inject it through options.
 export type RevealActives = Map<number, { span: HTMLElement; token: RevealToken }>
 
 interface ActiveStash {
@@ -80,28 +82,41 @@ function isAutolink(anchor: Element): boolean {
 }
 
 function tokenizeRevealables(source: string): RevealToken[] {
+  const projection = projectMarkdownComments(source)
+  const visibleSource = projection.text
   const tokens: RevealToken[] = []
+  const comments = projection.sourceCommentRanges
+  let commentIndex = 0
   let index = 0
-  while (index < source.length) {
+  while (index < visibleSource.length) {
     // Escaped characters are literal (an escaped delimiter never opens
     // a construct); images and math spans are opaque (their markers
     // never pair with revealable elements). Skip all three so markers
     // inside them cannot mint spurious tokens.
-    if (source[index] === "\\") {
+    if (visibleSource[index] === "\\") {
       index += 2
       continue
     }
-    const skip = opaqueLengthAt(source, index)
+    const skip = opaqueLengthAt(visibleSource, index)
     if (skip > 0) {
       index += skip
       continue
     }
-    const token = revealTokenAt(source, index)
+    const token = revealTokenAt(visibleSource, index)
     if (!token) {
       index += 1
       continue
     }
-    tokens.push(token)
+    const start = projection.originalOffset(token.start, "start")
+    const end = projection.originalOffset(token.end, "before")
+    while (comments[commentIndex] && (comments[commentIndex]?.to ?? 0) <= start) commentIndex += 1
+    const comment = comments[commentIndex]
+    tokens.push({
+      ...token,
+      start,
+      end,
+      ...(comment && comment.from < end && comment.to > start ? { containsHiddenComment: true } : {})
+    })
     index = token.end
   }
   return tokens
@@ -271,6 +286,7 @@ function touchedPair(pairs: RevealPair[], root: Element, node: Node | null): Rev
 
 function activatePair(pair: RevealPair, source: string, selection: Selection | null): HTMLElement | null {
   const { token, element } = pair
+  if (token.containsHiddenComment) return null
   if (element.matches?.(ACTIVE_SELECTOR)) return element as HTMLElement
   // Unresolved document links already show literal [[syntax]]; only
   // anchors have concealed link syntax worth revealing.
@@ -343,7 +359,8 @@ export function inlinePointForSourceOffset(fragments: Element[], source: string,
   const pairs = pairRevealables(source, fragments.flatMap(outermostRevealables))
   const pair = pairs?.find(({ token }) => offset >= token.start && offset < token.end)
   if (!pair) return null
-  const span = pair.activeSpan ?? activatePair(pair, source, pair.element.ownerDocument.getSelection())
+  if (pair.token.containsHiddenComment) return null
+  const span = pair.activeSpan ?? activatePair(pair, source, pair.element.ownerDocument.getSelection?.() ?? null)
   if (!span?.firstChild) return null
   return [span.firstChild, Math.min(offset - pair.token.start, span.textContent?.length ?? 0)]
 }

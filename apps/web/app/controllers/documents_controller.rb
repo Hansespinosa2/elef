@@ -7,7 +7,11 @@ class DocumentsController < ApplicationController
 
   def index
     @filter = "documents"
-    @works = Document.recent_first
+    @works = Document
+      .select(:id, :workspace_id, :title, :kind, :created_at, :updated_at,
+        :derived_metadata_version, :document_link_tokens, :search_aliases_raw)
+      .includes(:document_detail, :document_aliases)
+      .recent_first
     @lineage_presentations = []
     @card_notes = {}
     @document_graph = DocumentLinks::Graph.new(@works).as_json
@@ -30,7 +34,7 @@ class DocumentsController < ApplicationController
 
   def start
     document = Document.create!(source: Document.available_default_source)
-    redirect_to edit_document_path(document), notice: "New document started."
+    redirect_to edit_document_path(document)
   end
 
   def create
@@ -77,7 +81,7 @@ class DocumentsController < ApplicationController
     title = params.require(:document).permit(:title)[:title]
     source = Source::Document.replace_first_h1(@document.source, title)
     if @document.update(source: source)
-      redirect_to(params[:library_view] == "all" ? root_path : documents_path, notice: "Document renamed.")
+      redirect_to(params[:library_view] == "all" ? root_path : documents_path)
     else
       redirect_to(params[:library_view] == "all" ? root_path : documents_path, alert: @document.errors.full_messages.to_sentence)
     end
@@ -85,7 +89,7 @@ class DocumentsController < ApplicationController
 
   def destroy
     @document.destroy!
-    redirect_to documents_path, notice: "Document deleted."
+    redirect_to documents_path
   end
 
   def history

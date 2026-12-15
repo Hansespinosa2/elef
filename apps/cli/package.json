@@ -1,0 +1,19 @@
+{
+  "name": "elef",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Elef CLI for checking, rendering, scaffolding, and inspecting Elef Markdown works.",
+  "bin": {
+    "elef": "./dist/elef.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "../../node_modules/.bin/tsc --noEmit -p tsconfig.json",
+    "test": "node run-tests.mjs"
+  }
+}

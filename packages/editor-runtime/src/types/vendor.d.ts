@@ -5,15 +5,14 @@
 
 declare module "@hotwired/stimulus" {
   // Stimulus resolves targets/values/outlets dynamically from static
-  // declarations; the index signature types that dynamic surface while the
-  // declared members keep the framework-owned surface precise.
+  // declarations; controller classes declare the target and value members
+  // they use so this framework seam stays explicit.
   export class Application {
     static start(): Application;
     register(identifier: string, controller: unknown): void;
-    getControllerForElementAndIdentifier(element: Element, identifier: string): any;
+    getControllerForElementAndIdentifier(element: Element, identifier: string): Controller | null;
     handleError(error: unknown, message: string, detail: unknown): void;
     debug: boolean;
-    [key: string]: any;
   }
 
   export class Controller<ElementType extends Element = Element> {
@@ -26,7 +25,6 @@ declare module "@hotwired/stimulus" {
     readonly application: Application;
     connect(): void;
     disconnect(): void;
-    [key: string]: any;
   }
 }
 

@@ -2,6 +2,8 @@ import { sanitizePreview as installSanitizedPreview } from "@elef/client/sanitiz
 import { markProjectionBlocksReadOnly } from "./projection_editability.js"
 import { markStage } from "./stage_marks.js"
 
+const SAFE_IMAGE_ACCEPT = ".avif,.bmp,.gif,.heic,.heif,.jpeg,.jpg,.png,.tif,.tiff,.webp,image/avif,image/bmp,image/gif,image/heic,image/jpeg,image/png,image/tiff,image/webp"
+
 const EDITOR_VIEW = `
   <section class="editor-shell" aria-label="Visual editor">
     <header class="editor-shell-header">
@@ -11,6 +13,21 @@ const EDITOR_VIEW = `
       </div>
       <div class="editor-kind-badge" data-editor-view-target="kindBadge"></div>
     </header>
+
+    <section class="slide-overview" aria-labelledby="slide-overview-heading" data-editor-view-target="slideOverview">
+      <div class="slide-overview-heading-row">
+        <div><h3 data-editor-view-target="slideHeading">Slide overview</h3><p data-slide-overview-target="count" aria-live="polite">0 slides</p></div>
+        <div class="slide-overview-actions" aria-label="Slide actions">
+          <button type="button" data-action="slide-overview#add" aria-label="Add slide after selected">Add</button>
+          <button type="button" data-action="slide-overview#duplicate" aria-label="Duplicate selected slide">Duplicate</button>
+          <button type="button" data-action="slide-overview#delete" aria-label="Delete selected slide">Delete</button>
+          <button type="button" data-action="slide-overview#moveUp" aria-label="Move selected slide earlier">↑</button>
+          <button type="button" data-action="slide-overview#moveDown" aria-label="Move selected slide later">↓</button>
+        </div>
+      </div>
+      <div class="slide-overview-grid" data-slide-overview-target="grid" role="group" aria-label="Slides"></div>
+      <section class="slide-overflow-warnings" data-slide-overview-target="warnings" aria-label="Slide layout warnings" role="status" hidden><h4>Slide layout warnings</h4><ul></ul></section>
+    </section>
 
     <div class="editor-layout">
       <div class="source-pane">
@@ -47,9 +64,6 @@ const EDITOR_VIEW = `
 
           <div class="media-editor-controls mb-3 flex flex-wrap items-center gap-2" aria-label="Media controls">
             <button type="button" class="button secondary" data-action="media#choose" data-editor-view-target="mediaButton">Add image</button>
-            <label class="media-fit-control">Fit
-              <select data-media-target="fit"><option value="contain">Contain</option><option value="cover">Cover</option></select>
-            </label>
             <input type="file" hidden data-media-target="input" data-action="change->media#selected" data-editor-view-target="mediaInput">
             <span class="media-upload-status" data-media-target="status" role="status" aria-live="polite" aria-busy="false"></span>
           </div>
@@ -66,28 +80,18 @@ const EDITOR_VIEW = `
 
         <div class="presentation-editor-tools" aria-label="Presentation editing tools" data-editor-view-target="presentationTools">
         </div>
-        <section class="slide-overview" aria-labelledby="slide-overview-heading" data-editor-view-target="slideOverview">
-          <div class="slide-overview-heading-row">
-            <div><h3 data-editor-view-target="slideHeading">Slide overview</h3><p data-slide-overview-target="count" aria-live="polite">0 slides</p></div>
-            <div class="slide-overview-actions" aria-label="Slide actions">
-              <button type="button" data-action="slide-overview#add" aria-label="Add slide after selected">Add</button>
-              <button type="button" data-action="slide-overview#duplicate" aria-label="Duplicate selected slide">Duplicate</button>
-              <button type="button" data-action="slide-overview#delete" aria-label="Delete selected slide">Delete</button>
-              <button type="button" data-action="slide-overview#moveUp" aria-label="Move selected slide earlier">↑</button>
-              <button type="button" data-action="slide-overview#moveDown" aria-label="Move selected slide later">↓</button>
-            </div>
-          </div>
-          <div class="slide-overview-grid" data-slide-overview-target="grid" role="group" aria-label="Slides"></div>
-          <section class="slide-overflow-warnings" data-slide-overview-target="warnings" aria-label="Slide overflow warnings" role="status" hidden><h4>Overflow warnings</h4><ul></ul></section>
-        </section>
       </div>
 
+      <div class="editor-splitter" role="separator" aria-label="Resize source and preview" aria-orientation="vertical" aria-valuemin="20" aria-valuemax="80" aria-valuenow="46" tabindex="0" data-controller="editor-splitter" data-action="pointerdown->editor-splitter#start pointermove->editor-splitter#move pointerup->editor-splitter#end pointercancel->editor-splitter#end lostpointercapture->editor-splitter#end keydown->editor-splitter#keydown"></div>
       <script type="application/json" data-editor-map-json></script>
       <div class="editor-projection preview-pane" data-visual-editor-target="projection" data-preview-target="container" data-presentation-target="stage" aria-label="Visual editing surface" data-action="dragover->media#dragOver dragleave->media#dragLeave drop->media#drop" tabindex="-1"></div>
     </div>
 
     <section class="preview-warnings rounded-xl border border-[#e7c56d] bg-[#fff8df] p-3 text-[#765700]" data-preview-target="warnings" aria-label="Preview warnings" hidden><h3 class="mb-1 text-sm font-bold">Preview warnings</h3><ul class="list-disc pl-5 text-sm"></ul></section>
     <div class="editor-footer">
+      <div class="editor-micro-rail-left">
+        <span class="editor-micro-title" data-editor-view-target="microTitle"></span>
+      </div>
       <div class="editor-actions">
         <button type="submit" class="button primary" data-dirty-target="saveButton" data-editor-view-target="saveButton">Save</button>
         <a class="button" data-editor-view-target="previewLink" data-dirty-navigation="true" hidden>Preview</a>
@@ -96,6 +100,8 @@ const EDITOR_VIEW = `
         <span class="release-state" data-editor-view-target="releaseState" hidden></span>
         <span class="dirty-state" data-preview-target="status" aria-live="polite"></span>
         <button type="button" class="preview-retry" data-preview-target="retry" data-action="preview#retry" hidden>Retry preview</button>
+        <button type="button" class="editor-micro-btn" data-editor-view-target="togglePreviewButton" title="Toggle preview (⌘\\)">Split ⌘\\</button>
+        <button type="button" class="editor-micro-btn" data-editor-view-target="commandPaletteButton" title="Command palette (⌘K)">⌘K</button>
       </div>
       <span class="presentation-editor-status" data-presentation-editor-target="status" aria-live="polite"></span>
     </div>
@@ -119,6 +125,20 @@ const EDITOR_VIEW = `
     </dialog>
   </section>
 `
+
+interface OpenedEditor {
+  setSelectionRange(anchor: number): void;
+  focus(): void;
+  projectionController(): { restoreCaret(sourceOffset: number): boolean } | null | undefined;
+}
+
+export function focusOpenedEditor(editor: OpenedEditor | null | undefined, mode: string): boolean {
+  if (!editor) return false
+  editor.setSelectionRange(0)
+  if (mode === "visual") return editor.projectionController()?.restoreCaret(0) === true
+  editor.focus()
+  return true
+}
 
 const TARGET = "[data-editor-view-target]"
 
@@ -170,6 +190,7 @@ export interface DesktopFeatures {
 // Share in-flight fetches across installs without retaining completed media
 // or failed URLs for the lifetime of a desktop session.
 const pendingImagePreloads = new WeakMap<Document, Map<string, HTMLLinkElement>>()
+const boundPreviewShortcutDocs = new WeakSet<Document>()
 
 export function installPreviewHtml(container: Element, html: string): void {
   const mediaBaseUrl = container.closest("form")?.dataset.mediaAssetBaseUrlValue || ""
@@ -237,6 +258,10 @@ export function renderEditorView(container: Element | null, config: EditorViewCo
   const ids: EditorViewIds = config.ids || {}
 
   get("title").setAttribute("value", config.title || "")
+  get("microTitle").textContent = config.title || "Untitled"
+  ;(get("title") as HTMLInputElement).addEventListener("input", () => {
+    get("microTitle").textContent = (get("title") as HTMLInputElement).value.trim() || "Untitled"
+  })
   if (ids.title) get("title").id = ids.title
   if (config.titleName) (get("title") as HTMLInputElement).name = config.titleName
   get("titleLabel").setAttribute("for", ids.title || "elef-editor-title")
@@ -244,6 +269,7 @@ export function renderEditorView(container: Element | null, config: EditorViewCo
 
   const sourceField = root.querySelector(".source-field") as HTMLElement
   sourceField.id = ids.field || "elef-editor-field"
+  root.querySelector(".editor-splitter")?.setAttribute("aria-controls", sourceField.id)
   sourceField.dataset.editorInitialSourceValue = JSON.stringify(config.source || "")
   sourceField.dataset.authoringRegistry = JSON.stringify(config.authoringRegistry || [])
 
@@ -340,6 +366,34 @@ export function renderEditorView(container: Element | null, config: EditorViewCo
     get("releaseState").dataset.releaseStatus = config.releaseStatus || ""
     get("releaseState").textContent = config.releaseState
   }
+  const togglePreviewBtn = get("togglePreviewButton") as HTMLButtonElement
+  const togglePreview = () => {
+    const activeForm = root.closest("form")
+    if (activeForm && activeForm.dataset.editorMode !== "source") return
+    const layout = root.querySelector(".editor-layout")
+    if (!layout) return
+    const hidden = layout.classList.toggle("is-preview-hidden")
+    togglePreviewBtn.textContent = hidden ? "Source ⌘\\" : "Split ⌘\\"
+  }
+  togglePreviewBtn.addEventListener("click", togglePreview)
+  if (!boundPreviewShortcutDocs.has(doc)) {
+    boundPreviewShortcutDocs.add(doc)
+    doc.addEventListener("keydown", (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key === "\\") {
+        const activeForm = doc.querySelector<HTMLFormElement>("form[data-editor-mode='source']")
+        const btn = activeForm?.querySelector<HTMLButtonElement>("[data-editor-view-target='togglePreviewButton']")
+        if (!btn) return
+        event.preventDefault()
+        btn.click()
+      }
+    })
+  }
+  const commandPaletteBtn = get("commandPaletteButton") as HTMLButtonElement
+  const paletteTrigger = doc.querySelector<HTMLButtonElement>(".command-palette-trigger")
+  commandPaletteBtn.hidden = !paletteTrigger
+  commandPaletteBtn.addEventListener("click", () => {
+    doc.querySelector<HTMLButtonElement>(".command-palette-trigger")?.click()
+  })
   container.replaceChildren(template.content)
   const mountedRoot = container.querySelector(".editor-shell")
   const desktopFeatures: DesktopFeatures = config.desktopFeatures || {}
@@ -414,7 +468,10 @@ export function configureEditorKind(root: Element | null, kind: string, {
     ? `Edit directly on the page. Type / for blocks${documentLinksEnabled ? ", [[ for links" : ""}, or @ inside math.`
     : "Write in Markdown. Type / for blocks or @ inside math."
   ;(root.querySelector('[data-editor-view-target="mediaButton"]') as Element).textContent = isDocument ? "Add image" : "Add image or MP4"
-  ;(root.querySelector('[data-editor-view-target="mediaInput"]') as Element).setAttribute("accept", isDocument ? "image/*" : "image/*,video/mp4")
+  ;(root.querySelector('[data-editor-view-target="mediaInput"]') as Element).setAttribute(
+    "accept",
+    isDocument ? SAFE_IMAGE_ACCEPT : `${SAFE_IMAGE_ACCEPT},.mp4,video/mp4`
+  )
   const presentationTools = root.querySelector('[data-editor-view-target="presentationTools"]') as HTMLElement | null
   if (presentationTools) presentationTools.hidden = isDocument || !presentationEditingEnabled
   const slideOverview = root.querySelector('[data-editor-view-target="slideOverview"]') as HTMLElement | null

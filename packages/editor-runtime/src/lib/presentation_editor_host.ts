@@ -19,7 +19,7 @@ import { mountHostEditActions } from "./edit_actions_host.js"
 
 // Shared host seam for the client presentation editor. Both hosts (Rails
 // editor forms via the presentation host adapter, desktop via
-// file_library_application) mount through here so the editing utilities stay
+// desktop file-library application) mount through here so the editing utilities stay
 // wired identically. The utilities themselves stay host-owned until
 // Phase 09; the client module only orchestrates through this deps object.
 export function presentationEditorDeps(): PresentationEditorDeps {

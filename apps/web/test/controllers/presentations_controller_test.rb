@@ -16,6 +16,36 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "# One\n\nBody\n---\n# Two", presentation.source
   end
 
+  test "legacy over-limit presentation edit and reader views use a bounded source prefix" do
+    presentation = Presentation.create!(
+      workspace: Workspace.default,
+      title: "Legacy large presentation",
+      source: "# Legacy slide\n\n#{'visible text. ' * 20}PresentationTailMarker"
+    )
+    renderer = Source::JavascriptRenderer
+    original_limit = renderer.const_get(:MAX_RENDER_BYTES)
+    renderer.send(:remove_const, :MAX_RENDER_BYTES)
+    renderer.const_set(:MAX_RENDER_BYTES, 64)
+
+    get edit_presentation_path(presentation)
+    assert_response :success
+    editor_config = editor_host_config
+    assert_equal "source", editor_config.fetch("mode")
+    assert_includes editor_config.fetch("previewHtml"), "Legacy slide"
+    refute_includes editor_config.fetch("previewHtml"), "PresentationTailMarker"
+
+    [presentation_path(presentation), present_presentation_path(presentation), print_presentation_path(presentation)].each do |path|
+      get path
+      assert_response :success
+      assert_select "[role=status]", /bounded prefix/
+      assert_includes response.body, "Legacy slide"
+      refute_includes response.body, "PresentationTailMarker"
+    end
+  ensure
+    renderer.send(:remove_const, :MAX_RENDER_BYTES) if renderer
+    renderer.const_set(:MAX_RENDER_BYTES, original_limit) if renderer && original_limit
+  end
+
   test "rename preserves the all-library view and rejects arbitrary destinations" do
     work = presentations(:one)
     patch rename_presentation_path(work), params: { library_view: "all", presentation: { title: "Renamed" } }
@@ -112,6 +142,22 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_nil child.reload.parent_id
     assert_equal parent.source, child.fork_source
     assert_equal parent.title, child.fork_parent_title
+  end
+
+  test "present and show layouts load the same stylesheet base" do
+    # Editor/show (application layout) and Present (presentation layout)
+    # must share one CSS base: the presentation surface uses Tailwind
+    # utilities and needs the same preflight the author proofed.
+    get presentation_path(presentations(:one))
+    assert_response :success
+    show_sheets = css_select("link[rel=stylesheet]").map { |node| node["href"] }.sort
+
+    get present_presentation_path(presentations(:one))
+    assert_response :success
+    present_sheets = css_select("link[rel=stylesheet]").map { |node| node["href"] }.sort
+
+    assert_includes present_sheets.join(" "), "tailwind", "present mode must load the tailwind base"
+    assert_equal show_sheets, present_sheets, "both surfaces must share one stylesheet base"
   end
 
   test "publishing records the last published time while presentation mode stays read-only" do
@@ -212,6 +258,8 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     get media_asset_presentation_path(presentation, digest)
     assert_response :success
     assert_equal "image/png", response.media_type
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_match(/\Ainline;/, response.headers["Content-Disposition"])
     assert_equal bytes, response.body.b
 
     video_bytes = "mp4 test bytes".b
@@ -243,6 +291,72 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     end
     assert_response :unprocessable_content
     assert_equal "Choose an image or MP4 video.", response.parsed_body["error"]
+
+    Tempfile.create(["active-svg", ".svg"]) do |file|
+      file.write('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+      file.rewind
+      svg = Rack::Test::UploadedFile.new(file.path, "image/svg+xml")
+      post upload_asset_presentation_path(presentation), params: { file: svg }, headers: { "Accept" => "application/json" }
+    end
+    assert_response :unprocessable_content
+    assert_equal "Choose an image or MP4 video.", response.parsed_body["error"]
+
+    Tempfile.create(["spoofed-svg", ".png"]) do |file|
+      file.write('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+      file.rewind
+      spoofed_svg = Rack::Test::UploadedFile.new(file.path, "image/png")
+      post upload_asset_presentation_path(presentation), params: { file: spoofed_svg }, headers: { "Accept" => "application/json" }
+    end
+    assert_response :unprocessable_content
+    assert_equal "Choose an image or MP4 video.", response.parsed_body["error"]
+  end
+
+  test "untrusted stored media is served as a sandboxed attachment" do
+    presentation = Presentation.create!(title: "Untrusted media", source: "# Media")
+    svg_bytes = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'.b
+    presentation.assets.attach(io: StringIO.new(svg_bytes), filename: "active.svg", content_type: "image/svg+xml")
+    svg_blob = presentation.assets.blobs.last
+    svg_digest = WorkAssets.digest(svg_blob)
+
+    get media_asset_presentation_path(presentation, svg_digest)
+
+    assert_response :success
+    assert_equal "application/octet-stream", response.media_type
+    assert_match(/\Aattachment;/, response.headers["Content-Disposition"])
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_includes response.headers["Content-Security-Policy"], "sandbox"
+    assert_equal svg_bytes, response.body.b
+
+    poisoned_bytes = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'.b
+    presentation.assets.attach(
+      io: StringIO.new(poisoned_bytes),
+      filename: "legacy-poisoned.png",
+      content_type: "image/png",
+      identify: false
+    )
+    poisoned_blob = presentation.assets.blobs.last
+
+    get media_asset_presentation_path(presentation, WorkAssets.digest(poisoned_blob))
+
+    assert_response :success
+    assert_equal "image/png", response.media_type
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_includes response.headers["Content-Security-Policy"], "sandbox"
+    assert_equal poisoned_bytes, response.body.b
+
+    html_bytes = '<!doctype html><script>alert(document.domain)</script>'.b
+    presentation.assets.attach(io: StringIO.new(html_bytes), filename: "active.html", content_type: "text/html")
+    html_blob = presentation.assets.blobs.last
+    html_digest = WorkAssets.digest(html_blob)
+
+    get pptx_asset_presentation_path(id: presentation, digest: html_digest, version: "draft")
+
+    assert_response :success
+    assert_equal "application/octet-stream", response.media_type
+    assert_match(/\Aattachment;/, response.headers["Content-Disposition"])
+    assert_equal "nosniff", response.headers["X-Content-Type-Options"]
+    assert_includes response.headers["Content-Security-Policy"], "sandbox"
+    assert_equal html_bytes, response.body.b
   end
 
   test "copies an uploaded asset to the presentation folder before its Markdown is saved" do
@@ -547,7 +661,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#client-shell-mount", 1
 
     Presentations::SampleData::SAMPLES.each do |sample|
-      assert_equal sample[:source], Presentation.find_by!(sample_id: sample[:id]).reload.source
+      assert_equal sample[:source], Presentation.with_sample_id(sample[:id]).first!.reload.source
     end
 
     assert_no_difference("Presentation.count") do
@@ -588,7 +702,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
 
     presentation = Presentation.order(:id).last
     assert_redirected_to edit_presentation_path(presentation)
-    assert_equal "New presentation started.", flash[:notice]
+    assert_nil flash[:notice]
     assert_equal Presentation.available_default_source, presentation.source
     assert_equal "---\ntheme: #{Workspace.default.default_theme}\n---\n#{Presentation::DEFAULT_SOURCE}", presentation.source
   end
@@ -681,7 +795,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".presentation-stage[data-bug-report-ignore]", count: 1
     assert_select ".presentation-mode.presentation-surface"
     assert_select ".slides-typography-book"
-    assert_select 'link[href*="tailwind"]', count: 0
+    assert_select 'link[href*="tailwind"]', count: 1 # unified layout base: present shares the tailwind foundation (see "present and show layouts load the same stylesheet base")
     assert_select 'link[rel="icon"][href="/icon.svg"]'
     assert_select ".presentation-slide", 2
   end
@@ -747,7 +861,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
 
   test "renders representative sample content in the saved preview" do
     Presentations::SampleData.load!
-    sample = Presentation.find_by!(sample_id: "code-and-math")
+    sample = Presentation.with_sample_id("code-and-math").first!
 
     get presentation_path(sample)
 
@@ -758,14 +872,14 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select "pre code", text: /puts/
     assert_select ".slide", 10
 
-    tables_and_media = Presentation.find_by!(sample_id: "tables-and-media")
+    tables_and_media = Presentation.with_sample_id("tables-and-media").first!
     get presentation_path(tables_and_media)
 
     assert_select "table"
     assert_select 'img[alt="Elef authoring workflow"][src="https://example.com/elef-workflow.png"]'
     assert_select 'a[href="https://example.com/elef"]'
 
-    layouts_and_themes = Presentation.find_by!(sample_id: "layouts-and-themes")
+    layouts_and_themes = Presentation.with_sample_id("layouts-and-themes").first!
     get presentation_path(layouts_and_themes)
 
     assert_select ".slides-theme-dark"
@@ -774,7 +888,7 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".slide-two-column .slide-regions", 2
     assert_select ".slide-three-column .slide-regions", 5
 
-    edge_cases = Presentation.find_by!(sample_id: "slide-edge-cases")
+    edge_cases = Presentation.with_sample_id("slide-edge-cases").first!
     get presentation_path(edge_cases)
 
     assert_select ".slide", 10
@@ -790,6 +904,46 @@ class PresentationsControllerTest < ActionDispatch::IntegrationTest
     assert_select ".lineage-node", count: Presentation.count
     assert_select ".lineage-node[data-lineage-graph-created-at]", count: Presentation.count
     assert_select ".lineage-date-axis"
+  end
+
+  test "presentation index uses materialized lineage thumbnails without MiniRacer calls" do
+    presentation = Presentation.create!(title: "Cached thumbnail", source: "# Cached title\n\nCached body")
+    assert_includes presentation.lineage_preview_html, "Cached body"
+
+    renderer = Source::JavascriptRenderer.singleton_class
+    original_call_renderer = Source::JavascriptRenderer.method(:call_renderer)
+    renderer.define_method(:call_renderer) { |*_args| raise "presentation index invoked MiniRacer" }
+    begin
+      get presentations_path
+    ensure
+      renderer.define_method(:call_renderer, original_call_renderer)
+    end
+
+    assert_response :success
+    assert_select ".lineage-node", text: /Cached thumbnail/
+    assert_select ".lineage-slide-preview .slide", text: /Cached body/
+  end
+
+  test "lineage thumbnails use current workspace appearance after settings change" do
+    workspace = Workspace.default
+    presentation = Presentation.create!(workspace: workspace, title: "Appearance update", source: "# Current appearance\n\nBody")
+    workspace.update_style_defaults(theme: "dark", typography: "technical")
+
+    get presentations_path
+
+    assert_response :success
+    assert_select ".lineage-node[data-lineage-graph-id='#{presentation.id}'] .lineage-slide-preview.slides-theme-dark.slides-typography-technical"
+    assert_select ".lineage-node[data-lineage-graph-id='#{presentation.id}'] .lineage-slide-preview.slides-theme-match", count: 0
+    assert_select ".lineage-node[data-lineage-graph-id='#{presentation.id}'] .lineage-slide-preview.slides-typography-book", count: 0
+  end
+
+  test "renders lineage timeline without crashing when a presentation has no slides" do
+    Presentation.create!(title: "Empty Deck", source: "")
+
+    get presentations_path
+
+    assert_response :success
+    assert_select ".lineage-node", minimum: 1
   end
 
   test "editor exposes the generic typography selector" do

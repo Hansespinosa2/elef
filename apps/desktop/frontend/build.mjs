@@ -119,6 +119,10 @@ const frontendResult = await build({
   chunkNames: "chunks/[name]-[hash]",
   minify: true,
   metafile: true,
+  // Bundled stylesheets reference webfont files (the display large-operator
+  // subset in documents.css): emit them beside the bundle and rebase the
+  // CSS urls, the same way the whole-file copies below ship static assets.
+  loader: { ".woff2": "file", ".woff": "file", ".ttf": "file" },
   define: {
     __ELEF_E2E__: JSON.stringify(e2eBuild),
     __ELEF_DESKTOP_PROFILE__: JSON.stringify(profile),
@@ -181,6 +185,16 @@ await build({
   },
   plugins: [appSourceAlias]
 })
+await build({
+  entryPoints: [path.join(frontendRoot, "src/search-heading-worker.js")],
+  nodePaths: [path.join(frontendRoot, "node_modules")],
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  outfile: path.join(assets, "search-heading-worker.js"),
+  minify: true,
+  plugins: [appSourceAlias]
+})
 
 const desktopHost = await readFile(path.join(repoRoot, "apps/web/app/views/desktop_host.html"), "utf8")
 // The authoring dialog renders through the shared client now (same DOM
@@ -188,13 +202,10 @@ const desktopHost = await readFile(path.join(repoRoot, "apps/web/app/views/deskt
 // inlining server-rendered dialog markup.
 let indexHtml = desktopHost
 if (isStableProfile) {
-  // The Stable profile opens every work in source mode; the runtime
-  // configures the same value, so this only sets the pre-JS shell default.
-  const shellDefault = 'data-editor-mode="visual"'
-  if (indexHtml.split(shellDefault).length !== 2) {
-    throw new Error("The desktop host shell default changed; update the Stable profile rewrite.")
+  // Both profiles now default to source mode; verify the pre-JS shell default.
+  if (!indexHtml.includes('data-editor-mode="source"')) {
+    throw new Error("The desktop host shell default changed; expected data-editor-mode=\"source\".")
   }
-  indexHtml = indexHtml.replace(shellDefault, 'data-editor-mode="source"')
 }
 if (!indexHtml.includes('id="authoring-settings-mount"')) {
   throw new Error("The desktop host must provide the shared authoring dialog mount point.")
@@ -222,7 +233,11 @@ await copyFile(path.join(repoRoot, "apps/web/app/assets/stylesheets/file_library
 await copyFile(path.join(repoRoot, "apps/web/app/assets/builds/tailwind.css"), path.join(assets, "tailwind.css"))
 await copyFile(path.join(frontendRoot, "node_modules/katex/dist/katex.min.css"), path.join(assets, "katex.min.css"))
 await cp(path.join(frontendRoot, "node_modules/katex/dist/fonts"), path.join(assets, "fonts"), { recursive: true })
+// The display large-operator subset (documents.css `KaTeX_DisplayOps`) rides
+// the esbuild font loaders above: its urls rebase to the emitted files, so
+// no whole-file copy is needed here.
 await copyFile(path.join(repoRoot, "apps/web/vendor/javascript/mermaid.min.js"), path.join(assets, "mermaid.min.js"))
+await copyFile(path.join(repoRoot, "packages/client/dist/python-worker.js"), path.join(assets, "python-worker.js"))
 // The PowerPoint generator ships with the app like the other vendor bundles:
 // PPTX export must work fully offline, so the export transport loads this
 // file instead of a CDN copy.

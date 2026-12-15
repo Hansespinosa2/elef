@@ -8,7 +8,8 @@
 // horizontal left/center/right, vertical top/middle/bottom. center is
 // horizontal-only with no legacy transpose: older center-center sources
 // read horizontal-center/top. A directive
-// binds exactly the block below it; a dangling directive is dropped with a
+// binds exactly the block below it; adjacent position directives collapse
+// to the last one before that block. A dangling directive is dropped with a
 // warning, and blocks default to explicit left top. A middle block anchors
 // a stack absorbing following top/middle and preceding bottom blocks
 // (consecutive middles merge); the stack centers as one unit, or docks

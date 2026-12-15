@@ -31,9 +31,12 @@ export function createRailsAuthoringSettingsTransport({
 
   async function request(url, { method = "GET", body } = {}) {
     const headers = { Accept: "application/json" }
+    const normalizedMethod = method.toUpperCase()
+    if (normalizedMethod !== "GET" && normalizedMethod !== "HEAD") {
+      headers["X-CSRF-Token"] = csrfToken()
+    }
     if (body !== undefined) {
       headers["Content-Type"] = "application/json"
-      headers["X-CSRF-Token"] = csrfToken()
     }
     const response = await fetchImpl(url, {
       method,

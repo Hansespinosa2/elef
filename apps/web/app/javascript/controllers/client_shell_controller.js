@@ -88,6 +88,7 @@ export default class extends Controller {
       : undefined
     this.shell = await mountElef(this.element, host, {
       initialUrl: this.stripBase(this.initialUrlValue),
+      isEditorSidebarVisible: () => this.element.id === "editor-library-drawer",
       ...(authoringSeam === undefined ? {} : { authoring: authoringSeam }),
       navigate: target => {
         if (target.url !== undefined) {

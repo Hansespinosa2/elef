@@ -1,4 +1,5 @@
 import { Controller } from "@hotwired/stimulus"
+import { renderPythonBlocks } from "@elef/client/editor"
 import { renderMermaidDiagrams } from "./mermaid_runtime.js"
 
 // Rendered work HTML replaces itself wholesale whenever the editor preview
@@ -6,6 +7,9 @@ import { renderMermaidDiagrams } from "./mermaid_runtime.js"
 // freshly inserted diagrams. `mermaid.run` skips containers it already drew, so
 // repeated passes are cheap.
 export default class extends Controller {
+  declare renderFrame: number | null
+  declare observer: MutationObserver | null
+
   connect() {
     this.renderFrame = null
     this.observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => this.scheduleRender())
@@ -30,6 +34,9 @@ export default class extends Controller {
   render() {
     renderMermaidDiagrams(this.element).catch((error) => {
       console.error("Elef could not render Mermaid diagrams.", error)
+    })
+    renderPythonBlocks(this.element).catch((error) => {
+      console.error("Elef could not render Python blocks.", error)
     })
   }
 }

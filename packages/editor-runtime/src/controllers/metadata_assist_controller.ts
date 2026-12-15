@@ -9,9 +9,25 @@ import {
 } from "../lib/metadata_assist.js"
 import { assistsInMode, mirrorPopupAccessibility, placePaletteBelow, placeVisualCaret, projectionHostFor, visualCaretRect } from "../lib/visual_assist.js"
 import type { MetadataQuery } from "../lib/metadata_assist.js"
+import type { EditorHandle } from "@elef/client/editor"
 
 export default class extends Controller<HTMLElement> {
   static targets = ["editor", "palette"]
+
+  declare matches: string[]
+  declare selectedIndex: number
+  declare query: MetadataQuery | null
+  declare queryStart: number
+  declare editorController: EditorHandle | null
+  declare editorReady: () => void
+  declare editorForm: HTMLFormElement | null
+  declare editorModeChange: () => void
+  declare visualKeydown: (event: Event) => void
+  declare paletteTarget: HTMLElement
+  declare visualScroll: () => void
+  declare scrollBound: boolean
+  declare keydownBound: boolean
+  declare handleEditorKeydown: (event: Event) => void
 
   connect(): void {
     this.matches = []
@@ -104,7 +120,7 @@ export default class extends Controller<HTMLElement> {
   keydown(event: KeyboardEvent): void {
     if (event.defaultPrevented) return
     const editor = this.editorController
-    if (!assistsInMode(editor)) {
+    if (!editor || !assistsInMode(editor)) {
       this.close()
       return
     }
@@ -143,7 +159,7 @@ export default class extends Controller<HTMLElement> {
 
   refresh(): void {
     const editor = this.editorController
-    if (!assistsInMode(editor)) return this.close()
+    if (!editor || !assistsInMode(editor)) return this.close()
     if (editor.selectionStart !== editor.selectionEnd) return this.close()
     const query: MetadataQuery | null = metadataQueryAt(editor.value, editor.selectionStart)
     if (!query) return this.close()

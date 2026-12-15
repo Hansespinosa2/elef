@@ -2,23 +2,26 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { readFile } from "node:fs/promises"
 import { parseHTML } from "linkedom"
+import { importTestModule } from "./shared/test_module_loader.mjs"
 
-// Ported from dev's controller_logic suite: web-host controllers load from
-// the host tree, shared controllers from the editor-runtime dist bundle.
-// The retired presentation-canvas scale case lives with attachCanvasScaling
-// (packages/client/test/presentation.test.ts); both map-shift cases moved to
-// the unified DocumentEditor (shared/document_editor.test.js).
+// Rails composition tests exercise the shared editor controllers with the
+// web host's Stimulus and runtime seams. The package-native runner separately
+// exercises package behavior without this host composition.
 const hostControllerPath = new URL("../../app/javascript/controllers/", import.meta.url)
-const sharedControllerPath = new URL("../../../../packages/editor-runtime/dist/controllers/", import.meta.url)
+const sharedControllerPath = new URL("../../../../packages/editor-runtime/src/controllers/", import.meta.url)
+const fixture = (name) => ({ path: new URL(`./shared/fixtures/${name}.mjs`, import.meta.url) })
+const source = (path) => ({ path: new URL(path, new URL("../../../../", import.meta.url)) })
 
 async function loadController(name, { base = hostControllerPath, overrides = {} } = {}) {
-  let source = await readFile(new URL(`${name}_controller.js`, base), "utf8")
-  source = source.replace(/^import\s+[\s\S]*?\s+from\s+["']([^"']+)["'];?\s*/gm, (_statement, specifier) => {
-    if (Object.hasOwn(overrides, specifier)) return overrides[specifier]
-    return specifier === "@hotwired/stimulus" ? "class Controller {}\n" : ""
+  const extension = base === sharedControllerPath ? "ts" : "js"
+  const entry = new URL(`${name}_controller.${extension}`, base)
+  const { default: controller } = await importTestModule(entry, {
+    aliases: {
+      "@hotwired/stimulus": fixture("stimulus"),
+      ...overrides,
+    },
   })
-  const url = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
-  return (await import(url)).default
+  return controller
 }
 
 function replaceGlobal(name, value) {
@@ -31,46 +34,52 @@ function replaceGlobal(name, value) {
 }
 
 const CommandPaletteController = await loadController("command_palette")
-const visualAssistSource = await readFile(new URL("../../../../packages/editor-runtime/dist/lib/visual_assist.js", import.meta.url), "utf8")
+const visualAssistSource = source("packages/editor-runtime/src/lib/visual_assist.ts")
+const tableDimensionsSource = source("packages/editor-runtime/src/controllers/snippet_table_dimensions.ts")
 const SnippetPaletteController = await loadController("snippet_palette", {
   base: sharedControllerPath,
   overrides: {
-    "../lib/editor_controller_lookup.js": "const editorFor = element => element.currentEditor\n",
+    "../lib/editor_controller_lookup.js": "export const editorFor = element => element.currentEditor\n",
     "../lib/visual_assist.js": visualAssistSource,
-    "./math_shorthand_controller.js": "const editorInsideMath = () => false\nconst editorInsideCode = () => false\n",
-    "./authoring_registry.js": "const authoringRegistryFor = () => []\n",
-    "./snippet_stops.js": "const snippetStopsEffect = { of: (stops) => stops }\n",
-    "@elef/work-model/document-transforms": "const expandSnippet = (body) => ({ text: body, stops: [] })\n"
+    "./math_shorthand_controller.js": "export const editorInsideMath = () => false\nexport const editorInsideCode = () => false\n",
+    "./authoring_registry.js": "export const authoringRegistryFor = () => []\n",
+    "./snippet_stops.js": "export const snippetStopsEffect = { of: (stops) => stops }\n",
+    "./snippet_table_dimensions.js": tableDimensionsSource,
+    "@elef/work-model/document-transforms": "export const expandSnippet = (body) => ({ text: body, stops: [] })\n"
   }
 })
 const MathShortcutPaletteController = await loadController("math_shortcut_palette", {
   base: sharedControllerPath,
   overrides: {
-    "../lib/editor_controller_lookup.js": "const editorFor = element => element.currentEditor\n",
+    "../lib/editor_controller_lookup.js": "export const editorFor = element => element.currentEditor\n",
     "../lib/visual_assist.js": visualAssistSource,
-    "./application.js": "const application = { getControllerForElementAndIdentifier: () => null }\n",
+    "./application.js": "export const application = { getControllerForElementAndIdentifier: (element) => element.currentShorthand || null }\n",
     "./math_shorthand_controller.js": [
-      "const editorInsideMath = () => true",
-      "const editorInsideCode = () => false",
-      "const expandMathShorthand = (source) => source",
-      "const innermostMathChainWindow = () => null",
-      "const mathShorthandAtEditor = () => null",
-      "const parseMathShorthand = () => ({ status: 'valid' })",
+      "export const editorInsideMath = () => true",
+      "export const editorInsideCode = () => false",
+      "export const expandMathShorthand = (source) => source",
+      "export const innermostMathChainWindow = () => null",
+      "export const mathShorthandAtEditor = () => null",
+      "export const parseMathShorthand = () => ({ status: 'valid' })",
       ""
     ].join("\n"),
-    "./authoring_registry.js": "const authoringRegistryFor = () => []\n",
-    "./snippet_stops.js": "const snippetStopsEffect = { of: (stops) => stops }\n"
+    "./authoring_registry.js": "export const authoringRegistryFor = () => []\n",
+    "./snippet_stops.js": "export const snippetStopsEffect = { of: (stops) => stops }\n"
   }
 })
 const DocumentPagesController = await loadController("document_pages", {
   base: sharedControllerPath,
-  overrides: { "../lib/stage_marks.js": "const markStage = () => {}\n" }
+  overrides: {
+    "../lib/stage_marks.js": "export const markStage = () => {}\n",
+    "../lib/print_freeze.js": source("packages/editor-runtime/src/lib/print_freeze.ts")
+  }
 })
 const LineageGraphController = await loadController("lineage_graph")
 const MermaidDiagramsController = await loadController("mermaid_diagrams", {
   base: sharedControllerPath,
   overrides: {
-    "./mermaid_runtime.js": "const renderMermaidDiagrams = element => globalThis.__renderMermaidDiagrams(element)\n"
+    "@elef/client/editor": "export const renderPythonBlocks = element => globalThis.__renderPythonBlocks(element)\n",
+    "./mermaid_runtime.js": "export const renderMermaidDiagrams = element => globalThis.__renderMermaidDiagrams(element)\n"
   }
 })
 
@@ -509,6 +518,7 @@ test("command palette restores focus once across close and native dialog dismiss
 test("Mermaid mutation render requests coalesce into one animation frame", () => {
   const callbacks = new Map()
   const renders = []
+  const pythonRenders = []
   let nextId = 0
   const restoreFrame = replaceGlobal("requestAnimationFrame", callback => {
     const id = ++nextId
@@ -519,6 +529,10 @@ test("Mermaid mutation render requests coalesce into one animation frame", () =>
   const restoreRender = replaceGlobal("__renderMermaidDiagrams", element => {
     renders.push(element)
     return Promise.resolve()
+  })
+  const restorePythonRender = replaceGlobal("__renderPythonBlocks", element => {
+    pythonRenders.push(element)
+    return Promise.resolve(false)
   })
   const element = { id: "rendered-work" }
   const controller = new MermaidDiagramsController()
@@ -532,12 +546,14 @@ test("Mermaid mutation render requests coalesce into one animation frame", () =>
     callbacks.delete(id)
     callback()
   } finally {
+    restorePythonRender()
     restoreRender()
     restoreCancel()
     restoreFrame()
   }
 
   assert.deepEqual(renders, [element])
+  assert.deepEqual(pythonRenders, [element])
   assert.equal(controller.renderFrame, null)
 })
 
@@ -824,7 +840,7 @@ test("visual key routing binds on document capture and ignores idle keys", (t) =
 const DocumentLinkPaletteController = await loadController("document_link_palette", {
   base: sharedControllerPath,
   overrides: {
-    "../lib/editor_controller_lookup.js": "const editorFor = element => element.currentEditor\n",
+    "../lib/editor_controller_lookup.js": "export const editorFor = element => element.currentEditor\n",
     "../lib/visual_assist.js": visualAssistSource
   }
 })
@@ -944,15 +960,11 @@ test("visual link routing binds on document capture and ignores idle keys", (t) 
 
 // --- Visual-mode metadata assist ---
 
-const metadataAssistSource = (await readFile(new URL("../../../../packages/editor-runtime/dist/lib/metadata_assist.js", import.meta.url), "utf8"))
-  .replace('from "@elef/client"', `from "${import.meta.resolve("@elef/client")}"`)
-  .replace('from "@elef/work-model"', `from "${import.meta.resolve("@elef/work-model")}"`)
-  .replace('from "@elef/work-model/style-vocab"', `from "${import.meta.resolve("@elef/work-model/style-vocab")}"`)
-  .replace(/^export\s*\{[^}]*\}\s*;?/m, "")
+const metadataAssistSource = source("packages/editor-runtime/src/lib/metadata_assist.ts")
 const MetadataAssistController = await loadController("metadata_assist", {
   base: sharedControllerPath,
   overrides: {
-    "../lib/editor_controller_lookup.js": "const editorFor = element => element.currentEditor\n",
+    "../lib/editor_controller_lookup.js": "export const editorFor = element => element.currentEditor\n",
     "../lib/metadata_assist.js": metadataAssistSource,
     "../lib/visual_assist.js": visualAssistSource
   }
@@ -1069,6 +1081,100 @@ test("visual metadata routing binds on document capture and ignores idle keys", 
 })
 
 // --- Visual-mode math shortcut palette ---
+
+test("math script triggers create a stop and Tab exits it in both modes", (t) => {
+  for (const mode of ["source", "visual"]) for (const trigger of ["__", "^^"]) {
+    const mounted = mountAssistPalette({ controllerClass: MathShortcutPaletteController, mode, value: `$x${trigger}$`, caret: 4 })
+    const globals = stubAssistGlobals(t)
+    globals.setDocument(mounted.document)
+    mounted.field.currentShorthand = { commitVisualEdit(editor, from, to, insert, caret) { editor.replaceRange(insert, from, to); editor.setSelectionRange(caret) } }
+    const event = shorthandKey("Tab")
+    mounted.controller.keydown(event)
+    assert.equal(event.defaultPrevented, true)
+    assert.equal(mounted.engine.value, `$x${trigger[0]}{}$`)
+    assert.equal(mounted.engine.selectionStart, 4)
+    mounted.engine.replaceRange("ij", 4, 4)
+    mounted.controller.adjustStops()
+    mounted.controller.keydown(shorthandKey("Tab"))
+    assert.equal(mounted.engine.selectionStart, 7)
+    assert.equal(mounted.engine.value, `$x${trigger[0]}{ij}$`)
+  }
+})
+
+test("math script shortcuts nest within an active stop", (t) => {
+  const mounted = mountAssistPalette({ controllerClass: MathShortcutPaletteController, mode: "source", value: "$x__$", caret: 4 })
+  mounted.field.currentShorthand = { commitVisualEdit(editor, from, to, insert, caret) { editor.replaceRange(insert, from, to); editor.setSelectionRange(caret) } }
+  mounted.controller.keydown(shorthandKey("Tab"))
+  mounted.engine.replaceRange("y^^", 4, 4)
+  mounted.controller.adjustStops()
+  mounted.controller.keydown(shorthandKey("Tab"))
+  assert.equal(mounted.engine.value, "$x_{y^{}}$")
+  mounted.engine.replaceRange("2", 7, 7)
+  mounted.controller.adjustStops()
+  mounted.controller.keydown(shorthandKey("Tab"))
+  assert.equal(mounted.engine.selectionStart, 9)
+  mounted.controller.keydown(shorthandKey("Tab"))
+  assert.equal(mounted.engine.selectionStart, 10)
+  assert.equal(mounted.engine.value, "$x_{y^{2}}$")
+})
+
+test("three nested script stops retain each closing brace", () => {
+  const mounted = mountAssistPalette({ controllerClass: MathShortcutPaletteController, mode: "source", value: "$x__$", caret: 4 })
+  mounted.field.currentShorthand = { commitVisualEdit(editor, from, to, insert, caret) { editor.replaceRange(insert, from, to); editor.setSelectionRange(caret) } }
+  mounted.controller.keydown(shorthandKey("Tab"))
+  for (const trigger of ["^^", "__"]) {
+    const caret = mounted.engine.selectionStart
+    mounted.engine.replaceRange(trigger, caret, caret)
+    mounted.controller.adjustStops()
+    mounted.controller.keydown(shorthandKey("Tab"))
+  }
+  const caret = mounted.engine.selectionStart
+  mounted.engine.replaceRange("z", caret, caret)
+  mounted.controller.adjustStops()
+  for (const expected of [10, 11, 12]) {
+    mounted.controller.keydown(shorthandKey("Tab"))
+    assert.equal(mounted.engine.selectionStart, expected)
+  }
+  assert.equal(mounted.engine.value, "$x_{^{_{z}}}$")
+})
+
+test("adjacent empty math shortcut stops move independently", () => {
+  const mounted = mountAssistPalette({ controllerClass: MathShortcutPaletteController, mode: "source", value: "$$", caret: 1 })
+  const first = { start: 1, end: 1 }
+  const second = { start: 1, end: 1 }
+  mounted.controller.stops = [first, second]
+  mounted.controller.activeStop = first
+  mounted.engine.replaceRange("x", 1, 1)
+  mounted.controller.adjustStops()
+  assert.deepEqual(second, { start: 2, end: 2 })
+})
+
+test("script expansion shifts later snippet stops", () => {
+  const mounted = mountAssistPalette({ controllerClass: MathShortcutPaletteController, mode: "source", value: "$\\frac{__}{}$", caret: 9 })
+  mounted.field.currentShorthand = { commitVisualEdit(editor, from, to, insert, caret) { editor.replaceRange(insert, from, to); editor.setSelectionRange(caret) } }
+  const parent = { start: 7, end: 9 }
+  const sibling = { start: 11, end: 11 }
+  mounted.controller.stops = [parent, sibling]
+  mounted.controller.activeStop = parent
+  mounted.controller.keydown(shorthandKey("Tab"))
+  assert.deepEqual(sibling, { start: 12, end: 12 })
+})
+
+test("visual script stops do not intercept Tab in another control", (t) => {
+  const mounted = mountAssistPalette({ controllerClass: MathShortcutPaletteController })
+  const globals = stubAssistGlobals(t)
+  globals.setDocument(mounted.document)
+  mounted.field.currentEditor = mounted.engine
+  mounted.controller.connect()
+  t.after(() => mounted.controller.disconnect())
+  mounted.controller.stops = [{ start: 1, end: 1 }]
+  const other = mounted.document.createElement("button")
+  mounted.form.append(other)
+  const event = shorthandKey("Tab", { target: other })
+  mounted.controller.visualKeydown(event)
+  assert.equal(event.defaultPrevented, false)
+  assert.equal(mounted.controller.stops.length, 1)
+})
 
 const MATH_SHORTCUTS = JSON.parse(await readFile(new URL("../../app/javascript/data/default_authoring_registry.json", import.meta.url), "utf8"))
 const ALPHA_SHORTCUT = (Array.isArray(MATH_SHORTCUTS) ? MATH_SHORTCUTS : MATH_SHORTCUTS.entries).find((entry) => entry.id === "default-alpha")
@@ -1211,11 +1317,11 @@ test("visual math placeholder stops walk the projection caret on Tab", (t) => {
 
 // --- Visual-mode mermaid assist ---
 
-const mermaidSyntaxSource = await readFile(new URL("../../../../packages/editor-runtime/dist/controllers/mermaid_syntax.js", import.meta.url), "utf8")
+const mermaidSyntaxSource = source("packages/editor-runtime/src/controllers/mermaid_syntax.ts")
 const MermaidAssistController = await loadController("mermaid_assist", {
   base: sharedControllerPath,
   overrides: {
-    "../lib/editor_controller_lookup.js": "const editorFor = element => element.currentEditor\n",
+    "../lib/editor_controller_lookup.js": "export const editorFor = element => element.currentEditor\n",
     "../lib/visual_assist.js": visualAssistSource,
     "./mermaid_syntax.js": mermaidSyntaxSource
   }
@@ -1377,10 +1483,10 @@ test("visual mermaid routing binds on document capture and ignores idle keys", (
 const MathShorthandController = await loadController("math_shorthand", {
   base: sharedControllerPath,
   overrides: {
-    "../lib/editor_controller_lookup.js": "const editorFor = element => element.currentEditor\n",
+    "../lib/editor_controller_lookup.js": "export const editorFor = element => element.currentEditor\n",
     "../lib/visual_assist.js": visualAssistSource,
-    "../lib/vim_escape.js": "const editorPopupOpen = () => false\n",
-    "@codemirror/language": "const syntaxTree = (state) => state.tree\n"
+    "../lib/vim_escape.js": "export const editorPopupOpen = () => false\n",
+    "@codemirror/language": "export const syntaxTree = (state) => state.tree\n"
   }
 })
 
@@ -1447,7 +1553,7 @@ test("source shorthand commit skips the projection pipeline", () => {
   const { calls: hostCalls, host } = stubHostDouble()
   const mounted = mountShorthand({ mode: "source", host })
 
-  const committed = mounted.controller.commit({ status: "valid", start: 5, end: 8, expansion: "\\mathbf{x}" }, " ")
+  const committed = mounted.controller.commit({ status: "valid", start: 5, end: 8, source: "x.b", expansion: "\\mathbf{x}" }, " ")
 
   assert.equal(committed, true)
   assert.equal(mounted.engine.value, "See $\\mathbf{x} $ done")

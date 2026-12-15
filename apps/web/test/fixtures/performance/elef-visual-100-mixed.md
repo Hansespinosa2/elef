@@ -47,7 +47,7 @@ Capacity planners model growth with a simple recurrence plus seasonal terms. The
 
 $$\int_{0}^{1} x^{47} \, dx = \frac{1}{47+1}$$
 
-![throughput diagram](images/perf-1.svg)
+![throughput diagram](images/perf-1.png)
 
 Read the [runbook for event pipelines](https://example.com/runbooks/deploy-automation) before the next window.
 
@@ -132,7 +132,7 @@ Operators watch three signals during rollout: error ratio, tail latency, and que
 
 $$\begin{pmatrix} 3 & 9 \\ 6 & 8 \end{pmatrix} \begin{pmatrix} x \\ y \end{pmatrix} = \begin{pmatrix} 6 \\ 8 \end{pmatrix}$$
 
-![latency chart](images/perf-2.svg)
+![latency chart](images/perf-2.png)
 
 ## S7: queue backpressure notes
 
@@ -222,7 +222,7 @@ The postmortem for incident 43 blamed neither people nor tooling. A config value
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![topology sketch](images/perf-3.svg)
+![topology sketch](images/perf-3.png)
 
 ## S11: search ranking notes
 
@@ -305,7 +305,7 @@ The postmortem for incident 5 blamed neither people nor tooling. A config value 
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![capacity plot](images/perf-4.svg)
+![capacity plot](images/perf-4.png)
 
 Read the [runbook for caching strategy](https://example.com/runbooks/event-pipelines) before the next window.
 
@@ -388,7 +388,7 @@ Capacity planners model growth with a simple recurrence plus seasonal terms. The
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![throughput diagram](images/perf-1.svg)
+![throughput diagram](images/perf-1.png)
 
 > Capacity planners model growth with a simple recurrence plus seasonal terms. The model predicted the holiday peak within 28 percent two quarters in a row, which earned it a permanent seat in planning reviews.
 
@@ -478,7 +478,7 @@ Operators watch three signals during rollout: error ratio, tail latency, and que
 
 $$\oint_{C} \mathbf{F} \cdot d\mathbf{r} = \iint_{S} (\nabla \times \mathbf{F}) \cdot d\mathbf{S}$$
 
-![latency chart](images/perf-2.svg)
+![latency chart](images/perf-2.png)
 
 ## S23: trace sampling notes
 
@@ -561,7 +561,7 @@ The queue backpressure working group met on day 5 to review the latest measureme
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![topology sketch](images/perf-3.svg)
+![topology sketch](images/perf-3.png)
 
 Read the [runbook for secret rotation](https://example.com/runbooks/index-design) before the next window.
 
@@ -646,7 +646,7 @@ The postmortem for incident 10 blamed neither people nor tooling. A config value
 
 $$\lim_{x \to 0} \frac{\sin(33x)}{x} = 33$$
 
-![capacity plot](images/perf-4.svg)
+![capacity plot](images/perf-4.png)
 
 ## S31: pagination contracts notes
 
@@ -736,7 +736,7 @@ The feature flags checklist fits on an index card: confirm the blast radius, ann
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![throughput diagram](images/perf-1.svg)
+![throughput diagram](images/perf-1.png)
 
 ## S35: pagination contracts notes
 
@@ -817,7 +817,7 @@ A short design note captured the request routing trade-offs in one page. Readers
 
 $$\sum_{k=1}^{12} k^{2} = \frac{12(12+1)(212+1)}{6}$$
 
-![latency chart](images/perf-2.svg)
+![latency chart](images/perf-2.png)
 
 > Documentation treats request routing as a living contract. Each section names its owner, its review date, and the exact command that reproduces the examples, so drift surfaces quickly.
 
@@ -902,7 +902,7 @@ Operators watch three signals during rollout: error ratio, tail latency, and que
 
 $$\int_{0}^{1} x^{37} \, dx = \frac{1}{37+1}$$
 
-![topology sketch](images/perf-3.svg)
+![topology sketch](images/perf-3.png)
 
 ## S43: rate limiting notes
 
@@ -992,7 +992,7 @@ Capacity planners model growth with a simple recurrence plus seasonal terms. The
 
 $$\lim_{x \to 0} \frac{\sin(2x)}{x} = 2$$
 
-![capacity plot](images/perf-4.svg)
+![capacity plot](images/perf-4.png)
 
 ## S47: queue backpressure notes
 
@@ -1075,7 +1075,7 @@ The cache invalidation working group met on day 18 to review the latest measurem
 
 $$\int_{0}^{1} x^{18} \, dx = \frac{1}{18+1}$$
 
-![throughput diagram](images/perf-1.svg)
+![throughput diagram](images/perf-1.png)
 
 Read the [runbook for webhook retries](https://example.com/runbooks/idempotency-keys) before the next window.
 
@@ -1160,7 +1160,7 @@ Engineers new to event pipelines start with the guided tour. It builds a minimal
 
 $$\sum_{k=1}^{3} k^{2} = \frac{3(3+1)(23+1)}{6}$$
 
-![latency chart](images/perf-2.svg)
+![latency chart](images/perf-2.png)
 
 ## S55: failure budgets notes
 
@@ -1248,7 +1248,7 @@ Documentation treats feature flags as a living contract. Each section names its 
 
 $$\sum_{k=1}^{29} k^{2} = \frac{29(29+1)(229+1)}{6}$$
 
-![topology sketch](images/perf-3.svg)
+![topology sketch](images/perf-3.png)
 
 > The postmortem for incident 29 blamed neither people nor tooling. A config value drifted during a routine push, and the canary window was too short to catch the regression before it reached half the fleet.
 
@@ -1331,7 +1331,7 @@ Engineers new to connection pooling start with the guided tour. It builds a mini
 
 $$\oint_{C} \mathbf{F} \cdot d\mathbf{r} = \iint_{S} (\nabla \times \mathbf{F}) \cdot d\mathbf{S}$$
 
-![capacity plot](images/perf-4.svg)
+![capacity plot](images/perf-4.png)
 
 Read the [runbook for request routing](https://example.com/runbooks/audit-trails) before the next window.
 
@@ -1416,7 +1416,7 @@ The postmortem for incident 4 blamed neither people nor tooling. A config value 
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![throughput diagram](images/perf-1.svg)
+![throughput diagram](images/perf-1.png)
 
 ## S67: feature flags notes
 
@@ -1506,7 +1506,7 @@ Documentation treats deploy automation as a living contract. Each section names 
 
 $$\begin{pmatrix} 2 & 5 \\ 1 & 6 \end{pmatrix} \begin{pmatrix} x \\ y \end{pmatrix} = \begin{pmatrix} 1 \\ 2 \end{pmatrix}$$
 
-![latency chart](images/perf-2.svg)
+![latency chart](images/perf-2.png)
 
 ## S71: rate limiting notes
 
@@ -1589,7 +1589,7 @@ Capacity planners model growth with a simple recurrence plus seasonal terms. The
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![topology sketch](images/perf-3.svg)
+![topology sketch](images/perf-3.png)
 
 Read the [runbook for index design](https://example.com/runbooks/data-retention) before the next window.
 
@@ -1672,7 +1672,7 @@ Engineers new to failure budgets start with the guided tour. It builds a minimal
 
 $$\begin{pmatrix} 7 & 9 \\ 8 & 3 \end{pmatrix} \begin{pmatrix} x \\ y \end{pmatrix} = \begin{pmatrix} 4 \\ 4 \end{pmatrix}$$
 
-![capacity plot](images/perf-4.svg)
+![capacity plot](images/perf-4.png)
 
 > Engineers new to failure budgets start with the guided tour. It builds a minimal pipeline, breaks it deliberately, then shows how dashboards, traces, and logs converge on the same root cause.
 
@@ -1762,7 +1762,7 @@ Engineers new to cache invalidation start with the guided tour. It builds a mini
 
 $$\int_{0}^{1} x^{13} \, dx = \frac{1}{13+1}$$
 
-![throughput diagram](images/perf-1.svg)
+![throughput diagram](images/perf-1.png)
 
 ## S83: queue backpressure notes
 
@@ -1845,7 +1845,7 @@ The postmortem for incident 7 blamed neither people nor tooling. A config value 
 
 $$\oint_{C} \mathbf{F} \cdot d\mathbf{r} = \iint_{S} (\nabla \times \mathbf{F}) \cdot d\mathbf{S}$$
 
-![latency chart](images/perf-2.svg)
+![latency chart](images/perf-2.png)
 
 Read the [runbook for deploy automation](https://example.com/runbooks/deploy-automation) before the next window.
 
@@ -1930,7 +1930,7 @@ The data retention working group met on day 27 to review the latest measurements
 
 $$\lim_{x \to 0} \frac{\sin(14x)}{x} = 14$$
 
-![topology sketch](images/perf-3.svg)
+![topology sketch](images/perf-3.png)
 
 ## S91: audit trails notes
 
@@ -2020,7 +2020,7 @@ The request routing checklist fits on an index card: confirm the blast radius, a
 
 $$\nabla \cdot \mathbf{F} = \frac{\partial F_{x}}{\partial x} + \frac{\partial F_{y}}{\partial y}$$
 
-![capacity plot](images/perf-4.svg)
+![capacity plot](images/perf-4.png)
 
 ## S95: cache invalidation notes
 
@@ -2101,7 +2101,7 @@ Capacity planners model growth with a simple recurrence plus seasonal terms. The
 
 $$\sum_{k=1}^{39} k^{2} = \frac{39(39+1)(239+1)}{6}$$
 
-![throughput diagram](images/perf-1.svg)
+![throughput diagram](images/perf-1.png)
 
 > Operators watch three signals during rollout: error ratio, tail latency, and queue depth. When any two cross their thresholds for more than 39 minutes, the deploy pauses automatically and pages the owning team with a snapshot.
 
@@ -2186,7 +2186,7 @@ Capacity planners model growth with a simple recurrence plus seasonal terms. The
 
 $$\begin{pmatrix} 7 & 8 \\ 3 & 3 \end{pmatrix} \begin{pmatrix} x \\ y \end{pmatrix} = \begin{pmatrix} 8 \\ 3 \end{pmatrix}$$
 
-![latency chart](images/perf-2.svg)
+![latency chart](images/perf-2.png)
 
 ## S103: pagination contracts notes
 

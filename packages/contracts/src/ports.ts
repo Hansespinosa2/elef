@@ -22,6 +22,9 @@ export interface LibraryPort {
 
 export interface WorksPort {
   getWork(workId: WorkId): Promise<WorkSnapshot>;
+  // Bounded source for library cards. Hosts may omit this in test adapters;
+  // the UI then marks the preview unavailable instead of fetching a snapshot.
+  getWorkPreview?(workId: WorkId, libraryGeneration?: number): Promise<{ text: string }>;
   saveWork(
     workId: WorkId,
     text: string,
@@ -56,7 +59,7 @@ export interface SearchPort {
 
 export interface TransferPort {
   importElef(bytes: Uint8Array, workspaceId: WorkspaceId): Promise<WorkSummary[]>;
-  exportElef(workIds: WorkId[]): Promise<Uint8Array>;
+  exportElef(workId: WorkId): Promise<Uint8Array>;
 }
 
 export type { WorkSession, WorkSnapshot, WorkSummary };

@@ -8,7 +8,11 @@ class PresentationsController < ApplicationController
 
   def index
     @filter = "presentations"
-    @works = Presentation.includes(:presentation_detail).recent_first
+    @works = Presentation
+      .select(:id, :workspace_id, :title, :kind, :created_at, :updated_at, :published_release_id,
+        :latest_checkpoint_id, :derived_metadata_version, :presentation_card_preview)
+      .includes(:workspace, :published_release, lineage_edge: :parent_presentation)
+      .recent_first
     @lineage_presentations = @works.select(&:presentation?)
     @card_notes = @works.filter_map do |work|
       note = work.library_card_note
@@ -33,7 +37,7 @@ class PresentationsController < ApplicationController
 
   def start
     presentation = Presentation.create!(source: Presentation.available_default_source)
-    redirect_to edit_presentation_path(presentation), notice: "New presentation started."
+    redirect_to edit_presentation_path(presentation)
   end
 
   def create
@@ -67,7 +71,7 @@ class PresentationsController < ApplicationController
 
   def rename
     if @presentation.update(title: params.require(:presentation).permit(:title)[:title])
-      redirect_to(params[:library_view] == "all" ? root_path : presentations_path, notice: "Presentation renamed.")
+      redirect_to(params[:library_view] == "all" ? root_path : presentations_path)
     else
       redirect_to(params[:library_view] == "all" ? root_path : presentations_path, alert: @presentation.errors.full_messages.to_sentence)
     end
@@ -75,7 +79,7 @@ class PresentationsController < ApplicationController
 
   def destroy
     @presentation.destroy!
-    redirect_to presentations_path, notice: "Presentation deleted."
+    redirect_to presentations_path
   end
 
   def fork
@@ -173,11 +177,13 @@ class PresentationsController < ApplicationController
     return head :not_found unless blob
 
     response.headers["Cache-Control"] = "private, no-store"
-    send_data blob.download, type: blob.content_type, disposition: :inline, filename: blob.filename.to_s
+    send_work_media_blob(blob)
   end
 
   def upload_asset
-    upload_work_asset(@presentation, allow_video: true)
+    upload_work_asset(@presentation, allow_video: true) do |presentation|
+      presentation.sync_storage_folder
+    end
   end
 
   def media_asset

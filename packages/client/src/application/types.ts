@@ -89,6 +89,10 @@ export interface ElefMountOptions {
   readonly updater?: UpdaterSeam;
   readonly authoring?: AuthoringSeam;
   readonly palette?: LibraryPaletteSeam;
+  // Hosts that show the library beside an open editor own the shared Cmd/Ctrl+B
+  // chord for toggling that sidebar. The client reads this live state before
+  // deciding whether the chord collapses its own library rail.
+  readonly isEditorSidebarVisible?: () => boolean;
   // Optional host contribution for the shared workspace-defaults page. The
   // vim preferences persist per device on every host; hosts that embed an
   // editor beside the settings UI (desktop) pass a bridge so changes

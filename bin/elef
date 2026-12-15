@@ -1,0 +1,17 @@
+#!/usr/bin/env node
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const selfPath = realpathSync(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(path.dirname(selfPath), "..");
+const bundlePath = path.join(repoRoot, "apps", "cli", "dist", "elef.mjs");
+
+if (!existsSync(bundlePath)) {
+  process.stderr.write(
+    "error [CLI_NOT_BUILT]: Elef CLI bundle has not been built yet. Run: npm run build --prefix apps/cli\n"
+  );
+  process.exit(2);
+}
+
+await import(pathToFileURL(bundlePath).href);

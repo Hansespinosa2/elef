@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { DocumentEditor } from "@elef/client"
-import { buildEditorMap } from "@elef/work-model"
+import { buildEditorMap } from "@elef/renderer"
 
 test("document block kind classification follows the source grammar", () => {
   const editor = new DocumentEditor({})
@@ -100,7 +100,10 @@ test("presentation source edits shift nested slide ranges and leave directives a
 test("structured continuation appends the list marker through the editor seam", () => {
   const calls = []
   const editor = new DocumentEditor({})
-  Object.defineProperty(editor, "editorController", { value: { replaceRange: (text, from, to) => calls.push({ text, from, to }) } })
+  // value is a required DocumentEditorSeam member; the pending scope reads
+  // the post-edit length from it.
+  const source = "# T\n\n- one"
+  Object.defineProperty(editor, "editorController", { value: { get value() { return source }, replaceRange: (text, from, to) => calls.push({ text, from, to }) } })
   const blockElement = { dataset: { editorBlockId: "b1" }, blur() {} }
   const region = { content_range: { start: 10, end: 20 } }
 
@@ -108,13 +111,14 @@ test("structured continuation appends the list marker through the editor seam", 
 
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0], { text: "- one\n- ", from: 10, to: 20 })
-  assert.deepEqual(editor.pendingCaret, { sourceOffset: 10 + "- one\n- ".length, location: "list_item_end" })
+  assert.deepEqual(editor.pendingCaret, { sourceOffset: 10 + "- one\n- ".length, location: "list_item_end", sourceLength: source.length - (20 - 10) + "- one\n- ".length })
 })
 
 test("empty list markers collapse back to the previous lines", () => {
   const calls = []
   const editor = new DocumentEditor({})
-  Object.defineProperty(editor, "editorController", { value: { replaceRange: (text, from, to) => calls.push({ text, from, to }) } })
+  const source = "# T\n\n- one\n- "
+  Object.defineProperty(editor, "editorController", { value: { get value() { return source }, replaceRange: (text, from, to) => calls.push({ text, from, to }) } })
   const blockElement = { dataset: { editorBlockId: "b1" }, blur() {} }
   const region = { content_range: { start: 10, end: 22 } }
 
@@ -292,7 +296,7 @@ test("typing commits a precise source transaction without pending", (t) => {
 test("a precise commit suppresses only the following input event", (t) => {
   const { editor, engine, block, replaced } = stubSelectionBridge(t)
   engine.value = `${"x".repeat(9)}First${"x".repeat(6)}`
-  editor.map.slides = [{ blocks: [{ id: "b1" }] }]
+  editor.setMap({ ...editor.map, slides: [{ blocks: [{ id: "b1" }] }] })
   editor.canEditBlock = () => true
   editor.scheduleProjectionFlush = () => {}
 
@@ -501,8 +505,10 @@ test("shortcuts run through the shared keymap with engine after-care", (t) => {
   assert.equal(editor.routeKeymapKey(event, block), true)
   assert.deepEqual(keymapCalls, ["z"])
   assert.equal(event.defaultPrevented, true)
-  assert.deepEqual(restored, [[7, "b1"]])
-  assert.deepEqual(editor.pendingCaretRestore, { sourceOffset: 7, preferredBlockId: "b1" })
+  // Head 7 sits outside b1's stubbed region (9-14): the restore must not
+  // stay pinned to the originating block.
+  assert.deepEqual(restored, [[7, null]])
+  assert.deepEqual(editor.pendingCaretRestore, { sourceOffset: 7, preferredBlockId: null })
   assert.deepEqual(inputEvents, ["input"])
   assert.equal(engine.value, "undone")
 })

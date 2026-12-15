@@ -2,14 +2,15 @@
 import { createDocumentState } from "./document_state.js"
 import { Compartment, EditorState } from "@codemirror/state"
 import type { ChangeSet, Extension } from "@codemirror/state"
-import { EditorView, lineNumbers, panels, runScopeHandlers } from "@codemirror/view"
+import { EditorView, panels, runScopeHandlers } from "@codemirror/view"
 import type { ViewUpdate } from "@codemirror/view"
 import { foldEffect, foldedRanges, unfoldEffect } from "@codemirror/language"
 import { basicSetup } from "codemirror"
 import { markdown } from "@codemirror/lang-markdown"
 import { tags } from "@lezer/highlight"
 import { Vim, getCM, vim } from "@replit/codemirror-vim"
-import { livePreviewField, livePreviewMode } from "./live_preview.js"
+import { livePreviewField, livePreviewMode, livePreviewViewExtension } from "./live_preview.js"
+import { elefMath, elefSourceHighlighting } from "./source_highlighting.js"
 import {
   ENABLED_STORAGE_KEY,
   ESCAPE_KEY_STORAGE_KEY,
@@ -26,6 +27,7 @@ import {
   writeMetadataVisible,
   writeValue
 } from "@elef/client/vim-preferences"
+import type { LineNumberMode } from "@elef/client/vim-preferences"
 
 interface EditorSession {
   disposed?: boolean;
@@ -37,6 +39,23 @@ interface MediaInsertRange {
   to: number;
 }
 
+export interface ProjectionControllerHandle {
+  flushPendingProjectionEdits?(): void;
+  captureCaret?(): { blockId: string; sourceOffset: number } | null;
+  restoreCaret(sourceOffset: number, preferredBlockId?: string | null): boolean;
+  restoreSelection?(anchor: number, head: number, preferredBlockId: string | null): boolean;
+  restoreSelections?(): void;
+  applyVisualAssistInsert?(edit: {
+    from: number;
+    to: number;
+    insert: string;
+    caret: number;
+    selectionBefore?: number;
+    replaced?: string;
+  }): boolean;
+  syncActiveMathAfterCaretMove?(): void;
+}
+
 interface PendingMediaRange extends MediaInsertRange {
   collapsed: boolean;
 }
@@ -46,7 +65,8 @@ interface SourceChange extends MediaInsertRange {
 }
 import { snippetStopsField } from "./snippet_stops.js"
 import { editorTabKeymap } from "./tab_keymap.js"
-import { formatLineNumber } from "./line_numbers.js"
+import { markdownSelectionWrapping } from "./markdown_wrap.js"
+import { editorLineNumbers } from "./line_numbers.js"
 import {
   caretAfterInsert,
   clampSelection,
@@ -94,26 +114,106 @@ const theme = EditorView.theme({
   ".cm-content": {
     caretColor: "#9fc5a9",
     minHeight: "24rem",
-    padding: "0.75rem"
+    padding: "0.75rem 0"
   },
+  // CodeMirror positions multiline selection edges using line padding, not
+  // content padding. Keep the text inset on the lines so the edges coincide.
+  ".cm-line": { padding: "0 0.75rem" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "#9fc5a9" },
   ".cm-fat-cursor": { backgroundColor: "#9fc5a9", minWidth: "1ch" },
   ".cm-selectionBackground, ::selection": { backgroundColor: "#304047" },
   ".cm-focused": { outline: "none" },
   ".cm-gutters": { backgroundColor: "#11161a", borderRight: "1px solid #304047" },
   ".cm-activeLine": { backgroundColor: "rgba(255, 255, 255, 0.035)" },
-  ".cm-activeLineGutter": { backgroundColor: "#182126" }
+  ".cm-activeLineGutter": { backgroundColor: "#182126" },
+  ".cm-source-code-mark, .cm-source-code-mark span": { color: "#6b7872" },
+  ".cm-source-code-info, .cm-source-code-info span": { color: "#d7c28e", fontWeight: "600" },
+  ".cm-source-code-text, .cm-source-code-text span": { color: "#aab7b1" },
+  ".cm-source-code-line": { backgroundColor: "rgba(255, 255, 255, 0.02)" },
+  ".cm-source-math-mark, .cm-source-math-mark span": { color: "#6b7872" },
+  ".cm-source-math-content, .cm-source-math-content span": { color: "#9fc5a9", fontStyle: "italic" }
 }, { dark: true })
 
 export const EDITOR_TARGETS = ["surface", "input", "mode", "command", "vimToggle", "escapeKey", "editingMode", "visualButton", "sourceButton", "lineNumbers", "modeAwareCursor", "metadataToggle"] as const
 
 export class EditorEngine {
-  // The legacy authoring seam uses dynamically named target/event fields.
-  // Keep that seam during the ownership move; no host framework owns state.
-  [key: string]: any;
   declare view: EditorView;
   declare surfaceTarget: HTMLElement;
   declare inputTarget: HTMLTextAreaElement;
+  declare modeTarget: HTMLElement;
+  declare commandTarget: HTMLElement;
+  declare vimToggleTarget: HTMLInputElement;
+  declare escapeKeyTarget: HTMLInputElement;
+  declare editingModeTarget: HTMLElement;
+  declare visualButtonTarget: HTMLButtonElement;
+  declare sourceButtonTarget: HTMLButtonElement;
+  declare lineNumbersTarget: HTMLSelectElement;
+  declare modeAwareCursorTarget: HTMLInputElement;
+  declare metadataToggleTarget: HTMLButtonElement;
+  declare hasSurfaceTarget: boolean;
+  declare hasInputTarget: boolean;
+  declare hasModeTarget: boolean;
+  declare hasCommandTarget: boolean;
+  declare hasVimToggleTarget: boolean;
+  declare hasEscapeKeyTarget: boolean;
+  declare hasEditingModeTarget: boolean;
+  declare hasVisualButtonTarget: boolean;
+  declare hasSourceButtonTarget: boolean;
+  declare hasLineNumbersTarget: boolean;
+  declare hasModeAwareCursorTarget: boolean;
+  declare hasMetadataToggleTarget: boolean;
+  declare editorController: EditorEngine | null;
+  declare editorReady: boolean;
+  declare destroyed: boolean;
+  declare pendingMediaRanges: Map<number, PendingMediaRange>;
+  declare nextMediaRangeId: number;
+  declare vimEnabled: boolean;
+  declare escapeKey: string;
+  declare lineNumberMode: LineNumberMode;
+  declare modeAwareCursor: boolean;
+  declare metadataVisible: boolean | undefined;
+  declare initialSource: string;
+  declare lineSeparator: string;
+  declare panelCompartment: Compartment;
+  declare visualPanels: HTMLDivElement;
+  declare vimCompartment: Compartment;
+  declare lineNumbersCompartment: Compartment;
+  declare updateVisualSurfaceGeometry: () => void;
+  declare resizeObserver: ResizeObserver | null;
+  declare toolbar: HTMLElement | null;
+  declare handleExternalInput: () => void;
+  declare handleExternalChange: () => void;
+  declare handleProxyClick: () => void;
+  declare handleSurfaceClick: (event: MouseEvent) => void;
+  declare documentExtensions: Extension[];
+  declare handleFocusIn: () => void;
+  declare changedSinceFocusOut: boolean;
+  declare handleFocusOut: () => void;
+  declare handleVimKeydown: () => void;
+  declare handleEscapeTabFocus: (event: KeyboardEvent) => void;
+  declare handleProxyKeydown: (event: KeyboardEvent) => void;
+  declare form: HTMLFormElement | null;
+  declare handleSubmit: () => void;
+  declare handleFormData: (event: FormDataEvent) => void;
+  declare frontmatterAutoRevealed: boolean;
+  declare editingMode: string;
+  declare projectionNavigationOccurred: boolean;
+  declare pendingProjectionInteraction: {
+    doc: EditorState["doc"];
+    anchorNode: Node | null | undefined;
+    anchorOffset: number | undefined;
+    focusNode: Node | null | undefined;
+    focusOffset: number | undefined;
+  } | null;
+  declare handleProjectionNavigation: (event: Event) => void;
+  declare suppressSourceEditScroll: boolean;
+  declare livePreviewError: string | null;
+  declare session: EditorSession | null;
+  declare frontmatterRange: { from: number; to: number } | null;
+  declare vim: ReturnType<typeof getCM> | null;
+  declare handleVimModeChange: () => void;
+  declare handleVimCommandDone: () => void;
+  declare syncingInput: boolean;
 
   constructor(readonly element: HTMLElement) {
     for (const name of EDITOR_TARGETS) {
@@ -165,11 +265,14 @@ export class EditorEngine {
     this.documentExtensions = [
       this.panelCompartment.of(panels()),
       this.vimCompartment.of(this.vimEnabled ? vim() : []),
-      this.lineNumbersCompartment.of(this.createLineNumbersExtension()),
+      this.lineNumbersCompartment.of(editorLineNumbers(this.lineNumberMode)),
       ...basicSetup.slice(1),
+      markdownSelectionWrapping,
       editorTabKeymap,
-      markdown({ extensions: elefMetadata }),
+      markdown({ extensions: [elefMetadata, elefMath] }),
+      elefSourceHighlighting,
       livePreviewField,
+      livePreviewViewExtension,
       snippetStopsField,
       theme,
       EditorView.updateListener.of((update: ViewUpdate) => this.handleUpdate(update))
@@ -243,7 +346,6 @@ export class EditorEngine {
     this.destroyed = true
     this.session = null
     this.pendingMediaRanges?.clear()
-    if (this.lineNumberFrame) cancelAnimationFrame(this.lineNumberFrame)
     this.form?.removeEventListener("submit", this.handleSubmit)
     this.stopObservingProjectionNavigation()
     this.resizeObserver?.disconnect()
@@ -388,7 +490,7 @@ export class EditorEngine {
     this.view?.dispatch({ effects: livePreviewMode.of(this.editingMode === "visual") })
     this.element.dataset.editorEditingMode = this.editingMode
     this.form?.setAttribute("data-editor-mode", this.editingMode)
-    const modeInput = this.form?.querySelector('[name="editor_mode"]')
+    const modeInput = this.form?.querySelector<HTMLInputElement>('[name="editor_mode"]')
     if (modeInput) modeInput.value = this.editingMode
     if (this.hasEditingModeTarget) this.editingModeTarget.textContent = this.editingMode === "visual" ? "Visual" : "Source"
     if (this.hasVisualButtonTarget) this.visualButtonTarget.setAttribute("aria-pressed", String(this.editingMode === "visual"))
@@ -424,7 +526,7 @@ export class EditorEngine {
     }
   }
 
-  projectionController(): any {
+  projectionController(): ProjectionControllerHandle | null {
     return this.form?.presentationEditorController || this.form?.visualEditorController || null
   }
 
@@ -470,7 +572,7 @@ export class EditorEngine {
     if (this.projectionNavigationOccurred) return
     const selection = window.getSelection()
     const before = {
-      source: this.value,
+      doc: this.view.state.doc,
       anchorNode: selection?.anchorNode,
       anchorOffset: selection?.anchorOffset,
       focusNode: selection?.focusNode,
@@ -488,7 +590,7 @@ export class EditorEngine {
     if (!before) return
     this.pendingProjectionInteraction = null
     const selection = window.getSelection()
-    if (before.source !== this.value || before.anchorNode !== selection?.anchorNode ||
+    if (before.doc !== this.view.state.doc || before.anchorNode !== selection?.anchorNode ||
       before.anchorOffset !== selection?.anchorOffset || before.focusNode !== selection?.focusNode ||
       before.focusOffset !== selection?.focusOffset) {
       this.projectionNavigationOccurred = true
@@ -498,14 +600,27 @@ export class EditorEngine {
   syncVisualSurfaceGeometry(): void {
     if (!this.toolbar) return
 
+    // Measure both boxes before touching styles. ResizeObserver can report
+    // the same geometry after our own CSS-variable writes; skip that no-op
+    // to avoid a needless style/layout cycle.
     const toolbarHeight = this.toolbar.getBoundingClientRect().height
     const surfaceHeight = Math.max(0, this.element.getBoundingClientRect().height - toolbarHeight)
-    this.element.style.setProperty("--editor-toolbar-height", `${toolbarHeight}px`)
-    this.element.style.setProperty("--editor-surface-height", `${surfaceHeight}px`)
+    const toolbarValue = `${toolbarHeight}px`
+    const surfaceValue = `${surfaceHeight}px`
+    if (this.element.style.getPropertyValue("--editor-toolbar-height") !== toolbarValue) {
+      this.element.style.setProperty("--editor-toolbar-height", toolbarValue)
+    }
+    if (this.element.style.getPropertyValue("--editor-surface-height") !== surfaceValue) {
+      this.element.style.setProperty("--editor-surface-height", surfaceValue)
+    }
   }
 
   get value() {
     return this.view.state.doc.sliceString(0, this.view.state.doc.length, "\n")
+  }
+
+  readRange(from: number, to: number): string {
+    return this.view.state.doc.sliceString(from, to, "\n")
   }
 
   get sourceValue() {
@@ -629,7 +744,12 @@ export class EditorEngine {
     if (!change) return
 
     const frontmatterWasFolded = this.frontmatterIsFolded()
-    this.view.dispatch({ changes: change })
+    this.suppressSourceEditScroll = true
+    try {
+      this.view.dispatch({ changes: change })
+    } finally {
+      this.suppressSourceEditScroll = false
+    }
 
     if (frontmatterWasFolded && this.frontmatterRange && !this.frontmatterIsFolded()) {
       this.view.dispatch({ effects: foldEffect.of(this.frontmatterRange) })
@@ -739,9 +859,18 @@ export class EditorEngine {
       this.refreshFrontmatterRange()
       this.syncFrontmatterVisibility()
       this.dispatchFieldEvent("input")
+      if (this.editingMode === "source" && !this.suppressSourceEditScroll) {
+        const head = update.state.selection.main.head
+        const offset = this.lineSeparator === "\n"
+          ? head
+          : update.state.doc.sliceString(0, head, "\n").length
+        this.element.dispatchEvent(new CustomEvent("elef:source-edit", {
+          bubbles: true,
+          detail: { offset }
+        }))
+      }
     }
     if (update.selectionSet || update.docChanged) this.updateMode()
-    if (update.selectionSet || update.docChanged || update.viewportChanged) this.scheduleLineNumberUpdate()
     this.syncMetadataToggle()
   }
 
@@ -838,8 +967,8 @@ export class EditorEngine {
   }
 
   setExternalValue(value: string): void {
-    this.inputTarget.value = value
-    this.handleExternalInputEvent()
+    this.replaceServerSource(value)
+    this.syncInput()
   }
 
   syncInput(): void {
@@ -1018,11 +1147,12 @@ export class EditorEngine {
   }
 
   frontmatterIsFolded(): boolean {
-    if (!this.frontmatterRange) return false
+    const frontmatterRange = this.frontmatterRange
+    if (!frontmatterRange) return false
 
     let folded = false
-    foldedRanges(this.view.state).between(this.frontmatterRange.from, this.frontmatterRange.to, (from, to) => {
-      if (from === this.frontmatterRange.from && to === this.frontmatterRange.to) folded = true
+    foldedRanges(this.view.state).between(frontmatterRange.from, frontmatterRange.to, (from, to) => {
+      if (from === frontmatterRange.from && to === frontmatterRange.to) folded = true
     })
     return folded
   }
@@ -1038,42 +1168,8 @@ export class EditorEngine {
 
   applyLineNumbers(): void {
     this.surfaceTarget.dataset.lineNumbers = this.lineNumberMode
-    const gutter = this.view.dom.querySelector(".cm-lineNumbers")
-    if (gutter instanceof HTMLElement) gutter.style.display = this.lineNumberMode === "off" ? "none" : ""
-    this.scheduleLineNumberUpdate()
-  }
-
-  createLineNumbersExtension(): Extension {
-    return lineNumbers({
-      formatNumber: (number, state) => formatLineNumber(number, state, this.lineNumberMode)
-    })
-  }
-
-  scheduleLineNumberUpdate(): void {
-    if (this.destroyed || this.lineNumberMode === "off" || this.lineNumberFrame) return
-
-    this.lineNumberFrame = requestAnimationFrame(() => {
-      this.lineNumberFrame = null
-      if (this.destroyed || this.lineNumberMode === "off") return
-
-      const gutter = this.view.dom.querySelector(".cm-lineNumbers")
-      if (!gutter) return
-
-      // Sync gutter text directly instead of reconfiguring the compartment:
-      // a per-selection extension rebuild does not reliably re-render on
-      // WebKit (desktop e2e vim-relative-line-numbers reads stale values),
-      // while this DOM sync is green there and everywhere else. Numbers
-      // still come from the shared formatLineNumber helper, so the
-      // compartment's initial render and this refresh cannot disagree.
-      const contentLeft = this.view.contentDOM.getBoundingClientRect().left + 1
-      gutter.querySelectorAll(".cm-gutterElement").forEach((element) => {
-        if (!(element instanceof HTMLElement) || element.style.visibility === "hidden") return
-        const rect = element.getBoundingClientRect()
-        const position = this.view.posAtCoords({ x: contentLeft, y: rect.top + rect.height / 2 })
-        if (position === null) return
-        const line = this.view.state.doc.lineAt(position).number
-        element.textContent = formatLineNumber(line, this.view.state, this.lineNumberMode)
-      })
+    this.view.dispatch({
+      effects: this.lineNumbersCompartment.reconfigure(editorLineNumbers(this.lineNumberMode))
     })
   }
 

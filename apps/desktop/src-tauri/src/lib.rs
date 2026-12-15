@@ -1,12 +1,18 @@
 mod archives;
 mod assets;
+mod atomic_export;
+mod binary_transfer;
 mod diagnostics;
 mod dialogs;
-mod error;
+pub mod error;
 mod exports;
 mod library;
 mod menus;
-mod printing;
+pub mod printing;
+#[cfg(target_os = "macos")]
+pub mod printing_macos;
+mod protocol_path;
+mod python_runtime;
 mod remote_images;
 mod single_instance;
 mod state;
@@ -22,7 +28,8 @@ use crate::archives::{
     resolve_import_conflict,
 };
 use crate::assets::{
-    asset_protocol_response, list_media, read_pptx_asset, remove_media, upload_asset,
+    asset_protocol_response, find_asset_owner, list_media, read_pptx_asset, remove_media,
+    upload_asset,
 };
 #[cfg(feature = "webdriver")]
 use crate::diagnostics::export_diagnostics_fixture;
@@ -30,10 +37,11 @@ use crate::diagnostics::{export_diagnostics, record_bootstrap_failure, record_pr
 use crate::exports::save_pptx_bytes;
 use crate::library::{
     choose_library_root, get_library_status, read_authoring_registries, read_library_config,
-    restore_library_root, write_authoring_registry, write_library_config,
+    write_authoring_registry, write_library_config,
 };
 use crate::menus::build_menu;
 use crate::printing::print_work;
+use crate::python_runtime::python_protocol_response;
 use crate::remote_images::fetch_remote_image;
 use crate::state::DesktopState;
 use crate::updates::confirm_app_ready;
@@ -45,10 +53,10 @@ use crate::updates::install_update;
 #[cfg(feature = "desktop-dev")]
 use crate::work_folders::document_graph;
 use crate::work_folders::{
-    confirm_discard_unsaved_changes, create_work_folder, delete_work_folder, list_snapshots,
-    list_work_folders, merge_external_change, open_work_folder, poll_file_events,
-    read_source_snapshot, read_work_folder_preview, rename_work_folder, restore_snapshot,
-    save_source, take_snapshot,
+    cancel_search_source_stream, confirm_discard_unsaved_changes, create_work_folder,
+    delete_work_folder, list_snapshots, list_work_folders, merge_external_change, open_work_folder,
+    poll_file_events, read_source_snapshot, read_work_folder_preview, rename_work_folder,
+    restore_snapshot, save_source, search_library, stream_search_source, take_snapshot,
 };
 
 macro_rules! app_commands {
@@ -61,6 +69,9 @@ macro_rules! app_commands {
             read_authoring_registries,
             write_authoring_registry,
             list_work_folders,
+            search_library,
+            stream_search_source,
+            cancel_search_source_stream,
             create_work_folder,
             open_work_folder,
             read_work_folder_preview,
@@ -75,6 +86,7 @@ macro_rules! app_commands {
             merge_external_change,
             upload_asset,
             list_media,
+            find_asset_owner,
             remove_media,
             import_elef_bytes,
             export_elef,
@@ -97,6 +109,10 @@ macro_rules! app_commands {
 }
 
 pub fn run(context: tauri::Context<tauri::Wry>) {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .try_init();
+
     // Updater and restart plugins exist only where the updater boundary
     // allows installs: macOS, or the Dev WebDriver harness. Linux Stable
     // keeps no updater plugin, no install command, and no updater
@@ -185,7 +201,16 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
 
     let app = builder
         .register_asynchronous_uri_scheme_protocol("elefasset", |context, request, responder| {
-            responder.respond(asset_protocol_response(context.app_handle(), &request));
+            let app_handle = context.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(asset_protocol_response(&app_handle, &request));
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("elefpython", |context, request, responder| {
+            let app_handle = context.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(python_protocol_response(&app_handle, &request).await);
+            });
         })
         .manage(DesktopState::default())
         .setup(|app| {
@@ -198,22 +223,15 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
                     .unwrap_or_default()
                     .to_string_lossy(),
             );
-            #[cfg(feature = "webdriver")]
-            if let Some(root) = std::env::var_os("ELEF_E2E_LIBRARY_ROOT") {
-                app.state::<DesktopState>()
-                    .use_library(PathBuf::from(root))
-                    .expect("the dedicated E2E library must open");
-            } else {
-                restore_library_root(app.handle(), &app.state::<DesktopState>());
-            }
-            #[cfg(not(feature = "webdriver"))]
-            restore_library_root(app.handle(), &app.state::<DesktopState>());
             app.set_menu(build_menu(app.handle())?)?;
             Ok(())
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
+                "zoom-in" | "zoom-out" | "reset-zoom" => {
+                    let _ = app.emit_to("main", "desktop-zoom", id);
+                }
                 "open-work" | "refresh-library" | "save" | "export-elef" | "export-pptx"
                 | "import-elef" | "print" | "settings" | "export-diagnostics" => {
                     let _ = app.emit("desktop-menu-action", id);

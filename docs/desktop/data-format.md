@@ -37,7 +37,7 @@ The id is a UUID. The folder name is display-only. A missing or invalid manifest
 
 ## Source, assets, and portable links
 
-Markdown is the editable source. Relative media paths stay inside the work folder. Media inserted by Elef may use a content-addressed elef-asset reference; its bytes are stored below that work folder's images directory.
+Markdown is the editable source. CommonMark HTML comments (`<!-- note -->`) remain in that source and are omitted from Elef previews and document output. Comment delimiters inside inline or fenced code remain literal, and comment-looking text inside YAML front matter scalar values remains metadata data. Relative media paths stay inside the work folder. Media inserted by Elef may use a content-addressed elef-asset reference; its bytes are stored below that work folder's images directory.
 
 Document links can carry optional elef_document_key and elef_aliases values in Markdown front matter. Rails and desktop use the shared link parser and resolver. See [ADR-010](adr/010-portable-document-links.md).
 
@@ -45,9 +45,9 @@ Source writes use an adjacent temporary file and atomic replacement with a sourc
 
 ## .elef archive
 
-An .elef file is a ZIP archive containing the work folder's files at its root. Import also accepts a single wrapping directory. Export sorts entries and fixes archive metadata for deterministic output.
+An .elef file represents one Work and is a ZIP archive containing that work folder's files at its root. The shared transfer port exports one Work per call. Import also accepts a single wrapping directory. Export sorts entries and fixes archive metadata for deterministic output.
 
-Import rejects absolute paths, traversal, symlinks, and special files. Current core limits are 10,000 entries, 500 MiB uncompressed, and 600 MiB for the archive itself; extreme compression ratios are rejected. Data is extracted to a staging directory under the library, validated, then moved into place. UUID collisions prompt for replace, keep both, or cancel. Replacing moves the prior work to the operating system's Trash.
+Import rejects absolute paths, traversal, symlinks, and special files. Current core limits are 10,000 entries, 500 MiB uncompressed, and 600 MiB for the archive itself; extreme compression ratios are rejected. Data is extracted to a staging directory under the library, validated, then moved into place. UUID collisions prompt for replace, keep both, or cancel. Replacing moves the prior work to the operating system's Trash. A staged archive stays pending through preview and confirmation; recoverable errors and a declined replace keep it available for another choice. Only a successful import or explicit cancel releases the staged file. The host rejects a second conflicting import while one is awaiting a choice.
 
 The Tauri bundle registers the .elef extension. The app's file-open path accepts these archives for import.
 
@@ -107,8 +107,8 @@ Works, Markdown, media, and .elef archives are untrusted input. The webview has 
 
 The shipped policy is configured in apps/desktop/src-tauri/tauri.conf.json and checked by apps/desktop/scripts/check_architecture.py:
 
-- Scripts are self-only. The policy does not allow inline scripts or eval.
-- Frames are disabled; network connections are limited to Tauri IPC.
+- Scripts are restricted to `'self'`, `'wasm-unsafe-eval'` (for in-worker WebAssembly Python compilation), and the read-only `elefpython:` protocol (whose artifacts are SHA-256-verified in Rust before caching in `app_cache_dir/python-runtime/<version>/`). The policy does not allow inline scripts or JavaScript `eval` (`'unsafe-eval'`).
+- Frames are disabled; network connections (`connect-src`) are limited to Tauri IPC and the local `elefpython:` runtime protocol.
 - Remote images are blocked. Local app, asset, and elefasset protocols supply packaged and work-local media.
 - CodeMirror 6's `style-mod` inserts its base and theme rules in a `<style>` element, so the CSP permits inline style elements. Inline style attributes are also used for CodeMirror geometry and KaTeX formula layout. This is why style-src allows unsafe-inline; script-src remains self-only.
 

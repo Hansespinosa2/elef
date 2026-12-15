@@ -9,6 +9,8 @@ export { ADAPTER_METHODS, assertEditorAdapter } from "./session/editor_adapter.j
 export { createSaveFlow } from "./session/save_flow.js";
 export { createTitleSaveFlow } from "./session/title_save_flow.js";
 export { createWorkSession } from "./session/work_session.js";
+export type { WorkSessionTransport } from "./session/work_session.js";
+export type { SessionSnapshotNotification, SessionStatus, WorkSession } from "./session/work_session.js";
 export { createPortSession } from "./session/port_session.js";
 export {
   caretAfterInsert,
@@ -26,7 +28,7 @@ export type { NewWorkMenuHandle } from "./application/new_work_menu_mount.js";
 export { isSettingsRoute, isWorkRoute, parseLibraryRoute, parseSettingsRoute, parseWorkRoute } from "./application/router.js";
 export type { SettingsRoute, WorkRoute, WorkView } from "./application/router.js";
 export { CREATE_WORK_EVENT } from "./features/library/LibraryApp.js";
-export { nextDefaultWorkTitle } from "./features/library/default_titles.js";
+export { isDefaultWorkTitle, nextDefaultWorkTitle } from "./features/library/default_titles.js";
 export { NewWorkMenu } from "./features/library/NewWorkMenu.js";
 export type { NewWorkMenuProps } from "./features/library/NewWorkMenu.js";
 export { CommandPalette } from "./features/library/CommandPalette.js";
@@ -60,12 +62,17 @@ export {
   PRESENTATION_PRINT_GEOMETRY,
   PRINT_DOCUMENT_MARKER,
   PRINT_MARKER,
+  PRINT_PAGE_SIZE_STYLE_ID,
   PRINT_PRESENTATION_MARKER,
+  clearPrintPageSizeStyle,
   pausePrintVideos,
   printMarkerClasses,
+  printPageSizeCss,
   printWorkKindForSourceFile,
+  suggestedPdfFilename,
+  syncPrintPageSizeStyle,
 } from "./features/export/print.js";
-export type { PrintWorkKind } from "./features/export/print.js";
+export type { DesktopPrintRequest, PrintDeliveryMode, PrintWorkKind } from "./features/export/print.js";
 export {
   presentationBlockAttributes,
   presentationBlockControls,
@@ -92,4 +99,8 @@ export type {
   UpdaterSeam,
   UpdaterStatus,
 } from "./application/types.js";
+export type { AuthoringRegistries, AuthoringRegistryTransport } from "./features/settings/authoringRegistry.js";
 export type { ElefHost } from "@elef/contracts";
+export { appendPageFragment } from "./features/document/page_fragments.js";
+
+export { setupAppToolbar } from "./application/app_toolbar.js";

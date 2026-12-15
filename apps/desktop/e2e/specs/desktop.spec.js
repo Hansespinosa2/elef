@@ -1,3 +1,5 @@
+import { measureSourceSelectionAlignment, sourcePreviewScrollWorkflow } from "../../../../apps/web/test/e2e/scenarios/source-preview-scroll.js"
+import { sourcePreviewResizeWorkflow } from "../../../../apps/web/test/e2e/scenarios/source-preview-resize.js"
 import assert from "node:assert/strict"
 import { $, $$, browser } from "@wdio/globals"
 import { Key } from "webdriverio"
@@ -8,7 +10,7 @@ import { editAndPreviewWorkflow } from "../../../../apps/web/test/e2e/scenarios/
 import { appearanceWorkflow } from "../../../../apps/web/test/e2e/scenarios/appearance.js"
 import { libraryAndGraphWorkflow } from "../../../../apps/web/test/e2e/scenarios/library-and-graph.js"
 import { libraryCreateDeleteWorkflow } from "../../../../apps/web/test/e2e/scenarios/library-create-delete.js"
-import { libraryDeepLinksWorkflow } from "../../../../apps/web/test/e2e/scenarios/library-deep-links.js"
+import { libraryDeepLinkFilters, libraryDeepLinksWorkflow } from "../../../../apps/web/test/e2e/scenarios/library-deep-links.js"
 import { externalEditConflictWorkflow, CONFLICT_WORK_NAME, CONFLICT_SOURCE_FILE, CONFLICT_EXTERNAL_SOURCE } from "../../../../apps/web/test/e2e/scenarios/external-edit-conflict.js"
 import { hostileWorkNeutralizedWorkflow } from "../../../../apps/web/test/e2e/scenarios/hostile-work.js"
 import { documentLinkCompletionWorkflow, mathInputWorkflow, snippetInsertWorkflow } from "../../../../apps/web/test/e2e/scenarios/authoring-palettes.js"
@@ -17,18 +19,21 @@ import { PIXEL_PNG_BYTES, PIXEL_PNG_DIGEST, PIXEL_PNG_MARKDOWN } from "../../../
 import { presentationModeWorkflow } from "../../../../apps/web/test/e2e/scenarios/presentation-mode.js"
 import { vimRelativeLineNumbersWorkflow } from "../../../../apps/web/test/e2e/scenarios/vim-relative-line-numbers.js"
 import { documentPageAspectRatioWorkflow } from "../../../../apps/web/test/e2e/scenarios/document-page-aspect-ratio.js"
+import { documentPageFlowWorkflow } from "../../../../apps/web/test/e2e/scenarios/document-page-flow.js"
 import { exportWorkflow } from "../../../../apps/web/test/e2e/scenarios/export.js"
 import { slidePositionGrammarWorkflow } from "../../../../apps/web/test/e2e/scenarios/slide-position-grammar.js"
 import { displayMathEnterWorkflow } from "../../../../apps/web/test/e2e/scenarios/display-math-enter.js"
 import { artRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/art-rendering.js"
+import { pythonRenderingWorkflow } from "../../../../apps/web/test/e2e/scenarios/python-rendering.js"
 import { richRenderingMediaWorkflow } from "../../../../apps/web/test/e2e/scenarios/rich-rendering-media.js"
 import { setupRichRenderingWork, teardownRichRenderingWork } from "../seed-rich-rendering.mjs"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs"
 import { answerMacNativeDialog } from "../mac-native-dialog.js"
 
 async function openDesktopAuthoringSettings() {
   await openDesktopSettings()
-  await $("#manage-authoring").click()
+  await $("#settings-tab-authoring").click()
   await $("#authoring-settings-dialog").waitForDisplayed()
 }
 
@@ -241,7 +246,7 @@ class DesktopEditorUi {
   }
 
   async closeAuthoringSettings() {
-    await $("#close-authoring-settings").click()
+    await $("#close-settings").click()
     await $("#authoring-settings-dialog").waitForDisplayed({ reverse: true })
   }
 
@@ -367,13 +372,7 @@ class DesktopEditorUi {
   }
 
   async openWork(title = "E2E seed") {
-    if (!(await $("#library-view").isDisplayed())) {
-      if ((await $("#desktop-editor-form").getAttribute("data-editor-mode")) === "visual") {
-        await this.showSourceMode()
-      }
-      await $("#back-to-library").click()
-      await $("#library-view").waitForDisplayed()
-    }
+    await new DesktopLibraryUi().openLibrary()
     await $("#show-work-list").click()
     const card = $(`[aria-label="Edit ${title}"]`)
     await card.waitForDisplayed()
@@ -383,13 +382,19 @@ class DesktopEditorUi {
         const form = document.querySelector("#desktop-editor-form")
         return document.querySelector("#work-title")?.textContent === expected
           && form?.dataset.loadedWorkId === document.querySelector("#work-id")?.textContent
-          && form?.dataset.editorMode === "visual"
           && !document.querySelector("#visual-mode")?.disabled
           && !document.querySelector("#work-view")?.hidden
       }, title), {
         timeout: 10_000,
-        timeoutMsg: `The ${title} work did not finish opening in visual mode`
+        timeoutMsg: `The ${title} work did not finish opening`
       })
+      if ((await $("#desktop-editor-form").getAttribute("data-editor-mode")) !== "visual") {
+        await $("#visual-mode").click()
+        await browser.waitUntil(async () => (await $("#desktop-editor-form").getAttribute("data-editor-mode")) === "visual", {
+          timeout: 5_000,
+          timeoutMsg: `The ${title} work did not switch to visual mode`
+        })
+      }
     } catch (error) {
       const diagnostic = await browser.execute(expected => {
         const form = document.querySelector("#desktop-editor-form")
@@ -577,6 +582,7 @@ class DesktopEditorUi {
     await this.saveSharedWorkspaceDefault("#settings-typography", "book")
     // Vim preferences render through the shared client UI (same device
     // storage keys, same editor bridge); drive its stable hooks.
+    await $("#settings-tab-keyboard").click()
     const vimToggle = $("#vim-enabled")
     if (!(await vimToggle.isSelected())) await vimToggle.click()
     // The embedded driver's option click does not update native <select>s.
@@ -862,6 +868,13 @@ class DesktopEditorUi {
     }
   }
 
+  async assertSourceSelectionAlignment() {
+    const { textLeft, selectionLeft } = await browser.execute(measureSourceSelectionAlignment)
+    if (Math.abs(textLeft - selectionLeft) > 1) {
+      throw new Error(`Source selection starts at ${selectionLeft}, text starts at ${textLeft}`)
+    }
+  }
+
   async restoreSource(source) {
     const restoredSource = await browser.execute(nextSource => {
       const controller = document.querySelector("#desktop-editor-field")?.editorController
@@ -984,7 +997,20 @@ class DesktopEditorUi {
           const firstLineActive = values()
           editor.setSelectionRange(editor.view.state.doc.line(3).from)
           await twoFrames()
-          outcome = { mode, vimEnabled, firstLineActive, thirdLineActive: values() }
+          const thirdLineActive = values()
+          editor.setLineNumberMode("absolute")
+          await twoFrames()
+          const gutter = editor.view.dom.querySelector(".cm-lineNumbers")
+          let absoluteLabelWrites = 0
+          const observer = new MutationObserver(records => { absoluteLabelWrites += records.length })
+          observer.observe(gutter, { childList: true, subtree: true })
+          try {
+            editor.setSelectionRange(editor.view.state.doc.line(2).from)
+            await twoFrames()
+          } finally {
+            observer.disconnect()
+          }
+          outcome = { mode, vimEnabled, firstLineActive, thirdLineActive, absoluteLabelWrites, absoluteLabels: values() }
         } catch (error) {
           outcome = { error: error.message || String(error) }
         } finally {
@@ -1001,7 +1027,9 @@ class DesktopEditorUi {
       mode: "relative",
       vimEnabled: true,
       firstLineActive: ["0", "1", "2", "3"],
-      thirdLineActive: ["2", "1", "0", "1"]
+      thirdLineActive: ["2", "1", "0", "1"],
+      absoluteLabelWrites: 0,
+      absoluteLabels: ["1", "2", "3", "4"]
     }
     const matchesExpectedValues = result && Object.entries(expected).every(([key, value]) =>
       JSON.stringify(result[key]) === JSON.stringify(value)
@@ -1063,6 +1091,110 @@ class DesktopEditorUi {
     } finally {
       await browser.setWindowSize(originalSize.width, originalSize.height)
     }
+  }
+
+  async assertSourcePreviewResize() {
+    const splitter = await $("[role='separator'][aria-label='Resize source and preview']")
+    await splitter.waitForDisplayed()
+    await browser.execute(() => { window.focus(); document.querySelector(".editor-splitter").focus() })
+    if (process.platform === "darwin") focusDesktopWindow()
+    const initialSplit = Number(await splitter.getAttribute("aria-valuenow"))
+    await browser.keys(Key.ArrowLeft)
+    await browser.waitUntil(async () => Number(await splitter.getAttribute("aria-valuenow")) === Math.max(20, initialSplit - 2), {
+      timeout: 5_000, timeoutMsg: "The desktop splitter did not respond to ArrowLeft"
+    })
+    // WebKit WebDriver forwards private-use Home/End values as event.key;
+    // use canonical events, as in sendPresentationKey above.
+    await browser.execute(() => document.querySelector(".editor-splitter").dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })))
+    await browser.waitUntil(async () => await splitter.getAttribute("aria-valuenow") === "20", {
+      timeout: 5_000, timeoutMsg: "The desktop splitter did not respond to Home"
+    })
+    const dimensions = () => browser.execute(() => ({
+      source: document.querySelector(".source-pane").getBoundingClientRect().width,
+      preview: document.querySelector(".preview-pane").getBoundingClientRect().width
+    }))
+    const before = await dimensions()
+    await browser.execute(() => document.querySelector(".editor-splitter").scrollIntoView({ block: "center" }))
+    const point = await browser.execute(() => {
+      const rect = document.querySelector(".editor-splitter").getBoundingClientRect()
+      return { x: Math.round(rect.left + rect.width / 2), y: Math.round((Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2),
+        screenX: Math.round(screenX + (outerWidth - innerWidth) / 2 + rect.left + rect.width / 2),
+        screenY: Math.round(screenY + outerHeight - innerHeight + (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2),
+        viewportWidth: innerWidth, viewportHeight: innerHeight }
+    })
+    const hit = await browser.execute(({ x, y }) => {
+      const target = document.elementFromPoint(x, y)
+      window.__splitterEvents = []
+      const listeners = []
+      for (const name of ["pointerdown", "pointermove", "pointerup", "gotpointercapture", "lostpointercapture"]) {
+        const listener = event => {
+          if (window.__splitterEvents.length < 30) window.__splitterEvents.push({ type: event.type, target: event.target.className, x: event.clientX, y: event.clientY })
+        }
+        document.addEventListener(name, listener, { capture: true })
+        listeners.push([name, listener])
+      }
+      window.__removeSplitterListeners = () => {
+        for (const [name, listener] of listeners) document.removeEventListener(name, listener, { capture: true })
+      }
+      return { tag: target?.tagName, className: target?.className }
+    }, point)
+    let events = []
+    try {
+      focusDesktopWindow()
+      if (process.platform === "linux") {
+        execFileSync("xdotool", ["mousemove", String(point.screenX), String(point.screenY), "mousedown", "1", "mousemove", "--sync", String(point.screenX + 150), String(point.screenY), "mouseup", "1"], { timeout: 10_000 })
+      } else if (process.platform === "darwin") {
+        const bounds = execFileSync("osascript", ["-e", `tell application "System Events"
+          tell first window of (first application process whose unix id is ${desktopProcessId()})
+            set {windowX, windowY} to position
+            set {windowWidth, windowHeight} to size
+            return (windowX as text) & "," & (windowY as text) & "," & (windowWidth as text) & "," & (windowHeight as text)
+          end tell
+        end tell`], { encoding: "utf8", timeout: 10_000 }).trim().split(",").map(Number)
+        if (bounds.length !== 4 || bounds.some(value => !Number.isFinite(value))) throw new Error(`Invalid macOS window bounds: ${bounds}`)
+        const [windowX, windowY, windowWidth, windowHeight] = bounds
+        const macX = Math.round(windowX + (windowWidth - point.viewportWidth) / 2 + point.x)
+        const macY = Math.round(windowY + windowHeight - point.viewportHeight + point.y)
+        const script = `import CoreGraphics
+import Foundation
+let start = CGPoint(x: ${macX}, y: ${macY})
+func post(_ type: CGEventType, _ point: CGPoint) { CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap) }
+post(.mouseMoved, start)
+usleep(100000)
+post(.leftMouseDown, start)
+usleep(100000)
+for i in 1...20 { post(.leftMouseDragged, CGPoint(x: start.x + CGFloat(i * 150 / 20), y: start.y)); usleep(20000) }
+post(.leftMouseUp, CGPoint(x: start.x + 150, y: start.y))`
+        execFileSync("swift", ["-e", script], { timeout: 30_000 })
+      } else throw new Error(`Native drag is unsupported on ${process.platform}`)
+      events = await browser.execute(() => window.__splitterEvents)
+    } finally {
+      await browser.execute(() => {
+        window.__removeSplitterListeners?.()
+        delete window.__removeSplitterListeners
+      }).catch(() => {})
+    }
+    await browser.waitUntil(async () => Number(await splitter.getAttribute("aria-valuenow")) > 20, {
+      timeout: 5_000, timeoutMsg: `Dragging the desktop splitter did not resize the panes: ${JSON.stringify({ point, hit, events })}`
+    })
+    const after = await dimensions()
+    if (after.source <= before.source + 50 || after.preview >= before.preview - 50) {
+      throw new Error(`Desktop panes did not resize in opposite directions: ${JSON.stringify({ before, after })}`)
+    }
+    await browser.waitUntil(async () => browser.execute(() => {
+      const preview = document.querySelector(".preview-pane")
+      const frame = preview?.querySelector(".document-page-frame, .slide-frame")
+      const content = frame?.querySelector(".document-page, .slide")
+      if (!frame || !content) return false
+      const frameRect = frame.getBoundingClientRect()
+      const contentRect = content.getBoundingClientRect()
+      return frameRect.width > 0 && Math.abs(frameRect.width - contentRect.width) < 2 && Math.abs(frameRect.height - contentRect.height) < 2
+    }), { timeout: 5_000, timeoutMsg: "The desktop preview frame did not fit after resizing" })
+    await browser.execute(() => document.querySelector(".editor-splitter").focus())
+    await browser.execute(() => document.querySelector(".editor-splitter").dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })))
+    await browser.waitUntil(async () => await splitter.getAttribute("aria-valuenow") === "80", {
+      timeout: 5_000, timeoutMsg: "The desktop splitter did not respond to End"
+    })
   }
 
   async assertCaretPosition(position) {
@@ -1527,6 +1659,25 @@ class DesktopEditorUi {
     }
   }
 
+  async waitForScrollPreview(text) {
+    await browser.waitUntil(() => browser.execute(expected => {
+      const surface = document.querySelector("#desktop-preview .document-surface[data-document-pages-settled='true']")
+      return Boolean(surface?.textContent.includes(expected))
+    }, text), { timeout: 30000, timeoutMsg: "The paginated preview did not settle with the edited source" })
+  }
+
+  async pageFlowProbe(probe) {
+    return browser.execute(probe, "#desktop-preview .document-surface")
+  }
+
+  async scrollPreviewToBottom() {
+    return browser.execute(() => { const pane = document.querySelector("#desktop-preview"); pane.scrollTop = pane.scrollHeight; return pane.scrollTop })
+  }
+
+  async previewScrollTop() {
+    return browser.execute(() => document.querySelector("#desktop-preview").scrollTop)
+  }
+
   async waitForPreview(text) {
     try {
       await browser.waitUntil(async () => (await $("#desktop-preview").getText()).includes(text), {
@@ -1551,11 +1702,89 @@ class DesktopEditorUi {
     }
   }
 
+  async assertNoPreviewText(text) {
+    assert.ok(!(await $("#desktop-preview").getText()).includes(text), `Unexpected preview text: ${text}`)
+  }
+
   async waitForArtRoots(count) {
     await browser.waitUntil(async () => (await $$("#desktop-preview [data-elef-art-root]")).length === count, {
       timeout: 10_000,
       timeoutMsg: `The desktop preview did not render ${count} Art roots`
     })
+  }
+
+  async waitForPythonBlocks(count) {
+    await browser.waitUntil(async () => (await $$('#desktop-preview .elef-python-block[data-processed="true"]')).length === count, {
+      timeout: 15_000,
+      timeoutMsg: `The desktop preview did not finish executing ${count} Python blocks`
+    })
+  }
+
+  async runPythonBlock(index) {
+    await browser.waitUntil(async () => {
+      const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+      return buttons.length > index
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not expose a Run control` })
+    const buttons = await $$("#desktop-preview .elef-python-viewer-run-button")
+    await buttons[index].click()
+    await browser.waitUntil(async () => {
+      const state = await browser.execute((blockIndex) => {
+        const block = document.querySelectorAll("#desktop-preview .elef-python-block")[blockIndex]
+        return block ? {
+          hasFrame: Boolean(block.querySelector(".elef-python-frame")),
+          processed: block.dataset.processed,
+          error: block.querySelector(".elef-python-traceback")?.textContent || ""
+        } : null
+      }, index)
+      return state?.hasFrame || state?.processed === "true"
+    }, { timeout: 15_000, timeoutMsg: `Python block ${index} did not finish running` })
+    const state = await browser.execute((blockIndex) => {
+      const block = document.querySelectorAll("#desktop-preview .elef-python-block")[blockIndex]
+      return block ? {
+        hasFrame: Boolean(block.querySelector(".elef-python-frame")),
+        processed: block.dataset.processed,
+        error: block.querySelector(".elef-python-traceback")?.textContent || ""
+      } : null
+    }, index)
+    if (!state?.hasFrame) {
+      throw new Error(`Python block ${index} failed to execute: ${state?.error || `processed=${state?.processed || "missing"}`}`)
+    }
+  }
+
+  async readPythonBlockSemantics() {
+    return browser.execute(() => [...document.querySelectorAll("#desktop-preview .elef-python-block")].map(block => {
+      const activeFrame = block.querySelector(".elef-python-frame:not([hidden])") || block
+      const sliderValue = block.querySelector(".elef-python-slider-value")
+      return {
+        mode: block.classList.contains("elef-python-show-code") ? "run-show-code" : "run",
+        processed: block.dataset.processed,
+        hasCode: Boolean(block.querySelector(":scope > pre.elef-python-code")),
+        svgCount: activeFrame.querySelectorAll(".elef-python-figures img.elef-python-svg").length,
+        tableCount: activeFrame.querySelectorAll(".elef-python-dataframe-wrap table").length,
+        stdout: activeFrame.querySelector(".elef-python-stdout")?.textContent || "",
+        sliderValue: sliderValue?.textContent || null,
+        frames: [...block.querySelectorAll(".elef-python-frame")].map(frame => ({
+          index: frame.dataset.frameIndex,
+          value: frame.dataset.sliderValue || null,
+          hidden: frame.hidden,
+          stdout: frame.querySelector(".elef-python-stdout")?.textContent || ""
+        }))
+      }
+    }))
+  }
+
+  async scrubPythonSlider(value) {
+    const updated = await browser.execute(nextValue => {
+      const slider = document.querySelector("#desktop-preview .elef-python-slider")
+      if (!slider) return null
+      slider.value = String(nextValue)
+      slider.dispatchEvent(new Event("input", { bubbles: true }))
+      slider.dispatchEvent(new Event("change", { bubbles: true }))
+      return slider.value
+    }, value)
+    if (updated !== String(value)) {
+      throw new Error(`The desktop Python slider did not update to ${value}: ${JSON.stringify(updated)}`)
+    }
   }
 
   async assertRichRenderingMedia() {
@@ -1998,6 +2227,24 @@ class DesktopLibraryUi {
     }
   }
 
+  async assertDocumentPreviewSwitch(first, second) {
+    for (const title of [first, second]) {
+      await browser.execute(expected => {
+        const card = [...document.querySelectorAll(".library-card")]
+          .find(candidate => candidate.querySelector(".library-card-title")?.textContent.trim() === expected)
+        if (!card) throw new Error(`Missing library card ${expected}`)
+        card.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }))
+      }, title)
+      await browser.waitUntil(async () => browser.execute(expected => {
+        const popover = document.querySelector(".library-hover-popover")
+        const surface = popover?.querySelector("[data-document-pages-target='surface']")
+        return popover?.querySelector(".library-stage-title")?.textContent.trim() === expected &&
+          surface?.getAttribute("data-document-pages-settled") === "true" &&
+          Boolean(surface.querySelector(".document-page-frame"))
+      }, title), { timeout: 15_000, timeoutMsg: `The ${title} stage preview did not paginate` })
+    }
+  }
+
   async previewWork(title) {
     await this.openLibrary()
     await $("#show-work-list").click()
@@ -2005,12 +2252,20 @@ class DesktopLibraryUi {
     await browser.waitUntil(async () => browser.execute(expected => {
       const editor = document.querySelector("#desktop-editor-title")
       const form = document.querySelector("#desktop-editor-form")
-      return editor?.value === expected && form?.dataset.editorMode === "visual" &&
+      return editor?.value === expected &&
+        !document.querySelector("#visual-mode")?.disabled &&
         !document.querySelector("#work-view")?.hidden && Boolean(form?.dataset.loadedWorkId)
     }, title), {
       timeout: 10_000,
-      timeoutMsg: `The ${title} card preview did not open its rendered Visual editor`
+      timeoutMsg: `The ${title} card preview did not finish opening`
     })
+    if ((await $("#desktop-editor-form").getAttribute("data-editor-mode")) !== "visual") {
+      await $("#visual-mode").click()
+      await browser.waitUntil(async () => (await $("#desktop-editor-form").getAttribute("data-editor-mode")) === "visual", {
+        timeout: 5_000,
+        timeoutMsg: `The ${title} card preview did not switch to visual mode`
+      })
+    }
     await this.openLibrary()
   }
 
@@ -2081,6 +2336,23 @@ class DesktopLibraryUi {
     })
   }
 
+  async showVisualMode() {
+    const visualMode = $("#visual-mode")
+    await visualMode.waitForEnabled()
+    await visualMode.click()
+    await browser.waitUntil(async () => (await $("#desktop-editor-form").getAttribute("data-editor-mode")) === "visual", {
+      timeout: 5_000,
+      timeoutMsg: "Switching to Visual mode did not complete"
+    })
+  }
+
+  async assertSourceMode() {
+    await browser.waitUntil(async () => (await $("#desktop-editor-form").getAttribute("data-editor-mode")) === "source", {
+      timeout: 5_000,
+      timeoutMsg: "Opening a work from the library did not return to default Source mode"
+    })
+  }
+
   async renameWork(title, newTitle) {
     let card
     for (const candidate of await $$(".library-card")) {
@@ -2143,7 +2415,11 @@ class DesktopLibraryUi {
         // longer carries the retired data-work-id attribute.
         const workId = card?.id?.replace(/^(?:presentation|document)_/, "")
         try {
-          const workFolder = await window.__TAURI__.core.invoke("read_work_folder_preview", { id: workId })
+          const status = await window.__TAURI__.core.invoke("get_library_status")
+          const workFolder = await window.__TAURI__.core.invoke("read_work_folder_preview", {
+            id: workId,
+            libraryGeneration: status.library_generation
+          })
           return {
             previewState: preview?.dataset.previewState ?? null,
             previewMissing: !preview,
@@ -2367,6 +2643,203 @@ class DesktopLibraryUi {
 }
 
 describe("desktop binary workflows and native boundaries", () => {
+  it("zooms and resets the desktop webview from the keyboard and View menu", async () => {
+    const library = new DesktopLibraryUi()
+    const editor = new DesktopEditorUi()
+    const search = $("#library-search")
+    await $("#library-view").waitForDisplayed()
+    await search.click()
+    focusDesktopWindow()
+    const width = () => browser.execute(() => innerWidth)
+    const initialWidth = await width()
+    const expectZoom = (factor, timeoutMsg) => browser.waitUntil(async () =>
+      Math.abs(await width() - initialWidth / factor) <= 2, { timeoutMsg })
+    const expectFullWidth = (selectors, timeoutMsg) => browser.waitUntil(async () =>
+      browser.execute(sels => {
+        const vw = window.innerWidth
+        return vw > 1440 && sels.every(sel => {
+          const rect = document.querySelector(sel)?.getBoundingClientRect()
+          return rect && Math.abs(rect.left) <= 2 && Math.abs(rect.width - vw) <= 2
+        })
+      }, selectors), { timeoutMsg })
+    const pressZoom = (linuxKey, macKeyCode, shift = false) => {
+      if (process.platform === "darwin") {
+        const modifiers = shift ? "command down, shift down" : "command down"
+        execFileSync("osascript", ["-e", `tell application "System Events" to key code ${macKeyCode} using {${modifiers}}`], { timeout: 5_000 })
+      } else {
+        execFileSync("xdotool", ["key", "--clearmodifiers", linuxKey], { timeout: 5_000 })
+      }
+    }
+    try {
+      pressZoom("ctrl+equal", 24)
+      await expectZoom(1.1, "The equals key should zoom to 110%")
+      pressZoom("ctrl+shift+equal", 24, true)
+      await expectZoom(1.2, "The shifted plus key should zoom to 120%")
+      pressZoom("ctrl+minus", 27)
+      await expectZoom(1.1, "The minus key should zoom back to 110%")
+      assert.equal(await search.isFocused(), true)
+      pressZoom("ctrl+0", 29)
+      await expectZoom(1, "The zero key should reset zoom to 100%")
+      for (let step = 0; step < 5; step++) pressZoom("ctrl+minus", 27)
+      await expectZoom(0.5, "Five minus presses should zoom out to 50%")
+      await expectFullWidth(
+        ["main.desktop-app-shell", ".library-arc-shell"],
+        "Library shell should fill the zoomed-out viewport past 1440px"
+      )
+      pressZoom("ctrl+0", 29)
+      await expectZoom(1, "The zero key should reset library zoom to 100%")
+
+      await editor.openWork("E2E seed")
+      await editor.showSourceMode()
+      focusDesktopWindow()
+      for (let step = 0; step < 5; step++) pressZoom("ctrl+minus", 27)
+      await expectZoom(0.5, "Five minus presses in the editor should zoom out to 50%")
+      await expectFullWidth(
+        ["main.desktop-app-shell", ".editor-shell", ".editor-layout", ".editor-footer"],
+        "Source editor should fill the zoomed-out viewport without right-side clipping"
+      )
+      const footerOverlap = await browser.execute(() => {
+        const toolbar = document.querySelector(".editor-toolbar")?.getBoundingClientRect()
+        const actions = document.querySelector(".editor-actions")?.getBoundingClientRect()
+        const leftRail = document.querySelector(".editor-micro-rail-left")?.getBoundingClientRect()
+        return {
+          actions: Boolean(toolbar && actions && toolbar.right > actions.left && toolbar.left < actions.right),
+          leftRail: Boolean(toolbar && leftRail && toolbar.left < leftRail.right && toolbar.right > leftRail.left)
+        }
+      })
+      assert.deepEqual(footerOverlap, { actions: false, leftRail: false })
+      pressZoom("ctrl+0", 29)
+      await expectZoom(1, "The zero key should reset editor zoom to 100%")
+      if (process.platform === "darwin") {
+        execFileSync("osascript", ["-e", `tell application "System Events"
+          tell first application process whose unix id is ${desktopProcessId()}
+            click menu item "Zoom In" of menu "View" of menu bar item "View" of menu bar 1
+          end tell
+        end tell`], { timeout: 5_000 })
+        await expectZoom(1.1, "View → Zoom In should zoom to 110%")
+      }
+    } finally {
+      pressZoom("ctrl+0", 29)
+      await expectZoom(1, "Reset Zoom should restore the starting viewport")
+      await library.openLibrary()
+    }
+  })
+
+  it("uses the same hideable toolbar in the library and both editor kinds", async () => {
+    const library = new DesktopLibraryUi()
+    const editor = new DesktopEditorUi()
+    await library.openLibrary()
+    const toggle = $("label.app-toolbar-toggle")
+    const expanded = await browser.execute(() => document.querySelector(".app-header").getBoundingClientRect().height)
+    await toggle.click()
+    assert.equal(await $("#back-to-library").isDisplayed(), false)
+    const collapsed = await browser.execute(() => document.querySelector(".app-header").getBoundingClientRect().height)
+    assert.ok(collapsed < expanded)
+    await toggle.click()
+    await editor.openWork("E2E document")
+    assert.equal(await $("#export-menu-button").isDisplayed(), true)
+    assert.equal(await $("#start-presentation").isDisplayed(), false)
+    await $("#source-mode").click()
+    await $(".visual-editor-form[data-editor-mode='source'] .editor-micro-title").waitForDisplayed()
+    assert.equal(await $(".editor-micro-rail-left a").isExisting(), false)
+    await $("#toggle-desktop-library-sidebar").click()
+    assert.equal(await $("#toggle-desktop-library-sidebar").getAttribute("aria-pressed"), "true")
+    const editorFits = await browser.execute(() => document.querySelector("#work-view").getBoundingClientRect().bottom <= innerHeight + 1)
+    assert.equal(editorFits, true)
+    await $("#toggle-desktop-library-sidebar").click()
+    assert.equal(await $("#toggle-desktop-library-sidebar").getAttribute("aria-pressed"), "false")
+    await library.openLibrary()
+    await editor.openWork("E2E seed")
+    assert.equal(await $("#export-menu-button").isDisplayed(), true)
+    assert.equal(await $("#start-presentation").isDisplayed(), true)
+    await library.openLibrary()
+  })
+
+  it("scrolls the same Library list beside a document in source and visual modes", async () => {
+    const root = process.env.ELEF_E2E_LIBRARY_ROOT
+    const prefix = "Sidebar scroll fixture"
+    const windowSize = await browser.getWindowSize()
+    const folders = Array.from({ length: 20 }, (_, index) => path.join(root, `${prefix} ${index + 1}`))
+    const list = "#library-view .library-browser"
+    const toggle = $("#toggle-desktop-library-sidebar")
+
+    async function assertListScrolls() {
+      const geometry = await browser.execute(selector => {
+        const element = document.querySelector(selector)
+        element.scrollTop = 0
+        const top = element.getBoundingClientRect().top
+        element.scrollTop = element.scrollHeight
+        const last = element.querySelector(".library-card:last-child").getBoundingClientRect()
+        const bottom = top + element.clientHeight
+        return { scrolled: element.scrollTop, top, bottom, lastTop: last.top, lastBottom: last.bottom, viewport: innerHeight }
+      }, list)
+      assert.ok(geometry.scrolled > 0 && geometry.bottom <= geometry.viewport + 1, JSON.stringify(geometry))
+      assert.ok(geometry.lastTop >= geometry.top && geometry.lastBottom <= geometry.bottom + 1, JSON.stringify(geometry))
+    }
+
+    try {
+      for (const folder of folders) {
+        await mkdir(folder)
+        await writeFile(path.join(folder, "document.md"), `# ${path.basename(folder)}\n`)
+        await writeFile(path.join(folder, "elef.json"), JSON.stringify({ id: randomUUID(), schema_version: 1 }))
+      }
+      await $("#refresh-library").click()
+      await $(`[aria-label="Edit ${prefix} 20"]`).waitForDisplayed()
+      await assertListScrolls()
+      await new DesktopEditorUi().openWork("E2E document")
+      await $("#source-mode").click()
+      await $(".visual-editor-form[data-editor-mode='source']").waitForDisplayed()
+
+      focusDesktopWindow()
+      if (process.platform === "darwin") {
+        execFileSync("osascript", ["-e", 'tell application "System Events" to keystroke "b" using {command down}'], { timeout: 5_000 })
+      } else {
+        execFileSync("xdotool", ["key", "--clearmodifiers", "ctrl+b"], { timeout: 5_000 })
+      }
+      await $(list).waitForDisplayed()
+      assert.equal(await toggle.getAttribute("aria-pressed"), "true")
+      await assertListScrolls()
+
+      await browser.setWindowSize(910, 660)
+      await assertListScrolls()
+      await browser.execute(selector => { document.querySelector(selector).scrollTop = 0 }, list)
+      const cardMenu = $(".library-card .library-card-menu-trigger")
+      await cardMenu.click()
+      const menuFits = await browser.execute(selector => {
+        const scrollport = document.querySelector(selector)
+        const left = scrollport.getBoundingClientRect().left
+        const menu = document.querySelector(".library-card-menu[open] .library-card-menu-options").getBoundingClientRect()
+        return menu.left >= left && menu.right <= left + scrollport.clientWidth
+      }, list)
+      assert.equal(menuFits, true)
+      await cardMenu.click()
+      const toolbarToggle = $("label.app-toolbar-toggle")
+      await toolbarToggle.click()
+      try {
+        await assertListScrolls()
+      } finally {
+        await toolbarToggle.click()
+      }
+      await $("#visual-mode").click()
+      await $(".visual-editor-form[data-editor-mode='visual']").waitForDisplayed()
+      await assertListScrolls()
+
+      // Changing works from the dock keeps the mounted directory and its controls available.
+      await $('[aria-label="Edit E2E linked"]').click()
+      await browser.waitUntil(async () => (await $("#work-title").getText()) === "E2E linked")
+      assert.equal(await toggle.getAttribute("aria-pressed"), "true")
+      await assertListScrolls()
+      await toggle.click()
+      await $(list).waitForDisplayed({ reverse: true })
+    } finally {
+      await browser.setWindowSize(windowSize.width, windowSize.height)
+      if (await $("#work-view").isDisplayed()) await $("#back-to-library").click()
+      await $(list).waitForDisplayed()
+      await Promise.all(folders.map(folder => rm(folder, { recursive: true, force: true })))
+      await $("#refresh-library").click()
+    }
+  })
+
   it("creates a presentation directly from the native menu accelerator", async () => {
     await $("#library-view").waitForDisplayed()
     await browser.execute(() => window.focus())
@@ -2420,6 +2893,7 @@ describe("desktop binary workflows and native boundaries", () => {
   })
 
   it("opens and cancels the native library folder picker", async () => {
+    await $(".toolbar-overflow > summary").click()
     await $("#change-library").click()
     if (process.platform === "darwin") {
       answerMacNativeDialog("Cancel")
@@ -2462,6 +2936,10 @@ describe("desktop binary workflows and native boundaries", () => {
     }
   })
 
+  it("keeps a long source preview scrolled after saving", async () => {
+    await sourcePreviewScrollWorkflow(new DesktopEditorUi())
+  })
+
   it("opens the next work after leaving a focused visual editor", async () => {
     const ui = new DesktopEditorUi()
     await ui.openWork("E2E seed")
@@ -2499,11 +2977,15 @@ describe("desktop binary workflows and native boundaries", () => {
     // dialog, so the command resolves without opening one there, and the
     // app records which delivery seam it used for the driver to assert.
     async function expectPrintOptionReachesPipeline(expectedKindMarker) {
+      const pdfPath = process.env.ELEF_E2E_PDF_EXPORT_PATH
+      if (process.platform === "darwin" && pdfPath) {
+        await rm(pdfPath, { force: true })
+      }
       await browser.execute(() => { delete window.__elefPrintResult })
       await ui.openExportMenu()
       await $("#print-work").click()
       await browser.waitUntil(async () => browser.execute(() => window.__elefPrintResult?.native === true), {
-        timeout: 10_000,
+        timeout: 15_000,
         timeoutMsg: "The PDF option did not reach the native print command"
       })
       await ui.assertExportMenuClosed("the print option")
@@ -2516,6 +2998,28 @@ describe("desktop binary workflows and native boundaries", () => {
       const expected = ["printing-work", expectedKindMarker].sort()
       if (JSON.stringify(markers) !== JSON.stringify(expected)) {
         throw new Error(`The render-time print markers were ${JSON.stringify(markers)} instead of ${JSON.stringify(expected)} after the native print command resolved`)
+      }
+      if (process.platform === "darwin" && pdfPath) {
+        const bytes = await readFile(pdfPath)
+        assert.ok(bytes.subarray(0, 5).toString("latin1") === "%PDF-", "expected real PDF bytes from macOS WKWebView")
+        const isDoc = expectedKindMarker === "printing-document"
+        const frameSelector = isDoc ? "#desktop-preview .document-page-frame" : "#desktop-preview .slide-frame"
+        const expectedFrames = await browser.execute(sel => document.querySelectorAll(sel).length, frameSelector)
+        assert.ok(expectedFrames >= 1, `expected at least 1 preview frame for ${expectedKindMarker}`)
+        const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise
+        assert.equal(pdf.numPages, expectedFrames, `expected ${expectedFrames} PDF pages for ${expectedKindMarker}, got ${pdf.numPages}`)
+        const expectedW = isDoc ? 595.28 : 960
+        const expectedH = isDoc ? 841.89 : 540
+        for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
+          const page = await pdf.getPage(pageNum)
+          const viewport = page.getViewport({ scale: 1 })
+          assert.ok(Math.abs(viewport.width - expectedW) <= 1.5, `page ${pageNum} width ${viewport.width} != ${expectedW}`)
+          assert.ok(Math.abs(viewport.height - expectedH) <= 1.5, `page ${pageNum} height ${viewport.height} != ${expectedH}`)
+          const content = await page.getTextContent()
+          const pageText = content.items.map(item => item.str).join(" ")
+          assert.ok(!pageText.includes("Desktop save note"), `page ${pageNum} leaked desktop chrome`)
+          assert.ok(!pageText.includes("Export"), `page ${pageNum} leaked Export button`)
+        }
       }
     }
 
@@ -2556,6 +3060,28 @@ describe("desktop binary workflows and native boundaries", () => {
 
   it("keeps document pages at A4 proportions when the desktop window is resized", async () => {
     await documentPageAspectRatioWorkflow(new DesktopEditorUi())
+  })
+
+  it("flows document content across pages in the desktop preview", async () => {
+    await documentPageFlowWorkflow(new DesktopEditorUi())
+  })
+
+  it("resizes source and preview for documents and presentations", async () => {
+    const originalSize = await browser.getWindowSize()
+    const originalPosition = await browser.getWindowRect()
+    try {
+      await browser.setWindowSize(1280, 840)
+      if (process.platform === "darwin") await browser.setWindowRect(0, 0, null, null)
+      await sourcePreviewResizeWorkflow(new DesktopEditorUi())
+    } finally {
+      await browser.execute(() => {
+        const splitter = document.querySelector(".editor-splitter")
+        splitter?.parentElement?.style.removeProperty("--source-split")
+        splitter?.setAttribute("aria-valuenow", "46")
+      }).catch(() => {})
+      await browser.setWindowSize(originalSize.width, originalSize.height)
+      if (process.platform === "darwin") await browser.setWindowRect(originalPosition.x, originalPosition.y, null, null)
+    }
   })
 
   it("accepts trusted keyboard input in CodeMirror and persists it", async () => {
@@ -2692,13 +3218,11 @@ describe("desktop binary workflows and native boundaries", () => {
     await libraryCreateDeleteWorkflow(new DesktopLibraryUi())
   })
 
-  it("runs the shared library deep links flow", async function () {
-    // Three full-boot deep-link reloads cost ~20s each on macOS CI runners
-    // (WebKit boot behind the postMessage IPC fallback); the per-step waits
-    // still bound every stage, this only extends the total budget.
-    this.timeout(180_000)
-    await libraryDeepLinksWorkflow(new DesktopLibraryUi())
-  })
+  for (const filter of libraryDeepLinkFilters) {
+    it(`runs the shared library deep-link flow for ${filter}`, async () => {
+      await libraryDeepLinksWorkflow(new DesktopLibraryUi(), filter)
+    })
+  }
 
   it("persists appearance through the shared editing flow", async () => {
     await appearanceWorkflow(new DesktopEditorUi())
@@ -2706,6 +3230,10 @@ describe("desktop binary workflows and native boundaries", () => {
 
   it("renders shared Art list semantics in the Tauri binary", async () => {
     await artRenderingWorkflow(new DesktopEditorUi())
+  })
+
+  it("executes shared Python blocks over the elefpython protocol in the Tauri binary", async () => {
+    await pythonRenderingWorkflow(new DesktopEditorUi())
   })
 
   it("renders, presents, saves, and reopens the rich release fixture", async () => {
@@ -2775,6 +3303,7 @@ describe("desktop binary workflows and native boundaries", () => {
 
   it("shows the updater affordance only where the updater boundary allows it", async () => {
     await openDesktopAuthoringSettings()
+    if (process.platform !== "linux") await $("#settings-tab-updates").click()
     // The updater boundary is macOS-only: macOS shows the settings Updates
     // section, while Linux (package-managed) renders no updater affordance.
     if (process.platform === "linux") {
@@ -2786,7 +3315,7 @@ describe("desktop binary workflows and native boundaries", () => {
       // resolving the updater endpoint in the background.
       await $("section[aria-label='Updates'] button").waitForDisplayed()
     }
-    await $("#close-authoring-settings").click()
+    await $("#close-settings").click()
     await $("#authoring-settings-dialog").waitForDisplayed({ reverse: true })
   })
 
@@ -2958,7 +3487,7 @@ describe("desktop binary workflows and native boundaries", () => {
       throw new Error("Editing the personal snippet did not update the library registry file")
     }
 
-    await $("#close-authoring-settings").click()
+    await $("#close-settings").click()
     const ui = new DesktopEditorUi()
     await ui.openWork()
     const originalSource = await ui.readSource()
@@ -2990,6 +3519,8 @@ describe("desktop binary workflows and native boundaries", () => {
     if (afterDelete.snippets.some(entry => entry.trigger === trigger)) {
       throw new Error("Deleting the personal snippet left it in the library registry file")
     }
+    await $("#close-settings").click()
+    await $("#settings-dialog").waitForDisplayed({ reverse: true })
   })
 
   it("creates and deletes a personal math shortcut through desktop settings", async () => {
@@ -3232,15 +3763,15 @@ describe("native updater verification", () => {
         await browser.execute(() => {
           window.focus()
           window.__elefUpdateInstallation = window.__TAURI__.core.invoke("install_update", {
-            version: "0.2.0", onProgress: new window.__TAURI__.core.Channel()
+            version: "0.2.0", prepareOnly: true, onProgress: new window.__TAURI__.core.Channel()
           }).then(installed => ({ installed })).catch(error => ({ rejection: error.message || String(error) }))
         })
       }
       const answer = async accept => {
         if (process.platform === "darwin") {
-          answerMacNativeDialog(accept ? "OK" : "Cancel")
+          answerMacNativeDialog(accept ? "Install on Quit" : "Later")
         } else if (process.platform === "linux") {
-          const dialogId = execFileSync("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Install Elef update on quit$"], {
+          const dialogId = execFileSync("xdotool", ["search", "--sync", "--onlyvisible", "--name", "^Elef Update$"], {
             encoding: "utf8", timeout: 15_000
           }).trim().split(/\s+/).at(-1)
           execFileSync("xdotool", ["windowactivate", "--sync", dialogId], { timeout: 5_000 })
@@ -3248,6 +3779,15 @@ describe("native updater verification", () => {
         } else throw new Error("Unsupported native updater confirmation platform")
       }
       try {
+        const unapproved = await browser.execute(async () => {
+          try {
+            await window.__TAURI__.core.invoke("install_update", {
+              version: "0.2.0", prepareOnly: false, onProgress: new window.__TAURI__.core.Channel()
+            })
+            return "unexpected activation"
+          } catch (error) { return error.code }
+        })
+        assert.equal(unapproved, "not_found", "activation must require a native-approved preparation")
         await begin()
         await answer(false)
         const cancelled = await browser.execute(async () => await window.__elefUpdateInstallation)
@@ -3257,6 +3797,14 @@ describe("native updater verification", () => {
         await answer(true)
         const installed = await browser.execute(async () => await window.__elefUpdateInstallation)
         if (installed.installed !== true) throw new Error(`The signed package did not install: ${JSON.stringify(installed)}`)
+        if (await hash(binaryPath) !== original.binary) throw new Error("Preparation must not replace the live app")
+        // Activation uses the native-held verified copy, even with no offer
+        // available; it must neither download again nor ask for consent again.
+        await fetch("http://127.0.0.1:8888/mode?value=none")
+        const activated = await browser.execute(() => window.__TAURI__.core.invoke("install_update", {
+          version: "0.2.0", prepareOnly: false, onProgress: new window.__TAURI__.core.Channel()
+        }))
+        if (activated !== true) throw new Error("The prepared update did not activate")
         if (await hash(binaryPath) === original.binary) throw new Error("The signed update did not replace the installed application")
         if (await hash(sourcePath) !== original.source) throw new Error("Installation changed the user's work bytes")
         if (!(await $("#back-to-library").isExisting())) throw new Error("The application stopped responding after installation")

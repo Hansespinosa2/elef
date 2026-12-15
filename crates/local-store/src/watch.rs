@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use notify::RecursiveMode;
 use notify::Watcher as NotifyWatcher;
@@ -50,7 +51,30 @@ pub(crate) fn is_ignored_watch_path(root: &Path, path: &Path) -> bool {
     )
 }
 
+fn is_mutating_event(kind: &notify::EventKind) -> bool {
+    !matches!(kind, notify::EventKind::Access(_))
+}
+
+fn mark_watcher_degraded(
+    degraded: &AtomicBool,
+    asset_owner_index_epoch: &AtomicU64,
+    search_watch_epoch: &AtomicU64,
+) {
+    if !degraded.swap(true, Ordering::AcqRel) {
+        asset_owner_index_epoch.fetch_add(1, Ordering::AcqRel);
+        search_watch_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 impl Library {
+    pub(crate) fn mark_watcher_degraded(&self) {
+        mark_watcher_degraded(
+            &self.watcher_degraded,
+            &self.asset_owner_index_epoch,
+            &self.search_watch_epoch,
+        );
+    }
+
     /// Starts recursive filesystem watching of the library root. Idempotent.
     /// Events are coalesced per path and drained with
     /// [`Library::poll_file_events`]; nothing is delivered before then.
@@ -60,8 +84,41 @@ impl Library {
             return Ok(());
         }
         let (sender, events) = std::sync::mpsc::channel();
+        let root = self.root.clone();
+        let asset_owner_index_epoch = self.asset_owner_index_epoch.clone();
+        let search_watch_epoch = self.search_watch_epoch.clone();
+        let watcher_degraded = self.watcher_degraded.clone();
         let mut watcher = notify::RecommendedWatcher::new(
-            move |event| {
+            move |event: notify::Result<notify::Event>| {
+                if event.is_err() {
+                    mark_watcher_degraded(
+                        &watcher_degraded,
+                        &asset_owner_index_epoch,
+                        &search_watch_epoch,
+                    );
+                }
+                if let Ok(event) = &event
+                    && is_mutating_event(&event.kind)
+                    && event
+                        .paths
+                        .iter()
+                        .any(|path| !is_ignored_watch_path(&root, path))
+                {
+                    // Negative asset-owner lookups must not depend on the
+                    // editor polling source-change events. Notify callbacks
+                    // run independently and invalidate the derived folder
+                    // snapshot as soon as any library path changes.
+                    asset_owner_index_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                if let Ok(event) = &event
+                    && is_mutating_event(&event.kind)
+                    && event
+                        .paths
+                        .iter()
+                        .any(|path| is_search_relevant_watch_path(&root, path))
+                {
+                    search_watch_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 let _ = sender.send(event);
             },
             notify::Config::default(),
@@ -89,9 +146,22 @@ impl Library {
             return Vec::new();
         };
         while let Ok(result) = state.events.try_recv() {
-            let Ok(event) = result else { continue };
+            let Ok(event) = result else {
+                self.mark_watcher_degraded();
+                continue;
+            };
+            if !is_mutating_event(&event.kind) {
+                continue;
+            }
             let removed = event.kind.is_remove();
             for path in event.paths {
+                // Ignore internal dot paths lexically before canonicalization:
+                // temp/history writes should not trigger filesystem traversal
+                // or enter the pending event table.
+                if is_ignored_watch_path(&self.root, &path) {
+                    continue;
+                }
+                self.invalidate_asset_owner_index();
                 match canonical_event_path(&path) {
                     Some(canonical) => {
                         state.pending.insert(
@@ -133,6 +203,7 @@ impl Library {
                 continue;
             }
             let kind = if path == record.source_path {
+                self.derived_index.invalidate_path(&record.source_path);
                 if record.source_path.exists() {
                     FileEventKind::SourceChanged
                 } else {
@@ -159,12 +230,38 @@ impl Library {
     }
 }
 
+fn is_search_relevant_watch_path(root: &Path, path: &Path) -> bool {
+    if is_ignored_watch_path(root, path) {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let depth = relative.components().count();
+    depth == 1
+        || (depth == 2
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use super::is_mutating_event;
     use crate::test_support::{library, poll_until};
     use crate::types::FileEventKind;
+
+    #[test]
+    fn watcher_ignores_access_events_for_cache_invalidation() {
+        assert!(!is_mutating_event(&notify::EventKind::Access(
+            notify::event::AccessKind::Read
+        )));
+        assert!(is_mutating_event(&notify::EventKind::Modify(
+            notify::event::ModifyKind::Any
+        )));
+    }
 
     #[test]
     fn watcher_drains_empty_while_disabled_and_enables_idempotently() {

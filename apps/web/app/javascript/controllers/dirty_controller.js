@@ -41,6 +41,11 @@ export default class extends Controller {
     this.submitting = true
   }
 
+  cancelSubmit() {
+    this.submitting = false
+    this.markDirty()
+  }
+
   markSaved(event) {
     this.unconfirmedSave = false
     this.baseline = event.detail.snapshot

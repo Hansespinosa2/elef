@@ -8,35 +8,57 @@ permissions:
   contents: read
 
 jobs:
-  # Dependabot owns its branch names and PR bodies, so neither hygiene job can
-  # ever pass there by design. Bot PRs stay gated on the full functional CI
-  # suite; only the human/agent accountability checks are skipped.
+  # Dependabot PRs stay gated on the full functional CI suite; only the
+  # human/agent accountability checks are skipped.
   description:
-    if: "!startsWith(github.event.pull_request.head.ref, 'dependabot/')"
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
 
     steps:
       - name: Checkout repository policy
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4
         with:
           ruby-version: '3.4'
+
+      - name: Collect changed file paths
+        id: files
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number,
+              per_page: 100
+            });
+            core.setOutput("files_json", JSON.stringify(files.map(file => ({
+              filename: file.filename,
+              status: file.status,
+              previous_filename: file.previous_filename ?? null
+            }))));
 
       - name: Validate pull request description
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_CHANGED_FILES: ${{ steps.files.outputs.files_json }}
         run: ruby tooling/check_pr_description.rb
 
   normalize:
-    if: github.event.pull_request.head.ref != 'main' && github.event.pull_request.head.ref != 'dev' && !startsWith(github.event.pull_request.head.ref, 'dependabot/')
+    if: github.actor != 'dependabot[bot]' && github.event.pull_request.head.ref != 'main' && github.event.pull_request.head.ref != 'dev'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pull-requests: write
     steps:
       - name: Derive title from branch name
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         with:
           script: |
             const branch = context.payload.pull_request.head.ref;

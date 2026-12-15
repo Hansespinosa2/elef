@@ -4,6 +4,7 @@ import { asEditorSeam, editorFor } from "../lib/editor_controller_lookup.js"
 import { mountHostEditActions } from "../lib/edit_actions_host.js"
 import { enableVisualModeAfterPreview, enableVisualModeFromInstalledPreview } from "../lib/editor_view.js"
 import { documentEditorDeps } from "../lib/presentation_editor_host.js"
+import type { EditActionsMount } from "@elef/client"
 
 // Thin host adapter: all document visual-editing behavior lives in the
 // client DocumentEditor feature. This controller only wires Stimulus targets,
@@ -11,6 +12,13 @@ import { documentEditorDeps } from "../lib/presentation_editor_host.js"
 export default class extends Controller {
   static targets = ["projection"]
   static values = { kind: String, focusTitle: Boolean }
+
+  declare editor: DocumentEditor
+  declare hasProjectionTarget: boolean
+  declare projectionTarget: HTMLElement
+  declare kindValue: string
+  declare focusTitleValue: boolean
+  declare editActions: EditActionsMount | null
 
   connect() {
     this.editor = new DocumentEditor({
@@ -41,19 +49,19 @@ export default class extends Controller {
     this.editor?.setKind?.(this.kindValue)
   }
 
-  blockFocus(event: Event) {
-    this.editor.blockFocus(event)
+  blockFocus() {
+    this.editor.blockFocus()
   }
 
-  blockBlur(event: Event) {
-    this.editor.blockBlur(event)
+  blockBlur() {
+    this.editor.blockBlur()
   }
 
-  projectionInput(event: Event) {
+  projectionInput(event: InputEvent) {
     this.editor.projectionInput(event)
   }
 
-  projectionKeydown(event: Event) {
+  projectionKeydown(event: KeyboardEvent) {
     this.editor.projectionKeydown(event)
   }
 
@@ -65,7 +73,7 @@ export default class extends Controller {
     this.editor.positionControlOpened(event)
   }
 
-  positionControlKeydown(event: Event) {
+  positionControlKeydown(event: KeyboardEvent) {
     this.editor.positionControlKeydown(event)
   }
 

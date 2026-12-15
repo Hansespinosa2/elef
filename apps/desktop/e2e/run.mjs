@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createHash, randomUUID } from "node:crypto"
+import { SAVED_SOURCE } from "../../../apps/web/test/e2e/scenarios/edit-and-preview.js"
 import { PIXEL_PNG_MARKDOWN } from "../../../apps/web/test/e2e/scenarios/media-fixture.js"
 import { SHARED_LIBRARY_CREATE_DELETE_TITLES } from "../../../apps/web/test/e2e/scenarios/library-create-delete.js"
 import { CONFLICT_BASELINE_SOURCE, CONFLICT_WORK_NAME, CONFLICT_SOURCE_FILE } from "../../../apps/web/test/e2e/scenarios/external-edit-conflict.js"
@@ -46,7 +47,7 @@ const exportArchive = path.join(temporaryRoot, "E2E seed exported.elef")
 const exportContents = path.join(temporaryRoot, "E2E seed exported")
 // Both runners complete the same editing, media, snippet, and math scenarios
 // against the same work, so the final source assertion is identical.
-const expectedSharedSource = `# Saved by shared scenario\n\nThe visual editor changed this text.\n\nSee [[E2E linked]].\n\n${PIXEL_PNG_MARKDOWN}\n**text**\n\n$$\n\\alpha\n$$\n`
+const expectedSharedSource = `${SAVED_SOURCE.replace("The editor autosaved this text.", "The visual editor changed this text.")}\n${PIXEL_PNG_MARKDOWN}\n**text**\n\n$$\n\\alpha\n$$\n`
 const expectedDesktopSource = expectedSharedSource
 const expectedWebSource = expectedSharedSource
 
@@ -67,6 +68,7 @@ const env = {
   ELEF_E2E_PORTABLE_GRAPH_ARCHIVE: portableGraphArchive,
   ELEF_E2E_EXPORT_PATH: exportArchive,
   ELEF_E2E_PPTX_EXPORT_PATH: path.join(temporaryRoot, "E2E seed exported.pptx"),
+  ELEF_E2E_PDF_EXPORT_PATH: path.join(temporaryRoot, "E2E exported.pdf"),
   ELEF_E2E_DIAGNOSTICS_EXPORT_PATH: path.join(temporaryRoot, "elef-diagnostics.zip"),
   ELEF_E2E_SEED_WORK_ID: "a3d0f020-6605-4f9e-a96d-d825ee4b13f1"
 }

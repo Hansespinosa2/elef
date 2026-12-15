@@ -1,4 +1,4 @@
-// Canonical producer of the committed packages/work-model/dist/ artifacts,
+// Canonical producer of the gitignored packages/work-model/dist/ artifacts,
 // mirroring the packages/client dist pattern: one self-contained ESM bundle
 // per export subpath, which both hosts consume (importmap pins, desktop
 // build, node). The barrel entry keeps its bare self-referential specifiers
@@ -39,6 +39,9 @@ bundle(join(here, "src", "art_source.ts"), join(here, "dist", "art-source.js"));
 bundle(join(here, "src", "slide_position_layout.ts"), join(here, "dist", "slide-position-layout.js"));
 bundle(join(here, "src", "style_vocab.ts"), join(here, "dist", "style-vocab.js"));
 bundle(join(here, "src", "math_source.ts"), join(here, "dist", "math-source.js"));
+bundle(join(here, "src", "markdown_comments.ts"), join(here, "dist", "markdown-comments.js"));
+bundle(join(here, "src", "heading.ts"), join(here, "dist", "heading.js"));
+bundle(join(here, "src", "portable_metadata.ts"), join(here, "dist", "portable-metadata.js"));
 bundle(join(here, "src", "index.ts"), join(here, "dist", "elef-work-model.js"), {
   external: ["@elef/work-model/*"],
 });
@@ -48,4 +51,4 @@ bundle(join(here, "src", "index.ts"), join(here, "dist", "elef-work-model.js"), 
 bundle(join(here, "src", "index.stable.ts"), join(here, "dist", "elef-work-model.stable.js"), {
   external: ["@elef/work-model/*"],
 });
-console.log("packages/work-model: dist/elef-work-model.js + dist/document-map.js + dist/document-links.js + dist/document-transforms.js + dist/art-source.js + dist/slide-position-layout.js + dist/elef-work-model.stable.js built");
+console.log("packages/work-model: dist/elef-work-model.js + dist/document-map.js + dist/document-links.js + dist/document-transforms.js + dist/art-source.js + dist/slide-position-layout.js + dist/math-source.js + dist/markdown-comments.js + dist/heading.js + dist/portable-metadata.js + dist/elef-work-model.stable.js built");

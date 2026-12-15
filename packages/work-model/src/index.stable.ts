@@ -10,15 +10,19 @@ export {
   buildNewWorkSource,
   frontMatterHasKey,
   initialFrontMatter,
+  omitMarkdownComments,
+  isExecutablePythonFence,
   MARGIN_SETTING_KEYS,
   METADATA_BOOLEAN_VALUES,
   METADATA_TOP_LEVEL_KEYS,
   metadataValueChoices,
   normalizeThemeValue,
   normalizeTypographyValue,
+  parsePythonFenceInfo,
   POSITION_VOCABULARY,
   presentationTheme,
   PRESENTATION_THEMES,
+  projectMarkdownComments,
   readStyle,
   readStyleOverrides,
   replaceFirstHeading,
@@ -28,7 +32,21 @@ export {
   withAppearanceValue,
   withFrontMatterValue
 } from "@elef/work-model/document-map"
+// The heading extractor is pure string parsing, not link/graph logic, so it
+// ships in the Stable barrel even though document links do not.
+export {
+  extractFirstMarkdownHeading,
+  extractMarkdownSearchHeadingLines,
+  extractMarkdownSearchHeadings,
+  extractMarkdownSearchProjection
+} from "@elef/work-model/heading"
+export type { SearchHeadingLine } from "@elef/work-model/heading"
+export type { CompactSearchHeadingProjection } from "@elef/work-model/heading"
+export type { SearchHeadingOffsetCheckpoint } from "@elef/work-model/heading"
+export { parsePortableDocumentLinks } from "@elef/work-model/portable-metadata"
+export type { PortableDocumentLinks } from "@elef/work-model/portable-metadata"
 export type {
+  EditorMapOptions,
   EditorMap,
   EditorStructure,
   EditorStyle,
@@ -43,6 +61,7 @@ export type {
   ParsedBlock,
   ParsedSlide,
   PresentationTheme,
+  PythonFenceInfo,
   SlideMetadata,
   SourceLine,
   SourcePosition,
@@ -87,6 +106,8 @@ export {
   resolveArtBindings
 } from "@elef/work-model/art-source"
 export type {
+  ArtMarkdownParser,
+  ArtMarkdownToken,
   ArtBinding,
   ArtBindings,
   ArtBoundaryMap,
@@ -98,6 +119,8 @@ export type {
   ArtSourceRange,
   ArtTargetLines
 } from "@elef/work-model/art-source"
+export { mathSourceAt, scanMathSource, sourceIsEscaped } from "@elef/work-model/math-source"
+export type { MathSource } from "@elef/work-model/math-source"
 export {
   NON_TRAILING_BOTTOM_WARNING,
   slidePositionClasses,

@@ -2,12 +2,15 @@
 <% new_record = work.new_record? %>
 <% heading = new_record ? "New #{work.presentation? ? "presentation" : "document"}" : "Edit #{work.title}" %>
 <% content_for :title, heading %>
+<% content_for :body_class, "is-editing-source" if params[:editor_mode] != "visual" %>
 <div id="work-shell" data-work-shell data-work-kind="<%= work.presentation? ? "presentation" : "document" %>" data-work-id="<%= work.id %>" data-work-view="<%= new_record ? "new" : "edit" %>">
   <div class="page-title mb-8 flex items-end justify-between gap-4 max-[920px]:flex-col max-[920px]:items-stretch">
     <div>
       <p class="eyebrow mb-1 text-xs font-extrabold uppercase tracking-[0.12em] text-[#6d4aff]"><%= new_record ? (work.document? ? "Visual document editor" : "Source-first editor") : "Visual editor" %></p>
       <h1 class="mb-0 text-4xl font-bold"><%= heading %></h1>
     </div>
+  </div>
+  <% content_for :toolbar_work_actions do %>
     <div class="flex flex-wrap items-center gap-3">
       <%# Shared Export menu: the same component both hosts mount (labels and
         option visibility come from the client export registry). The web
@@ -43,6 +46,6 @@
         <% end %>
       <% end %>
     </div>
-  </div>
+  <% end %>
   <%= render "works/form", work: work %>
 </div>

@@ -107,11 +107,23 @@ pub(crate) fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?;
+    let zoom_in = MenuItem::with_id(app, "zoom-in", "Zoom In", true, None::<&str>)?;
+    let zoom_out = MenuItem::with_id(app, "zoom-out", "Zoom Out", true, None::<&str>)?;
+    let reset_zoom = MenuItem::with_id(app, "reset-zoom", "Reset Zoom", true, None::<&str>)?;
+    let view_separator = PredefinedMenuItem::separator(app)?;
     let view = Submenu::with_items(
         app,
         "View",
         true,
-        &[&fullscreen, &show_library, &refresh_library],
+        &[
+            &fullscreen,
+            &zoom_in,
+            &zoom_out,
+            &reset_zoom,
+            &view_separator,
+            &show_library,
+            &refresh_library,
+        ],
     )?;
     let present = MenuItem::with_id(
         app,

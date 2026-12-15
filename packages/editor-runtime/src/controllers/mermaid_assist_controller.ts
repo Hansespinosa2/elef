@@ -4,9 +4,49 @@ import { forwardEscapeToVim } from "../lib/vim_escape.js"
 import { assistsInMode, mirrorPopupAccessibility, placePaletteBelow, placeVisualCaret, projectionHostFor, visualCaretRect } from "../lib/visual_assist.js"
 import { diagramTemplate, mermaidCompletion, mermaidEnterEdit, mermaidTabEdit, MERMAID_DIAGRAMS, slashDiagramQuery } from "./mermaid_syntax.js"
 import type { DiagramTemplate, MermaidEdit } from "./mermaid_syntax.js"
+import type { EditorHandle } from "@elef/client/editor"
+
+interface MermaidAssistMatch {
+  id?: string;
+  text?: string;
+  label: string;
+  detail: string;
+}
+
+interface MermaidAssistModel {
+  kind: string;
+  from: number;
+  to: number;
+  query: string;
+  matches: MermaidAssistMatch[];
+}
 
 export default class extends Controller<HTMLElement> {
   static targets = ["palette"]
+
+  declare connected: boolean
+  declare composing: boolean
+  declare refreshScheduled: boolean
+  declare editorController: EditorHandle | null
+  declare editorReady: () => void
+  declare editorSelectionChange: () => void
+  declare assistTriggerInserted: () => void
+  declare visualKeydown: (event: Event) => void
+  declare paletteTarget: HTMLElement
+  declare visualScroll: () => void
+  declare scrollBound: boolean
+  declare keydownBound: boolean
+  declare handleEditorKeydown: (event: Event) => void
+  declare focusBound: boolean
+  declare handleEditorFocusIn: () => void
+  declare handleEditorFocusOut: () => void
+  declare handleCompositionStart: () => void
+  declare handleCompositionEnd: () => void
+  declare selectedIndex: number
+  declare matches: MermaidAssistMatch[]
+  declare modelKey: string | null
+  declare model: MermaidAssistModel | null
+  declare hasPaletteTarget: boolean
 
   connect() {
     this.connected = true
@@ -67,9 +107,8 @@ export default class extends Controller<HTMLElement> {
       this.close()
       this.editorController = currentEditor
     }
-    if (!this.editorAvailable()) return
-
     const editor = this.editorController
+    if (!this.editorAvailable(editor)) return
     const controls = new Set((editor.dom.getAttribute("aria-controls") || "").split(/\s+/).filter(Boolean))
     controls.add(this.paletteTarget.id)
     editor.dom.setAttribute("aria-controls", [...controls].join(" "))
@@ -118,8 +157,8 @@ export default class extends Controller<HTMLElement> {
     this.focusBound = false
   }
 
-  editorAvailable() {
-    return Boolean(this.editorController && !this.editorController.destroyed && this.editorController.view && !this.editorController.view.destroyed)
+  editorAvailable(editor: EditorHandle | null = this.editorController): editor is EditorHandle {
+    return Boolean(editor && !editor.destroyed && editor.view)
   }
 
   input(event: any) {
@@ -139,7 +178,7 @@ export default class extends Controller<HTMLElement> {
   keydown(event: KeyboardEvent) {
     if (event.defaultPrevented || this.composing || event.isComposing || event.keyCode === 229) return
     const editor = this.editorController
-    if (!this.editorAvailable()) return this.close()
+    if (!this.editorAvailable(editor)) return this.close()
     if (this.otherPaletteOpen()) {
       if (!this.paletteTarget.hidden) this.close()
       return
@@ -203,13 +242,13 @@ export default class extends Controller<HTMLElement> {
     const focused = editor?.editingMode === "visual"
       ? this.element.closest("form")?.querySelector(".editor-projection")?.contains(document.activeElement)
       : editor?.dom.contains(document.activeElement)
-    if (!this.connected || this.composing || !this.editorAvailable() || !focused || !assistsInMode(editor) || editor.selectionStart !== editor.selectionEnd || !editor.insertMode) return this.close()
+    if (!this.connected || this.composing || !this.editorAvailable(editor) || !focused || !assistsInMode(editor) || editor.selectionStart !== editor.selectionEnd || !editor.insertMode) return this.close()
     if (this.otherPaletteOpen()) return this.close()
 
     const source = editor.value
     const caret = editor.selectionStart
     const slashQuery = slashDiagramQuery(source, caret)
-    let model = null
+    let model: MermaidAssistModel | null = null
     if (slashQuery?.kind === "diagram-command") {
       model = {
         kind: slashQuery.kind,
@@ -244,7 +283,7 @@ export default class extends Controller<HTMLElement> {
     const model = this.model
     if (!model) return false
     const editor = this.editorController
-    if (!this.editorAvailable() || !assistsInMode(editor) || editor.selectionStart !== editor.selectionEnd) return false
+    if (!this.editorAvailable(editor) || !assistsInMode(editor) || editor.selectionStart !== editor.selectionEnd) return false
 
     if (model.kind.startsWith("diagram-")) {
       const current = slashDiagramQuery(editor.value, editor.selectionStart)
@@ -271,7 +310,7 @@ export default class extends Controller<HTMLElement> {
       })
 
       const label = document.createElement("strong")
-      label.textContent = match.label || match.name
+      label.textContent = match.label
       option.append(label)
       if (match.detail) {
         const detail = document.createElement("span")
@@ -290,7 +329,7 @@ export default class extends Controller<HTMLElement> {
     const editor = this.editorController
     const model = this.model
     const match = this.matches[this.selectedIndex]
-    if (!this.editorAvailable() || !model || !match) return this.close()
+    if (!this.editorAvailable(editor) || !model || !match) return this.close()
     const visual = editor.editingMode === "visual"
 
     if (model.kind === "diagram-command") {
@@ -302,7 +341,7 @@ export default class extends Controller<HTMLElement> {
     }
 
     if (model.kind === "diagram-types") {
-      const template = diagramTemplate(match.id)
+      const template = match.id ? diagramTemplate(match.id) : null
       if (!template) return this.close()
       const insertion = diagramInsertion(editor.value, model.from, model.to, template)
       editor.replaceRangeWithSelection(insertion.text, insertion.from, insertion.to, insertion.selection)
@@ -311,8 +350,10 @@ export default class extends Controller<HTMLElement> {
       return
     }
 
-    editor.replaceRange(match.text, model.from, model.to)
-    if (visual) this.afterVisualCommit(model.from, model.to, match.text, model.from + match.text.length)
+    const completionText = match.text
+    if (!completionText) return this.close()
+    editor.replaceRange(completionText, model.from, model.to)
+    if (visual) this.afterVisualCommit(model.from, model.to, completionText, model.from + completionText.length)
     this.close()
   }
 
@@ -324,13 +365,14 @@ export default class extends Controller<HTMLElement> {
   }
 
   applyEdit(edit: MermaidEdit) {
-    if (!this.editorAvailable()) return this.close()
-    const visual = this.editorController.editingMode === "visual"
+    const editor = this.editorController
+    if (!this.editorAvailable(editor)) return this.close()
+    const visual = editor.editingMode === "visual"
     if (edit.moveTo !== undefined) {
-      this.editorController.setSelectionRange(edit.moveTo)
+      editor.setSelectionRange(edit.moveTo)
       if (visual) placeVisualCaret(this.element, edit.moveTo)
     } else if (edit.insert !== undefined && edit.from !== undefined && edit.to !== undefined && edit.selection) {
-      this.editorController.replaceRangeWithSelection(edit.insert, edit.from, edit.to, edit.selection)
+      editor.replaceRangeWithSelection(edit.insert, edit.from, edit.to, edit.selection)
       if (visual) this.afterVisualCommit(edit.from, edit.to, edit.insert, edit.from + edit.selection.to)
     }
     this.close()
@@ -354,7 +396,8 @@ export default class extends Controller<HTMLElement> {
   }
 
   updateAccessibility() {
-    const editor = this.editorController?.dom
+    const controller = this.editorController
+    const editor = controller?.dom
     if (!editor) return
 
     const openPalette = [...this.element.querySelectorAll<HTMLElement>('[role="listbox"]')].find((palette) => !palette.hidden)
@@ -362,24 +405,25 @@ export default class extends Controller<HTMLElement> {
     const selected = openPalette?.querySelector('[aria-selected="true"]')
     if (selected) editor.setAttribute("aria-activedescendant", selected.id)
     else editor.removeAttribute("aria-activedescendant")
-    if (this.editorController?.editingMode !== "visual") return
+    if (controller?.editingMode !== "visual") return
     mirrorPopupAccessibility(this.element, { open: Boolean(openPalette), selectedId: selected?.id ?? null })
   }
 
   positionPalette() {
-    if (!this.editorAvailable() || this.paletteTarget.hidden) return
+    const editor = this.editorController
+    if (!this.editorAvailable(editor) || this.paletteTarget.hidden) return
 
     // The engine surface hides in visual mode: anchor to the native
     // projection caret instead of engine coordinates.
-    if (this.editorController.editingMode === "visual") {
+    if (editor.editingMode === "visual") {
       const rect = visualCaretRect()
       if (!rect) return
       placePaletteBelow(this.paletteTarget, rect)
       return
     }
 
-    const editorRect = this.editorController.dom.getBoundingClientRect()
-    const markerRect = this.editorController.view.coordsAtPos(this.editorController.selectionStart) || editorRect
+    const editorRect = editor.dom.getBoundingClientRect()
+    const markerRect = editor.view.coordsAtPos(editor.selectionStart) || editorRect
     const paletteRect = this.paletteTarget.getBoundingClientRect()
     const left = Math.max(8, Math.min(markerRect.left, window.innerWidth - paletteRect.width - 8))
     const maxTop = Math.min(editorRect.bottom - paletteRect.height - 4, window.innerHeight - paletteRect.height - 8)

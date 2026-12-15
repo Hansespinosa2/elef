@@ -2,6 +2,7 @@ import { Controller } from "@hotwired/stimulus"
 import { editorFor } from "../lib/editor_controller_lookup.js"
 import { forwardEscapeToVim } from "../lib/vim_escape.js"
 import { mirrorPopupAccessibility, placePaletteBelow, placeVisualCaret, projectionHostFor, visualCaretRect } from "../lib/visual_assist.js"
+import type { EditorHandle } from "@elef/client/editor"
 
 // Prefix matches score 0, later substring matches score their index, and titles
 // that miss the query entirely drop out. Ties fall back to the title so the
@@ -79,6 +80,23 @@ export function insideInlineCode(line: string): boolean {
 export default class extends Controller {
   static targets = ["editor", "palette"]
   static values = { titles: Array }
+
+  declare matches: string[]
+  declare selectedIndex: number
+  declare visualKeydown: (event: Event) => void
+  declare editorController: EditorHandle | null
+  declare paletteTarget: HTMLElement
+  declare visualScroll: () => void
+  declare editorReady: () => void
+  declare assistTriggerInserted: () => void
+  declare nativeScrollBound: boolean
+  declare editorTarget: HTMLElement
+  declare scrollBound: boolean
+  declare keydownBound: boolean
+  declare handleEditorKeydown: (event: Event) => void
+  declare query: string
+  declare queryStart: number
+  declare titlesValue: string[]
 
   connect() {
     this.matches = []
@@ -194,13 +212,14 @@ export default class extends Controller {
 
   refresh() {
     const editor = this.editor()
-    const beforeCaret = editor.value.slice(0, editor.selectionStart)
+    const caret = editor.selectionStart ?? 0
+    const beforeCaret = editor.value.slice(0, caret)
     const match = beforeCaret.match(/\[\[([^\]\r\n]*)$/)
     if (!match) return this.close()
     if (insideCode(beforeCaret)) return this.close()
 
     this.query = match[1]?.toLowerCase() ?? ""
-    this.queryStart = editor.selectionStart - this.query.length - 2
+    this.queryStart = caret - this.query.length - 2
     this.matches = rankLinkTitles(this.titlesValue, this.query)
     this.selectedIndex = 0
     this.renderPalette()
@@ -252,7 +271,7 @@ export default class extends Controller {
       return
     }
 
-    const editor = this.editorTarget
+    const editor = this.editorSurface()
     const editorRect = editor.getBoundingClientRect()
     const styles = getComputedStyle(editor)
     const mirror = document.createElement("div")
@@ -274,7 +293,7 @@ export default class extends Controller {
       padding: styles.padding,
       border: styles.border
     })
-    mirror.append(document.createTextNode(editor.value.slice(0, editor.selectionStart)), marker)
+    mirror.append(document.createTextNode(editor.value.slice(0, editor.selectionStart ?? 0)), marker)
     document.body.append(mirror)
     const markerRect = marker.getBoundingClientRect()
     mirror.remove()
@@ -292,7 +311,7 @@ export default class extends Controller {
 
     const editor = this.editor()
     const before = editor.value.slice(0, this.queryStart)
-    let end = editor.selectionStart
+    let end = editor.selectionStart ?? 0
     if (editor.value.slice(end, end + 2) === "]]") end += 2
     const after = editor.value.slice(end)
     const insertion = `[[${title}]]`
@@ -308,16 +327,22 @@ export default class extends Controller {
         this.editorController.setSelectionRange(caret, caret)
       }
     } else {
-      editor.value = before + insertion + after
-      editor.focus()
-      editor.setSelectionRange(caret, caret)
-      editor.dispatchEvent(new Event("input", { bubbles: true }))
+      const sourceField = this.editorSurface()
+      sourceField.value = before + insertion + after
+      sourceField.focus()
+      sourceField.setSelectionRange(caret, caret)
+      sourceField.dispatchEvent(new Event("input", { bubbles: true }))
     }
     this.close()
   }
 
   editor() {
-    return this.editorController || this.editorTarget
+    return this.editorController || this.editorSurface()
+  }
+
+  editorSurface(): HTMLTextAreaElement {
+    return this.element.querySelector<HTMLTextAreaElement>("textarea.editor-input-proxy")
+      ?? this.editorTarget as HTMLTextAreaElement
   }
 
   close() {

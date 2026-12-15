@@ -14,15 +14,17 @@
 // Art-looking text in fences, math, quotes, or nested content is ordinary
 // text. Layout, fallback, and diagnostics are pinned by art_contract and
 // the art_* suites, not prose.
-/// <reference path="./types/markdown-it.d.ts" />
-import MarkdownIt, { type MarkdownItToken } from "markdown-it"
+export interface ArtMarkdownToken {
+  type: string
+  content: string
+  level: number
+  nesting: number
+  map?: number[] | null
+  attrs?: Array<[string, string | number]> | null
+  children?: Array<{ type: string }> | null
+}
 
-const listParser = new MarkdownIt({
-  html: false,
-  linkify: true,
-  breaks: false,
-  typographer: false
-})
+export type ArtMarkdownParser = (source: string) => Array<ArtMarkdownToken>
 
 const LIST_OPEN_TYPES = new Set(["bullet_list_open", "ordered_list_open"])
 const UNSUPPORTED_BLOCK_TYPES = new Set([
@@ -109,12 +111,12 @@ export interface ArtBindings {
   boundary_map: ArtBoundaryMap
 }
 
-export function analyzeArtList(source: unknown): ArtListAnalysis | null {
+export function analyzeArtList(source: unknown, parseMarkdown: ArtMarkdownParser): ArtListAnalysis | null {
   if (typeof source !== "string") return null
 
-  let tokens: Array<MarkdownItToken>
+  let tokens: Array<ArtMarkdownToken>
   try {
-    tokens = listParser.parse(source, {})
+    tokens = parseMarkdown(source)
   } catch (_error) {
     return null
   }
@@ -127,13 +129,13 @@ export function analyzeArtList(source: unknown): ArtListAnalysis | null {
 }
 
 interface RootListRecord {
-  token: MarkdownItToken
+  token: ArtMarkdownToken
   openIndex: number
   closeIndex: number
   closeType: string
 }
 
-function analyzeArtListTokens(tokens: Array<MarkdownItToken>, rootList: RootListRecord): ArtListAnalysis | null {
+function analyzeArtListTokens(tokens: Array<ArtMarkdownToken>, rootList: RootListRecord): ArtListAnalysis | null {
   const { token: firstBlock, openIndex, closeIndex } = rootList
   if (closeIndex < 0) return null
   const rootLevel = firstBlock.level
@@ -141,7 +143,7 @@ function analyzeArtListTokens(tokens: Array<MarkdownItToken>, rootList: RootList
   const rootItems: Array<{ directParagraphs: number; hasNestedList: boolean }> = []
   let unsupported = false
   for (let index = openIndex + 1; index < closeIndex; index += 1) {
-    const token = tokens[index] as MarkdownItToken
+    const token = tokens[index] as ArtMarkdownToken
     if (UNSUPPORTED_BLOCK_TYPES.has(token.type)) unsupported = true
     if (token.type === "inline" && token.children?.some((child) => child.type === "image")) unsupported = true
 
@@ -155,7 +157,7 @@ function analyzeArtListTokens(tokens: Array<MarkdownItToken>, rootList: RootList
     let directParagraphs = 0
     let hasNestedList = false
     for (let itemIndex = index + 1; itemIndex < itemClose; itemIndex += 1) {
-      const child = tokens[itemIndex] as MarkdownItToken
+      const child = tokens[itemIndex] as ArtMarkdownToken
       if (UNSUPPORTED_BLOCK_TYPES.has(child.type)) unsupported = true
       if (child.type === "inline" && child.children?.some((inline) => inline.type === "image")) unsupported = true
       if (child.level !== token.level + 1) continue
@@ -180,7 +182,7 @@ function analyzeArtListTokens(tokens: Array<MarkdownItToken>, rootList: RootList
   }
 }
 
-function rootListRecords(tokens: Array<MarkdownItToken>): Array<RootListRecord> {
+function rootListRecords(tokens: Array<ArtMarkdownToken>): Array<RootListRecord> {
   const records: Array<RootListRecord> = []
   let active: RootListRecord | null = null
   tokens.forEach((token, index) => {
@@ -204,7 +206,7 @@ function rootListRecords(tokens: Array<MarkdownItToken>): Array<RootListRecord> 
 }
 
 interface MarkdownBoundaryContext {
-  markdownTokens: Array<MarkdownItToken>
+  markdownTokens: Array<ArtMarkdownToken>
   rootListsByStartLine: Map<number, RootListRecord>
   boundaryMap: ArtBoundaryMap
 }
@@ -215,9 +217,9 @@ interface BlockSpan {
   endLine: number
 }
 
-function markdownBoundaryContext(source: string): MarkdownBoundaryContext {
+function markdownBoundaryContext(source: string, parseMarkdown: ArtMarkdownParser): MarkdownBoundaryContext {
   const lines = source.split(/\r\n|\r|\n/)
-  const sourceTokens = listParser.parse(source, {})
+  const sourceTokens = parseMarkdown(source)
   const codeProtectedLines = new Uint8Array(lines.length)
   const markdownProtectedLines = new Uint8Array(lines.length)
   const listLines = new Uint8Array(lines.length)
@@ -276,7 +278,7 @@ function markdownBoundaryContext(source: string): MarkdownBoundaryContext {
   const maskedSource = lines.map((line, index) =>
     directiveLines.has(index) || blankLines[index] === 1 || mathLines[index] === 1 ? "" : line
   ).join("\n")
-  const markdownTokens = listParser.parse(maskedSource, {})
+  const markdownTokens = parseMarkdown(maskedSource)
   const markdownBlocks: Array<BlockSpan> = markdownTokens.filter((token) =>
     token.level === 0 && token.map && token.type !== "inline" && token.nesting !== -1
   ).map((token) => ({
@@ -308,8 +310,8 @@ function markdownBoundaryContext(source: string): MarkdownBoundaryContext {
   return { markdownTokens, rootListsByStartLine, boundaryMap }
 }
 
-export function markdownBoundaryMap(source: string): ArtBoundaryMap {
-  return markdownBoundaryContext(source).boundaryMap
+export function markdownBoundaryMap(source: string, parseMarkdown: ArtMarkdownParser): ArtBoundaryMap {
+  return markdownBoundaryContext(source, parseMarkdown).boundaryMap
 }
 
 function displayMathRanges(lines: Array<string>, codeProtectedLines: Uint8Array): Array<BlockSpan> {
@@ -353,7 +355,7 @@ function isIndentedCodeMarker(line: string): boolean {
   return /^(?: {4,}| *\t)[ \t]*:::/.test(line)
 }
 
-function findItemClose(tokens: Array<MarkdownItToken>, start: number, end: number, level: number): number {
+function findItemClose(tokens: Array<ArtMarkdownToken>, start: number, end: number, level: number): number {
   for (let index = start; index < end; index += 1) {
     if (tokens[index]?.type === "list_item_close" && tokens[index]?.level === level) return index
   }
@@ -373,9 +375,12 @@ interface FenceMarker {
   closing: boolean
 }
 
-export function resolveArtBindings(source: unknown, { idPrefix = "art-directive" } = {}): ArtBindings {
+export function resolveArtBindings(
+  source: unknown,
+  { idPrefix = "art-directive", parseMarkdown }: { idPrefix?: string; parseMarkdown: ArtMarkdownParser }
+): ArtBindings {
   if (typeof source !== "string") throw new TypeError("Markdown source must be text")
-  const markdownContext = markdownBoundaryContext(source)
+  const markdownContext = markdownBoundaryContext(source, parseMarkdown)
   const lines = sourceLines(source)
   const boundaryMap = markdownContext.boundaryMap
   const directiveLines = new Set(boundaryMap.directiveLines)
@@ -597,7 +602,7 @@ function mathFenceOpener(line: string): string | null {
 
 // Mirror the renderer's inline display-math rule: once a fence is open, the
 // first unescaped closing delimiter ends the span, so `\end{aligned}$$`
-// closers close the fence instead of swallowing the rest of the document.
+// closers close the fence instead of swallowing the rest of the source.
 function mathFenceCloser(line: string, fence: string): boolean {
   if (mathFenceMarker(line) === fence) return true
   let index = line.indexOf(fence)

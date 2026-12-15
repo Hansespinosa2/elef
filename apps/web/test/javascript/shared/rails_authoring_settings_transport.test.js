@@ -70,6 +70,7 @@ test("Rails authoring transport reads both catalogs and maps one-entry CRUD to J
   await transport.writeRegistry({ registry: "snippets", entries: [updated.entries[0]] })
   assert.equal(requests[4].url, "/snippets/12.json")
   assert.equal(requests[4].options.method, "DELETE")
+  assert.equal(requests[4].options.headers["X-CSRF-Token"], "csrf-test-token")
 })
 
 test("Rails authoring transport maps typed HTTP failures without exposing response bodies", async () => {

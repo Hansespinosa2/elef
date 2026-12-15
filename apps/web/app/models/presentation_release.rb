@@ -1,5 +1,5 @@
 class PresentationRelease < ApplicationRecord
-  RENDERER_VERSION = "markdown-slides-v1".freeze
+  RENDERER_VERSION = "markdown-slides-v2".freeze
 
   belongs_to :work
   belongs_to :source_revision, class_name: "WorkRevision"

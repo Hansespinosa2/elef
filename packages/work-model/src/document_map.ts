@@ -1,4 +1,6 @@
-import { ART_DIAGNOSTICS, analyzeArtList, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis } from "./art_source.js"
+import { markdownCommentRanges, omitMarkdownComments, prepareMarkdownCommentInsertion, projectMarkdownComments, type SourceOffsetAffinity } from "./markdown_comments.js"
+export { omitMarkdownComments, projectMarkdownComments } from "./markdown_comments.js"
+import { ART_DIAGNOSTICS, resolveArtBindings, type ArtBindings, type ArtBoundaryMap, type ArtDiagnostic, type ArtListAnalysis, type ArtMarkdownParser } from "./art_source.js"
 import { parseAlignment } from "./document_transforms.js"
 import { slidePositionLayout } from "./slide_position_layout.js"
 import { POSITION_VOCABULARY, THEMES, TYPOGRAPHIES, initialFrontMatter, normalizeThemeValue, normalizeTypographyValue, sourceLines, type SourceLine } from "./style_vocab.js"
@@ -119,6 +121,7 @@ export interface ParsedBlock {
   position: SourcePosition | null;
   art?: { directive_id: string } & Partial<ArtListAnalysis>;
   reveal_event?: number;
+  static_python_fence_lines?: number[];
 }
 
 export interface SlideMetadata {
@@ -158,6 +161,12 @@ export interface EditorStructure {
   marginSettings: MarginSettings;
 }
 
+export interface EditorMapOptions {
+  sourceName?: string
+  mode?: string
+  parseArtMarkdown?: ArtMarkdownParser
+}
+
 interface SlideSourceRange {
   start: number;
   end: number;
@@ -178,23 +187,33 @@ interface FenceState {
 
 export function buildEditorMap(
   source: unknown,
-  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {}
+  options: EditorMapOptions = {}
 ): EditorMap {
-  return buildEditorStructure(source, { sourceName, mode }).editorMap
+  return buildEditorStructure(source, options).editorMap
 }
 
 export function buildEditorStructure(
   source: unknown,
-  { sourceName = "Untitled presentation", mode = "presentation" }: { sourceName?: string; mode?: string } = {}
+  { sourceName = "Untitled presentation", mode = "presentation", parseArtMarkdown }: EditorMapOptions = {},
+  // Internal renderer reuse; a supplied projection must come from this source.
+  existingProjection?: ReturnType<typeof projectMarkdownComments>
 ): EditorStructure {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   if (mode !== "presentation" && mode !== "document") throw new TypeError("Unsupported document mode")
+  if (!parseArtMarkdown) throw new TypeError("An Art Markdown parser is required to build the editor structure.")
 
+  const projection = existingProjection ?? projectMarkdownComments(source)
+  const projectedSource = projection.text
+  const originalOffset = projection.originalOffset
+  let sourceComments: ReturnType<typeof markdownCommentRanges> | null = null
   const frontMatter = initialFrontMatter(source)
-  const bodyStart = frontMatter?.bodyStart ?? 0
+  const bodyStart = frontMatter ? projection.projectedOffset(frontMatter.bodyStart) : 0
+  const beforeNextLine = (offset: number): SourceOffsetAffinity =>
+    offset === projectedSource.length && !/[\r\n]$/.test(projectedSource) ? "after" : "before"
+  const originalBodyStart = frontMatter ? Math.max(frontMatter.bodyStart, originalOffset(bodyStart, "before")) : 0
   const ranges: SlideSourceRange[] = mode === "document"
-    ? [{ start: bodyStart, end: source.length, delimiterStart: null, delimiterEnd: null }]
-    : slideSourceRanges(source, bodyStart)
+    ? [{ start: bodyStart, end: projectedSource.length, delimiterStart: null, delimiterEnd: null }]
+    : slideSourceRanges(projectedSource, bodyStart, projection)
   const context: MarginContext = { section: null, subsection: null }
   const map: EditorMap = {
     version: 1,
@@ -202,8 +221,8 @@ export function buildEditorStructure(
     mode,
     source_length: source.length,
     front_matter: frontMatter ? {
-      range: { start: 0, end: frontMatter.bodyStart },
-      body_start: frontMatter.bodyStart
+      range: { start: 0, end: originalBodyStart },
+      body_start: originalBodyStart
     } : null,
     slides: [],
     directives: [],
@@ -213,37 +232,57 @@ export function buildEditorStructure(
   const warnings: string[] = []
 
   ranges.forEach((range, index) => {
-    const sectionSource = source.slice(range.start, range.end)
+    const sectionSource = projectedSource.slice(range.start, range.end)
     const normalizedSection = sectionSource.replace(/\r\n?/g, "\n")
     const idPrefix = `slide-${index + 1}-art`
-    const artResolution = resolveArtBindings(sectionSource, { idPrefix })
+    const artResolution = resolveArtBindings(sectionSource, { idPrefix, parseMarkdown: parseArtMarkdown })
     const boundaryMap = artResolution.boundary_map
     const metadata = slideMetadata(normalizedSection, context, mode, artResolution, boundaryMap)
-    const result = editorBlocks(source, range.start, range.end, metadata, index, mode, artResolution, boundaryMap)
+    const result = editorBlocks(source, projectedSource, originalOffset, range.start, range.end, metadata, index, mode, artResolution, boundaryMap)
     let blocks = result.blocks
     let regions = result.regions
     // Both modes edit empty paragraphs (Enter opens one): placeholders
     // carry empty_placeholder so read-only surfaces can skip them.
-    const empty = emptyEditorBlocks(source, index, blocks)
+    const empty = emptyEditorBlocks(source, index, range, blocks, projectedSource, originalOffset)
     blocks = [...blocks, ...empty.map(([block]) => block)].sort((left, right) => left.range.start - right.range.start)
     regions = [...regions, ...empty.map(([, region]) => region)]
+    const rawDelimiterStart = range.delimiterStart === null ? null : originalOffset(range.delimiterStart, "after")
+    const leadingCommentStart = rawDelimiterStart === null
+      ? null
+      : leadingSameLineCommentStart(
+          source,
+          rawDelimiterStart,
+          sourceComments ??= markdownCommentRanges(source),
+          frontMatter ? originalBodyStart : 0
+        )
+    const delimiterRange = range.delimiterStart === null || range.delimiterEnd === null
+      ? null
+      : {
+          start: index === 0 && frontMatter && leadingCommentStart !== null && leadingCommentStart < originalBodyStart
+            ? rawDelimiterStart ?? originalOffset(range.delimiterStart, "after")
+            : leadingCommentStart ?? originalOffset(range.delimiterStart, "after"),
+          end: originalOffset(range.delimiterEnd, beforeNextLine(range.delimiterEnd))
+        }
+    const projectedRangeEnd = range.delimiterStart === null ? source.length : originalOffset(range.end, "start")
+    const sourceRange = {
+      start: index === 0 && frontMatter ? originalBodyStart : originalOffset(range.start, index > 0 ? beforeNextLine(range.start) : "before"),
+      end: delimiterRange && delimiterRange.start < projectedRangeEnd ? delimiterRange.start : projectedRangeEnd
+    }
     const slideMap: MapSlide = {
       id: `slide-${index + 1}`,
       index,
       layout: metadata.layout,
-      range: { start: range.start, end: range.end },
-      source_range: { start: range.start, end: range.end },
-      delimiter_range: range.delimiterStart === null || range.delimiterEnd === null
-        ? null
-        : { start: range.delimiterStart, end: range.delimiterEnd },
+      range: sourceRange,
+      source_range: { ...sourceRange },
+      delimiter_range: delimiterRange,
       blocks,
       directives: result.directives,
       art_diagnostics: artResolution.diagnostics.map((diagnostic): MapArtDiagnostic => ({
         ...diagnostic,
         slide_id: `slide-${index + 1}`,
         source_range: {
-          start: range.start + diagnostic.source_range.start,
-          end: range.start + diagnostic.source_range.end
+          start: originalOffset(range.start + diagnostic.source_range.start, "start"),
+          end: originalOffset(range.start + diagnostic.source_range.end)
         }
       })),
       editable_regions: regions
@@ -309,14 +348,40 @@ export function readStyleOverrides(source: string): { theme: string | null; typo
   }
 }
 
+function leadingSameLineCommentStart(
+  source: string,
+  delimiterStart: number,
+  comments: readonly { start: number; end: number }[],
+  minimumStart = 0
+): number {
+  let result = delimiterStart
+  let left = 0
+  let right = comments.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (comments[middle]!.end <= result) left = middle + 1
+    else right = middle
+  }
+  for (let index = left - 1; index >= 0; index -= 1) {
+    const comment = comments[index]!
+    if (comment.start < minimumStart) break
+    const gap = source.slice(comment.end, result)
+    if (/[\r\n]/.test(gap) || gap.trim()) break
+    result = comment.start
+  }
+  return result
+}
+
 export function replaceFirstHeading(source: unknown, title: unknown): string {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
   const normalizedTitle = String(title ?? "").replace(/[\r\n]/g, " ").trim().replace(/\s+/g, " ")
+  const projection = projectMarkdownComments(source)
   const front = initialFrontMatter(source)
-  const bodyStart = front?.bodyStart ?? 0
+  const projectedBodyStart = front ? projection.projectedOffset(front.bodyStart) : 0
+  const bodyStart = front ? Math.max(front.bodyStart, projection.originalOffset(projectedBodyStart, "after")) : 0
+  const comments = markdownCommentRanges(source)
   let fence: FenceState | null = null
-  for (const line of sourceLines(source)) {
-    if (line.end <= bodyStart) continue
+  for (const line of sourceLines(projection.text, projectedBodyStart)) {
     const incoming = fenceMarker(line.text)
     if (fence) {
       if (incoming) fence = toggleFence(fence, incoming)
@@ -328,28 +393,60 @@ export function replaceFirstHeading(source: unknown, title: unknown): string {
     }
     const heading = /^([ \t]{0,3}#)(?:[ \t]+|$)/.exec(line.text)
     if (!heading) continue
-    const marker = heading[1] ?? ""
-    const ending = source.slice(line.start + line.text.length, line.end)
-    return source.slice(0, line.start) + `${marker} ${normalizedTitle}${ending}` + source.slice(line.end)
+    const start = projection.originalOffset(line.start, "start")
+    const contentEnd = projection.originalOffset(line.start + line.text.length, "after")
+    const visibleTitle = line.text.slice(heading[0].length).replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trim()
+    if (!visibleTitle && comments.some(comment => comment.start < contentEnd && start < comment.end)) continue
+    const headingComments = comments
+      .filter(comment => comment.start >= start && comment.end <= contentEnd)
+      .map(comment => source.slice(comment.start, comment.end))
+    const eol = source.match(/\r\n|\r|\n/)?.[0] ?? "\n"
+    const preceding = headingComments.filter(comment => /[\r\n]/.test(comment)).map(comment => comment + eol).join("")
+    const inline = headingComments.filter(comment => !/[\r\n]/.test(comment))
+    const suffix = inline.join("")
+    const replacement = prepareMarkdownCommentInsertion(`${heading[1]} ${normalizedTitle}`, suffix, "", source.slice(0, start))
+    return source.slice(0, start) + `${preceding}${replacement}${inline.length ? ` ${suffix}` : ""}` + source.slice(contentEnd)
   }
   const body = source.slice(bodyStart)
   const prefix = source.slice(0, bodyStart)
   const eol = source.includes("\r\n") ? "\r\n" : source.includes("\r") ? "\r" : "\n"
   const separator = body.trim() ? eol + eol : ""
-  return `${prefix}# ${normalizedTitle}${separator}${body}`
+  const afterFrontMatter = prefix && !/[\r\n]$/.test(prefix) ? eol : ""
+  const heading = prepareMarkdownCommentInsertion(`# ${normalizedTitle}`, "", body, prefix + afterFrontMatter)
+  return `${prefix}${afterFrontMatter}${heading}${separator}${body}`
 }
 
 export function sourceAnchorLines(source: unknown): number[] {
   if (typeof source !== "string") throw new TypeError("The selected file did not contain readable text.")
-  const front = initialFrontMatter(source)
-  const bodyLine = front ? source.slice(0, front.bodyStart).split("\n").length : 1
-  const rawLines = source.match(/[^\n]*\n?/g) ?? []
+  const frontMatter = initialFrontMatter(source)
+  let bodyStart = frontMatter?.bodyStart ?? 0
+  const projection = projectMarkdownComments(source)
+  const { text, originalOffset, sourceCommentRanges } = projection
+  if (bodyStart) {
+    for (const comment of sourceCommentRanges) {
+      if (comment.from < bodyStart && bodyStart < comment.to) bodyStart = comment.to
+    }
+  }
+  const rawLines = sourceLines(source)
   const anchors: number[] = []
-  rawLines.filter(part => part !== "").forEach((raw, index) => {
-    const text = raw.replace(/[\r\n]+$/, "")
-    if (index + 1 < bodyLine || !text.trim() || /^\s*:::/.test(raw)) return
-    anchors.push(index + 1)
-  })
+  let rawIndex = 0
+  let bodyLine = 1
+  const projectedBodyStart = frontMatter ? projection.projectedOffset(bodyStart) : 0
+  for (const line of sourceLines(text, projectedBodyStart)) {
+    if (!line.text.trim() || /^\s*:::/.test(line.text)) continue
+    const firstVisible = line.text.search(/\S/)
+    const offset = originalOffset(line.start + firstVisible, "after")
+    if (offset < bodyStart) continue
+    while (rawLines[rawIndex] && rawLines[rawIndex]!.end <= offset) rawIndex += 1
+    anchors.push(rawIndex + 1)
+  }
+  if (bodyStart) {
+    const boundaryLine = rawLines.findIndex(line => line.end >= bodyStart)
+    const line = rawLines[boundaryLine]
+    bodyLine = boundaryLine < 0
+      ? rawLines.length + 2
+      : boundaryLine + (line && bodyStart < line.end ? 1 : 2)
+  }
   return anchors.length ? anchors : [bodyLine]
 }
 
@@ -378,8 +475,19 @@ function marginSettings(source: string): MarginSettings {
   return settings
 }
 
-function slideSourceRanges(source: string, bodyStart: number): SlideSourceRange[] {
+function slideSourceRanges(
+  source: string,
+  bodyStart: number,
+  projection: ReturnType<typeof projectMarkdownComments>
+): SlideSourceRange[] {
   const ranges: SlideSourceRange[] = []
+  const commentsByLineStart = new Map<number, typeof projection.sourceCommentRanges>()
+  for (const comment of projection.sourceCommentRanges) {
+    const lineStart = comment.lineStart ?? projection.originalOffset(comment.from, "before")
+    const comments = commentsByLineStart.get(lineStart) ?? []
+    comments.push(comment)
+    commentsByLineStart.set(lineStart, comments)
+  }
   let start = bodyStart
   let fence: FenceState | null = null
   let mathFence: string | null = null
@@ -402,7 +510,17 @@ function slideSourceRanges(source: string, bodyStart: number): SlideSourceRange[
       mathFence = openingMathFence
       continue
     }
-    if (/^---[ \t]*$/.test(line.text)) {
+    // CommonMark accepts up to three leading spaces before a thematic break.
+    // Comment projection can leave source whitespace in front of a separator.
+    const delimiter = /^( {0,3})---[ \t]*$/.exec(line.text)
+    const indentation = delimiter?.[1]?.length ?? 0
+    const originalLineStart = projection.originalOffset(line.start, "before")
+    const originalDelimiterStart = projection.originalOffset(line.start + indentation, "after")
+    const commentExposedIndentation = indentation > 0 && (commentsByLineStart.get(originalLineStart) ?? []).some(comment =>
+      comment.from < originalDelimiterStart && comment.to <= originalDelimiterStart &&
+      comment.to > originalLineStart && comment.listItemEnd === undefined
+    )
+    if (delimiter && (indentation === 0 || commentExposedIndentation)) {
       ranges.push({ start, end: line.start, delimiterStart: line.start, delimiterEnd: line.end })
       start = line.end
     }
@@ -418,6 +536,8 @@ interface PendingPosition {
 
 function editorBlocks(
   source: string,
+  projectedSource: string,
+  originalOffset: (offset: number, affinity?: SourceOffsetAffinity) => number,
   start: number,
   end: number,
   slide: SlideMetadata,
@@ -426,34 +546,37 @@ function editorBlocks(
   artResolution: ArtBindings,
   sourceBoundaryMap: ArtBoundaryMap
 ): { blocks: MapBlock[]; directives: MapDirective[]; regions: MapRegion[] } {
-  const lines = sourceLines(source, start, end)
+  const lines = sourceLines(projectedSource, start, end)
   const artBindings = indexArtBindings(artResolution.bindings, lines.length, start)
   const artDirectivesByLine = new Map(artResolution.directives.map((directive) => [directive.line, directive]))
-  const boundaryMap = {
-    blockStarts: new Set(sourceBoundaryMap.blockStarts),
-    blockEnds: new Set(sourceBoundaryMap.blockEnds),
-    directiveLines: new Set(sourceBoundaryMap.directiveLines),
-    blankLines: new Set(sourceBoundaryMap.blankLines)
-  }
+  const boundaryMap = toBoundarySets(sourceBoundaryMap)
   const blocks: MapBlock[] = []
   const directives: MapDirective[] = []
   const regions: MapRegion[] = []
+  const groupConsecutive = mode === "presentation"
   let current: SourceLine[] = []
+  let currentMultiConstruct = false
   let pendingPosition: PendingPosition | null = null
   let fence: FenceState | null = null
   let mathFence: string | null = null
+
+  const pushCurrentLine = (line: SourceLine, lineIndex: number): void => {
+    if (current.length > 0 && boundaryMap.blockStarts.has(lineIndex)) currentMultiConstruct = true
+    current.push(line)
+  }
 
   const flush = (): void => {
     if (!current.length) return
     const first = current[0]
     const last = current.at(-1)
     if (!first || !last) return
-    const blockStart = first.start
-    const blockEnd = last.end
+    const blockStart = originalOffset(first.start, "after")
+    const blockEnd = originalOffset(last.end, last.end === end && !/[\r\n]/.test(projectedSource[last.end - 1] ?? "") ? "after" : "before")
     const markdown = source.slice(blockStart, blockEnd).replace(/(?:\r\n|\r|\n)$/, "")
+    const projectedMarkdown = projectedSource.slice(first.start, last.end).replace(/(?:\r\n|\r|\n)$/, "")
     const blockIndex = blocks.length
     const id = `slide-${slideIndex + 1}-block-${blockIndex + 1}`
-    const kind = editableBlockKind(markdown)
+    const kind = editableBlockKind(projectedMarkdown, currentMultiConstruct)
     const range: SourceRange = { start: blockStart, end: blockEnd }
     const contentRange: SourceRange = { start: blockStart, end: blockStart + markdown.length }
     const block: MapBlock = {
@@ -469,54 +592,62 @@ function editorBlocks(
     }
     const revealEvent = slide.blocks[blockIndex]?.reveal_event
     if (revealEvent !== undefined) block.reveal_event = revealEvent
-    const artBinding = artBindings.byTargetStart.get(blockStart)
+    const artBinding = artBindings.byTargetStart.get(first.start)
     if (artBinding) {
       block.art = {
         directive_id: artBinding.directive_id,
         source_range: {
-          start: start + artBinding.directive_range.start,
-          end: start + artBinding.directive_range.end
+          start: originalOffset(start + artBinding.directive_range.start, "start"),
+          end: originalOffset(start + artBinding.directive_range.end)
         }
       }
     }
-    const region = editableRegion(markdown, blockStart, id, slideIndex, blockIndex, kind, slide, mode)
+    const commentsOnlyDifference = markdown !== projectedMarkdown && omitMarkdownComments(markdown) === projectedMarkdown
+    const roundTripMarkdown = commentsOnlyDifference && kind === "paragraph" ? projectedMarkdown : markdown
+    const region = editableRegion(markdown, blockStart, id, slideIndex, blockIndex, kind, slide, mode, currentMultiConstruct, roundTripMarkdown)
+    if (markdown !== projectedMarkdown && !commentsOnlyDifference) {
+      region.editable = false
+      delete region.empty_heading
+    }
     block.editable_region_id = region.id
     blocks.push(block)
     regions.push(region)
     current = []
+    currentMultiConstruct = false
     pendingPosition = null
   }
 
   lines.forEach((line, lineIndex) => {
-    if (boundaryMap.blockStarts.has(lineIndex) && current.length) flush()
+    const artBinding = artBindings.byLine[lineIndex]
+    if (shouldFlushBeforeLine(boundaryMap, artBinding, lineIndex, groupConsecutive) && current.length) flush()
     const incomingFence = fenceMarker(line.text)
     if (fence) {
-      current.push(line)
+      pushCurrentLine(line, lineIndex)
       fence = toggleFence(fence, incomingFence)
+      if (!fence && shouldFlushAfterLine(boundaryMap, artBinding, lineIndex + 1, groupConsecutive)) flush()
       return
     }
     if (incomingFence) {
-      current.push(line)
+      pushCurrentLine(line, lineIndex)
       fence = incomingFence
       return
     }
     if (mathFence) {
-      current.push(line)
+      pushCurrentLine(line, lineIndex)
       if (displayMathFenceCloser(line.text, mathFence)) {
         mathFence = null
-        if (boundaryMap.blockEnds.has(lineIndex + 1)) flush()
+        if (shouldFlushAfterLine(boundaryMap, artBinding, lineIndex + 1, groupConsecutive)) flush()
       }
       return
     }
     const openingMathFence = displayMathFenceOpener(line.text)
     if (openingMathFence) {
-      current.push(line)
+      pushCurrentLine(line, lineIndex)
       mathFence = openingMathFence
       return
     }
     if (boundaryMap.blankLines.has(lineIndex)) {
-      const artBinding = artBindings.byLine[lineIndex]
-      if (artBinding && lineIndex + 1 < artBinding.target_lines.end) current.push(line)
+      if (artBinding && lineIndex + 1 < artBinding.target_lines.end) pushCurrentLine(line, lineIndex)
       else flush()
       return
     }
@@ -524,7 +655,11 @@ function editorBlocks(
       flush()
       const text = line.text.trim()
       const artDirective = artDirectivesByLine.get(lineIndex)
-      const directive = editorDirective(line, text, slideIndex, directives.length, mode)
+      const directiveLine = { ...line, start: originalOffset(line.start, "after"), end: originalOffset(line.end) }
+      const directive = editorDirective(directiveLine, text, slideIndex, directives.length, mode)
+      if (projectedSource.slice(line.start, line.end) !== source.slice(directiveLine.start, directiveLine.end)) {
+        directive.editable = false
+      }
       if (artDirective) {
         directive.id = artDirective.id
         directive.type = artDirective.type === "art" ? "art" : "art_invalid"
@@ -540,8 +675,8 @@ function editorBlocks(
       }
       return
     }
-    current.push(line)
-    if (boundaryMap.blockEnds.has(lineIndex + 1)) flush()
+    pushCurrentLine(line, lineIndex)
+    if (shouldFlushAfterLine(boundaryMap, artBinding, lineIndex + 1, groupConsecutive)) flush()
   })
   flush()
   if (mode === "document") directives.forEach(directive => { directive.scope = "document" })
@@ -586,6 +721,42 @@ function editorDirective(line: SourceLine, text: string, slideIndex: number, dir
   }
 }
 
+function toBoundarySets(sourceBoundaryMap: ArtBoundaryMap): BoundarySets {
+  return {
+    blockStarts: new Set(sourceBoundaryMap.blockStarts),
+    blockEnds: new Set(sourceBoundaryMap.blockEnds),
+    directiveLines: new Set(sourceBoundaryMap.directiveLines),
+    blankLines: new Set(sourceBoundaryMap.blankLines)
+  }
+}
+
+interface BoundarySets {
+  blockStarts: Set<number>;
+  blockEnds: Set<number>;
+  directiveLines: Set<number>;
+  blankLines: Set<number>;
+}
+
+function shouldFlushBeforeLine(
+  boundaryMap: BoundarySets,
+  artBinding: ArtBindings["bindings"][number] | undefined,
+  lineIndex: number,
+  groupConsecutive: boolean
+): boolean {
+  return (!groupConsecutive && boundaryMap.blockStarts.has(lineIndex)) ||
+    Boolean(artBinding && lineIndex === artBinding.target_lines.start)
+}
+
+function shouldFlushAfterLine(
+  boundaryMap: BoundarySets,
+  artBinding: ArtBindings["bindings"][number] | undefined,
+  nextLine: number,
+  groupConsecutive: boolean
+): boolean {
+  return (!groupConsecutive && boundaryMap.blockEnds.has(nextLine)) ||
+    Boolean(artBinding && nextLine === artBinding.target_lines.end)
+}
+
 function editableRegion(
   markdown: string,
   blockStart: number,
@@ -594,11 +765,15 @@ function editableRegion(
   blockIndex: number,
   kind: string,
   slide: SlideMetadata,
-  mode: string
+  mode: string,
+  multiConstruct = false,
+  roundTripMarkdown = markdown
 ): MapRegion {
   const id = `slide-${slideIndex + 1}-region-${blockIndex + 1}`
-  const editable = clientCanRoundTrip(markdown, kind)
-  const heading = /^(\s{0,3})(#+)(\s+)(.+?)(\s*#*\s*)$/s.exec(markdown)
+  const editable = !multiConstruct && clientCanRoundTrip(roundTripMarkdown, kind)
+  const heading = !multiConstruct && sourceLines(markdown).length === 1
+    ? /^(\s{0,3})(#+)(\s+)(.+?)(\s*#*\s*)$/.exec(markdown)
+    : null
   if (heading) {
     const contentStart = blockStart + (heading[1] ?? "").length + (heading[2] ?? "").length + (heading[3] ?? "").length
     const contentEnd = contentStart + (heading[4] ?? "").length
@@ -646,7 +821,14 @@ function editableRegion(
   }
 }
 
-function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[]): Array<[MapBlock, MapRegion]> {
+function emptyEditorBlocks(
+  source: string,
+  slideIndex: number,
+  range: SlideSourceRange,
+  blocks: MapBlock[],
+  projectedSource: string,
+  originalOffset: (offset: number, affinity?: SourceOffsetAffinity) => number
+): Array<[MapBlock, MapRegion]> {
   const placeholders: Array<[MapBlock, MapRegion]> = []
   let sequence = 0
   for (const [index, previous] of blocks.slice(0, -1).entries()) {
@@ -665,12 +847,16 @@ function emptyEditorBlocks(source: string, slideIndex: number, blocks: MapBlock[
       placeholders.push(emptyEditorBlock(slideIndex, sequence, offset))
     }
   }
-  const trailing = source.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
+  const section = projectedSource.slice(range.start, range.end)
+  const trailing = range.end === projectedSource.length
+    ? section.match(/(?:\r\n|\r|\n)+$/)?.[0] ?? ""
+    : ""
   const endings = trailing.match(/\r\n|\r|\n/g) || []
   const trailingCount = Math.floor(endings.length / 2)
-  const trailingStart = source.length - trailing.length
+  const trailingStart = range.end - trailing.length
   for (let emptyIndex = 1; emptyIndex <= trailingCount; emptyIndex += 1) {
-    const offset = trailingStart + endings.slice(0, emptyIndex * 2).join("").length
+    const projectedOffset = trailingStart + endings.slice(0, emptyIndex * 2).join("").length
+    const offset = originalOffset(projectedOffset, "before")
     sequence += 1
     placeholders.push(emptyEditorBlock(slideIndex, sequence, offset))
   }
@@ -705,7 +891,8 @@ function emptyEditorBlock(slideIndex: number, sequence: number, offset: number):
   }]
 }
 
-function editableBlockKind(markdown: string): string {
+function editableBlockKind(markdown: string, multiConstruct = false): string {
+  if (multiConstruct) return "paragraph"
   if (headingFor(markdown) || /^\s{0,3}#[ \t]*$/.test(markdown)) return "heading"
   if (fencedCodeSource(markdown) || /^ {4}|^\t/.test(markdown)) return "code"
   if (imageBlock(markdown)) return "image"
@@ -716,16 +903,45 @@ function editableBlockKind(markdown: string): string {
   return "paragraph"
 }
 
+export interface PythonFenceInfo {
+  readonly executable: boolean;
+  readonly showCode: boolean;
+}
+
+export function parsePythonFenceInfo(info: unknown): PythonFenceInfo {
+  if (typeof info !== "string") return { executable: false, showCode: false }
+  const tokens = info.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (tokens.length < 2) return { executable: false, showCode: false }
+  const [lang, second, third, ...rest] = tokens
+  if (lang !== "python" && lang !== "py") return { executable: false, showCode: false }
+  if (second !== "run" || rest.length > 0) return { executable: false, showCode: false }
+  if (third === undefined) return { executable: true, showCode: false }
+  if (third === "show-code") return { executable: true, showCode: true }
+  return { executable: false, showCode: false }
+}
+
+export function isExecutablePythonFence(markdown: unknown): boolean {
+  if (typeof markdown !== "string") return false
+  const firstLine = markdown.split(/\r?\n/, 1)[0] ?? ""
+  const match = /^\s{0,3}(?:`{3,}|~{3,})(.*)$/.exec(firstLine)
+  if (!match) return false
+  return parsePythonFenceInfo(match[1] ?? "").executable
+}
+
 function clientCanRoundTrip(markdown: string, kind: string): boolean {
   if (kind === "code" && /^\s{0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/i.test(markdown)) return false
+  if (kind === "code" && isExecutablePythonFence(markdown)) return false
   if (kind === "code" && fencedCodeSource(markdown)) return supportedFencedCode(markdown)
   if (kind === "code" || kind === "rule") return false
   if (kind === "heading" && sourceLines(markdown).length !== 1) return false
   if (kind === "table" && !supportedTable(markdown)) return false
   if (kind === "quote" && sourceLines(markdown).some(line => /^[ \t]*>[ \t]*>/.test(line.text))) return false
   if (kind !== "image" && /!\[[^\]]*\]\(elef-asset:[0-9a-f]{64}(?:\s+[^)]*)?\)/.test(markdown)) return false
-  if (/^[^\r\n]+\r?\n[=-]{3,}[ \t]*$/.test(markdown)) return false
-  return !unsupportedBlockSyntax(markdown)
+  if (kind === "paragraph" && !displayMathFenceSource(markdown) && /(?:^|\r\n|\r|\n)[ \t]*\S[^\r\n]*(?:\r\n|\r|\n)[ \t]{0,3}(?:=+|-+)[ \t]*(?:\r\n|\r|\n|$)/.test(markdown)) return false
+  // Continued table editing verifies every rendered cell and source span
+  // through fragmentedTableSourceOffset. Keep nested link destinations
+  // disabled for other block kinds, whose generic mapper cannot prove them.
+  return !unsupportedBlockSyntax(markdown, kind === "table")
 }
 
 function supportedFencedCode(markdown: string): boolean {
@@ -762,12 +978,12 @@ function tableCellCount(line: string): number {
   return Math.max(pipes.length - leading - trailing + 1, 0)
 }
 
-function unsupportedBlockSyntax(markdown: string): boolean {
+function unsupportedBlockSyntax(markdown: string, tableCellMapperVerifiesLinks = false): boolean {
   if (/<\s*!--|--\s*>|<\/?[A-Za-z][^>]*>/.test(markdown)) return true
   if (/<\s*(?:https?:\/\/|mailto:)[^>]+>|<\s*[^<>\s@]+@[^<>\s@]+\s*>/i.test(markdown)) return true
   if (/\[[^\]]+\]\s*\[[^\]]*\]|^\s*\[[^\]]+\]:|\[\^[^\]]+\]/m.test(markdown)) return true
   if (/&(?:[A-Za-z][A-Za-z0-9]+|#\d+|#x[0-9A-Fa-f]+);/.test(markdown)) return true
-  if (/\]\([^)]*\(/.test(markdown)) return true
+  if (!tableCellMapperVerifiesLinks && /\]\([^)]*\(/.test(markdown)) return true
   if (/[A-Za-z0-9][_*]{1,2}[^\s*_]+?[*_]{1,2}[A-Za-z0-9]/.test(markdown)) return true
   if (sourceLines(markdown).some(line => /(?: {2,}|\\)\r?$/.test(line.text))) return true
   return unsupportedEscapedPunctuation(markdown)
@@ -804,8 +1020,8 @@ function slideMetadata(
     if (directive.type === "art" || directive.type === "art_invalid") lines[directive.line] = ""
   }
   for (const line of reveals.directive_lines) lines[line] = ""
-  const parsed = parseBlocks(lines.join("\n"), artResolution, sourceBoundaryMap, reveals)
-  const layout = inferLayout(parsed.blocks)
+  const parsed = parseBlocks(lines.join("\n"), artResolution, sourceBoundaryMap, reveals, mode)
+  const layout = inferLayout(parsed.blocks, parsed.multiConstructBlocks)
   const title = ["two-column", "three-column"].includes(layout) ? parsed.blocks[0]?.markdown ?? null : null
   const regions = columnRegions(parsed.blocks, layout)
   const placementWarnings = mode === "presentation"
@@ -939,6 +1155,7 @@ interface RawMarkdownBlock {
   markdown: string
   startLine: number
   endLine: number
+  multiConstruct?: boolean
 }
 
 interface RevealGroups {
@@ -953,9 +1170,10 @@ function parseBlocks(
   markdown: string,
   artResolution: ArtBindings,
   sourceBoundaryMap: ArtBoundaryMap,
-  reveals: RevealGroups
-): { blocks: ParsedBlock[]; warnings: string[]; reveal_event_count: number } {
-  const rawBlocks = markdownBlocks(markdown, artResolution, sourceBoundaryMap)
+  reveals: RevealGroups,
+  mode = "presentation"
+): { blocks: ParsedBlock[]; warnings: string[]; reveal_event_count: number; multiConstructBlocks: Set<ParsedBlock> } {
+  const rawBlocks = markdownBlocks(markdown, artResolution, sourceBoundaryMap, mode)
   if (reveals?.directive_lines.length) return parseBlocksWithReveals(rawBlocks, artResolution, reveals)
 
   return parseBlocksPlain(rawBlocks, artResolution)
@@ -964,8 +1182,9 @@ function parseBlocks(
 function parseBlocksPlain(
   rawBlocks: Array<RawMarkdownBlock>,
   artResolution: ArtBindings
-): { blocks: ParsedBlock[]; warnings: string[]; reveal_event_count: number } {
+): { blocks: ParsedBlock[]; warnings: string[]; reveal_event_count: number; multiConstructBlocks: Set<ParsedBlock> } {
   const blocks: ParsedBlock[] = []
+  const multiConstructBlocks = new Set<ParsedBlock>()
   const warnings: string[] = []
   const artBindingsByStartLine = new Map(artResolution.bindings.map((binding) => [binding.target_lines.start, binding]))
   for (let index = 0; index < rawBlocks.length;) {
@@ -973,30 +1192,38 @@ function parseBlocksPlain(
     const block = record.markdown
     const position = positionFromBlock(block)
     if (position) {
-      if (rawBlocks[index + 1] !== undefined) {
-        blocks.push(parsedBlock(rawBlocks[index + 1] as RawMarkdownBlock, position, artBindingsByStartLine, null))
-        index += 2
+      let selectedPosition = position
+      index += 1
+      while (index < rawBlocks.length) {
+        const nextPosition = positionFromBlock((rawBlocks[index] as RawMarkdownBlock).markdown)
+        if (!nextPosition) break
+        selectedPosition = nextPosition
+        index += 1
+      }
+      if (rawBlocks[index]) {
+        appendParsedBlock(blocks, multiConstructBlocks, rawBlocks[index] as RawMarkdownBlock, selectedPosition, artBindingsByStartLine, null)
+        index += 1
       } else {
         warnings.push("Dangling directive: alignment has no following Markdown block.")
-        index += 1
       }
     } else if (block === ":::" || block.startsWith(":::")) {
       warnings.push("Unknown or malformed presentation directive was removed.")
       index += 1
     } else {
-      blocks.push(parsedBlock(record, null, artBindingsByStartLine, null))
+      appendParsedBlock(blocks, multiConstructBlocks, record, null, artBindingsByStartLine, null)
       index += 1
     }
   }
-  return { blocks, warnings, reveal_event_count: 0 }
+  return { blocks, warnings, reveal_event_count: 0, multiConstructBlocks }
 }
 
 function parseBlocksWithReveals(
   rawBlocks: Array<RawMarkdownBlock>,
   artResolution: ArtBindings,
   reveals: RevealGroups
-): { blocks: ParsedBlock[]; warnings: string[]; reveal_event_count: number } {
+): { blocks: ParsedBlock[]; warnings: string[]; reveal_event_count: number; multiConstructBlocks: Set<ParsedBlock> } {
   const blocks: ParsedBlock[] = []
+  const multiConstructBlocks = new Set<ParsedBlock>()
   const warnings: string[] = []
   const artBindingsByStartLine = new Map(artResolution.bindings.map((binding) => [binding.target_lines.start, binding]))
   for (let index = 0; index < rawBlocks.length;) {
@@ -1018,7 +1245,7 @@ function parseBlocksWithReveals(
         index += 1
       }
       if (rawBlocks[index]) {
-        blocks.push(parsedBlock(rawBlocks[index] as RawMarkdownBlock, selectedPosition, artBindingsByStartLine, reveals.event_by_line))
+        appendParsedBlock(blocks, multiConstructBlocks, rawBlocks[index] as RawMarkdownBlock, selectedPosition, artBindingsByStartLine, reveals.event_by_line)
         index += 1
       } else {
         warnings.push("Dangling directive: alignment has no following Markdown block.")
@@ -1032,10 +1259,23 @@ function parseBlocksWithReveals(
       continue
     }
 
-    blocks.push(parsedBlock(record, null, artBindingsByStartLine, reveals.event_by_line))
+    appendParsedBlock(blocks, multiConstructBlocks, record, null, artBindingsByStartLine, reveals.event_by_line)
     index += 1
   }
-  return { blocks, warnings, reveal_event_count: reveals.event_count }
+  return { blocks, warnings, reveal_event_count: reveals.event_count, multiConstructBlocks }
+}
+
+function appendParsedBlock(
+  blocks: ParsedBlock[],
+  multiConstructBlocks: Set<ParsedBlock>,
+  record: RawMarkdownBlock,
+  position: SourcePosition | null,
+  artBindingsByStartLine: Map<number, ArtBindings["bindings"][number]>,
+  eventByLine: Record<number, number> | null
+): void {
+  const block = parsedBlock(record, position, artBindingsByStartLine, eventByLine)
+  blocks.push(block)
+  if (record.multiConstruct) multiConstructBlocks.add(block)
 }
 
 function parsedBlock(
@@ -1046,7 +1286,7 @@ function parsedBlock(
 ): ParsedBlock {
   const block: ParsedBlock = { markdown: record.markdown, position }
   const binding = artBindingsByStartLine.get(record.startLine)
-  if (binding) block.art = { directive_id: binding.directive_id, ...analyzeArtList(record.markdown) }
+  if (binding) block.art = { directive_id: binding.directive_id, ...binding.analysis }
   const revealEvent = eventByLine?.[record.startLine]
   if (revealEvent !== undefined) block.reveal_event = revealEvent
   return block
@@ -1149,42 +1389,47 @@ function canonicalStepLabel(label: string): string {
   return label.replace(/^0+/, "") || "0"
 }
 
-function markdownBlocks(markdown: string, artResolution: ArtBindings, sourceBoundaryMap: ArtBoundaryMap): Array<RawMarkdownBlock> {
+function markdownBlocks(markdown: string, artResolution: ArtBindings, sourceBoundaryMap: ArtBoundaryMap, mode = "presentation"): Array<RawMarkdownBlock> {
   const blocks: Array<RawMarkdownBlock> = []
+  const groupConsecutive = mode === "presentation"
   const artBindings = indexArtBindings(artResolution.bindings, markdown.split("\n").length)
-  const boundaryMap = {
-    blockStarts: new Set(sourceBoundaryMap.blockStarts),
-    blockEnds: new Set(sourceBoundaryMap.blockEnds),
-    directiveLines: new Set(sourceBoundaryMap.directiveLines),
-    blankLines: new Set(sourceBoundaryMap.blankLines)
-  }
+  const boundaryMap = toBoundarySets(sourceBoundaryMap)
   let current: Array<string> = []
+  let currentMultiConstruct = false
   let currentStartLine: number | null = null
   let currentEndLine: number | null = null
   const flush = (): void => {
     if (!current.length) return
-    blocks.push({ markdown: current.join("\n"), startLine: currentStartLine as number, endLine: currentEndLine as number })
+    blocks.push({
+      markdown: current.join("\n"),
+      startLine: currentStartLine as number,
+      endLine: currentEndLine as number,
+      multiConstruct: currentMultiConstruct
+    })
     current = []
+    currentMultiConstruct = false
     currentStartLine = null
     currentEndLine = null
   }
   const pushLine = (line: string, index: number): void => {
     if (!current.length) currentStartLine = index
+    if (current.length > 0 && boundaryMap.blockStarts.has(index)) currentMultiConstruct = true
     current.push(line)
     currentEndLine = index + 1
   }
   let fence: FenceState | null = null
   let mathFence: string | null = null
   for (const [index, line] of markdown.split("\n").entries()) {
-    if (boundaryMap.blockStarts.has(index) && current.length) flush()
+    const artBinding = artBindings.byLine[index]
+    if (shouldFlushBeforeLine(boundaryMap, artBinding, index, groupConsecutive) && current.length) flush()
     const incoming = fenceMarker(line)
     if (fence) fence = toggleFence(fence, incoming)
     else if (incoming) fence = incoming
     if (!fence && mathFence) {
-      current.push(line)
+      pushLine(line, index)
       if (displayMathFenceCloser(line, mathFence)) {
         mathFence = null
-        if (boundaryMap.blockEnds.has(index + 1)) flush()
+        if (shouldFlushAfterLine(boundaryMap, artBinding, index + 1, groupConsecutive)) flush()
       }
       continue
     }
@@ -1201,13 +1446,12 @@ function markdownBlocks(markdown: string, artResolution: ArtBindings, sourceBoun
       flush()
       blocks.push({ markdown: line.trim(), startLine: index, endLine: index + 1 })
     } else if ((line === "" || boundaryMap.blankLines.has(index)) && !fence && !mathFence) {
-      const artBinding = artBindings.byLine[index]
       if (artBinding && index + 1 < artBinding.target_lines.end) pushLine(line, index)
       else flush()
     } else {
       pushLine(line, index)
     }
-    if (boundaryMap.blockEnds.has(index + 1)) flush()
+    if (!fence && !mathFence && shouldFlushAfterLine(boundaryMap, artBinding, index + 1, groupConsecutive)) flush()
   }
   flush()
   return blocks
@@ -1240,7 +1484,7 @@ function artDiagnosticMessage(code: string): string {
   return messages[code] || "Art reported an unknown diagnostic."
 }
 
-function inferLayout(blocks: ParsedBlock[]): string {
+function inferLayout(blocks: ParsedBlock[], multiConstructBlocks?: ReadonlySet<ParsedBlock>): string {
   const meaningful = blocks.filter(block => block.markdown.trim())
   if (!meaningful.length) return "body"
   const first = meaningful[0]
@@ -1259,11 +1503,12 @@ function inferLayout(blocks: ParsedBlock[]): string {
   if (contentBlocks?.length === 1) {
     const only = contentBlocks[0]
     if (!only) return "body"
+    const multiConstruct = multiConstructBlocks?.has(only) ?? false
     const content = only.markdown
     if (imageBlock(content)) return "image"
-    if (tableBlock(content)) return "table"
-    if (codeBlock(content)) return "code"
-    if (!/^\s*(?:[-*+] |\d+[.)] |> |!\[|\||`{3,}|~{3,})/.test(content)) return "statement"
+    if (!multiConstruct && tableBlock(content)) return "table"
+    if (!multiConstruct && codeBlock(content)) return "code"
+    if (!multiConstruct && !/^\s*(?:[-*+] |\d+[.)] |> |!\[|\||`{3,}|~{3,})/.test(content)) return "statement"
   }
   return "body"
 }
@@ -1282,8 +1527,10 @@ function columnRegions(blocks: ParsedBlock[], layout: string): ParsedBlock[][] {
 }
 
 function headingFor(markdown: string): { level: number; text: string } | null {
-  const first = sourceLines(markdown)[0]?.text ?? ""
-  const match = /^\s{0,3}(#+)\s+(.+?)\s*#*\s*$/.exec(first)
+  const lines = sourceLines(markdown)
+  if (lines.length !== 1) return null
+  const first = lines[0]?.text ?? ""
+  const match = /^[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]{0,3}(#+)[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+(.+?)[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*#*[\t\v\f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*$/.exec(first)
   if (!match) return null
   return { level: (match[1] ?? "").length, text: (match[2] ?? "").trim() }
 }
@@ -1299,11 +1546,14 @@ function tableBlock(markdown: string): boolean {
 
 function codeBlock(markdown: string): boolean {
   const lines = sourceLines(markdown).map(line => line.text)
-  const opening = /^\s*([`~]{3,})/.exec(lines[0] ?? "")
-  const closing = /^\s*([`~]{3,})\s*$/.exec(lines.at(-1) ?? "")
-  const openMark = opening?.[1] ?? ""
-  const closeMark = closing?.[1] ?? ""
-  return openMark.length > 0 && closeMark.length >= openMark.length && openMark[0] === closeMark[0]
+  const opening = fenceMarker(lines[0] ?? "")
+  if (!opening || lines.length < 2) return false
+  let fence: FenceState | null = opening
+  for (let index = 1; index < lines.length; index += 1) {
+    fence = toggleFence(fence, fenceMarker(lines[index] ?? ""))
+    if (!fence) return index === lines.length - 1
+  }
+  return false
 }
 
 function fencedCodeSource(markdown: string): boolean {

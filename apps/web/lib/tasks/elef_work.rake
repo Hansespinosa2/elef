@@ -14,5 +14,13 @@ namespace :elef do
       imported = LegacyPresentationImporter.call
       puts "Imported #{imported} legacy works"
     end
+
+    desc "Rebuild disposable search, preview, and backlink projections from Markdown"
+    task rebuild_derived_metadata: :environment do
+      migration_path = Rails.root.join("db/migrate/20261201090000_add_large_library_search_metadata.rb")
+      require migration_path.to_s
+      AddLargeLibrarySearchMetadata.rebuild_derived_metadata!
+      puts "Rebuilt derived metadata for all Works"
+    end
   end
 end

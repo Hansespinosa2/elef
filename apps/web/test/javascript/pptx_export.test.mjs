@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { parseHTML } from "linkedom"
 
 // The engine moved to the shared client export feature (the Stimulus
 // controller is retired); behavior coverage now imports the client barrel.
@@ -10,14 +11,18 @@ import { exportPptxModel } from "@elef/client"
 import { createPresentation, createRenderStage, loadPptxLibrary } from "@elef/client/pptx-test-internals"
 
 function installDom(scripts = []) {
-  globalThis.document = {
-    head: { append: (script) => scripts.push(script) },
-    body: { children: [], append(...nodes) { this.children.push(...nodes) } },
-    createElement: (tagName) => {
-      if (tagName === "script") return { remove() { this.removed = true } }
-      return { tagName: tagName.toUpperCase(), className: "", innerHTML: "", style: {}, remove() { this.removed = true }, click() { this.clicked = true } }
+  const { document } = parseHTML("<!doctype html><html><head></head><body></body></html>")
+  const origAppend = document.head.append.bind(document.head)
+  document.head.append = (node) => {
+    const origRemove = node.remove.bind(node)
+    node.remove = () => {
+      node.removed = true
+      return origRemove()
     }
+    scripts.push(node)
+    return origAppend(node)
   }
+  globalThis.document = document
   return scripts
 }
 
@@ -54,7 +59,7 @@ test("createRenderStage mirrors the work theme and typography classes onto a hid
 
   assert.equal(stage.className, "pptx-render-stage presentation-surface work-theme-dark work-typography-modern slides-theme-dark slides-typography-modern slides-presentation-modern-dark")
   assert.match(stage.style.cssText, /position:fixed/)
-  assert.equal(stage.innerHTML.match(/<div class="slide-frame"/g).length, 2)
+  assert.equal(stage.querySelectorAll(".slide-frame").length, 2)
 })
 
 test("createRenderStage derives the canonical presentation theme class", () => {
@@ -131,7 +136,7 @@ test("exportPptxModel orchestrates library, stage, render, and blob through seam
   assert.deepEqual(seen, ["https://example.com/pptx.js"])
   assert.equal(written, true)
   assert.deepEqual(blob, { kind: "blob", slides: 1 })
-  assert.deepEqual(globalThis.document.body.children.filter((child) => !child.removed), [])
+  assert.deepEqual([...globalThis.document.body.children].filter((child) => !child.removed), [])
 })
 
 test("loadPptxLibrary resolves immediately when the library is already present", async () => {

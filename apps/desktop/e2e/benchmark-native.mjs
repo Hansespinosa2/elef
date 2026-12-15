@@ -6,7 +6,7 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { desktopCommand } from "./offline-macos.js"
 import { readWebdriverValue, reserveWebdriverPort, webdriverElementPath } from "./webdriver-port.js"
-import { percentile95 } from "@elef/editor-runtime/test-internals"
+import { percentile95 } from "../frontend/src/file-library/performance_metrics.mjs"
 import { readFileSync } from "node:fs"
 import { parseLaunchCount } from "./native-benchmark-config.js"
 

@@ -280,6 +280,34 @@ export const CASES = [
       { select: "[data-document-pages-target]", exists: false },
     ],
   },
+  {
+    name: "sink blocks leading-whitespace remote URLs, protocol-relative URLs, and mailto/tel media sources",
+    installs: [
+      {
+        html: `
+    <img src=" https://evil.example/a.png">
+    <img src="//evil.example/b.png">
+    <img src="/\\evil.example/b2.png">
+    <img src="\\/evil.example/b3.png">
+    <img src="/&#9;/evil.example/b4.png">
+    <video src="mailto:user@example.com"></video>
+    <img src="tel:+1234567890">
+    <a href="//evil.example/c">link</a>
+    <a href="/\\evil.example/c2">link2</a>
+    <a href="/&#10;/evil.example/c3">link3</a>
+    <a href="https://safe.example/d">safe</a>`,
+        options: { interactive: false },
+      },
+    ],
+    checks: [
+      { select: "img[src]", exists: false },
+      { select: "video[src]", exists: false },
+      { select: "a:nth-of-type(1)", attribute: "href", absent: true },
+      { select: "a:nth-of-type(2)", attribute: "href", absent: true },
+      { select: "a:nth-of-type(3)", attribute: "href", absent: true },
+      { select: "a:nth-of-type(4)", attribute: "href", equals: "https://safe.example/d" },
+    ],
+  },
 ]
 
 export function runChecks(container, checks, assert) {

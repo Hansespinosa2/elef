@@ -14,7 +14,7 @@ Each fact has exactly one home; link to it instead of copying it.
 
 ## Verify with bin/check
 
-- `bin/check quick` (~20 s) during iteration, `bin/check affected` (~1 min) before handoff, `bin/check all` (~18 min, ceiling 45 min) for release-scale changes.
+- Use `bin/check quick` during iteration, `bin/check affected` before handoff, and `bin/check all` for release-scale changes; see [docs/development.md](docs/development.md) for tier scope and ceilings.
 - Rails suites need ambient `PGPASSWORD`; browser suites need /tmp headroom and run one at a time; keep browsers headless.
 - Report the exact tier actually exercised; never claim unrun or unavailable checks passed.
 

@@ -54,9 +54,16 @@ class Workspace < ApplicationRecord
   end
 
   def update_style_defaults(theme:, typography:)
+    theme = theme.to_s
+    typography = typography.to_s
+    unless THEMES.include?(theme) && TYPOGRAPHIES.include?(typography)
+      errors.add(:base, "Choose a valid workspace appearance.")
+      raise ActiveRecord::RecordInvalid.new(self)
+    end
+
     self.settings = settings.merge(
-      "theme" => THEMES.include?(theme.to_s) ? theme.to_s : DEFAULT_THEME,
-      "typography" => TYPOGRAPHIES.include?(typography.to_s) ? typography.to_s : DEFAULT_TYPOGRAPHY
+      "theme" => theme,
+      "typography" => typography
     )
     save!
   end
