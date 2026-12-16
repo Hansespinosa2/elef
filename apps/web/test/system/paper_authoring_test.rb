@@ -27,6 +27,34 @@ class PaperAuthoringTest < ApplicationSystemTestCase
     assert_equal "# Shadow\n\nA **cedar** of height $h$.", document.reload.source
   end
 
+  test "large paper exposes current text to form observers and native edits during a burst" do
+    document = Document.create!(title: "Coast", source: "# Coast\n\n" + ("On the beach. " * 50 + "\n\n") * 160)
+    visit edit_document_path(document, editor_mode: "visual", canvas: "1")
+    assert_selector ".cm-editor[data-paper-ready]"
+    result = page.evaluate_script(<<~JS)
+      (() => {
+        const editor = document.querySelector(".source-field").editorController
+        const field = editor.inputTarget
+        editor.focus()
+        const expected = editor.value + "Dawn"
+        const end = editor.value.length
+        editor.view.dispatch({changes: {from: end, insert: "Dawn"}, selection: {anchor: end + 4}})
+        const checks = [
+          field.value === expected, field.textLength === expected.length,
+          field.selectionStart === expected.length, field.selectionEnd === expected.length,
+          new FormData(field.form).get(field.name) === expected
+        ]
+        field.setRangeText("Sunset", end, end + 4, "end")
+        field.dispatchEvent(new Event("input", { bubbles: true }))
+        checks.push(editor.value === expected.slice(0, end) + "Sunset")
+        return checks
+      })()
+    JS
+    assert_equal [ true ] * 6, result
+    assert_selector "[data-autosave-target=status]", text: "Saved", wait: 10
+    assert document.reload.source.end_with?("Sunset")
+  end
+
   test "a slide canvas wraps each slide and supports explicit zoom" do
     presentation = Presentation.create!(title: "Sunlight", source: "# Sunlight\n\nA field study\n\n---\n\n# Shadow")
     visit edit_presentation_path(presentation, editor_mode: "visual", canvas: "1")

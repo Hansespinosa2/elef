@@ -214,7 +214,7 @@ export default class extends Controller {
     const editor = this.editor()
     const caret = editor.selectionStart ?? 0
     const beforeCaret = editor.value.slice(0, caret)
-    const match = beforeCaret.match(/\[\[([^\]\r\n]*)$/)
+    const match = beforeCaret.slice(beforeCaret.lastIndexOf("\n") + 1).match(/\[\[([^\]\r\n]*)$/)
     if (!match) return this.close()
     if (insideCode(beforeCaret)) return this.close()
 

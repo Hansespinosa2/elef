@@ -1,3 +1,4 @@
+import { deferPaperInput } from "./paper_input.js"
 /// <reference path="./vendor.d.ts" />
 import { slideFrames, slidePlacement } from "./paper_slides.js"
 import { tableNavigation } from "./paper_tables.js"
@@ -347,6 +348,7 @@ export class EditorEngine {
   }
 
   disconnect(): void {
+    this.pendingInput?.flush()
     this.editorReady = false
     this.destroyed = true
     this.session = null
@@ -992,7 +994,10 @@ export class EditorEngine {
     this.syncInput()
   }
 
+  private pendingInput?: ReturnType<typeof deferPaperInput>
+
   syncInput(): void {
+    this.pendingInput?.flush()
     const value = this.value
     this.syncingInput = true
     if (this.inputTarget.value !== value) this.inputTarget.value = value
@@ -1019,7 +1024,15 @@ export class EditorEngine {
   }
 
   dispatchFieldEvent(type: string): void {
-    this.syncInput()
+    if (type === "input" && this.form?.dataset?.editorCanvas === "true" &&
+        this.view.state.doc.length > 100_000 && this.view.hasFocus) {
+      if (!this.pendingInput?.postpone()) {
+        this.pendingInput = deferPaperInput(this.inputTarget, () => this.value, () => [this.selectionStart, this.selectionEnd])
+        if (!this.pendingInput) this.syncInput()
+      }
+    } else {
+      this.syncInput()
+    }
     this.syncingInput = true
     try {
       this.inputTarget.dispatchEvent(new Event(type, { bubbles: true }))

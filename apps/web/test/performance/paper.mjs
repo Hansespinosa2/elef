@@ -15,7 +15,7 @@ const seed = `
   abort unless Rails.env.test?
   math = File.read("test/fixtures/performance/elef-visual-100-math.md")
   paragraph = "The tide went out before dawn. Across the inlet the light fell on a line of fishing boats and a solitary grey heron. "
-  novel = "# Saltwater\\n\\n" + (1..1000).map { |i| "## Chapter #{i}\\n\\n" + paragraph * 20 + "\\n\\n" }.join
+  novel = "# Saltwater\\n\\n" + (1..1000).map { |i| "## Chapter #{i}\\n\\n" + paragraph * 30 + "\\n\\n" }.join
   puts [math, novel].map { |source| Document.create!(title: "Paper fixture #{SecureRandom.hex(5)}", source: source).id }.to_json
 `
 const ids = JSON.parse(execFileSync("bin/rails", ["runner", seed], {
@@ -48,7 +48,7 @@ try {
       }))
       if (i % 10 === 0) console.log(name, i + 1, opens.at(-1))
     }
-    const size = await page.evaluate(() => {
+    const size = await page.evaluate(prose => {
       const editor = document.querySelector(".source-field").editorController
       const view = editor.view
       const line = view.state.doc.lineAt(Math.floor(view.state.doc.length / 2))
@@ -59,9 +59,21 @@ try {
       view.dispatch({ selection: { anchor: target.from + 8 }, scrollIntoView: true })
       view.focus()
       const element = view.contentDOM
-      return { length: editor.value.length, words: editor.value.split(/\s+/).length, paragraphs: view.state.doc.lines,
+      let prosePages
+      if (prose) {
+        // A4 with 16 mm margins. Count only the repeated paragraph text,
+        // ignoring space consumed by the chapter headings and page breaks.
+        const probe = document.createElement("p")
+        probe.style.cssText = "width:178mm;font:18px/1.6 var(--oradia-sans);white-space:normal;visibility:hidden;position:absolute"
+        probe.textContent = target.text
+        document.body.append(probe)
+        prosePages = Math.floor(probe.getBoundingClientRect().height * 1000 * 25.4 / (265 * 96))
+        probe.remove()
+      }
+      return { prosePages, length: editor.value.length, words: editor.value.split(/\s+/).length, paragraphs: view.state.doc.lines,
         line: number, anchor: target.from + 8, lineHeight: getComputedStyle(element).lineHeight }
-    })
+    }, index === 1)
+    if (index) assert.ok(size.prosePages >= 1000)
     await page.waitForTimeout(300)
     const before = await page.evaluate(() => {
       const editor = document.querySelector(".source-field").editorController
