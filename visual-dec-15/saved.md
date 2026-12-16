@@ -1,4 +1,4 @@
-# The tidal clock at dawn
+# The harbour clock at dawn
 
 A quiet morning at the harbour. The water is still rising.
 

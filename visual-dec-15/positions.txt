@@ -1,0 +1,810 @@
+preview [
+  [
+    'The harbour clo',
+    115,
+    113,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '48px',
+    '50.4px'
+  ],
+  [
+    'A quiet morning',
+    185,
+    189,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Field kit log',
+    250,
+    250,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'Brass compass',
+    300,
+    304,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Blue notebook',
+    327,
+    331,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Pocket watch / ',
+    354,
+    358,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'The calculation',
+    419,
+    419,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'const hours = 6',
+    473,
+    489,
+    '400',
+    'SFMono-Regular, Consolas, "Liberation Mono", monospace',
+    '16px',
+    '24px'
+  ],
+  [
+    'Station 1',
+    610,
+    610,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    660,
+    664,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 2',
+    752,
+    752,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    802,
+    806,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 3',
+    894,
+    894,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    944,
+    948,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 4',
+    1236,
+    1236,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1286,
+    1289,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 5',
+    1378,
+    1378,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1427,
+    1431,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 6',
+    1519,
+    1519,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1569,
+    1573,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 7',
+    1661,
+    1661,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1711,
+    1715,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 8',
+    1803,
+    1803,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1853,
+    1857,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 9',
+    1945,
+    1945,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1995,
+    1999,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 10',
+    2319,
+    2319,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    2368,
+    2372,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 11',
+    2461,
+    2461,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    2510,
+    2514,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 12',
+    2602,
+    2602,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    2652,
+    2656,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'After sunset',
+    2744,
+    2744,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'The western pie',
+    2794,
+    2798,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ]
+]
+[
+  '<a class="button" data-editor-view-target="previewLink" data-dirty-navigation="true" href="/documents/52">Preview</a>'
+]
+visual [
+  [
+    '# The harbour c',
+    155,
+    153,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '48px',
+    '50.4px'
+  ],
+  [
+    'A quiet morning',
+    230,
+    234,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '## Field kit lo',
+    275,
+    299,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    '•Brass compass',
+    351,
+    351,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '•Blue notebook',
+    380,
+    380,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '•Pocket watch /',
+    409,
+    409,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '## The calculat',
+    454,
+    478,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    '```js',
+    535,
+    545,
+    '400',
+    'SFMono-Regular, Consolas, "Liberation Mono", monospace',
+    '16px',
+    '17px'
+  ],
+  [
+    'const hours = 6',
+    558,
+    560,
+    '400',
+    'SFMono-Regular, Consolas, "Liberation Mono", monospace',
+    '16px',
+    '24px'
+  ],
+  [
+    'const rate = 15',
+    582,
+    584,
+    '400',
+    'SFMono-Regular, Consolas, "Liberation Mono", monospace',
+    '16px',
+    '24px'
+  ],
+  [
+    'const rise = ho',
+    606,
+    608,
+    '400',
+    'SFMono-Regular, Consolas, "Liberation Mono", monospace',
+    '16px',
+    '24px'
+  ],
+  [
+    '```',
+    630,
+    640,
+    '400',
+    'SFMono-Regular, Consolas, "Liberation Mono", monospace',
+    '16px',
+    '17px'
+  ],
+  [
+    '## Station 1',
+    669,
+    693,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    745,
+    749,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '## Station 2',
+    819,
+    843,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    896,
+    900,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '## Station 3',
+    969,
+    993,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1046,
+    1050,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '## Station 4',
+    1120,
+    1144,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1197,
+    1201,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    '## Station 5',
+    1270,
+    1294,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ]
+]
+reader [
+  [
+    'The harbour clo',
+    61,
+    59,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '48px',
+    '50.4px'
+  ],
+  [
+    'A quiet morning',
+    136,
+    140,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Field kit log',
+    204,
+    204,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'Brass compass',
+    257,
+    261,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Blue notebook',
+    286,
+    290,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Pocket watch / ',
+    315,
+    319,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'The calculation',
+    384,
+    384,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'const hours = 6',
+    440,
+    457,
+    '400',
+    'SFMono-Regular, Consolas, "Liberation Mono", monospace',
+    '16px',
+    '24px'
+  ],
+  [
+    'Station 1',
+    586,
+    586,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    639,
+    643,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 2',
+    737,
+    737,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    790,
+    794,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 3',
+    887,
+    887,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    940,
+    944,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 4',
+    1248,
+    1248,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1301,
+    1305,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 5',
+    1399,
+    1399,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1451,
+    1455,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 6',
+    1549,
+    1549,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1602,
+    1606,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 7',
+    1699,
+    1699,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1752,
+    1756,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 8',
+    1850,
+    1850,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    1903,
+    1907,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 9',
+    2000,
+    2000,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    2053,
+    2057,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 10',
+    2395,
+    2395,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    2448,
+    2452,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 11',
+    2546,
+    2546,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    2598,
+    2602,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'Station 12',
+    2696,
+    2696,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'We checked the ',
+    2749,
+    2753,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ],
+  [
+    'After sunset',
+    2846,
+    2846,
+    '400',
+    '"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif',
+    '32px',
+    '36.8px'
+  ],
+  [
+    'The western pie',
+    2899,
+    2903,
+    '400',
+    'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    '18px',
+    '28.8px'
+  ]
+]
