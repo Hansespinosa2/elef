@@ -1535,6 +1535,21 @@ function visibleTextWithProtectedAtoms(element: Element, count: number, artSourc
     for (const paragraph of list.querySelectorAll(":scope > li > p:only-child, :scope > li > p:first-child:has(+ ul, + ol)")) {
       paragraph.replaceWith(...paragraph.childNodes)
     }
+    // Markdown soft breaks are literal newlines in rendered text nodes, but
+    // innerText normally collapses them to spaces. Keep those boundaries for
+    // the source differ without exposing whitespace between block elements.
+    const walker = document.createTreeWalker(list, NodeFilter.SHOW_TEXT)
+    const multiline: Text[] = []
+    while (walker.nextNode()) {
+      const node = walker.currentNode as Text
+      if (node.data.includes("\n") && /\S/.test(node.data)) multiline.push(node)
+    }
+    for (const node of multiline) {
+      const span = document.createElement("span")
+      span.style.whiteSpace = "pre-line"
+      node.replaceWith(span)
+      span.append(node)
+    }
   }
   clone.setAttribute("aria-hidden", "true")
   clone.contentEditable = "false"

@@ -37,6 +37,40 @@ class ArtTest < ApplicationSystemTestCase
     end
   end
 
+  test "visual Art edits preserve multiline and nested list source in both editors" do
+    cases = [
+      ["- A - one\n  continuation\n- B - two", ".elef-art-description", 1, "- A - one\n  continuation\n- B - two!"],
+      ["- A - one\n  continuation\n- B - two", ".elef-art-description", 0, "- A - one\n  continuation!\n- B - two"],
+      ["- A - one\n  continuation\n  - nested\n- B - two", ".elef-art-list li li", 0, "- A - one\n  continuation\n  - nested!\n- B - two"],
+      ["- A - one\n\n  Paragraph\n  continued\n- B - two", ".elef-art-description", 1, "- A - one\n\n  Paragraph\n  continued\n- B - two!"]
+    ]
+    [Document, Presentation].product(cases).each_with_index do |(model, (list, selector, index, expected)), case_number|
+      source = ":::art horizontal\n#{list}"
+      work = model.create!(title: "Multiline Art editing #{case_number}", source: source)
+      visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
+      assert_selector ".editor-projection [contenteditable=true] #{selector}"
+      page.execute_script(<<~JS, selector, index)
+        const target = document.querySelectorAll('.editor-projection [contenteditable=true] ' + arguments[0])[arguments[1]];
+        const block = target.closest('[contenteditable=true]');
+        block.focus();
+        target.append(document.createTextNode('!'));
+        block.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '!' }));
+        block.blur();
+      JS
+      assert_field "Markdown source", with: ":::art horizontal\n#{expected}", wait: 5
+    end
+  end
+
+  test "Art hard breaks remain safe in visual editors" do
+    [Document, Presentation].product(["  ", "\\"], ["\n", "\n\n"]).each_with_index do |(model, break_marker, gap), index|
+      source = ":::art horizontal\n- A - one#{break_marker}\n  continuation#{gap}- B - two"
+      work = model.create!(title: "Art hard break #{index}", source: source)
+      visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
+      assert_selector ".editor-projection [contenteditable=false] .elef-art-description", count: 2
+      assert_field "Markdown source", with: source
+    end
+  end
+
   test "explicit horizontal document milestones wrap in narrow columns without losing order" do
     source = ":::art horizontal\n#{(1..10).map { |i| "#{i}. Step #{i}" }.join("\n")}"
     document = Document.create!(title: "Wrap milestones", source: source)
