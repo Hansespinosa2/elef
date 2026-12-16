@@ -40,6 +40,7 @@ const esbuild = require("esbuild")
 const sharedExternals = [
   "@hotwired/stimulus",
   "@hotwired/stimulus/*",
+  "@elef/renderer/projection",
   "@elef/client",
   "@elef/client/*",
   "@elef/work-model",

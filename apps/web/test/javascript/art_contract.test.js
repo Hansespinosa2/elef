@@ -45,12 +45,11 @@ const requiredTokens = {
   "--art-peer-basis-compact": "200px",
   "--art-peer-basis-rich": "280px",
   "--art-sequence-min-inline": "200px",
-  "--art-card-padding": "2px",
-  "--art-radius": "10px",
-  "--art-document-lead-size": "18px",
+  "--art-document-lead-size": "20px",
   "--art-document-body-size": "16px",
-  "--art-presentation-lead-size": "22px",
-  "--art-presentation-body-size": "15px"
+  "--art-dense-lead-size": "22px",
+  "--art-presentation-lead-size": "32px",
+  "--art-presentation-body-size": "22px"
 }
 
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -84,7 +83,9 @@ test("NO_SHRINK_OR_TRUNCATION: Art CSS never shrinks, clamps, ellipsizes, or hid
 test("ACTIVE_THEME_TYPOGRAPHY: Art inherits the active font family and work-surface colors", () => {
   assert.doesNotMatch(artCss, /\bfont-family\s*:/i)
   assert.ok(artCss.includes("--work-surface-ink"))
-  assert.ok(artCss.includes("--work-surface-background"))
+  // Art sits directly on the active surface, including gradient themes.
+  assert.ok(artCss.includes("--oradia-green-deep"))
+  assert.doesNotMatch(artCss, /#[0-9a-f]{3,8}\b|background(?:-color)?:\s*(?:white|black|rgb\()/i)
 })
 
 test("PEER_WRAP_AND_PREFERRED_BASIS: Peers wrap centered on density-specific preferred widths", () => {
@@ -133,9 +134,10 @@ test("LIFECYCLE_BATCHED_AND_CLEANED_UP: the fixed-host controller batches passes
   ]) assert.ok(controllerJs.includes(fragment), fragment)
 })
 
-test("NO_EXPLICIT_LAYOUT_DSL_OR_DEFERRED_DECORATION: :art takes no arguments and v1 has no layout DSL", () => {
+test("ART_AUTHORING: :art inserts the vertical default and only horizontal opts into a direction", () => {
   const artCommands = authoringEntries.filter(entry => entry.trigger === "art")
   assert.equal(artCommands.length, 1)
+  assert.match(artCommands[0].description, /horizontal/)
   assert.equal(artCommands[0].namespace, ":")
   assert.equal(artCommands[0].argument_schema.argument_count, 0)
   assert.equal(artCommands[0].behavior.template, ":::art")
@@ -150,7 +152,7 @@ test("DOM_ENUMS_AND_STABLE_DIAGNOSTICS: Art DOM state and diagnostics use stable
   const contract = rendererJs + controllerJs + sourceJs
   for (const value of [
     '"peers"', '"sequence"', '"compact"', '"rich"', '"ready"', '"pending"',
-    '"fallback-unsupported"', '"fallback-no-fit"', '"error"', '"peers-wrap"',
+    '"fallback-unsupported"', '"fallback-no-fit"', '"error"', '"peers-vertical"', '"peers-wrap"',
     '"sequence-horizontal"', '"sequence-vertical"', '"plain-list"', '"true"', '"false"',
     "ART_NO_LIST_TARGET", "ART_INVALID_SYNTAX", "ART_UNSUPPORTED_CONTENT", "ART_NO_FIT",
     "ART_REVEAL_BOUNDARY", "ART_ITEM_TOO_TALL", "ART_INTERNAL_ERROR"

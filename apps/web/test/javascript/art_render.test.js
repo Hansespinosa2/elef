@@ -124,3 +124,33 @@ test("ART-ARCH-RESOLUTION-ONCE: margin directive barriers resolve identically fo
   assert.deepEqual(preview.editor_map.art_diagnostics.map(diagnostic => diagnostic.code), ["ART_NO_LIST_TARGET"])
   assert.equal(document.querySelector("li")?.textContent, "A")
 })
+
+test("Art direction survives both projections and default Art remains vertical", () => {
+  for (const kind of ["presentation", "document"]) {
+    for (const [marker, vertical, horizontal] of [["-", "peers-vertical", "peers-wrap"], ["1.", "sequence-vertical", "sequence-horizontal"]]) {
+      for (const direction of ["", " horizontal"]) {
+        const source = `:::art${direction}\n${marker} First - one\n${marker} Second - two`
+        const { document } = parseHTML(renderPreview({ kind, source }).html)
+        const root = document.querySelector("[data-elef-art-root]")
+        assert.equal(root.dataset.artLayout, direction ? horizontal : vertical)
+        assert.equal(root.dataset.artDirection, direction ? "horizontal" : undefined)
+        assert.deepEqual([...root.querySelectorAll(".elef-art-description")].map(node => node.textContent), ["one", "two"])
+      }
+    }
+  }
+})
+
+test("Only a spaced dash outside inline markup on the first line of a direct Art item splits", () => {
+  const source = [
+    ":::art", "- A **mixed** label - *one* - two", "  - Nested - untouched",
+    "- Next-day", "- `a - b`", "- **a - b**", "- [a - b](https://example.com)",
+    "- 10 -5", "- Escaped \\- stays", "- Lead", "  more - words",
+    "", "  Detail - paragraph", "", "## Following", "", "- Plain - list"
+  ].join("\n")
+  const { document } = parseHTML(renderPreview({ kind: "document", source }).html)
+  assert.deepEqual([...document.querySelectorAll(".elef-art-label")].map(node => node.textContent), ["A mixed label"])
+  assert.equal(document.querySelector(".elef-art-label strong").textContent, "mixed")
+  assert.equal(document.querySelectorAll(".elef-art-description").length, 1)
+  assert.equal(document.querySelector(".elef-art-description").innerHTML, "<em>one</em> - two")
+  assert.match(document.querySelector(".elef-art-list").textContent, /Nested - untouched/)
+})

@@ -1,6 +1,134 @@
 require "application_system_test_case"
 
 class ArtTest < ApplicationSystemTestCase
+  test "Art in a slide without a fixed host retains measurable width for export" do
+    work = Presentation.create!(title: "Export geometry", source: "# Export\n\n:::art horizontal\n- One - Details\n- Two - More")
+    visit print_presentation_path(work)
+    assert_selector ".slide [data-elef-art-root][data-art-settled='true']", wait: 10
+    width = page.evaluate_script(<<~JS)
+      (() => {
+        const slide = document.querySelector('.slide').cloneNode(true);
+        slide.querySelectorAll('[data-art-host]').forEach(node => node.removeAttribute('data-art-host'));
+        document.body.append(slide);
+        const list = slide.querySelector('.elef-art-list');
+        const result = [list.offsetWidth, ...[...list.children].map(item => item.offsetWidth)];
+        slide.remove();
+        return result;
+      })()
+    JS
+    assert width.all? { |value| value > 100 }, width.inspect
+  end
+
+  test "visual edits preserve Art separators, Markdown and sibling items in both editors" do
+    [Document, Presentation].product(["\n", "\n\n", "\r\n\r\n", "\n\n\n"]).each do |model, gap|
+      source = ":::art horizontal#{gap.include?("\r") ? "\r\n" : "\n"}- **Print** - Two presses#{gap}- Ship - Paper mailers"
+      work = model.create!(title: "Art editing #{gap.inspect}", source: source)
+      visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
+      assert_selector ".editor-projection [contenteditable=true] .elef-art-description", count: 2
+      page.execute_script(<<~JS)
+        const description = document.querySelectorAll(".editor-projection [contenteditable=true] .elef-art-description")[1];
+        const block = description.closest("[contenteditable=true]");
+        block.focus();
+        description.textContent += "!";
+        block.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "!" }));
+        block.blur();
+      JS
+      assert_field "Markdown source", with: "#{source.gsub("\r\n", "\n")}!", wait: 5
+    end
+  end
+
+  test "visual Art edits preserve multiline and nested list source in both editors" do
+    cases = [
+      ["- A - one\n  continuation\n- B - two", ".elef-art-description", 1, "- A - one\n  continuation\n- B - two!"],
+      ["- A - one\n - B - two", ".elef-art-description", 1, "- A - one\n - B - two!"],
+      ["- A - one\n  continuation\n- B - two", ".elef-art-description", 0, "- A - one\n  continuation!\n- B - two"],
+      ["- A - **one**\n  **continuation**\n- B - two", ".elef-art-description", 1, "- A - **one**\n  **continuation**\n- B - two!"],
+      ["- A - **one**\n  continuation\n- B - two", ".elef-art-description", 1, "- A - **one**\n  continuation\n- B - two!"],
+      ["- A - one\n  **continuation**\n- B - two", ".elef-art-description", 1, "- A - one\n  **continuation**\n- B - two!"],
+      ["- A - one\n  - **nested**\n    **continuation**\n- B - two", ".elef-art-description", 1, "- A - one\n  - **nested**\n    **continuation**\n- B - two!"],
+      ["- A - x\n  - **one**\n\n    **two**\n- B - end", ".elef-art-description", 1, "- A - x\n  - **one**\n\n    **two**\n- B - end!"],
+      ["- A - x\n- B - end\n- ", ".elef-art-description", 1, "- A - x\n- B - end!\n- "],
+      ["- A - one\n\n  **Paragraph**\n  **continued**\n- B - two", ".elef-art-description", 1, "- A - one\n\n  **Paragraph**\n  **continued**\n- B - two!"],
+      ["- A - one\n  continuation\n  - nested\n- B - two", ".elef-art-list li li", 0, "- A - one\n  continuation\n  - nested!\n- B - two"],
+      ["- A - one\n\n  Paragraph\n  continued\n- B - two", ".elef-art-description", 1, "- A - one\n\n  Paragraph\n  continued\n- B - two!"]
+    ]
+    [Document, Presentation].product(cases).each_with_index do |(model, (list, selector, index, expected)), case_number|
+      source = ":::art horizontal\n#{list}"
+      work = model.create!(title: "Multiline Art editing #{case_number}", source: source)
+      visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
+      assert_selector ".editor-projection [contenteditable=true] #{selector}"
+      page.execute_script(<<~JS, selector, index)
+        const target = document.querySelectorAll('.editor-projection [contenteditable=true] ' + arguments[0])[arguments[1]];
+        const block = target.closest('[contenteditable=true]');
+        block.focus();
+        target.append(document.createTextNode('!'));
+        block.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '!' }));
+        block.blur();
+      JS
+      assert_field "Markdown source", with: ":::art horizontal\n#{expected}", wait: 5
+    end
+  end
+
+  test "Art hard breaks remain safe in visual editors" do
+    [Document, Presentation].product(["  ", "\\"], ["\n", "\n\n"]).each_with_index do |(model, break_marker, gap), index|
+      source = ":::art horizontal\n- A - one#{break_marker}\n  continuation#{gap}- B - two"
+      work = model.create!(title: "Art hard break #{index}", source: source)
+      visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
+      assert_selector ".editor-projection [contenteditable=false] .elef-art-description", count: 2
+      assert_field "Markdown source", with: source
+    end
+  end
+
+  test "visual Art edits preserve inline source and handle input in both editors" do
+    cases = [
+      ["- A - one\n- B - end", "insert", "- A - one\n- B - end!"],
+      ["- A - one\n- B - end", "delete", "- A - one\n- B - en"],
+      ["- A - [link](https://example.com)\n- B - end", "insert", "- A - [link](https://example.com)\n- B - end!"],
+      ["- A - $x + y$\n- B - end", "insert", "- A - $x + y$\n- B - end!"],
+      ["- A - one <!-- kept --> detail\n- B - end", "insert", "- A - one <!-- kept --> detail\n- B - end!"],
+      ["- A - one\n- B - end", "paste", "- A - one\n- B - end pasted"],
+      ["- A - one\n- B - end", "break", "- A - one\n- B - end\n  next"]
+    ]
+    [Document, Presentation].product(cases).each_with_index do |(model, (list, action, expected)), index|
+      source = ":::art horizontal\n#{list}"
+      work = model.create!(title: "Art input #{index}", source: source)
+      visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
+      if list.include?("<!--")
+        assert_selector ".editor-projection [contenteditable=false] .elef-art-description", count: 2
+        assert_field "Markdown source", with: source
+        next
+      end
+      assert_selector ".editor-projection [contenteditable=true] .elef-art-description", count: 2
+      page.execute_script(<<~JS, action)
+        const target = document.querySelectorAll('.editor-projection [contenteditable=true] .elef-art-description')[1];
+        const block = target.closest('[contenteditable=true]');
+        block.focus();
+        const action = arguments[0];
+        if (action === 'delete') target.lastChild.textContent = target.lastChild.textContent.slice(0, -1);
+        else if (action === 'break') target.append(document.createElement('br'), document.createTextNode('next'));
+        else target.append(document.createTextNode(action === 'paste' ? ' pasted' : '!'));
+        block.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: action === 'paste' ? 'insertFromPaste' : action === 'break' ? 'insertLineBreak' : action === 'delete' ? 'deleteContentBackward' : 'insertText' }));
+        block.blur();
+      JS
+      assert_field "Markdown source", with: ":::art horizontal\n#{expected}", wait: 5
+    end
+  end
+
+  test "explicit horizontal document milestones wrap in narrow columns without losing order" do
+    source = ":::art horizontal\n#{(1..10).map { |i| "#{i}. Step #{i}" }.join("\n")}"
+    document = Document.create!(title: "Wrap milestones", source: source)
+    visit print_document_path(document)
+    assert_selector ".document-page-frame [data-art-direction='horizontal']"
+    layout = page.evaluate_script(<<~JS)
+      (() => {
+        const root = document.querySelector(".document-page-frame .elef-art");
+        root.style.width = "320px";
+        const items = [...root.querySelector(".elef-art-list").children];
+        return [items.map(item => item.textContent.trim()), items.every(item => item.clientWidth >= 128 && item.scrollWidth <= item.clientWidth), root.scrollWidth <= root.clientWidth];
+      })()
+    JS
+    assert_equal [(1..10).map { |i| "Step #{i}" }, true, true], layout
+  end
   def wait_for_art_settled
     settled = page.evaluate_async_script(<<~JAVASCRIPT)
       const callback = arguments[arguments.length - 1];
@@ -89,7 +217,7 @@ class ArtTest < ApplicationSystemTestCase
   test "compact fixed Sequence uses the canonical width rule and the containment oracle" do
     presentation = Presentation.create!(
       title: "Art horizontal Sequence",
-      source: "# Launch workflow\n\n:::art\n1. Discover\n2. Design\n3. Build\n4. Launch"
+      source: "# Launch workflow\n\n:::art horizontal\n1. Discover\n2. Design\n3. Build\n4. Launch"
     )
 
     visit edit_presentation_path(presentation, editor_mode: "visual")
@@ -235,7 +363,7 @@ class ArtTest < ApplicationSystemTestCase
 
   test "canonical document Peers wrap at the preferred basis and remain reflowable in RTL" do
     rich_source = <<~MARKDOWN
-      :::art
+      :::art horizontal
       - **Speed**
         - Processes files locally
       - **Transparency**
@@ -273,11 +401,11 @@ class ArtTest < ApplicationSystemTestCase
     assert_in_delta 673, rich.fetch("width"), 2
     assert_equal 4, rich.fetch("count")
     assert_equal 2, rich.fetch("rows")
-    assert_equal [280], rich.fetch("widths")
+    assert_equal [(rich.fetch("width") - 16).div(2)], rich.fetch("widths")
     assert_equal ["UL", "UL", "UL", "UL"], rich.fetch("nestedListTypes")
 
     peer_source = <<~MARKDOWN
-      :::art
+      :::art horizontal
       - Self-serve onboarding
       - Workflow templates
       - Reusable snippets
@@ -656,7 +784,7 @@ class ArtTest < ApplicationSystemTestCase
 
   test "compact horizontal Sequence with an unbreakable lead falls back to wrapped vertical Sequence" do
     long_word = "ElefArtUnbreakable" + ("x" * 600)
-    presentation = Presentation.create!(title: "Art long token", source: ":::art\n1. #{long_word}\n2. Continue")
+    presentation = Presentation.create!(title: "Art long token", source: ":::art horizontal\n1. #{long_word}\n2. Continue")
     visit edit_presentation_path(presentation, editor_mode: "visual")
     wait_for_art_settled
 
@@ -719,7 +847,7 @@ class ArtTest < ApplicationSystemTestCase
           nativeList: list.tagName === "OL" && getComputedStyle(list).listStyleType === "decimal",
             connectors: items.map((item) => {
               const connector = getComputedStyle(item, "::before");
-              return {content: connector.content, inlineStart: Number.parseFloat(connector.insetInlineStart), inlineCenter: item.clientWidth / 2 - 0.5, blockSize: connector.blockSize};
+              return {content: connector.content, inlineStart: Number.parseFloat(connector.insetInlineStart), markerCenter: -0.8 * parseFloat(getComputedStyle(item).fontSize), blockSize: connector.blockSize};
             }),
             order: items.map((item) => item.textContent.trim()),
             hostFits: root.scrollWidth <= root.clientWidth && list.scrollWidth <= list.clientWidth && items.every((item) => item.scrollWidth <= item.clientWidth)
@@ -735,7 +863,7 @@ class ArtTest < ApplicationSystemTestCase
       connectors = measurement.fetch("connectors")
       assert_equal "none", connectors.first.fetch("content"), measurement.inspect
       assert connectors.drop(1).all? { |connector| connector.fetch("content") != "none" }, measurement.inspect
-      assert connectors.drop(1).all? { |connector| (connector.fetch("inlineCenter") - connector.fetch("inlineStart")).abs <= 1 }, measurement.inspect
+      assert connectors.drop(1).all? { |connector| (connector.fetch("markerCenter") - connector.fetch("inlineStart")).abs <= 1 }, measurement.inspect
       assert connectors.drop(1).all? { |connector| connector.fetch("blockSize") == "16px" }, measurement.inspect
       assert_equal measurement.fetch("expectedOrder"), measurement.fetch("order")
       assert measurement.fetch("hostFits"), measurement.inspect
@@ -810,7 +938,7 @@ class ArtTest < ApplicationSystemTestCase
     end
     assert_includes document_fragments.map { |fragment| fragment.fetch("text") }.join(" "), "Step 22"
 
-    compact = Presentation.create!(title: "Printable horizontal Art", source: ":::art\n#{(1..4).map { |number| "#{number}. Step #{number}" }.join("\n")}")
+    compact = Presentation.create!(title: "Printable horizontal Art", source: ":::art horizontal\n#{(1..4).map { |number| "#{number}. Step #{number}" }.join("\n")}")
     visit print_presentation_path(compact)
     assert_selector ".presentation-print [data-elef-art-root][data-art-settled='true']", wait: 15
     assert_equal "sequence-horizontal", find(".presentation-print [data-elef-art-root]")["data-art-layout"]

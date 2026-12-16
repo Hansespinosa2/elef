@@ -230,3 +230,14 @@ test("ART-SEM-008: pathological nesting at the Markdown parser limit does not cr
   assert.doesNotThrow(() => resolveArtBindings(`:::art\n${markdown}`))
   assert.equal(analyzeArtList(markdown)?.itemCount, 1)
 })
+
+test("Art direction binds per list through whitespace and alignment, with no arbitrary arguments", () => {
+  const result = resolveArtBindings(":::art\thorizontal \r\n:::align{center}\r\n- One\r\n\r\n:::art\r\n1. Two")
+  assert.deepEqual(result.diagnostics, [])
+  assert.deepEqual(result.bindings.map(binding => binding.horizontal ?? false), [true, false])
+  for (const suffix of ["horizontal extra", "horizontalx", "Horizontal", "vertical"]) {
+    const invalid = resolveArtBindings(`:::art ${suffix}\n- One`)
+    assert.equal(invalid.bindings.length, 0)
+    assert.equal(invalid.diagnostics[0]?.code, "ART_INVALID_SYNTAX")
+  }
+})

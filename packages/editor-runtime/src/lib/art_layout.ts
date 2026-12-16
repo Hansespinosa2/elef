@@ -12,7 +12,7 @@ export interface SequenceEligibility {
 }
 
 export function sequenceHorizontalEligible({ width, itemCount, density, gap, sequenceMinInline }: SequenceEligibility): boolean {
-  if (density !== "compact" || itemCount < 2 || width <= 0) return false
+  if ((density !== "compact" && density !== "rich") || itemCount < 2 || width <= 0) return false
   if (![width, gap, sequenceMinInline].every(Number.isFinite)) return false
   return (width - gap * (itemCount - 1)) / itemCount >= sequenceMinInline
 }
@@ -286,9 +286,10 @@ export class ArtLayoutMonitor {
       const visible = width > 0 && (host as HTMLElement).clientHeight > 0 && (root as HTMLElement).clientWidth > 0
       let desired = root.getAttribute("data-art-layout")
       if (visible) {
+        const horizontal = root.getAttribute("data-art-direction") === "horizontal"
         desired = mode === "peers"
-          ? "peers-wrap"
-          : sequenceHorizontalEligible({ width, itemCount, density, gap, sequenceMinInline })
+          ? (horizontal ? "peers-wrap" : "peers-vertical")
+          : horizontal && sequenceHorizontalEligible({ width, itemCount, density, gap, sequenceMinInline })
             ? "sequence-horizontal"
             : "sequence-vertical"
       }

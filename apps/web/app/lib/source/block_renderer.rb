@@ -26,7 +26,7 @@ module Source
           end
           line = mapped_line || lines_by_content[block.markdown.to_s.lines.first.to_s.strip] || anchor_lines[index] || 1
           content = if block.art
-            render_art(block.markdown, documents: documents, media_resolver: media_resolver, host_mode: "flowing", static_python_fence_lines: block.static_python_fence_lines)
+            render_art(block.markdown, horizontal: block.art[:horizontal], documents: documents, media_resolver: media_resolver, host_mode: "flowing", static_python_fence_lines: block.static_python_fence_lines)
           else
             DocumentLinks::Renderer.render(
               block.markdown,
@@ -85,10 +85,11 @@ module Source
       classes.join(" ")
     end
 
-    def render_art(markdown, documents:, media_resolver:, host_mode:, static_python_fence_lines: [])
+    def render_art(markdown, horizontal:, documents:, media_resolver:, host_mode:, static_python_fence_lines: [])
       Source::Renderer.render_art_block(
         markdown,
         host_mode: host_mode,
+        horizontal: horizontal,
         media_resolver: media_resolver,
         document_nodes: DocumentLinks::Renderer.javascript_document_nodes(Array(documents)),
         static_python_fence_lines: static_python_fence_lines,

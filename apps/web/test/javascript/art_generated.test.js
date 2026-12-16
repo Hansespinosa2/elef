@@ -117,7 +117,7 @@ test(`ART-TEST-009..015: seeded render, theme, and eligibility matrix (${SAMPLE_
     assert.match(themedPreview.html, new RegExp(`document-theme-${testCase.theme} document-typography-${testCase.typography}`), `case ${index}: theme and typography reach rendered document`)
 
     const eligible = sequenceHorizontalEligible({ width: testCase.hostWidth, itemCount: testCase.itemCount, density: binding.bindings[0]?.analysis.density, gap: 16, sequenceMinInline: 200 })
-    const expectedEligible = binding.bindings[0]?.analysis.density === "compact" && testCase.itemCount >= 2 && (testCase.hostWidth - 16 * (testCase.itemCount - 1)) / testCase.itemCount >= 200
+    const expectedEligible = ["compact", "rich"].includes(binding.bindings[0]?.analysis.density) && testCase.itemCount >= 2 && (testCase.hostWidth - 16 * (testCase.itemCount - 1)) / testCase.itemCount >= 200
     assert.equal(eligible, expectedEligible, `case ${index}: sampled fixed geometry affects only layout eligibility`)
   }
 })
