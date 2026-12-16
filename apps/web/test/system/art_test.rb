@@ -40,11 +40,14 @@ class ArtTest < ApplicationSystemTestCase
   test "visual Art edits preserve multiline and nested list source in both editors" do
     cases = [
       ["- A - one\n  continuation\n- B - two", ".elef-art-description", 1, "- A - one\n  continuation\n- B - two!"],
+      ["- A - one\n - B - two", ".elef-art-description", 1, "- A - one\n - B - two!"],
       ["- A - one\n  continuation\n- B - two", ".elef-art-description", 0, "- A - one\n  continuation!\n- B - two"],
       ["- A - **one**\n  **continuation**\n- B - two", ".elef-art-description", 1, "- A - **one**\n  **continuation**\n- B - two!"],
       ["- A - **one**\n  continuation\n- B - two", ".elef-art-description", 1, "- A - **one**\n  continuation\n- B - two!"],
       ["- A - one\n  **continuation**\n- B - two", ".elef-art-description", 1, "- A - one\n  **continuation**\n- B - two!"],
       ["- A - one\n  - **nested**\n    **continuation**\n- B - two", ".elef-art-description", 1, "- A - one\n  - **nested**\n    **continuation**\n- B - two!"],
+      ["- A - x\n  - **one**\n\n    **two**\n- B - end", ".elef-art-description", 1, "- A - x\n  - **one**\n\n    **two**\n- B - end!"],
+      ["- A - x\n- B - end\n- ", ".elef-art-description", 1, "- A - x\n- B - end!\n- "],
       ["- A - one\n\n  **Paragraph**\n  **continued**\n- B - two", ".elef-art-description", 1, "- A - one\n\n  **Paragraph**\n  **continued**\n- B - two!"],
       ["- A - one\n  continuation\n  - nested\n- B - two", ".elef-art-list li li", 0, "- A - one\n  continuation\n  - nested!\n- B - two"],
       ["- A - one\n\n  Paragraph\n  continued\n- B - two", ".elef-art-description", 1, "- A - one\n\n  Paragraph\n  continued\n- B - two!"]
@@ -73,6 +76,41 @@ class ArtTest < ApplicationSystemTestCase
       visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
       assert_selector ".editor-projection [contenteditable=false] .elef-art-description", count: 2
       assert_field "Markdown source", with: source
+    end
+  end
+
+  test "visual Art edits preserve inline source and handle input in both editors" do
+    cases = [
+      ["- A - one\n- B - end", "insert", "- A - one\n- B - end!"],
+      ["- A - one\n- B - end", "delete", "- A - one\n- B - en"],
+      ["- A - [link](https://example.com)\n- B - end", "insert", "- A - [link](https://example.com)\n- B - end!"],
+      ["- A - $x + y$\n- B - end", "insert", "- A - $x + y$\n- B - end!"],
+      ["- A - one <!-- kept --> detail\n- B - end", "insert", "- A - one <!-- kept --> detail\n- B - end!"],
+      ["- A - one\n- B - end", "paste", "- A - one\n- B - end pasted"],
+      ["- A - one\n- B - end", "break", "- A - one\n- B - end\n  next"]
+    ]
+    [Document, Presentation].product(cases).each_with_index do |(model, (list, action, expected)), index|
+      source = ":::art horizontal\n#{list}"
+      work = model.create!(title: "Art input #{index}", source: source)
+      visit(model == Document ? edit_document_path(work, editor_mode: "visual") : edit_presentation_path(work, editor_mode: "visual"))
+      if list.include?("<!--")
+        assert_selector ".editor-projection [contenteditable=false] .elef-art-description", count: 2
+        assert_field "Markdown source", with: source
+        next
+      end
+      assert_selector ".editor-projection [contenteditable=true] .elef-art-description", count: 2
+      page.execute_script(<<~JS, action)
+        const target = document.querySelectorAll('.editor-projection [contenteditable=true] .elef-art-description')[1];
+        const block = target.closest('[contenteditable=true]');
+        block.focus();
+        const action = arguments[0];
+        if (action === 'delete') target.lastChild.textContent = target.lastChild.textContent.slice(0, -1);
+        else if (action === 'break') target.append(document.createElement('br'), document.createTextNode('next'));
+        else target.append(document.createTextNode(action === 'paste' ? ' pasted' : '!'));
+        block.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: action === 'paste' ? 'insertFromPaste' : action === 'break' ? 'insertLineBreak' : action === 'delete' ? 'deleteContentBackward' : 'insertText' }));
+        block.blur();
+      JS
+      assert_field "Markdown source", with: ":::art horizontal\n#{expected}", wait: 5
     end
   end
 

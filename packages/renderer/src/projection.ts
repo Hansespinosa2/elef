@@ -1,3 +1,4 @@
+export { parseArtMarkdown } from "./art_source.js"
 export { renderMarkdownBlock, renderProjectedArtBlock, renderProjectedMarkdownBlock } from "./renderer.js"
 
 // The bare block render the shipped ESM entries expose: plain structural

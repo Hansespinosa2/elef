@@ -185,7 +185,7 @@ function revealTokenAt(source: string, index: number): RevealToken | null {
   return null
 }
 
-function outermostRevealables(root: Element): Element[] {
+export function outermostRevealables(root: Element): Element[] {
   // querySelectorAll returns document order without TreeWalker globals.
   const candidates = [...root.querySelectorAll(`${REVEALABLE_SELECTOR}, ${ACTIVE_SELECTOR}`)]
   const found: Element[] = []

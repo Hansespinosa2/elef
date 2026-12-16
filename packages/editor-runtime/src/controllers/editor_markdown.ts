@@ -1,7 +1,9 @@
 import { cachedKatex, loadKatex } from "../lib/katex_loader.js"
+import { outermostRevealables, pairRevealables } from "./editor_reveal.js"
 import type { RevealActives, RevealToken } from "./editor_reveal.js"
 
 import { mathSourceAt, scanMathSource } from "@elef/work-model/math-source"
+import { parseArtMarkdown, renderProjectedArtBlock } from "@elef/renderer/projection"
 import {
   expandDeletionAcrossEmptyInlineCode,
   markdownCodeFenceMarkerAt,
@@ -66,6 +68,7 @@ export function markdownForVisibleText(markdown: string, text: string, kind: str
   const structured = kind === "list" || kind === "quote"
   const sourceText = documentMode && structured ? String(text || "") : rawValue
   const art = kind === "list" && element?.querySelector?.(".elef-art-list .elef-art-description")
+  if (art && element) return markdownForArtItems(source, element, protectedElements, revealActives)
   const atomText = protectedElements.length || art
     ? visibleTextWithProtectedAtoms(element as Element, protectedElements.length, art ? source : undefined)
     : sourceText
@@ -1517,7 +1520,140 @@ function atomMarker(index: number): string {
   return `\uE000${index.toString(36)}\uE001`
 }
 
-function visibleTextWithProtectedAtoms(element: Element, count: number, artSource?: string): string {
+// Match rendered root items with their source slices before comparing edits.
+// A baseline rendered from the current source distinguishes layout whitespace
+// from an actual whitespace edit, including inside loose nested lists.
+function markdownForArtItems(source: string, element: Element, protectedElements: HTMLElement[], revealActives?: RevealActives | null): string {
+  if (revealActives === null) return source
+  const list = element.querySelector(".elef-art-list")
+  if (!list) return source
+  const lineOffsets = [0]
+  for (let index = 0; index < source.length; index += 1) {
+    if (source[index] === "\n") lineOffsets.push(index + 1)
+  }
+  const roots = parseArtMarkdown(source)
+    .filter(token => token.type === "list_item_open" && token.level === 1 && token.map)
+    .map(token => ({ index: lineOffsets[token.map?.[0] ?? -1] }))
+  if (roots[0]?.index !== 0) return source
+  const items = [...list.children] as HTMLElement[]
+  if (roots.length !== items.length) return source
+
+  const current: string[] = []
+  visibleTextWithProtectedAtoms(element, protectedElements.length, source, current)
+  const baseline = element.cloneNode(true) as HTMLElement
+  const baselineList = baseline.querySelector(".elef-art-list")
+  if (!baselineList) return source
+  const rendered = document.createElement("div")
+  try {
+    rendered.innerHTML = renderProjectedArtBlock(projectMarkdownComments(source).text)
+  } catch {
+    return source
+  }
+  const renderedList = rendered.querySelector(".elef-art-list")
+  if (!renderedList) return source
+  baselineList.replaceWith(renderedList)
+  if (revealActives?.size) {
+    const pairs = pairRevealables(source, outermostRevealables(baseline))
+    if (!pairs) return source
+    for (const [offset, active] of revealActives) {
+      const pair = pairs.find(candidate => candidate.token.start === offset && candidate.token.end === active.token.end)
+      if (!pair) return source
+      const span = active.span.cloneNode(false) as HTMLElement
+      span.textContent = source.slice(active.token.start, active.token.end)
+      pair.element.replaceWith(span)
+    }
+  }
+  // The renderer emits bare math and images; the live editor wraps those
+  // atoms with source metadata. Pair them in document order before extracting
+  // text, and refuse a mismatch rather than guessing at their source ranges.
+  const renderedAtoms = [...baseline.querySelectorAll(".katex, img")].filter(candidate => !candidate.parentElement?.closest(".katex"))
+  if (renderedAtoms.length !== protectedElements.length) return source
+  for (let index = 0; index < renderedAtoms.length; index += 1) {
+    const renderedAtom = renderedAtoms[index]
+    const liveAtom = protectedElements[index]
+    if (!renderedAtom || !liveAtom || (renderedAtom.matches(".katex") !== liveAtom.hasAttribute("data-editor-math-source"))) return source
+    renderedAtom.replaceWith(liveAtom.cloneNode(true))
+  }
+  if (protectedElementsFor(baseline).length !== protectedElements.length) return source
+  const original: string[] = []
+  visibleTextWithProtectedAtoms(baseline, protectedElements.length, source, original)
+  if (original.length !== items.length || current.length !== items.length) return source
+
+  const output: string[] = []
+  let atomOffset = 0
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]
+    const start = roots[index]?.index
+    const next = roots[index + 1]?.index ?? source.length
+    if (!item || start === undefined) return source
+    const end = next < source.length ? next - (source.slice(next - 2, next) === "\r\n" ? 2 : 1) : next
+    const itemSource = source.slice(start, end)
+    const itemProtected = protectedElementsFor(item)
+    const localize = (value: string) => value.replace(/\uE000([0-9a-z]+)\uE001/g, (_match, number: string) => atomMarker(parseInt(number, 36) - atomOffset))
+    const before = localize(original[index] ?? "")
+    const after = localize(current[index] ?? "")
+    atomOffset += itemProtected.length
+    if (before === after) {
+      output.push(source.slice(start, next))
+      continue
+    }
+    const comments = projectMarkdownComments(itemSource)
+    const itemActives: RevealActives = new Map()
+    for (const [offset, active] of revealActives ?? []) {
+      if (offset >= start && offset < end) itemActives.set(offset - start, active)
+    }
+    const projection = structuredBlockProjection(itemSource, "list", itemProtected, inlineFormatBudget(item), { preserveEmptyLines: true }, allMathElementsFor(item), itemActives, comments.removedRanges, comments.sourceCommentRanges)
+    const mapping = artTextBoundaries(before, projection.text)
+    if (!mapping) return source
+    const { prefix, suffix } = commonEditBounds(before, after)
+    const projectedFrom = mapping[prefix]
+    const projectedTo = mapping[before.length - suffix]
+    if (projectedFrom === undefined || projectedTo === undefined) return source
+    const from = projection.boundaries[projectedFrom]
+    const to = projection.boundaries[projectedTo]
+    if (from === undefined || to === undefined || from > to) return source
+    const markerWidth = itemSource.match(/^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)/)?.[0].length ?? 2
+    const insertion = after.slice(prefix, after.length - suffix).replace(/\u00a0/g, " ")
+      .replace(/\n/g, (itemSource.includes("\r\n") ? "\r\n" : "\n") + " ".repeat(markerWidth))
+    if (insertion.includes("\uE000")) return source
+    output.push(replaceSourceRangeKeepingComments(itemSource, from, to, insertion, comments.sourceCommentRanges) + source.slice(end, next))
+  }
+  return output.join("")
+}
+
+// Only map whitespace boundaries when their correspondence is unambiguous.
+// Unmappable edits are retained in the editor rather than spliced across
+// Markdown syntax or an unrelated list item.
+function artTextBoundaries(rendered: string, projected: string): Array<number | undefined> | null {
+  const map: Array<number | undefined> = []
+  let left = 0
+  let right = 0
+  const assign = (at: number, value: number) => {
+    if (map[at] === undefined) map[at] = value
+    else if (map[at] !== value) map[at] = -1
+  }
+  while (left < rendered.length || right < projected.length) {
+    assign(left, right)
+    if (/\s/.test(rendered[left] ?? "") || /\s/.test(projected[right] ?? "")) {
+      const startLeft = left
+      const startRight = right
+      while (/\s/.test(rendered[left] ?? "")) left += 1
+      while (/\s/.test(projected[right] ?? "")) right += 1
+      if (rendered.slice(startLeft, left) === projected.slice(startRight, right)) {
+        for (let i = 1; i < left - startLeft; i += 1) assign(startLeft + i, startRight + i)
+      }
+      assign(left, right)
+      continue
+    }
+    if (rendered[left] !== projected[right] || left >= rendered.length || right >= projected.length) return null
+    left += 1
+    right += 1
+  }
+  assign(left, right)
+  return map.map(value => value === -1 ? undefined : value)
+}
+
+function visibleTextWithProtectedAtoms(element: Element, count: number, artSource?: string, artItems?: string[]): string {
   const clone = element.cloneNode(true) as HTMLElement
   const nodes = protectedElementsFor(clone)
   if (nodes.length !== count) return (element as HTMLElement).innerText || element.textContent || ""
@@ -1566,6 +1702,12 @@ function visibleTextWithProtectedAtoms(element: Element, count: number, artSourc
   const parent = element.parentElement || document.body
   parent.append(clone)
   try {
+    if (list && artItems) {
+      for (const item of list.children) {
+        const htmlItem = item as HTMLElement
+        artItems.push((htmlItem.innerText || htmlItem.textContent || "").replace(/\n+$/, ""))
+      }
+    }
     if (list && artSource) {
       const gaps = artSource.split(/\n(?=[-*+][ \t]|\d+[.)][ \t])/)
       const items = [...list.children] as HTMLElement[]
