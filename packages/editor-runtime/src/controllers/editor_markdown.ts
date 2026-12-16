@@ -1542,7 +1542,16 @@ function visibleTextWithProtectedAtoms(element: Element, count: number, artSourc
     const multiline: Text[] = []
     while (walker.nextNode()) {
       const node = walker.currentNode as Text
-      if (node.data.includes("\n") && /\S/.test(node.data)) multiline.push(node)
+      if (!node.data.includes("\n")) continue
+      const parent = node.parentElement
+      // A soft break between inline elements can be a text node containing
+      // only a newline. Whitespace directly inside list containers, however,
+      // also includes renderer formatting between block elements.
+      const inlineBoundary = parent && !parent.matches("ul, ol, li")
+      const inlineSibling = (sibling: ChildNode | null) => sibling instanceof Element &&
+        !sibling.matches("ul, ol, li, p, div, section, blockquote, pre")
+      if (/\S/.test(node.data) || inlineBoundary ||
+          (parent?.matches("li") && inlineSibling(node.previousSibling) && inlineSibling(node.nextSibling))) multiline.push(node)
     }
     for (const node of multiline) {
       const span = document.createElement("span")

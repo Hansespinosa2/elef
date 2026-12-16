@@ -41,6 +41,11 @@ class ArtTest < ApplicationSystemTestCase
     cases = [
       ["- A - one\n  continuation\n- B - two", ".elef-art-description", 1, "- A - one\n  continuation\n- B - two!"],
       ["- A - one\n  continuation\n- B - two", ".elef-art-description", 0, "- A - one\n  continuation!\n- B - two"],
+      ["- A - **one**\n  **continuation**\n- B - two", ".elef-art-description", 1, "- A - **one**\n  **continuation**\n- B - two!"],
+      ["- A - **one**\n  continuation\n- B - two", ".elef-art-description", 1, "- A - **one**\n  continuation\n- B - two!"],
+      ["- A - one\n  **continuation**\n- B - two", ".elef-art-description", 1, "- A - one\n  **continuation**\n- B - two!"],
+      ["- A - one\n  - **nested**\n    **continuation**\n- B - two", ".elef-art-description", 1, "- A - one\n  - **nested**\n    **continuation**\n- B - two!"],
+      ["- A - one\n\n  **Paragraph**\n  **continued**\n- B - two", ".elef-art-description", 1, "- A - one\n\n  **Paragraph**\n  **continued**\n- B - two!"],
       ["- A - one\n  continuation\n  - nested\n- B - two", ".elef-art-list li li", 0, "- A - one\n  continuation\n  - nested!\n- B - two"],
       ["- A - one\n\n  Paragraph\n  continued\n- B - two", ".elef-art-description", 1, "- A - one\n\n  Paragraph\n  continued\n- B - two!"]
     ]
