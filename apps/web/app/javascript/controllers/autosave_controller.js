@@ -996,7 +996,9 @@ export default class extends Controller {
             "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]')?.content || ""
           },
           signal: requestController.signal,
-          body: formData
+          // Multipart serialization rewrites LF to CRLF. Preserve the editor
+          // buffer verbatim for the canvas. Media uploads have their own route.
+          body: form.dataset?.editorCanvas === "true" ? new URLSearchParams(formData) : formData
         })
         const payload = await response.json().catch(() => ({}))
         return { response, payload }

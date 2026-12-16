@@ -62,38 +62,38 @@ li.editor-reveal-marker { list-style: none; }
 .editor-title-input { background: transparent; border: 0; border-bottom: 1px solid var(--oradia-slate-700); border-radius: 0; box-shadow: none; color: var(--oradia-ink); font-family: var(--oradia-serif); font-size: clamp(1.65rem, 4vw, 2.7rem); font-weight: 700; line-height: 1.1; outline: none; padding: 0.1rem 0 0.45rem; width: 100%; }
 .editor-title-input:focus { border-bottom-color: var(--oradia-green); box-shadow: 0 2px 0 var(--oradia-green); }
 .editor-kind-badge { border: 1px solid var(--oradia-slate-700); border-radius: 999px; color: var(--oradia-green); flex: 0 0 auto; font-size: 0.72rem; font-weight: 800; padding: 0.35rem 0.65rem; text-transform: uppercase; }
-.visual-editor-form[data-editor-mode="visual"] .source-field.is-source-hidden .editor-surface,
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface { display: none; }
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface { display: block; height: min(12rem, 30vh); min-height: 8rem; opacity: 1; }
-.visual-editor-form[data-editor-mode="visual"] .source-field.is-source-hidden .editor-surface { display: block; }
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface { clip-path: inset(0); height: var(--editor-surface-height, 3.4rem); left: 0; min-height: 0; pointer-events: auto; position: absolute; right: 0; top: var(--editor-toolbar-height, 2.4rem); z-index: 6; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field.is-source-hidden .editor-surface,
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface { display: none; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface { display: block; height: min(12rem, 30vh); min-height: 8rem; opacity: 1; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field.is-source-hidden .editor-surface { display: block; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface { clip-path: inset(0); height: var(--editor-surface-height, 3.4rem); left: 0; min-height: 0; pointer-events: auto; position: absolute; right: 0; top: var(--editor-toolbar-height, 2.4rem); z-index: 6; }
 .visual-editor-form[data-editor-mode="visual"] .media-editor-controls { pointer-events: none; position: relative; z-index: 7; }
 .visual-editor-form[data-editor-mode="visual"] .media-editor-controls > * { pointer-events: auto; }
 /* Overrides CodeMirror's injected minimum heights in the hidden visual-mode source editor. */
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-editor,
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-scroller,
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-content { min-height: 0 !important; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-editor,
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-scroller,
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-content { min-height: 0 !important; }
 /* Defeats CodeMirror's injected backgrounds for the visually hidden source editor. */
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-editor,
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-scroller,
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-content,
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-line { background: transparent !important; }
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-editor { border-color: transparent; box-shadow: none; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-editor,
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-scroller,
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-content,
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-line { background: transparent !important; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-editor { border-color: transparent; box-shadow: none; }
 /* Overrides CodeMirror's injected text and caret colors hidden behind visual-mode widgets. */
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-content { color: transparent !important; caret-color: transparent !important; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-content { color: transparent !important; caret-color: transparent !important; }
 /* Defeats CodeMirror syntax colors on text hidden by visual-mode widgets. */
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-line span { color: transparent !important; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-line span { color: transparent !important; }
 /* Defeats CodeMirror token styling on the syntax text left visible in visual mode. */
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-line .cm-live-active-syntax { color: var(--oradia-ink) !important; font-size: inherit !important; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-line .cm-live-active-syntax { color: var(--oradia-ink) !important; font-size: inherit !important; }
 /* Overrides CodeMirror's injected gutter colors and opacity in the hidden visual-mode editor. */
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-gutters { color: transparent !important; opacity: 0 !important; }
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-scroller { scrollbar-width: none; }
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-scroller::-webkit-scrollbar { display: none; }
-.visual-editor-form[data-editor-mode="visual"][data-editor-vim-enabled="true"] .source-field .editor-surface { display: block; margin-top: 0.75rem; }
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-cursorLayer { display: none; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-gutters { color: transparent !important; opacity: 0 !important; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-scroller { scrollbar-width: none; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-scroller::-webkit-scrollbar { display: none; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas])[data-editor-vim-enabled="true"] .source-field .editor-surface { display: block; margin-top: 0.75rem; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-cursorLayer { display: none; }
 /* Vim visual ranges paint on the rendered text via the bridge; the hidden
    engine surface must not paint a second highlight in the source strip. */
-.visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface .cm-selectionLayer { display: none; }
+.visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface .cm-selectionLayer { display: none; }
 /* Vim normal-mode block indicator over the passage character under the
    caret. Out-of-flow and pointer-transparent: never shifts content. */
 .elef-vim-normal-caret { background-color: var(--oradia-vim-normal); border-radius: 2px; display: none; opacity: 0.55; pointer-events: none; position: fixed; z-index: 20; }
@@ -200,7 +200,7 @@ li.editor-reveal-marker { list-style: none; }
 .editor-projection[hidden], .source-field[hidden] { display: none; }
 .source-field { padding-bottom: 0.75rem; }
 @media (max-width: 540px) {
-  .visual-editor-form[data-editor-mode="visual"] .source-field .editor-surface { clip-path: inset(0); }
+  .visual-editor-form[data-editor-mode="visual"]:not([data-editor-canvas]) .source-field .editor-surface { clip-path: inset(0); }
 }
 .field-hint { color: var(--oradia-muted); font-size: 0.82rem; line-height: 1.45; margin: 0.5rem 0 0; }
 .editor-settings { position: relative; }
@@ -776,4 +776,85 @@ li.editor-reveal-marker { list-style: none; }
     grid-template-rows: minmax(0, 1fr);
   }
   .visual-editor-form[data-editor-mode="source"] .editor-splitter { display: none; }
+}
+
+/* Continuous paper keeps the text engine itself visible. */
+[data-editor-canvas][data-editor-mode="visual"] {
+  .editor-layout, .source-field { display: block; }
+  .editor-projection, .editor-splitter, .editor-mode-hint, .cm-gutters { display: none; }
+  .editor-surface { display: block; overflow: auto; margin: 0 auto; padding: 18px 0 48px; }
+  .editor-surface .cm-editor {
+    margin: auto;
+    width: 210mm;
+    outline: none;
+    border-radius: 2px;
+    box-shadow: 0 1px 3px #16241414, 0 12px 44px #1624140c;
+  }
+}
+@media screen {
+  body:has([data-editor-canvas][data-editor-mode="visual"]) {
+    .app-shell { margin: 0; padding: 0; max-width: none; }
+    #work-shell > .page-title, .bug-report-disclosure { display: none; }
+  }
+  .visual-editor-form[data-editor-canvas][data-editor-mode="visual"] {
+    .editor-shell { padding: 0; border: 0; background: transparent; box-shadow: none; border-radius: 0; }
+    .editor-shell-header:has(.editor-title-field[hidden]), .editor-editing-mode, .editor-mode[data-mode="standard"] { display: none; }
+    .source-field { margin: 0; }
+    .editor-toolbar { display: flex; justify-content: center; gap: 12px; height: 48px; margin: 0; }
+    .media-editor-controls { position: absolute; top: 8px; right: 20px; margin: 0; }
+    .editor-surface { height: calc(100dvh - 146px); max-height: none; resize: none; padding: 10px 0 0; background: transparent; }
+    .editor-surface .cm-editor { height: 100%; min-height: 0; border: 0; }
+    .paper-zoom { font: inherit; font-size: 12px; color: var(--oradia-muted); background: transparent; padding: 4px; }
+    .paper-zoom option { background: var(--oradia-slate-950); }
+    .editor-footer { padding: 0 16px; margin: 0; min-height: 28px; }
+    .editor-actions > .button { font-size: 12px; padding: 4px 12px; }
+    .editor-actions { justify-content: center; }
+    .editor-footer { justify-content: center; }
+  }
+}
+[data-editor-canvas][data-editor-mode="visual"][data-visual-editor-kind-value="presentation"] {
+  .editor-shell-header { padding: 0 18px; margin: 0; height: 40px; }
+  .editor-title-label, .editor-kind-badge, .slide-overview-thumbnail, .slide-overview-heading-row h3 { display: none; }
+  .editor-title-input { font-size: 18px; padding: 4px; }
+  .slide-overview { display: flex; height: 52px; padding: 0 20px; align-items: center; gap: 20px; margin: 0; }
+  .slide-overview-heading-row { margin: 0; gap: 14px; align-items: center; }
+  .slide-overview-grid { display: flex; overflow: auto; gap: 4px; }
+  .slide-overview-grid button { padding: 4px 10px; white-space: nowrap; }
+  .editor-surface { height: calc(100dvh - 238px); }
+  .editor-surface .cm-editor { width: 1280px; box-shadow: none; }
+  .cm-scroller { scrollbar-width: none; }
+  .cm-paper-slide + .cm-paper-slide { margin-top: 20px; }
+  .editor-surface .cm-paper-slide {
+    display: flex;
+    flex-direction: column;
+    min-height: 720px;
+    background: var(--paper-fill, #fffefa);
+    padding: 80px 0;
+    position: relative;
+  }
+  .cm-paper-block { position: relative; margin-inline: 56px; }
+  .cm-paper-center { text-align: center; }
+  .cm-paper-right { text-align: right; }
+  .cm-paper-bottom { margin-top: auto; }
+  .cm-paper-middle { margin-block: auto; }
+  .cm-paper-block::before {
+    content: "⠿";
+    position: absolute;
+    top: 0;
+    left: -40px;
+    width: 40px;
+    text-align: center;
+    cursor: grab;
+    color: transparent;
+  }
+  .cm-paper-block:hover::before { color: #769283; }
+  .cm-paper-slide[data-placing]::after {
+    content: "";
+    inset: 0;
+    position: absolute;
+    pointer-events: none;
+    background: linear-gradient(90deg, #51756655 1px, transparent 1px),
+                linear-gradient(#51756655 1px, transparent 1px);
+    background-size: calc(100% / 3) calc(100% / 3);
+  }
 }

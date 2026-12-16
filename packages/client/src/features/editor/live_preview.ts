@@ -74,27 +74,60 @@ if (typeof document !== "undefined") {
   setTimeout(() => idlePreloadKatex(), 8000)
 }
 
-function renderLiveMath(element: HTMLElement, value: string, displayMode: boolean): void {
-  loadKatex().then(
-    (katex) => {
-      if (!element.isConnected) return
-      try {
-        element.innerHTML = katex.renderToString(value, {
-          displayMode,
-          throwOnError: true,
-          output: "mathml"
-        })
-      } catch (_error) {
-        element.classList.add("math-error")
-        element.textContent = value
-      }
-    },
-    () => {
-      if (!element.isConnected) return
-      element.classList.add("math-error")
-      element.textContent = value
+// A cache belongs to one mounted editor. A distant jump can reuse MathML
+// prepared at open without keeping the corresponding DOM mounted.
+const preparedMath = new WeakMap<EditorView, Map<string, string>>()
+
+function typeset(katex: KatexApi, tex: string, displayMode: boolean) {
+  return katex.renderToString(tex, { displayMode, throwOnError: true, output: "mathml" })
+}
+
+export function prepareMath(view: EditorView, decorations: DecorationSet): () => void {
+  const cache = new Map<string, string>()
+  preparedMath.set(view, cache)
+  const expressions = new Set<PreviewWidget>()
+  decorations.between(0, view.state.doc.length, (_from, _to, mark) => {
+    const widget = mark.spec.widget
+    if (widget instanceof PreviewWidget && (widget.kind === "math" || widget.kind === "math-display")) {
+      expressions.add(widget)
     }
-  )
+  })
+  const ready = () => {
+    if (preparedMath.get(view) === cache) view.dom.dataset.paperReady = "true"
+  }
+  if (!expressions.size) ready()
+  else loadKatex().then(katex => {
+    if (preparedMath.get(view) !== cache) return
+    let size = 0
+    for (const widget of expressions) {
+      const key = widget.kind + widget.value
+      if (cache.has(key)) continue
+      try {
+        const html = typeset(katex, widget.value, widget.kind === "math-display")
+        size += html.length
+        if (size > 8 * 1024 * 1024) break
+        cache.set(key, html)
+      } catch { /* An incomplete equation stays editable. */ }
+    }
+  }).then(ready, ready)
+  return () => {
+    preparedMath.delete(view)
+    delete view.dom.dataset.paperReady
+  }
+}
+
+function renderLiveMath(view: EditorView, element: HTMLElement, widget: PreviewWidget): void {
+  const key = widget.kind + widget.value
+  const prepared = preparedMath.get(view)?.get(key)
+  if (prepared) {
+    element.innerHTML = prepared
+    return
+  }
+  element.textContent = widget.value
+  loadKatex().then(katex => {
+    if (!element.isConnected) return
+    element.innerHTML = preparedMath.get(view)?.get(key) ?? typeset(katex, widget.value, widget.kind === "math-display")
+  }).catch(() => element.classList.add("math-error"))
 }
 
 class PreviewWidget extends WidgetType {
@@ -124,7 +157,7 @@ class PreviewWidget extends WidgetType {
       JSON.stringify(other.attributes) === JSON.stringify(this.attributes)
   }
 
-  toDOM() {
+  toDOM(view: EditorView) {
     if (this.kind === "rule") {
       const rule = document.createElement("hr")
       rule.className = "cm-live-rule"
@@ -243,8 +276,7 @@ class PreviewWidget extends WidgetType {
       // Synchronous TeX placeholder; MathML swaps in once KaTeX arrives
       // (preloaded at idle after open, so no flash in practice).
       element.setAttribute("aria-label", this.value)
-      element.textContent = this.value
-      renderLiveMath(element, this.value, this.kind === "math-display")
+      renderLiveMath(view, element, this)
       return element
     }
     element.textContent = this.value
@@ -306,6 +338,9 @@ function addHidden(decorations: Range<Decoration>[], state: EditorState, from: n
   const [activeFrom = from, activeTo = to] = context || [from, to]
   if (activeRange(state, activeFrom, activeTo)) {
     decorations.push(markDecoration("cm-live-active-syntax").range(from, to))
+    if (widget instanceof PreviewWidget && widget.kind === "math-display") {
+      decorations.push(Decoration.widget({ widget, side: -1 }).range(from))
+    }
     return
   }
   decorations.push(markDecoration("cm-live-syntax-marker").range(from, to))
@@ -931,7 +966,7 @@ function addVisibleBlockMarkup(
             state,
             markerStart,
             markerStart + (list[2] ?? "").length + (list[3] ?? "").length,
-            new PreviewWidget("list-marker", (list[2] ?? "").match(/\d/) ? "1." : "•"),
+            new PreviewWidget("list-marker", (list[2] ?? "").match(/\d/) ? list[2] ?? "" : "•"),
             [lineStart, lineEnd]
           )
           decorations.push(lineDecoration("cm-live-list-item").range(lineStart))
@@ -1359,6 +1394,13 @@ const livePreviewLayoutField = StateField.define<DecorationSet>({
   },
   provide: (field) => EditorView.decorations.from(field)
 })
+
+// During reconfiguration a new state field is created before mode effects
+// are applied. Paper always needs visual markup, even when the previous
+// compartment was Source.
+export function paperDecorations(state: EditorState, ranges = [{ from: 0, to: state.doc.length }]) {
+  return buildDecorations(state, true, ranges).decorations
+}
 
 export function buildLivePreviewDecorations(
   state: EditorState,
