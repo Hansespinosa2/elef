@@ -89,9 +89,9 @@ function buildSyntaxSchema() {
       },
       art: {
         name: "art",
-        syntax: ":::art",
+        syntax: ":::art or :::art horizontal",
         scope: ["presentation", "document"],
-        target: "Immediately following root Markdown list (bullet list => peers, ordered list => sequence)",
+        target: "Following root Markdown list, vertical by default. Use Label - description for supporting text.",
         diagnostics: Object.values(ART_DIAGNOSTICS),
       },
       step: {
@@ -166,7 +166,7 @@ function formatSyntaxText(schema: ReturnType<typeof buildSyntaxSchema>): string 
     "",
     "Directives:",
     `  :::align{...} / :::position{...}  horizontal: ${schema.directives.align.horizontal.join(", ")}; vertical: ${schema.directives.align.vertical.join(", ")}`,
-    `  :::art                            binds immediately following list (ul=peers, ol=sequence); codes: ${schema.directives.art.diagnostics.join(", ")}`,
+    `  :::art [horizontal]               binds immediately following list (ul=peers, ol=sequence); codes: ${schema.directives.art.diagnostics.join(", ")}`,
     "  :::step / :::step{N}              presentation reveal group (no blank line before content)",
     "  :::section{...}                   slide top margin (start of slide)",
     "  :::subsection{...}                slide top margin (start of slide)",

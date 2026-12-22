@@ -40,6 +40,7 @@ export interface SourcePosition {
 }
 
 export interface MapBlockArt {
+  horizontal?: true;
   directive_id: string;
   source_range: SourceRange;
 }
@@ -119,7 +120,7 @@ export interface EditorMap {
 export interface ParsedBlock {
   markdown: string;
   position: SourcePosition | null;
-  art?: { directive_id: string } & Partial<ArtListAnalysis>;
+  art?: { directive_id: string; horizontal?: true } & Partial<ArtListAnalysis>;
   reveal_event?: number;
   static_python_fence_lines?: number[];
 }
@@ -596,6 +597,7 @@ function editorBlocks(
     if (artBinding) {
       block.art = {
         directive_id: artBinding.directive_id,
+        ...(artBinding.horizontal ? { horizontal: true } : {}),
         source_range: {
           start: originalOffset(start + artBinding.directive_range.start, "start"),
           end: originalOffset(start + artBinding.directive_range.end)
@@ -1286,7 +1288,7 @@ function parsedBlock(
 ): ParsedBlock {
   const block: ParsedBlock = { markdown: record.markdown, position }
   const binding = artBindingsByStartLine.get(record.startLine)
-  if (binding) block.art = { directive_id: binding.directive_id, ...binding.analysis }
+  if (binding) block.art = { directive_id: binding.directive_id, ...(binding.horizontal ? { horizontal: true } : {}), ...binding.analysis }
   const revealEvent = eventByLine?.[record.startLine]
   if (revealEvent !== undefined) block.reveal_event = revealEvent
   return block
@@ -1474,7 +1476,7 @@ function positionFromBlock(block: string): SourcePosition | null {
 function artDiagnosticMessage(code: string): string {
   const messages: Record<string, string> = {
     [ART_DIAGNOSTICS.NO_LIST_TARGET]: "Art needs a root Markdown list immediately after its directive.",
-    [ART_DIAGNOSTICS.INVALID_SYNTAX]: "Art directive syntax is invalid. Use :::art with no arguments.",
+    [ART_DIAGNOSTICS.INVALID_SYNTAX]: "Art directive syntax is invalid. Use :::art or :::art horizontal.",
     [ART_DIAGNOSTICS.UNSUPPORTED_CONTENT]: "Art contains unsupported content; the complete Markdown list is shown.",
     [ART_DIAGNOSTICS.REVEAL_BOUNDARY]: "SmartArt list crosses a reveal boundary; split the Art list or remove the step marker inside it. The complete Markdown list is shown.",
     [ART_DIAGNOSTICS.NO_FIT]: "Art does not fit the fixed slide; all authored content remains available.",

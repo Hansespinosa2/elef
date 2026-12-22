@@ -670,7 +670,7 @@ export function runActivePythonFence(view: EditorView): boolean {
 // inactive; unknown or malformed ::: lines stay visible so broken syntax is
 // never hidden from its author.
 function invisibleDirectiveLine(line: string): boolean {
-  if (/^:::art[ \t]*$/.test(line)) return true
+  if (/^:::art(?:[ \t]+horizontal)?[ \t]*$/.test(line)) return true
   if (/^ {0,3}:::step(?:\{[0-9]+\})?[ \t]*$/.test(line)) return true
   if (/^ {0,3}:::(align|position)[ \t]*\{[^}]*\}[ \t]*$/.test(line)) return true
   return /^ {0,3}:::[ \t]*$/.test(line)

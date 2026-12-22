@@ -81,7 +81,7 @@ module Presentations
       {
         html: markdown_html(
           block.markdown,
-          art: !!block.art,
+          art: block.art,
           static_python_fence_lines: block.static_python_fence_lines
         ),
         position: block.position&.to_h
@@ -97,6 +97,7 @@ module Presentations
         Source::Renderer.render_art_block(
           markdown,
           host_mode: "fixed",
+          horizontal: art[:horizontal],
           media_resolver: method(:resolve_asset),
           static_python_fence_lines: static_python_fence_lines,
           projected: true

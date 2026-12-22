@@ -64,7 +64,7 @@ export async function artRenderingWorkflow(ui) {
     assert.match(roots[0].blockClass, /position-right/)
     assert.match(roots[0].blockClass, /position-middle/)
     assert.equal(roots.every(root => ["ready", "pending", "fallback-unsupported", "fallback-no-fit", "error"].includes(root.status)), true)
-    assert.equal(roots.every(root => ["peers-wrap", "sequence-horizontal", "sequence-vertical", "plain-list"].includes(root.layout)), true)
+    assert.equal(roots.every(root => ["peers-vertical", "peers-wrap", "sequence-horizontal", "sequence-vertical", "plain-list"].includes(root.layout)), true)
   } finally {
     await ui.replaceSource(originalSource)
     await ui.waitForSaved(originalSource)

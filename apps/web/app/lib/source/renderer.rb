@@ -12,10 +12,11 @@ module Source
       ).html_safe
     end
 
-    def render_art_block(markdown, host_mode: "flowing", media_resolver: nil, document_nodes: [], static_python_fence_lines: [], projected: false)
+    def render_art_block(markdown, horizontal: false, host_mode: "flowing", media_resolver: nil, document_nodes: [], static_python_fence_lines: [], projected: false)
       Source::JavascriptRenderer.render_art_block(
         markdown,
         host_mode: host_mode,
+        horizontal: horizontal,
         media_resolver: media_resolver,
         document_nodes: document_nodes,
         static_python_fence_lines: static_python_fence_lines,

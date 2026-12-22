@@ -51,11 +51,10 @@
   --art-peer-basis-compact: 200px;
   --art-peer-basis-rich: 280px;
   --art-sequence-min-inline: 200px;
-  --art-card-padding: 2px;
-  --art-radius: 10px;
-  --art-document-lead-size: 18px;
+  --art-document-lead-size: 20px;
   --art-document-body-size: 16px;
-  --art-presentation-lead-size: 22px;
-  --art-presentation-body-size: 15px;
+  --art-dense-lead-size: 22px;
+  --art-presentation-lead-size: 32px;
+  --art-presentation-body-size: 22px;
   font-family: var(--oradia-sans);
 }

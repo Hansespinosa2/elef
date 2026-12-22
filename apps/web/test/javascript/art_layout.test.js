@@ -20,7 +20,7 @@ test("ART-LAY-006: sequence horizontal eligibility uses the exact computed-width
   assert.equal(eligible(threshold + 2), true)
   assert.equal(eligible(1120), true)
   assert.equal(sequenceHorizontalEligible({ width: 1120, itemCount: 6, density: "compact", gap, sequenceMinInline: minimum }), false)
-  assert.equal(sequenceHorizontalEligible({ width: 1120, itemCount: 4, density: "rich", gap, sequenceMinInline: minimum }), false)
+  assert.equal(sequenceHorizontalEligible({ width: 1120, itemCount: 4, density: "rich", gap, sequenceMinInline: minimum }), true)
   assert.equal(sequenceHorizontalEligible({ width: 1120, itemCount: 1, density: "compact", gap, sequenceMinInline: minimum }), false)
 })
 

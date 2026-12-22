@@ -39,7 +39,7 @@ import {
 
 const ART_MESSAGES: Readonly<Record<string, string>> = {
   ART_NO_LIST_TARGET: "Art needs a root Markdown list immediately after its directive.",
-  ART_INVALID_SYNTAX: "Art directive syntax is invalid. Use :::art with no arguments.",
+  ART_INVALID_SYNTAX: "Art directive syntax is invalid. Use :::art or :::art horizontal.",
   ART_UNSUPPORTED_CONTENT: "Art contains unsupported content; the complete Markdown list is shown.",
   ART_REVEAL_BOUNDARY: "SmartArt list crosses a reveal boundary; split the Art list or remove the step marker inside it.",
   ART_NO_FIT: "Art does not fit the fixed slide; all authored content remains available.",

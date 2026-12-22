@@ -5,8 +5,10 @@
 // and blank lines) is shared with Ruby, which consumes blankLines to skip
 // protected lines with the same definition.
 //
-// Syntax: exact column-0 `:::art` on its own line, no arguments (`:art`
-// inserts exactly this line). It binds the next root Markdown list; only
+// Syntax: column-0 `:::art` (vertical) or `:::art horizontal` on its own line.
+// The first spaced " - " in the opening line of a root item separates
+// its label from its description outside inline markup. The :art command
+// inserts the vertical form. It binds the next root Markdown list; only
 // blank lines or valid align/position directives may intervene, and any
 // other block, a closing :::, or an unknown directive blocks binding.
 // Root <ul> means Peers, root <ol> means Sequence; only direct root items
@@ -69,6 +71,7 @@ export interface ArtSourceRange {
 }
 
 export interface ArtDirective {
+  horizontal?: true
   id: string
   type: "art" | "art_invalid"
   line: number
@@ -82,6 +85,7 @@ export interface ArtTargetLines {
 }
 
 export interface ArtBinding {
+  horizontal?: true
   directive_id: string
   directive_range: ArtSourceRange
   target_range: ArtSourceRange
@@ -275,10 +279,15 @@ function markdownBoundaryContext(source: string, parseMarkdown: ArtMarkdownParse
     if (/^ {0,3}:::step(?=$|[^A-Za-z0-9_-])/.test(lines[index] as string) && !codeProtectedLines[index] && !mathLines[index]) directiveLines.add(index)
   }
 
-  const maskedSource = lines.map((line, index) =>
-    directiveLines.has(index) || blankLines[index] === 1 || mathLines[index] === 1 ? "" : line
-  ).join("\n")
-  const markdownTokens = parseMarkdown(maskedSource)
+  // A blank line alone lets Markdown merge adjacent lists, swallowing the
+  // second directive. Use a hard block boundary only for root Art lines.
+  const maskedSource = lines.map((line, index) => {
+    if (artDirectiveLines.has(index)) return "***"
+    return directiveLines.has(index) || blankLines[index] === 1 || mathLines[index] === 1 ? "" : line
+  }).join("\n")
+  const markdownTokens = parseMarkdown(maskedSource).filter(token =>
+    token.type !== "hr" || !artDirectiveLines.has(token.map?.[0] ?? -1)
+  )
   const markdownBlocks: Array<BlockSpan> = markdownTokens.filter((token) =>
     token.level === 0 && token.map && token.type !== "inline" && token.nesting !== -1
   ).map((token) => ({
@@ -489,6 +498,7 @@ export function resolveArtBindings(
       })
     } else {
       bindings.push({
+        ...(pending.horizontal ? { horizontal: true } : {}),
         directive_id: pending.id,
         directive_range: { ...pending.range },
         target_range: target.range,
@@ -535,6 +545,7 @@ function compatibleStackDirective(line: string): boolean {
 
 function makeDirective(line: SourceLine, index: number, type: "art" | "art_invalid", idPrefix: string): ArtDirective {
   return {
+    ...(type === "art" && line.text.trimEnd().endsWith("horizontal") ? { horizontal: true } : {}),
     id: `${idPrefix}-${index + 1}`,
     type,
     line: line.index,
@@ -544,7 +555,7 @@ function makeDirective(line: SourceLine, index: number, type: "art" | "art_inval
 }
 
 function validArtLine(line: string): boolean {
-  return /^:::art[ \t]*$/.test(line)
+  return /^:::art(?:[ \t]+horizontal)?[ \t]*$/.test(line)
 }
 
 function invalidArtLine(line: string): boolean {
